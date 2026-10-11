@@ -1,0 +1,190 @@
+//! Positioned byte access. Local files and HTTPS replicas implement the same
+//! trait; the reader never assumes sequential access so remote reads stay
+//! bounded to the ranges it actually needs.
+
+use std::fs::File;
+use std::path::Path;
+use std::sync::Mutex;
+
+use crate::error::{Error, Result};
+
+#[allow(clippy::len_without_is_empty)]
+pub trait ByteSource {
+    /// Total size in bytes.
+    fn len(&self) -> u64;
+    /// Fill `buf` completely from `offset`; short reads are errors.
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()>;
+    /// Stable description for receipts (path or URL, never credentials).
+    fn describe(&self) -> String;
+    /// Several `(offset, length)` ranges; a remote source serves them in one round trip where it can.
+    fn read_ranges(&self, ranges: &[(u64, usize)]) -> Result<Vec<Vec<u8>>> {
+        ranges
+            .iter()
+            .map(|&(offset, len)| {
+                let mut buf = vec![0; len];
+                self.read_at(offset, &mut buf)?;
+                Ok(buf)
+            })
+            .collect()
+    }
+}
+
+pub struct LocalFile {
+    file: File,
+    len: u64,
+    path: String,
+}
+
+impl LocalFile {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let path = path.as_ref();
+        let file = File::open(path)?;
+        let len = file.metadata()?.len();
+        Ok(LocalFile { file, len, path: path.display().to_string() })
+    }
+}
+
+impl ByteSource for LocalFile {
+    fn len(&self) -> u64 {
+        self.len
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        positioned_read(&self.file, offset, buf).map_err(|error| {
+            Error::format(offset, format!("cannot read {} bytes: {error}", buf.len()))
+        })
+    }
+
+    fn describe(&self) -> String {
+        self.path.clone()
+    }
+}
+
+#[cfg(unix)]
+fn positioned_read(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+    use std::os::unix::fs::FileExt;
+    file.read_exact_at(buf, offset)
+}
+
+#[cfg(windows)]
+fn positioned_read(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<()> {
+    use std::os::windows::fs::FileExt;
+    let mut done = 0;
+    while done < buf.len() {
+        let n = file.seek_read(&mut buf[done..], offset + done as u64)?;
+        if n == 0 {
+            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "short read"));
+        }
+        done += n;
+    }
+    Ok(())
+}
+
+impl<T: ByteSource + ?Sized> ByteSource for Box<T> {
+    fn len(&self) -> u64 {
+        (**self).len()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        (**self).read_at(offset, buf)
+    }
+
+    fn describe(&self) -> String {
+        (**self).describe()
+    }
+
+    fn read_ranges(&self, ranges: &[(u64, usize)]) -> Result<Vec<Vec<u8>>> {
+        (**self).read_ranges(ranges)
+    }
+}
+
+/// One completed read, kept for receipts.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ReadRange {
+    pub offset: u64,
+    pub length: u64,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ReadStats {
+    pub requests: u64,
+    pub bytes: u64,
+    pub ranges: Vec<ReadRange>,
+}
+
+/// Counts every read that reaches the underlying source. Transport-level
+/// overhead (TLS, headers, redirects) is deliberately excluded, matching the
+/// `transferred_bytes` semantics of the Python range reader's receipts.
+pub struct Counting<S> {
+    inner: S,
+    stats: Mutex<ReadStats>,
+}
+
+impl<S: ByteSource> Counting<S> {
+    pub fn new(inner: S) -> Self {
+        Counting { inner, stats: Mutex::new(ReadStats::default()) }
+    }
+
+    pub fn stats(&self) -> ReadStats {
+        self.stats.lock().expect("stats lock").clone()
+    }
+
+    pub fn inner(&self) -> &S {
+        &self.inner
+    }
+}
+
+impl<S: ByteSource> ByteSource for Counting<S> {
+    fn len(&self) -> u64 {
+        self.inner.len()
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        self.inner.read_at(offset, buf)?;
+        let mut stats = self.stats.lock().expect("stats lock");
+        stats.requests += 1;
+        stats.bytes += buf.len() as u64;
+        stats.ranges.push(ReadRange { offset, length: buf.len() as u64 });
+        Ok(())
+    }
+
+    fn describe(&self) -> String {
+        self.inner.describe()
+    }
+
+    fn read_ranges(&self, ranges: &[(u64, usize)]) -> Result<Vec<Vec<u8>>> {
+        let out = self.inner.read_ranges(ranges)?;
+        let mut stats = self.stats.lock().expect("stats lock");
+        for &(offset, len) in ranges {
+            stats.requests += 1;
+            stats.bytes += len as u64;
+            stats.ranges.push(ReadRange { offset, length: len as u64 });
+        }
+        Ok(out)
+    }
+}
+
+/// In-memory source for unit tests.
+pub struct MemorySource(pub Vec<u8>);
+
+impl ByteSource for MemorySource {
+    fn len(&self) -> u64 {
+        self.0.len() as u64
+    }
+
+    fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
+        let start = usize::try_from(offset).map_err(|_| Error::format(offset, "offset too large"))?;
+        let end = start.checked_add(buf.len()).filter(|end| *end <= self.0.len());
+        match end {
+            Some(end) => {
+                buf.copy_from_slice(&self.0[start..end]);
+                Ok(())
+            }
+            None => Err(Error::format(offset, format!("read of {} bytes past end of {} bytes", buf.len(), self.0.len()))),
+        }
+    }
+
+    fn describe(&self) -> String {
+        "memory".into()
+    }
+}

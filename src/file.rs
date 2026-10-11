@@ -1,0 +1,522 @@
+//! TFile header, top directory, key list and object retrieval; trees (also
+//! `TNtuple`) inside TDirectories (`tree_at`, `trees_listing`).
+
+use std::collections::HashMap;
+
+use crate::cursor::Cursor;
+use crate::decompress::decompress;
+use crate::error::{Error, Result};
+use crate::source::{ByteSource, Counting, ReadStats};
+use crate::tree::{parse_tree, BasketCache, Tree};
+
+#[derive(Debug, Clone)]
+pub struct FileHeader {
+    pub version: u32,
+    pub begin: u64,
+    pub end: u64,
+    pub seek_free: u64,
+    pub nbytes_free: u32,
+    pub nfree: u32,
+    pub nbytes_name: u32,
+    pub units: u8,
+    pub compress: u32,
+    pub seek_info: u64,
+    pub nbytes_info: u32,
+    pub uuid: [u8; 16],
+}
+
+impl FileHeader {
+    pub fn large(&self) -> bool {
+        self.version >= 1_000_000
+    }
+
+    pub fn root_version(&self) -> u32 {
+        self.version % 1_000_000
+    }
+
+    pub fn uuid_string(&self) -> String {
+        let u = &self.uuid;
+        format!(
+            "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+            u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]
+        )
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct Key {
+    pub nbytes: u32,
+    pub version: u16,
+    pub obj_len: u32,
+    pub datime: u32,
+    pub key_len: u16,
+    pub cycle: u16,
+    pub seek_key: u64,
+    pub seek_pdir: u64,
+    pub class_name: String,
+    pub name: String,
+    pub title: String,
+}
+
+impl Key {
+    pub fn compressed(&self) -> bool {
+        (self.nbytes as u64) < self.key_len as u64 + self.obj_len as u64
+    }
+}
+
+/// Parse a `TKey` header at the cursor.
+pub fn parse_key(c: &mut Cursor) -> Result<Key> {
+    let nbytes = c.u32()?;
+    let version = c.u16()?;
+    let obj_len = c.u32()?;
+    let datime = c.u32()?;
+    let key_len = c.u16()?;
+    let cycle = c.u16()?;
+    let (seek_key, seek_pdir) = if version > 1000 { (c.u64()?, c.u64()?) } else { (c.u32()? as u64, c.u32()? as u64) };
+    let class_name = c.string()?;
+    let name = c.string()?;
+    let title = c.string()?;
+    Ok(Key { nbytes, version, obj_len, datime, key_len, cycle, seek_key, seek_pdir, class_name, name, title })
+}
+
+#[derive(Debug, Clone)]
+pub struct Directory {
+    pub version: u16,
+    pub nbytes_keys: u32,
+    pub nbytes_name: u32,
+    pub seek_dir: u64,
+    pub seek_parent: u64,
+    pub seek_keys: u64,
+}
+
+pub struct RootFile<S: ByteSource> {
+    source: Counting<S>,
+    header: FileHeader,
+    directory: Directory,
+    keys: Vec<Key>,
+    /// Recently decompressed baskets (RAW baskets hold 1-7 entries; paging
+    /// through neighbours must not transfer or inflate the basket again).
+    pub(crate) baskets: BasketCache,
+}
+
+/// A tree (a `TTree`, `TNtuple` or `TNtupleD`) found by `RootFile::trees_listing`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListedTree {
+    /// `name`, or `dir/sub/name` inside TDirectories (what `RootFile::tree_at` takes).
+    pub path: String,
+    pub entries: i64,
+    /// Top-level branches.
+    pub branches: usize,
+}
+
+/// The trees and RNTuples of a file, breadth first: the top directory's in key order, then those one directory down
+/// (directories in key order), and so on.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TreeListing {
+    pub trees: Vec<ListedTree>,
+    /// Paths of RNTuple keys (`ROOT::RNTuple`, `ROOT::Experimental::RNTuple`), which this reader cannot read.
+    pub rntuples: Vec<String>,
+    /// Directories left unopened because of the listing's bounds (`LISTING_DEPTH`, `LISTING_DIRECTORIES`): trees
+    /// inside them are not listed.
+    pub unopened: usize,
+}
+
+/// How deep `trees_listing` looks: trees in `a/b/c/` are listed, `a/b/c/d/` is not opened.
+pub const LISTING_DEPTH: usize = 3;
+/// How many directories `trees_listing` opens at most. The directories of one level are opened together, so a
+/// listing takes about three coalesced reads per level, not per directory (which matters over XRootD).
+pub const LISTING_DIRECTORIES: usize = 64;
+
+/// Whether a key's class is a tree: a `TTree`, or a `TNtuple`/`TNtupleD` (a TTree of float or double leaves).
+pub fn is_tree(class: &str) -> bool {
+    matches!(class, "TTree" | "TNtuple" | "TNtupleD")
+}
+
+/// The tree behind `key` from its object bytes: a `TTree`, or a `TNtuple`/`TNtupleD`, whose object is a version
+/// header, then its TTree base, then `fNvar`.
+fn tree_from_object(key: &Key, object: &[u8], origin: u64) -> Result<Tree> {
+    if key.class_name == "TTree" {
+        return parse_tree(object, origin);
+    }
+    let mut c = Cursor::new(object, origin);
+    c.version()?;
+    let at = c.pos();
+    parse_tree(&object[at..], origin + at as u64)
+}
+
+/// Whether a key's class is an RNTuple (ROOT 6.34+ `ROOT::RNTuple`, earlier `ROOT::Experimental::RNTuple`).
+pub fn is_rntuple(class: &str) -> bool {
+    matches!(class, "ROOT::RNTuple" | "ROOT::Experimental::RNTuple")
+}
+
+/// The key of each name with the highest cycle (a tree saved twice keeps its older copy as cycle 1), in the order
+/// the names first appear.
+fn latest_cycles(keys: &[Key]) -> Vec<&Key> {
+    let mut out: Vec<&Key> = Vec::new();
+    let mut at: HashMap<&str, usize> = HashMap::new();
+    for key in keys {
+        match at.get(key.name.as_str()) {
+            Some(&i) if out[i].cycle < key.cycle => out[i] = key,
+            Some(_) => {}
+            None => {
+                at.insert(&key.name, out.len());
+                out.push(key);
+            }
+        }
+    }
+    out
+}
+
+/// Errors of the source itself (a listing stops on them) rather than of one object's contents (it skips those).
+fn source_error(error: &Error) -> bool {
+    matches!(error, Error::Io(_) | Error::Remote(_) | Error::SourceChanged(_))
+}
+
+const FIRST_READ: u64 = 300;
+/// Baskets kept per file across all branches (a RAW basket is up to ~10 MB inflated).
+pub const DEFAULT_BASKET_CACHE: usize = 6;
+
+impl<S: ByteSource> RootFile<S> {
+    pub fn open(source: S) -> Result<Self> {
+        let source = Counting::new(source);
+        let size = source.len();
+        let first = FIRST_READ.min(size);
+        let mut head = vec![0u8; first as usize];
+        source.read_at(0, &mut head)?;
+        let header = parse_header(&head)?;
+        if header.end > size {
+            return Err(Error::SourceChanged(format!("header says the file ends at {} but the source has {size} bytes", header.end)));
+        }
+
+        // The directory record follows the key + name of the top directory.
+        let dir_start = header.begin + header.nbytes_name as u64;
+        let dir_len = 64u64;
+        let dir_bytes = if dir_start + dir_len <= head.len() as u64 {
+            head[dir_start as usize..(dir_start + dir_len) as usize].to_vec()
+        } else {
+            let mut buf = vec![0u8; dir_len.min(size - dir_start) as usize];
+            source.read_at(dir_start, &mut buf)?;
+            buf
+        };
+        let directory = parse_directory(&dir_bytes, dir_start)?;
+
+        let mut list = vec![0u8; directory.nbytes_keys as usize];
+        source.read_at(directory.seek_keys, &mut list)?;
+        let keys = parse_key_list(&list, directory.seek_keys)?;
+        Ok(RootFile { source, header, directory, keys, baskets: BasketCache::new(DEFAULT_BASKET_CACHE) })
+    }
+
+    pub fn header(&self) -> &FileHeader {
+        &self.header
+    }
+
+    pub fn directory(&self) -> &Directory {
+        &self.directory
+    }
+
+    pub fn keys(&self) -> &[Key] {
+        &self.keys
+    }
+
+    pub fn source(&self) -> &Counting<S> {
+        &self.source
+    }
+
+    pub fn stats(&self) -> ReadStats {
+        self.source.stats()
+    }
+
+    pub fn read(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let mut buf = vec![0u8; len];
+        self.source.read_at(offset, &mut buf)?;
+        Ok(buf)
+    }
+
+    /// Highest cycle of the named key.
+    pub fn key(&self, name: &str) -> Result<&Key> {
+        self.keys
+            .iter()
+            .filter(|k| k.name == name)
+            .max_by_key(|k| k.cycle)
+            .ok_or_else(|| Error::KeyNotFound(name.to_string()))
+    }
+
+    /// Read and decompress the object behind `key`; returns the object bytes
+    /// (without the key header) and the key length, which is the buffer
+    /// origin for back-references inside the object.
+    pub fn read_object(&self, key: &Key) -> Result<(Vec<u8>, u64)> {
+        let raw = self.read(key.seek_key, key.nbytes as usize)?;
+        object_from_raw(key, &raw)
+    }
+
+    /// The top-level tree `name` (a `TTree`, `TNtuple` or `TNtupleD`).
+    pub fn tree(&self, name: &str) -> Result<Tree> {
+        let key = self.key(name)?;
+        if !is_tree(&key.class_name) {
+            return Err(Error::KeyNotFound(format!("{name} is a {} not a TTree", key.class_name)));
+        }
+        let (object, origin) = self.read_object(key)?;
+        tree_from_object(key, &object, origin)
+    }
+
+    /// The tree at `path`: a top-level `name` or `dir/sub/name` inside TDirectories (the highest cycle of each
+    /// name, as `key`). Any depth; a leading `/` is ignored.
+    pub fn tree_at(&self, path: &str) -> Result<Tree> {
+        let path = path.trim_matches('/');
+        let Some((dirs, name)) = path.rsplit_once('/') else { return self.tree(path) };
+        let mut keys: Vec<Key> = Vec::new();
+        for (i, dir) in dirs.split('/').enumerate() {
+            let list = if i == 0 { &self.keys } else { &keys };
+            let key = latest_cycles(list).into_iter().find(|k| k.name == dir).cloned();
+            let key = key.filter(|k| k.class_name.starts_with("TDirectory")).ok_or_else(|| Error::KeyNotFound(format!("{path}: no directory {dir}")))?;
+            keys = self.directory_keys(&key)?;
+        }
+        let key = latest_cycles(&keys).into_iter().find(|k| k.name == name).ok_or_else(|| Error::KeyNotFound(path.to_string()))?;
+        if !is_tree(&key.class_name) {
+            return Err(Error::KeyNotFound(format!("{path} is a {} not a TTree", key.class_name)));
+        }
+        let (object, origin) = self.read_object(key)?;
+        tree_from_object(key, &object, origin)
+    }
+
+    /// The keys of the TDirectory behind `key`.
+    pub fn directory_keys(&self, key: &Key) -> Result<Vec<Key>> {
+        let (object, origin) = self.read_object(key)?;
+        let directory = parse_directory(&object, key.seek_key + origin)?;
+        if directory.nbytes_keys == 0 {
+            return Ok(Vec::new());
+        }
+        parse_key_list(&self.read(directory.seek_keys, directory.nbytes_keys as usize)?, directory.seek_keys)
+    }
+
+    /// Every tree of the file with its entries and top-level branches, and every RNTuple, looking at most
+    /// `LISTING_DEPTH` directories down and opening at most `LISTING_DIRECTORIES` directories (the shallower first).
+    /// A tree or directory that cannot be parsed is left out; a failing source is an error.
+    pub fn trees_listing(&self) -> Result<TreeListing> {
+        self.walk_trees(LISTING_DEPTH, LISTING_DIRECTORIES)
+    }
+
+    /// Breadth first, one level at a time: the trees of every directory of the level in one coalesced read, then the
+    /// level's subdirectories in two (their records, then their key lists).
+    fn walk_trees(&self, depth: usize, directories: usize) -> Result<TreeListing> {
+        let mut listing = TreeListing::default();
+        let mut budget = directories;
+        // The directories of this level: (path prefix, keys).
+        let mut level: Vec<(String, Vec<Key>)> = vec![(String::new(), self.keys.clone())];
+        for down in 0..=depth {
+            let mut trees: Vec<(String, &Key)> = Vec::new();
+            let mut subdirectories: Vec<(String, &Key)> = Vec::new();
+            for (prefix, keys) in &level {
+                for key in latest_cycles(keys) {
+                    let path = format!("{prefix}{}", key.name);
+                    if is_tree(&key.class_name) {
+                        trees.push((path, key));
+                    } else if is_rntuple(&key.class_name) {
+                        listing.rntuples.push(path);
+                    } else if key.class_name.starts_with("TDirectory") {
+                        subdirectories.push((path, key));
+                    }
+                }
+            }
+            let spans: Vec<(u64, u64)> = trees.iter().map(|(_, k)| (k.seek_key, k.nbytes as u64)).collect();
+            for ((path, key), raw) in trees.iter().zip(self.read_spans(&spans)?) {
+                match object_from_raw(key, &raw).and_then(|(object, origin)| tree_from_object(key, &object, origin)) {
+                    Ok(tree) => listing.trees.push(ListedTree { path: path.clone(), entries: tree.entries, branches: tree.branches.len() }),
+                    Err(e) if source_error(&e) => return Err(e),
+                    Err(_) => {}
+                }
+            }
+            let open = if down < depth { subdirectories.len().min(budget) } else { 0 };
+            budget -= open;
+            listing.unopened += subdirectories.len() - open;
+            let next = self.directories(&subdirectories[..open])?;
+            level = next;
+            if level.is_empty() {
+                break;
+            }
+        }
+        Ok(listing)
+    }
+
+    /// The keys of several TDirectories `(path, key)`, each as `("path/", keys)`, in two coalesced reads: their
+    /// records, then their key lists. One that cannot be parsed is left out; a failing source is an error.
+    fn directories(&self, directories: &[(String, &Key)]) -> Result<Vec<(String, Vec<Key>)>> {
+        let spans: Vec<(u64, u64)> = directories.iter().map(|(_, k)| (k.seek_key, k.nbytes as u64)).collect();
+        let mut records = Vec::new();
+        for ((path, key), raw) in directories.iter().zip(self.read_spans(&spans)?) {
+            match object_from_raw(key, &raw).and_then(|(object, origin)| parse_directory(&object, key.seek_key + origin)) {
+                Ok(directory) if directory.nbytes_keys > 0 => records.push((format!("{path}/"), directory)),
+                Ok(_) => {}
+                Err(e) if source_error(&e) => return Err(e),
+                Err(_) => {}
+            }
+        }
+        let spans: Vec<(u64, u64)> = records.iter().map(|(_, d)| (d.seek_keys, d.nbytes_keys as u64)).collect();
+        let mut out = Vec::new();
+        for ((prefix, directory), list) in records.into_iter().zip(self.read_spans(&spans)?) {
+            match parse_key_list(&list, directory.seek_keys) {
+                Ok(keys) => out.push((prefix, keys)),
+                Err(e) if source_error(&e) => return Err(e),
+                Err(_) => {}
+            }
+        }
+        Ok(out)
+    }
+
+    /// Several trees at once, their keys read in as few requests as possible
+    /// (the metadata trees of a CMS file sit next to each other at its tail).
+    /// Names without a tree key are skipped.
+    pub fn trees(&self, names: &[&str]) -> Result<Vec<Tree>> {
+        let keys: Vec<&Key> = names.iter().filter_map(|n| self.key(n).ok()).filter(|k| is_tree(&k.class_name)).collect();
+        let spans: Vec<(u64, u64)> = keys.iter().map(|k| (k.seek_key, k.nbytes as u64)).collect();
+        let raws = self.read_spans(&spans)?;
+        keys.iter()
+            .zip(raws)
+            .map(|(key, raw)| {
+                let (object, origin) = object_from_raw(key, &raw)?;
+                tree_from_object(key, &object, origin)
+            })
+            .collect()
+    }
+
+    /// Read byte spans `(offset, length)`, merging spans less than 256 kB
+    /// apart into one range of at most 32 MB and asking for all ranges at
+    /// once (`ByteSource::read_ranges`: one round trip over XRootD); returns
+    /// each span's bytes in the order given.
+    pub fn read_spans(&self, spans: &[(u64, u64)]) -> Result<Vec<Vec<u8>>> {
+        const GAP: u64 = 256 * 1024;
+        const MAX_SPAN: u64 = 32 * 1024 * 1024;
+        let mut order: Vec<usize> = (0..spans.len()).collect();
+        order.sort_by_key(|&i| spans[i].0);
+        // (first, last, members start..end in `order`) of each merged range.
+        let mut merged = Vec::new();
+        let mut start = 0;
+        while start < order.len() {
+            let first = spans[order[start]].0;
+            let mut last = first + spans[order[start]].1;
+            let mut end = start + 1;
+            while end < order.len() {
+                let (offset, len) = spans[order[end]];
+                if offset > last + GAP || (offset + len).max(last) - first > MAX_SPAN {
+                    break;
+                }
+                last = last.max(offset + len);
+                end += 1;
+            }
+            merged.push((first, last, start..end));
+            start = end;
+        }
+        let ranges: Vec<(u64, usize)> = merged.iter().map(|(first, last, _)| (*first, (last - first) as usize)).collect();
+        let raws = self.source.read_ranges(&ranges)?;
+        let mut out = vec![Vec::new(); spans.len()];
+        for ((first, _, members), raw) in merged.into_iter().zip(raws) {
+            for &i in &order[members] {
+                let at = (spans[i].0 - first) as usize;
+                out[i] = raw[at..at + spans[i].1 as usize].to_vec();
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// The object behind `key` from the key's on-disk bytes (`nbytes` from `seek_key`).
+fn object_from_raw(key: &Key, raw: &[u8]) -> Result<(Vec<u8>, u64)> {
+    let mut c = Cursor::new(raw, 0);
+    let on_disk = parse_key(&mut c).map_err(|e| Error::format(key.seek_key, format!("re-reading key {}: {e}", key.name)))?;
+    if on_disk.name != key.name || on_disk.class_name != key.class_name || on_disk.obj_len != key.obj_len {
+        return Err(Error::SourceChanged(format!("key {} at {} no longer matches the directory listing", key.name, key.seek_key)));
+    }
+    let body = raw.get(key.key_len as usize..).ok_or_else(|| Error::format(key.seek_key, "key shorter than its header"))?;
+    let object = if key.compressed() { decompress(body, key.obj_len as usize)? } else { body.get(..key.obj_len as usize).ok_or_else(|| Error::format(key.seek_key, "object shorter than its length"))?.to_vec() };
+    Ok((object, key.key_len as u64))
+}
+
+pub fn parse_header(head: &[u8]) -> Result<FileHeader> {
+    if head.len() < 4 || &head[0..4] != b"root" {
+        return Err(Error::format(0, "not a ROOT file (missing 'root' magic)"));
+    }
+    let mut c = Cursor::new(head, 0);
+    c.skip(4)?;
+    let version = c.u32()?;
+    let begin = c.u32()? as u64;
+    let large = version >= 1_000_000;
+    let (end, seek_free) = if large { (c.u64()?, c.u64()?) } else { (c.u32()? as u64, c.u32()? as u64) };
+    let nbytes_free = c.u32()?;
+    let nfree = c.u32()?;
+    let nbytes_name = c.u32()?;
+    let units = c.u8()?;
+    let compress = c.u32()?;
+    let seek_info = if large { c.u64()? } else { c.u32()? as u64 };
+    let nbytes_info = c.u32()?;
+    let uuid_version = c.u16()?;
+    let _ = uuid_version;
+    let uuid: [u8; 16] = c.bytes(16)?.try_into().unwrap();
+    Ok(FileHeader { version, begin, end, seek_free, nbytes_free, nfree, nbytes_name, units, compress, seek_info, nbytes_info, uuid })
+}
+
+pub fn parse_directory(bytes: &[u8], origin: u64) -> Result<Directory> {
+    let mut c = Cursor::new(bytes, origin);
+    let version = c.u16()?;
+    let _datime_c = c.u32()?;
+    let _datime_m = c.u32()?;
+    let nbytes_keys = c.u32()?;
+    let nbytes_name = c.u32()?;
+    let (seek_dir, seek_parent, seek_keys) =
+        if version > 1000 { (c.u64()?, c.u64()?, c.u64()?) } else { (c.u32()? as u64, c.u32()? as u64, c.u32()? as u64) };
+    Ok(Directory { version, nbytes_keys, nbytes_name, seek_dir, seek_parent, seek_keys })
+}
+
+pub fn parse_key_list(bytes: &[u8], origin: u64) -> Result<Vec<Key>> {
+    let mut c = Cursor::new(bytes, origin);
+    let list_key = parse_key(&mut c)?;
+    c.seek(list_key.key_len as usize)?;
+    let n = c.u32()?;
+    (0..n).map(|_| parse_key(&mut c)).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::source::LocalFile;
+
+    fn fixture(name: &str) -> RootFile<LocalFile> {
+        RootFile::open(LocalFile::open(format!("{}/tests/vectors/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()).unwrap()
+    }
+
+    fn paths(listing: &TreeListing) -> Vec<&str> {
+        listing.trees.iter().map(|t| t.path.as_str()).collect()
+    }
+
+    #[test]
+    fn the_listing_is_bounded_in_depth_and_directories() {
+        // uproot_flat.root, in key order: analysis, ntuple/Events, deep/a/b/t, deep/a/b/c/hidden, other.
+        let file = fixture("uproot_flat.root");
+        let walk = |depth, directories| {
+            let listing = file.walk_trees(depth, directories).unwrap();
+            (paths(&listing).join(" "), listing.unopened)
+        };
+        // Breadth first: the top directory's trees, then one level down, ...; `deep/a/b/c` is past 3 levels.
+        assert_eq!(walk(LISTING_DEPTH, LISTING_DIRECTORIES), ("analysis other ntuple/Events deep/a/b/t".into(), 1));
+        assert_eq!(walk(4, LISTING_DIRECTORIES), ("analysis other ntuple/Events deep/a/b/t deep/a/b/c/hidden".into(), 0));
+        assert_eq!(walk(0, LISTING_DIRECTORIES), ("analysis other".into(), 2));
+        // One directory: `ntuple` (the first in key order); `deep` is not opened.
+        assert_eq!(walk(LISTING_DEPTH, 1), ("analysis other ntuple/Events".into(), 1));
+        // `ntuple`, `deep`, `deep/a` use up three; `deep/a/b` is not opened.
+        assert_eq!(walk(LISTING_DEPTH, 3), ("analysis other ntuple/Events".into(), 1));
+        assert_eq!(walk(LISTING_DEPTH, 4), ("analysis other ntuple/Events deep/a/b/t".into(), 1));
+        // A file whose only tree lies past the bounds is not said to hold none.
+        let listing = fixture("stl_vectors.root").walk_trees(0, LISTING_DIRECTORIES).unwrap();
+        assert_eq!((listing.trees.len(), listing.unopened), (0, 1));
+    }
+
+    #[test]
+    fn rntuple_classes_and_latest_cycles() {
+        assert!(is_rntuple("ROOT::RNTuple") && is_rntuple("ROOT::Experimental::RNTuple"));
+        assert!(!is_rntuple("TTree") && !is_rntuple("ROOT::Experimental::RNTupleModel"));
+        assert!(is_tree("TTree") && is_tree("TNtuple") && is_tree("TNtupleD") && !is_tree("TH1D") && !is_tree("ROOT::RNTuple"));
+        let key = |name: &str, cycle: u16| Key { nbytes: 0, version: 0, obj_len: 0, datime: 0, key_len: 0, cycle, seek_key: cycle as u64, seek_pdir: 0, class_name: "TTree".into(), name: name.into(), title: String::new() };
+        let keys = [key("Events", 1), key("other", 1), key("Events", 2)];
+        let latest: Vec<(&str, u16)> = latest_cycles(&keys).iter().map(|k| (k.name.as_str(), k.cycle)).collect();
+        assert_eq!(latest, [("Events", 2), ("other", 1)]);
+    }
+}

@@ -1,0 +1,868 @@
+//! TTree and TBranch metadata, basket lookup, and entry slicing.
+//!
+//! Only the members needed to locate entries are interpreted; everything
+//! else is skipped through ROOT's byte counts so unrelated members cannot
+//! break the parse. Supported class versions are checked explicitly: TTree
+//! 19/20, TBranch 12/13, TBranchElement 10 (ROOT 6.10 through 6.3x).
+
+use std::collections::{BTreeMap, HashMap};
+use std::sync::{Arc, Mutex};
+
+use crate::cursor::{Cursor, BYTE_COUNT_MASK, CLASS_MASK, MAP_OFFSET, NEW_CLASS_TAG};
+use crate::error::{Error, Result};
+use crate::file::{parse_key, Key, RootFile};
+use crate::decompress::decompress;
+use crate::source::ByteSource;
+
+#[derive(Debug, Clone)]
+pub struct Tree {
+    pub name: String,
+    pub title: String,
+    pub version: u16,
+    pub entries: i64,
+    pub branches: Vec<Branch>,
+    /// A custom ntuple opened through a branch mapping: canonical NanoAOD-style name → stored branch path. When set,
+    /// `branch` looks names up here only (strictly), so readers written for NanoAOD see exactly what the mapping
+    /// provides; `stored_branch` still finds the stored branches by their own names.
+    pub aliases: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Branch {
+    pub name: String,
+    pub title: String,
+    /// "TBranch" or "TBranchElement".
+    pub kind: String,
+    pub version: u16,
+    /// Streamed class name for TBranchElement, empty otherwise.
+    pub class_name: String,
+    pub compress: i32,
+    pub basket_size: i32,
+    pub entry_offset_len: i32,
+    pub write_basket: i32,
+    pub entry_number: i64,
+    pub split_level: i32,
+    pub entries: i64,
+    pub first_entry: i64,
+    pub tot_bytes: i64,
+    pub zip_bytes: i64,
+    pub basket_bytes: Vec<i32>,
+    pub basket_entry: Vec<i64>,
+    pub basket_seek: Vec<i64>,
+    pub embedded_baskets: usize,
+    pub branches: Vec<Branch>,
+    /// The branch's leaves (`fLeaves`): the on-disk type of its values.
+    pub leaves: Vec<Leaf>,
+    /// TBranchElement `fType` (0 plain member, 3/4 collection, 31/41 member
+    /// of a split collection), 0 for a TBranch.
+    pub element_type: i32,
+    /// TBranchElement `fStreamerType` (TStreamerInfo type code), -1 otherwise.
+    pub streamer_type: i32,
+}
+
+/// One `TLeaf*` of a branch: enough to interpret its values.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Leaf {
+    pub name: String,
+    /// `TLeafF`, `TLeafI`, `TLeafO`, `TLeafElement`, ...
+    pub class: String,
+    /// Fixed array length per value (`fLen`), 1 for a scalar.
+    pub len: i32,
+    pub unsigned: bool,
+    /// `TLeafElement::fType` (TStreamerInfo type code), -1 for other leaves.
+    pub element_type: i32,
+    /// The name of the leaf counting this one's values (`fLeafCount`): `nJet` for `Jet_pt[nJet]/F`, `mus_` for the
+    /// members of a split TClonesArray `mus`; `None` for a scalar or fixed-size leaf.
+    pub count: Option<String>,
+}
+
+impl Tree {
+    /// A tree with these top-level branches and no baskets, for tests of what
+    /// is decided from branch names and basic numeric leaf types.
+    #[cfg(test)]
+    pub(crate) fn with_branches(name: &str, names: &[&str]) -> Tree {
+        let branch = |name: &str| {
+            Branch {
+                name: name.into(),
+                title: String::new(),
+                kind: "TBranch".into(),
+                version: 13,
+                class_name: String::new(),
+                compress: 0,
+                basket_size: 0,
+                entry_offset_len: 0,
+                write_basket: 0,
+                entry_number: 0,
+                split_level: 0,
+                entries: 0,
+                first_entry: 0,
+                tot_bytes: 0,
+                zip_bytes: 0,
+                basket_bytes: Vec::new(),
+                basket_entry: Vec::new(),
+                basket_seek: Vec::new(),
+                embedded_baskets: 0,
+                branches: Vec::new(),
+                leaves: Vec::new(),
+                element_type: 0,
+                streamer_type: -1,
+            }
+        };
+        Tree { name: name.into(), title: String::new(), version: 20, entries: 1, branches: names.iter().map(|n| branch(n)).collect(), aliases: None }
+    }
+
+    /// A branch by name (`stored_branch`), or, when the tree has `aliases` (a custom ntuple opened through a branch
+    /// mapping), the stored branch its canonical name is mapped to: strictly, so a name the mapping does not list
+    /// finds nothing even where the tree has a branch of that name.
+    pub fn branch(&self, path: &str) -> Option<&Branch> {
+        match &self.aliases {
+            Some(aliases) => self.stored_branch(aliases.get(path)?),
+            None => self.stored_branch(path),
+        }
+    }
+
+    /// Find a branch by exact name: a top-level branch of that name first,
+    /// else the first of that name depth first (`walk` order); or by
+    /// `parent/child` path, whose first part is looked up the same way.
+    /// `columns::inventory` gives every branch a path that finds it.
+    pub fn stored_branch(&self, path: &str) -> Option<&Branch> {
+        fn find<'a>(branches: &'a [Branch], name: &str) -> Option<&'a Branch> {
+            for b in branches {
+                if b.name == name {
+                    return Some(b);
+                }
+                if let Some(found) = find(&b.branches, name) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        let named = |name: &str| self.branches.iter().find(|b| b.name == name).or_else(|| find(&self.branches, name));
+        if let Some(found) = named(path) {
+            return Some(found);
+        }
+        let mut parts = path.split('/');
+        let mut current = named(parts.next()?)?;
+        for part in parts {
+            current = current.branches.iter().find(|b| b.name == part)?;
+        }
+        Some(current)
+    }
+
+    /// Every branch, depth first, with its nesting depth.
+    pub fn walk(&self) -> Vec<(usize, &Branch)> {
+        fn visit<'a>(branches: &'a [Branch], depth: usize, out: &mut Vec<(usize, &'a Branch)>) {
+            for b in branches {
+                out.push((depth, b));
+                visit(&b.branches, depth + 1, out);
+            }
+        }
+        let mut out = Vec::new();
+        visit(&self.branches, 0, &mut out);
+        out
+    }
+}
+
+impl Branch {
+    /// Where basket `index` starts in the file (0 when it has no on-disk location): the basket cache's key.
+    pub fn basket_position(&self, index: usize) -> u64 {
+        self.basket_seek.get(index).map_or(0, |s| (*s).max(0) as u64)
+    }
+
+    /// Number of baskets actually written to the file.
+    pub fn basket_count(&self) -> usize {
+        self.basket_seek.iter().take(self.write_basket.max(0) as usize).filter(|s| **s != 0).count()
+    }
+
+    /// Index of the basket holding `entry`.
+    pub fn basket_for(&self, entry: i64) -> Result<usize> {
+        let n = self.write_basket.max(0) as usize;
+        let entries = &self.basket_entry;
+        if n == 0 || entries.len() < n + 1 {
+            return Err(Error::NoBasket { branch: self.name.clone(), entry });
+        }
+        // basket_entry[i] is the first entry of basket i; basket_entry[n] the total.
+        if entry < entries[0] || entry >= entries[n] {
+            return Err(Error::NoBasket { branch: self.name.clone(), entry });
+        }
+        let i = match entries[..=n].binary_search(&entry) {
+            Ok(i) => i,
+            Err(i) => i - 1,
+        };
+        let i = i.min(n - 1);
+        if self.basket_seek[i] == 0 {
+            return Err(Error::Unsupported(format!("basket {i} of branch {} is embedded in the tree object, not written to the file", self.name)));
+        }
+        Ok(i)
+    }
+}
+
+/// One decompressed basket.
+#[derive(Debug, Clone)]
+pub struct Basket {
+    pub index: usize,
+    pub key: Key,
+    pub nev_buf: i32,
+    pub last: i32,
+    pub first_entry: i64,
+    pub data: Vec<u8>,
+}
+
+impl Basket {
+    /// Byte range of a local entry index inside `data`.
+    pub fn entry_bounds(&self, branch: &Branch, entry: i64) -> Result<(usize, usize)> {
+        let local = entry - self.first_entry;
+        if local < 0 || local >= self.nev_buf as i64 {
+            return Err(Error::NoBasket { branch: branch.name.clone(), entry });
+        }
+        let local = local as usize;
+        let key_len = self.key.key_len as usize;
+        let border = (self.last as usize).checked_sub(key_len).ok_or_else(|| Error::format(self.key.seek_key, "basket fLast precedes its key"))?;
+        if border > self.data.len() {
+            return Err(Error::format(self.key.seek_key, format!("basket fLast {} beyond {} data bytes", self.last, self.data.len())));
+        }
+        if branch.entry_offset_len > 0 {
+            let mut c = Cursor::new(&self.data, key_len as u64);
+            c.seek(border)?;
+            // ROOT writes fNevBuf+1 slots but never fills the last one; the
+            // final entry ends at fLast.
+            let n = c.i32()?;
+            if n < 0 || (n as usize) < self.nev_buf as usize {
+                return Err(c.error(format!("entry offset table has {n} entries, basket holds {}", self.nev_buf)));
+            }
+            c.skip(local * 4)?;
+            let start = c.i32()? as i64 - key_len as i64;
+            let end = if local + 1 < self.nev_buf as usize { c.i32()? as i64 - key_len as i64 } else { border as i64 };
+            if start < 0 || start > end || end > border as i64 {
+                return Err(c.error(format!("entry offsets {start}..{end} outside basket data {border}")));
+            }
+            let (start, end) = (start as usize, end as usize);
+            if start > end || end > border {
+                return Err(c.error(format!("entry offsets {start}..{end} outside basket data {border}")));
+            }
+            Ok((start, end))
+        } else {
+            let n = self.nev_buf.max(1) as usize;
+            let size = border / n;
+            if size * n != border {
+                return Err(Error::format(self.key.seek_key, format!("fixed-size basket of {border} bytes is not divisible by {n} entries")));
+            }
+            Ok((local * size, (local + 1) * size))
+        }
+    }
+}
+
+impl<S: ByteSource> RootFile<S> {
+    pub fn read_basket(&self, branch: &Branch, index: usize) -> Result<Basket> {
+        let seek = *branch.basket_seek.get(index).ok_or_else(|| Error::NoBasket { branch: branch.name.clone(), entry: -1 })?;
+        let nbytes = branch.basket_bytes[index];
+        if seek <= 0 || nbytes <= 0 {
+            return Err(Error::Unsupported(format!("basket {index} of {} has no on-disk location", branch.name)));
+        }
+        let raw = self.read(seek as u64, nbytes as usize)?;
+        self.parse_basket(branch, index, &raw)
+    }
+
+    /// A basket from its on-disk bytes (`basket_bytes[index]` from `basket_seek[index]`).
+    fn parse_basket(&self, branch: &Branch, index: usize, raw: &[u8]) -> Result<Basket> {
+        let seek = branch.basket_seek[index];
+        let nbytes = branch.basket_bytes[index];
+        let mut c = Cursor::new(raw, seek as u64);
+        let key = parse_key(&mut c)?;
+        if key.seek_key != seek as u64 || key.nbytes != nbytes as u32 {
+            return Err(Error::SourceChanged(format!("basket {index} of {} at {seek}: key header does not match the branch bookkeeping", branch.name)));
+        }
+        if key.name != branch.name {
+            return Err(Error::SourceChanged(format!("basket at {seek} belongs to branch {} not {}", key.name, branch.name)));
+        }
+        let _version = c.u16()?;
+        let _buffer_size = c.i32()?;
+        let _nev_buf_size = c.i32()?;
+        let nev_buf = c.i32()?;
+        let last = c.i32()?;
+        let _flag = c.u8()?;
+        let key_len = key.key_len as usize;
+        if c.pos() > key_len {
+            return Err(c.error("basket header longer than its key length"));
+        }
+        let body = &raw[key_len..];
+        let data = if key.compressed() { decompress(body, key.obj_len as usize)? } else {
+            if body.len() < key.obj_len as usize {
+                return Err(Error::format(seek as u64, "uncompressed basket shorter than its object length"));
+            }
+            body[..key.obj_len as usize].to_vec()
+        };
+        Ok(Basket { index, key, nev_buf, last, first_entry: branch.basket_entry[index], data })
+    }
+
+    /// `read_basket` through the per-file cache: a basket already inflated
+    /// for a neighbouring entry is reused without touching the source.
+    pub fn read_basket_cached(&self, branch: &Branch, index: usize) -> Result<Arc<Basket>> {
+        let position = branch.basket_position(index);
+        if let Some(hit) = self.baskets.get(position) {
+            return Ok(hit);
+        }
+        let basket = Arc::new(self.read_basket(branch, index)?);
+        self.baskets.insert(position, basket.clone());
+        Ok(basket)
+    }
+
+    /// Load the baskets holding `entry` of every branch into the basket
+    /// cache, coalescing baskets that lie close together in the file into a
+    /// few large reads (a remote source pays per request; the baskets of one
+    /// cluster are written next to each other).
+    pub fn prefetch(&self, branches: &[&Branch], entry: i64) -> Result<()> {
+        let mut wanted: Vec<(&Branch, usize)> = Vec::new();
+        for branch in branches {
+            let Ok(index) = branch.basket_for(entry) else { continue };
+            let position = branch.basket_position(index);
+            if position > 0 && branch.basket_bytes[index] > 0 && !self.baskets.contains(position) && !wanted.iter().any(|(b, i)| b.basket_position(*i) == position) {
+                wanted.push((branch, index));
+            }
+        }
+        for ((branch, index), basket) in wanted.iter().zip(self.read_baskets(&wanted)?) {
+            self.baskets.insert(branch.basket_position(*index), Arc::new(basket));
+        }
+        Ok(())
+    }
+
+    /// Baskets `(branch, index)` of any trees, read with coalesced requests
+    /// (`RootFile::read_spans`) and not cached (whole columns, read once).
+    pub fn read_baskets(&self, wanted: &[(&Branch, usize)]) -> Result<Vec<Basket>> {
+        let mut spans = Vec::with_capacity(wanted.len());
+        for (branch, index) in wanted {
+            let (seek, nbytes) = (*branch.basket_seek.get(*index).unwrap_or(&0), *branch.basket_bytes.get(*index).unwrap_or(&0));
+            if seek <= 0 || nbytes <= 0 {
+                return Err(Error::Unsupported(format!("basket {index} of {} has no on-disk location", branch.name)));
+            }
+            spans.push((seek as u64, nbytes as u64));
+        }
+        let raws = self.read_spans(&spans)?;
+        wanted.iter().zip(raws).map(|((branch, index), raw)| self.parse_basket(branch, *index, &raw)).collect()
+    }
+
+    /// The serialized bytes of one entry of a leaf-level branch.
+    pub fn read_entry(&self, branch: &Branch, entry: i64) -> Result<Vec<u8>> {
+        let index = branch.basket_for(entry)?;
+        let basket = self.read_basket_cached(branch, index)?;
+        let (start, end) = basket.entry_bounds(branch, entry)?;
+        Ok(basket.data[start..end].to_vec())
+    }
+
+    /// Bound the per-file basket cache (default `DEFAULT_BASKET_CACHE`).
+    pub fn set_basket_cache_capacity(&self, baskets: usize) {
+        self.baskets.set_capacity(baskets);
+    }
+
+    /// Let the per-file basket cache hold at least `baskets`: a bound that is higher already stays.
+    pub fn raise_basket_cache_capacity(&self, baskets: usize) {
+        self.baskets.raise_capacity(baskets);
+    }
+
+    /// Keep an already-read basket in the file cache under its on-disk position.
+    pub fn retain_basket(&self, branch: &Branch, basket: Arc<Basket>) {
+        self.baskets.insert(branch.basket_position(basket.index), basket);
+    }
+
+    /// The baskets of each branch holding `entries` (sorted), each with the entries it holds;
+    /// those not in the basket cache are read at once.
+    pub fn baskets_for_entries(&self, branches: &[&Branch], entries: &[i64]) -> Result<Vec<Vec<(Arc<Basket>, Vec<i64>)>>> {
+        let mut out: Vec<Vec<(Arc<Basket>, Vec<i64>)>> = vec![Vec::new(); branches.len()];
+        // (branch number, basket index, entries) of the baskets not in the cache.
+        let mut missing = Vec::new();
+        for (b, branch) in branches.iter().enumerate() {
+            let mut groups: Vec<(usize, Vec<i64>)> = Vec::new();
+            for &entry in entries {
+                let index = branch.basket_for(entry)?;
+                match groups.last_mut() {
+                    Some((i, group)) if *i == index => group.push(entry),
+                    _ => groups.push((index, vec![entry])),
+                }
+            }
+            for (index, group) in groups {
+                match self.baskets.get(branch.basket_position(index)) {
+                    Some(basket) => out[b].push((basket, group)),
+                    None => missing.push((b, index, group)),
+                }
+            }
+        }
+        let wanted: Vec<(&Branch, usize)> = missing.iter().map(|(b, i, _)| (branches[*b], *i)).collect();
+        for ((b, _, group), basket) in missing.into_iter().zip(self.read_baskets(&wanted)?) {
+            out[b].push((Arc::new(basket), group));
+        }
+        Ok(out)
+    }
+
+    /// Cache statistics: (hits, misses, resident baskets).
+    pub fn basket_cache_stats(&self) -> (u64, u64, usize) {
+        self.baskets.stats()
+    }
+
+    /// Inflated bytes held by the basket cache.
+    pub fn basket_cache_bytes(&self) -> usize {
+        self.baskets.bytes()
+    }
+}
+
+/// Least-recently-used cache of decompressed baskets, keyed by the basket's
+/// position in the file (`Branch::basket_position`), which names the tree,
+/// the branch and the basket at once: two trees that both have a branch `x`
+/// never share a basket (a key of branch name and index did, and one tree read
+/// the other's values). Bounded both by basket count and by inflated bytes
+/// (`MAX_BASKET_CACHE_BYTES`), so a file with unusually large baskets cannot
+/// grow it past the byte limit.
+pub struct BasketCache {
+    capacity: std::sync::atomic::AtomicUsize,
+    inner: Mutex<BasketCacheInner>,
+}
+
+/// Inflated bytes the basket cache of one file may hold.
+pub const MAX_BASKET_CACHE_BYTES: usize = 64 << 20;
+
+/// The baskets by position with the tick of their last use, and the positions by that tick (oldest first): a hit and
+/// an eviction are O(log n), not a scan of the up to 2000 resident baskets.
+#[derive(Default)]
+struct BasketCacheInner {
+    order: BTreeMap<u64, u64>,
+    map: HashMap<u64, (Arc<Basket>, u64)>,
+    tick: u64,
+    bytes: usize,
+    hits: u64,
+    misses: u64,
+}
+
+impl BasketCacheInner {
+    /// Mark `position` (resident) as used now.
+    fn touch(&mut self, position: u64) {
+        self.tick += 1;
+        let tick = self.tick;
+        if let Some((_, last)) = self.map.get_mut(&position) {
+            self.order.remove(last);
+            *last = tick;
+            self.order.insert(tick, position);
+        }
+    }
+}
+
+impl BasketCache {
+    pub fn new(capacity: usize) -> Self {
+        BasketCache { capacity: capacity.max(1).into(), inner: Mutex::new(BasketCacheInner::default()) }
+    }
+
+    /// The basket starting at `position` in the file.
+    pub fn get(&self, position: u64) -> Option<Arc<Basket>> {
+        let mut inner = self.inner.lock().expect("basket cache lock");
+        match inner.map.get(&position).map(|(b, _)| b.clone()) {
+            Some(found) => {
+                inner.hits += 1;
+                inner.touch(position);
+                Some(found)
+            }
+            None => {
+                inner.misses += 1;
+                None
+            }
+        }
+    }
+
+    /// Whether a basket is resident (without counting a hit or miss).
+    pub fn contains(&self, position: u64) -> bool {
+        self.inner.lock().expect("basket cache lock").map.contains_key(&position)
+    }
+
+    pub fn insert(&self, position: u64, basket: Arc<Basket>) {
+        let mut inner = self.inner.lock().expect("basket cache lock");
+        inner.bytes += basket.data.len();
+        if let Some((old, last)) = inner.map.insert(position, (basket, 0)) {
+            inner.bytes -= old.data.len();
+            inner.order.remove(&last);
+        }
+        inner.touch(position);
+        let capacity = self.capacity.load(std::sync::atomic::Ordering::Relaxed);
+        while inner.order.len() > capacity || (inner.bytes > MAX_BASKET_CACHE_BYTES && !inner.order.is_empty()) {
+            if let Some((_, old)) = inner.order.pop_first() {
+                if let Some((b, _)) = inner.map.remove(&old) {
+                    inner.bytes -= b.data.len();
+                }
+            }
+        }
+    }
+
+    pub fn set_capacity(&self, capacity: usize) {
+        self.capacity.store(capacity.max(1), std::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// The bound becomes `capacity` unless it is higher already.
+    pub fn raise_capacity(&self, capacity: usize) {
+        self.capacity.fetch_max(capacity, std::sync::atomic::Ordering::Relaxed);
+    }
+
+    pub fn stats(&self) -> (u64, u64, usize) {
+        let inner = self.inner.lock().expect("basket cache lock");
+        (inner.hits, inner.misses, inner.map.len())
+    }
+
+    /// Inflated bytes of the resident baskets.
+    pub fn bytes(&self) -> usize {
+        self.inner.lock().expect("basket cache lock").bytes
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Parsing
+
+/// What earlier parts of the tree object registered by buffer position, for
+/// back-references: class names, and the leaves already read (a jagged leaf's
+/// `fLeafCount`, and the counter leaf of a split collection listed again in
+/// its top branch's `fLeaves`, are written as references to them).
+#[derive(Default)]
+struct Refs {
+    classes: HashMap<u64, String>,
+    leaves: HashMap<u64, Leaf>,
+}
+
+enum Element {
+    Null,
+    /// A reference to an object already in the buffer, by its position tag.
+    Reference(u64),
+    /// A new object; `at` is its position tag (what later references to it hold).
+    Object { class: String, end: usize, at: u64 },
+}
+
+/// `TBufferFile::ReadObjectAny` header: byte count, class tag or reference.
+/// For `Object` the cursor is left at the start of the object body and
+/// `end` is the byte-count limit the caller must seek to afterwards.
+fn read_object_any(c: &mut Cursor, refs: &mut Refs) -> Result<Element> {
+    let beginning = c.displacement();
+    let first = c.u32()?;
+    let (count_end, tag) = if first & BYTE_COUNT_MASK != 0 && first != NEW_CLASS_TAG {
+        let end = c.pos() + (first & !BYTE_COUNT_MASK) as usize;
+        let tag_position = c.displacement();
+        (Some((end, tag_position)), c.u32()?)
+    } else {
+        (None, first)
+    };
+    if tag == 0 {
+        return Ok(Element::Null);
+    }
+    if tag & CLASS_MASK == 0 {
+        return Ok(Element::Reference(tag as u64));
+    }
+    let Some((end, tag_position)) = count_end else {
+        return Err(c.error("object without byte count"));
+    };
+    let class = if tag == NEW_CLASS_TAG {
+        let name = c.cstring()?;
+        refs.classes.insert(tag_position + MAP_OFFSET, name.clone());
+        name
+    } else {
+        let key = (tag & !CLASS_MASK) as u64;
+        refs.classes.get(&key).cloned().unwrap_or_else(|| format!("<unregistered class ref {key}>"))
+    };
+    let at = beginning + MAP_OFFSET;
+    refs.classes.insert(at, class.clone());
+    if end > c.pos() + c.remaining() {
+        return Err(c.error("object byte count runs past buffer"));
+    }
+    Ok(Element::Object { class, end, at })
+}
+
+/// Parse a `TObjArray` of branches; other element classes are skipped.
+fn parse_branch_array(c: &mut Cursor, refs: &mut Refs) -> Result<Vec<Branch>> {
+    let header = c.version()?;
+    if header.version != 3 {
+        return Err(Error::Unsupported(format!("TObjArray version {}", header.version)));
+    }
+    c.tobject()?;
+    let _name = c.string()?;
+    let n = c.i32()?;
+    let _lower_bound = c.i32()?;
+    let mut out = Vec::new();
+    for _ in 0..n.max(0) {
+        match read_object_any(c, refs)? {
+            Element::Null | Element::Reference(_) => {}
+            Element::Object { class, end, .. } => {
+                if class == "TBranch" || class == "TBranchElement" {
+                    out.push(parse_branch(c, refs, &class, end)?);
+                }
+                c.seek(end)?;
+            }
+        }
+    }
+    if let Some(end) = header.end {
+        c.seek(end)?;
+    }
+    Ok(out)
+}
+
+fn parse_branch(c: &mut Cursor, refs: &mut Refs, class: &str, end: usize) -> Result<Branch> {
+    let element = class == "TBranchElement";
+    let outer = c.version()?;
+    let (kind_version, branch_version) = if element {
+        if outer.version != 10 {
+            return Err(Error::Unsupported(format!("TBranchElement version {}", outer.version)));
+        }
+        (outer.version, c.version()?)
+    } else {
+        (outer.version, outer)
+    };
+    if !(12..=13).contains(&branch_version.version) {
+        return Err(Error::Unsupported(format!("TBranch version {}", branch_version.version)));
+    }
+    let (name, title) = c.tnamed()?;
+    c.skip_versioned("TAttFill")?;
+    let compress = c.i32()?;
+    let basket_size = c.i32()?;
+    let entry_offset_len = c.i32()?;
+    let write_basket = c.i32()?;
+    let entry_number = c.i64()?;
+    if branch_version.version >= 13 {
+        c.skip_versioned("TIOFeatures")?;
+    }
+    let _offset = c.i32()?;
+    let max_baskets = c.i32()?;
+    let split_level = c.i32()?;
+    let entries = c.i64()?;
+    let first_entry = c.i64()?;
+    let tot_bytes = c.i64()?;
+    let zip_bytes = c.i64()?;
+    let branches = parse_branch_array(c, refs)?;
+    let leaves = parse_leaf_array(c, refs)?;
+    let embedded_baskets = count_objects(c, refs)?;
+    if max_baskets < 0 {
+        return Err(c.error(format!("negative fMaxBaskets {max_baskets}")));
+    }
+    let max_baskets = max_baskets as usize;
+    c.skip(1)?;
+    let basket_bytes = c.i32_array(max_baskets)?;
+    c.skip(1)?;
+    let basket_entry = c.i64_array(max_baskets)?;
+    c.skip(1)?;
+    let basket_seek = c.i64_array(max_baskets)?;
+    let _file_name = c.string()?;
+    if let Some(branch_end) = branch_version.end {
+        c.seek(branch_end)?;
+    }
+    let (class_name, element_type, streamer_type) = if element {
+        let class_name = c.string()?;
+        let _parent = c.string()?;
+        let _clones = c.string()?;
+        let _checksum = c.u32()?;
+        let _class_version = c.i16()?;
+        let _id = c.i32()?;
+        (class_name, c.i32()?, c.i32()?)
+    } else {
+        (String::new(), 0, -1)
+    };
+    c.seek(end)?;
+    if (write_basket as usize) > max_baskets {
+        return Err(c.error(format!("branch {name}: fWriteBasket {write_basket} exceeds fMaxBaskets {max_baskets}")));
+    }
+    Ok(Branch {
+        name,
+        title,
+        kind: class.to_string(),
+        version: kind_version,
+        class_name,
+        compress,
+        basket_size,
+        entry_offset_len,
+        write_basket,
+        entry_number,
+        split_level,
+        entries,
+        first_entry,
+        tot_bytes,
+        zip_bytes,
+        basket_bytes,
+        basket_entry,
+        basket_seek,
+        embedded_baskets,
+        branches,
+        leaves,
+        element_type,
+        streamer_type,
+    })
+}
+
+/// Parse the `TObjArray` of leaves: the class decides the value type; a
+/// `TLeafElement` carries its streamer type code after the `TLeaf` base. A
+/// leaf written earlier in the tree object comes as a reference to it.
+fn parse_leaf_array(c: &mut Cursor, refs: &mut Refs) -> Result<Vec<Leaf>> {
+    let header = c.version()?;
+    c.tobject()?;
+    let _name = c.string()?;
+    let n = c.i32()?;
+    let _lower_bound = c.i32()?;
+    let mut out = Vec::new();
+    for _ in 0..n.max(0) {
+        if let Some(leaf) = read_leaf(c, refs)? {
+            out.push(leaf);
+        }
+    }
+    if let Some(end) = header.end {
+        c.seek(end)?;
+    }
+    Ok(out)
+}
+
+/// One leaf object (or a reference to one already read) at the cursor; `None`
+/// for a null, an unknown reference or an object that is not a `TLeaf*`.
+fn read_leaf(c: &mut Cursor, refs: &mut Refs) -> Result<Option<Leaf>> {
+    let (class, end, at) = match read_object_any(c, refs)? {
+        Element::Null => return Ok(None),
+        Element::Reference(at) => return Ok(refs.leaves.get(&at).cloned()),
+        Element::Object { class, end, at } => (class, end, at),
+    };
+    if !class.starts_with("TLeaf") {
+        c.seek(end)?;
+        return Ok(None);
+    }
+    let _leaf_version = c.version()?;
+    let base = c.version()?;
+    let (name, _title) = c.tnamed()?;
+    let len = c.i32()?;
+    let _len_type = c.i32()?;
+    let _offset = c.i32()?;
+    let _is_range = c.u8()?;
+    let unsigned = c.u8()? != 0;
+    // fLeafCount: the counter leaf, written in full the first time and as a reference after that.
+    let count = read_leaf(c, refs)?.map(|counter| counter.name);
+    let mut element_type = -1;
+    if class == "TLeafElement" {
+        if let Some(base_end) = base.end {
+            c.seek(base_end)?;
+        }
+        let _id = c.i32()?;
+        element_type = c.i32()?;
+    }
+    c.seek(end)?;
+    let leaf = Leaf { name, class, len, unsigned, element_type, count };
+    refs.leaves.insert(at, leaf.clone());
+    Ok(Some(leaf))
+}
+
+/// Skip a `TObjArray` while counting its non-null elements (used for
+/// `fBaskets`, whose in-memory baskets this reader does not interpret).
+fn count_objects(c: &mut Cursor, refs: &mut Refs) -> Result<usize> {
+    let header = c.version()?;
+    c.tobject()?;
+    let _name = c.string()?;
+    let n = c.i32()?;
+    let _lower_bound = c.i32()?;
+    let mut count = 0;
+    for _ in 0..n.max(0) {
+        match read_object_any(c, refs)? {
+            Element::Null => {}
+            Element::Reference(_) => count += 1,
+            Element::Object { end, .. } => {
+                count += 1;
+                c.seek(end)?;
+            }
+        }
+    }
+    if let Some(end) = header.end {
+        c.seek(end)?;
+    }
+    Ok(count)
+}
+
+pub fn parse_tree(object: &[u8], origin: u64) -> Result<Tree> {
+    let mut c = Cursor::new(object, origin);
+    let mut refs = Refs::default();
+    let header = c.version()?;
+    let version = header.version;
+    if !(19..=20).contains(&version) {
+        return Err(Error::Unsupported(format!("TTree version {version}")));
+    }
+    let (name, title) = c.tnamed()?;
+    c.skip_versioned("TAttLine")?;
+    c.skip_versioned("TAttFill")?;
+    c.skip_versioned("TAttMarker")?;
+    let entries = c.i64()?;
+    let _tot_bytes = c.i64()?;
+    let _zip_bytes = c.i64()?;
+    let _saved_bytes = c.i64()?;
+    let _flushed_bytes = c.i64()?;
+    let _weight = c.f64()?;
+    let _timer_interval = c.i32()?;
+    let _scan_field = c.i32()?;
+    let _update = c.i32()?;
+    let _default_entry_offset_len = c.i32()?;
+    let n_cluster_range = c.i32()?;
+    let _max_entries = c.i64()?;
+    let _max_entry_loop = c.i64()?;
+    let _max_virtual_size = c.i64()?;
+    let _auto_save = c.i64()?;
+    let _auto_flush = c.i64()?;
+    let _estimate = c.i64()?;
+    if n_cluster_range < 0 {
+        return Err(c.error(format!("negative fNClusterRange {n_cluster_range}")));
+    }
+    c.skip(1)?;
+    let _cluster_range_end = c.i64_array(n_cluster_range as usize)?;
+    c.skip(1)?;
+    let _cluster_size = c.i64_array(n_cluster_range as usize)?;
+    if version >= 20 {
+        c.skip_versioned("TIOFeatures")?;
+    }
+    let branches = parse_branch_array(&mut c, &mut refs)?;
+    Ok(Tree { name, title, version, entries, branches, aliases: None })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn basket(bytes: usize) -> Arc<Basket> {
+        let key = Key { nbytes: 0, version: 0, obj_len: 0, datime: 0, key_len: 0, cycle: 0, seek_key: 0, seek_pdir: 0, class_name: String::new(), name: String::new(), title: String::new() };
+        Arc::new(Basket { index: 0, key, nev_buf: 0, last: 0, first_entry: 0, data: vec![0; bytes] })
+    }
+    #[test]
+    fn basket_cache_is_bounded_by_count_and_bytes() {
+        let cache = BasketCache::new(3);
+        for i in 0..5 {
+            cache.insert(1000 + i, basket(10));
+        }
+        assert_eq!((cache.stats().2, cache.bytes()), (3, 30));
+        assert!(cache.contains(1004) && !cache.contains(1001));
+        // A hit makes a basket the most recent: the next insert evicts the least recently used one instead.
+        assert!(cache.get(1002).is_some());
+        cache.insert(1005, basket(10));
+        assert!(cache.contains(1002) && !cache.contains(1003) && cache.contains(1004) && cache.contains(1005));
+        // Replacing a resident basket keeps one copy and its bytes right.
+        cache.insert(1005, basket(20));
+        assert_eq!((cache.stats().2, cache.bytes()), (3, 40));
+        let big = MAX_BASKET_CACHE_BYTES / 2 + 1;
+        cache.insert(5000, basket(big));
+        cache.insert(6000, basket(big));
+        assert!(cache.bytes() <= MAX_BASKET_CACHE_BYTES, "{}", cache.bytes());
+        assert!(cache.contains(6000), "the newest basket stays");
+    }
+
+    #[test]
+    fn raising_the_basket_cache_never_lowers_it() {
+        let cache = BasketCache::new(3);
+        let fill = || (0..5).for_each(|i| cache.insert(1000 + i, basket(10)));
+        cache.raise_capacity(2);
+        fill();
+        assert_eq!(cache.stats().2, 3, "a bound above what is asked stays");
+        cache.raise_capacity(5);
+        fill();
+        assert_eq!(cache.stats().2, 5);
+    }
+
+    #[test]
+    fn aliases_are_strict() {
+        let mut tree = Tree::with_branches("analysis", &["jet_pt", "Jet_pt", "run", "evt"]);
+        assert_eq!(tree.branch("Jet_pt").map(|b| b.name.as_str()), Some("Jet_pt"));
+        tree.aliases = Some([("Jet_pt".to_string(), "jet_pt".to_string()), ("event".to_string(), "evt".to_string()), ("Muon_pt".to_string(), "absent".to_string())].into_iter().collect());
+        // A canonical name finds its stored branch; an unmapped name finds nothing, even where the tree has a branch
+        // of that name (run), and a stored name is not a canonical one.
+        assert_eq!(tree.branch("Jet_pt").map(|b| b.name.as_str()), Some("jet_pt"));
+        assert_eq!(tree.branch("event").map(|b| b.name.as_str()), Some("evt"));
+        assert!(tree.branch("run").is_none() && tree.branch("evt").is_none() && tree.branch("Muon_pt").is_none());
+        // The stored branches stay reachable by their own names.
+        assert_eq!(tree.stored_branch("run").map(|b| b.name.as_str()), Some("run"));
+        assert_eq!(tree.stored_branch("Jet_pt").map(|b| b.name.as_str()), Some("Jet_pt"));
+    }
+}

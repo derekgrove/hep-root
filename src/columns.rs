@@ -1,0 +1,747 @@
+//! Values of leaf-level branches holding basic types: flat NanoAOD branches
+//! (`TLeafF`, `TLeafI`, ... scalars or jagged arrays) and the member branches
+//! of split CMSSW collections (`TLeafElement`, e.g.
+//! `patJets_slimmedJets__PAT.obj.m_state.p4Polar_.fCoordinates.fPt`, or the
+//! `mus.fE` of a split `TClonesArray` of `TLorentzVector`), whose entry is the
+//! member of every element in turn, big-endian, no header; unsplit
+//! `std::vector<T>` branches of a basic `T` (`vector_values`: a byte count, a
+//! header version, the length, then the items), as analysis ntuples write
+//! them; and the STL members of split collections (`stl_items`: a byte count,
+//! then per element a u32 size and that many basic-type items, e.g. the
+//! `GenStatusFlags` bitsets and `RefVector` keys of `reco::GenParticle`).
+//! Anything else that needs a streamer (objects, strings, nested vectors) is
+//! refused rather than guessed, with a reason naming the type. `inventory`
+//! lists what every branch of a tree holds, readable or not.
+
+use std::collections::HashMap;
+
+use sha2::{Digest, Sha256};
+
+use crate::cursor::{Cursor, BYTE_COUNT_MASK};
+use crate::error::{Error, Result};
+use crate::file::RootFile;
+use crate::source::ByteSource;
+use crate::tree::{Branch, Tree};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Kind {
+    Bool,
+    I8,
+    U8,
+    I16,
+    U16,
+    I32,
+    U32,
+    I64,
+    U64,
+    F32,
+    F64,
+}
+
+impl Kind {
+    pub fn size(self) -> usize {
+        match self {
+            Kind::Bool | Kind::I8 | Kind::U8 => 1,
+            Kind::I16 | Kind::U16 => 2,
+            Kind::I32 | Kind::U32 | Kind::F32 => 4,
+            Kind::I64 | Kind::U64 | Kind::F64 => 8,
+        }
+    }
+
+    /// The value type of a branch's values: its single basic-type leaf, the
+    /// `T` of an unsplit `std::vector<T>` (see `layout`), or `I32` for the top
+    /// branch of a split collection, which holds the element count.
+    pub fn of(branch: &Branch) -> Result<Kind> {
+        column(branch).map(|(kind, _)| kind).map_err(|why| refused(branch, why))
+    }
+
+    /// The type's name in inventories and signatures (`float`, `uint32`, ...).
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Bool => "bool",
+            Kind::I8 => "int8",
+            Kind::U8 => "uint8",
+            Kind::I16 => "int16",
+            Kind::U16 => "uint16",
+            Kind::I32 => "int32",
+            Kind::U32 => "uint32",
+            Kind::I64 => "int64",
+            Kind::U64 => "uint64",
+            Kind::F32 => "float",
+            Kind::F64 => "double",
+        }
+    }
+}
+
+/// How the values of one entry of a branch are stored.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Layout {
+    /// Back to back, big-endian, no header: scalars, fixed and counted arrays, members of split collections.
+    Plain,
+    /// An unsplit `std::vector<T>`: `vector_values`.
+    Vector,
+}
+
+/// How a branch's entries are laid out (whether or not its type is readable).
+pub fn layout(branch: &Branch) -> Layout {
+    if unsplit_object(branch) && vector_element(&branch.class_name).is_some() {
+        Layout::Vector
+    } else {
+        Layout::Plain
+    }
+}
+
+/// Why `branch` cannot be read, as an error naming it.
+fn refused(branch: &Branch, why: String) -> Error {
+    Error::Unsupported(format!("branch {}: {why}", branch.name))
+}
+
+/// A `TBranchElement` holding a whole object per entry (a `std::vector`, a `std::string`, a class), not one member.
+fn unsplit_object(branch: &Branch) -> bool {
+    branch.kind == "TBranchElement" && matches!(branch.element_type, 0 | -1) && branch.streamer_type == -1
+}
+
+/// The `T` of a `vector<T>` class name (`vector<float>`, `std::vector<unsigned int>`).
+fn vector_element(class: &str) -> Option<&str> {
+    let bare = class.trim().strip_prefix("std::").unwrap_or(class.trim());
+    Some(bare.strip_prefix("vector<")?.strip_suffix('>')?.trim())
+}
+
+/// A basic C++ type by any of ROOT's spellings (the class names ROOT writes normalise `Int_t` to `int` but keep
+/// `Long64_t`).
+fn basic(name: &str) -> Option<Kind> {
+    Some(match name.strip_prefix("std::").unwrap_or(name) {
+        "bool" | "Bool_t" => Kind::Bool,
+        "char" | "signed char" | "Char_t" | "int8_t" => Kind::I8,
+        "unsigned char" | "UChar_t" | "uint8_t" => Kind::U8,
+        "short" | "short int" | "Short_t" | "int16_t" => Kind::I16,
+        "unsigned short" | "unsigned short int" | "UShort_t" | "uint16_t" => Kind::U16,
+        "int" | "Int_t" | "int32_t" => Kind::I32,
+        "unsigned int" | "unsigned" | "UInt_t" | "uint32_t" => Kind::U32,
+        // ROOT writes `long` as 8 bytes whatever the platform.
+        "long" | "long int" | "long long" | "Long_t" | "Long64_t" | "int64_t" => Kind::I64,
+        "unsigned long" | "unsigned long int" | "unsigned long long" | "ULong_t" | "ULong64_t" | "uint64_t" => Kind::U64,
+        "float" | "Float_t" => Kind::F32,
+        "double" | "Double_t" => Kind::F64,
+        _ => return None,
+    })
+}
+
+/// A branch's value type and layout, or why it cannot be read (naming the type).
+fn column(branch: &Branch) -> std::result::Result<(Kind, Layout), String> {
+    if branch.kind == "TBranchElement" {
+        // The top branch of a split TClonesArray (3) or STL collection (4): an Int_t element count per entry.
+        if matches!(branch.element_type, 3 | 4) {
+            return Ok((Kind::I32, Layout::Plain));
+        }
+        if unsplit_object(branch) {
+            let class = branch.class_name.trim();
+            let Some(element) = vector_element(class) else {
+                return Err(match class.strip_prefix("std::").unwrap_or(class) {
+                    "string" | "TString" => format!("{class}: strings are not read"),
+                    _ => format!("{class}: objects are not read, only numbers"),
+                });
+            };
+            return match basic(element) {
+                Some(kind) => Ok((kind, Layout::Vector)),
+                None if vector_element(element).is_some() => Err(format!("{class}: nested vectors are not read")),
+                None if matches!(element.strip_prefix("std::").unwrap_or(element), "string" | "TString") => Err(format!("{class}: strings are not read")),
+                None => Err(format!("{class}: vectors of objects are not read")),
+            };
+        }
+    }
+    let [leaf] = branch.leaves.as_slice() else {
+        return Err(format!("{} leaves, expected one", branch.leaves.len()));
+    };
+    let u = leaf.unsigned;
+    let kind = match leaf.class.as_str() {
+        "TLeafO" => Kind::Bool,
+        "TLeafB" => if u { Kind::U8 } else { Kind::I8 },
+        "TLeafS" => if u { Kind::U16 } else { Kind::I16 },
+        "TLeafI" => if u { Kind::U32 } else { Kind::I32 },
+        "TLeafL" => if u { Kind::U64 } else { Kind::I64 },
+        "TLeafF" => Kind::F32,
+        "TLeafD" => Kind::F64,
+        "TLeafC" => return Err("TLeafC: C strings are not read".into()),
+        "TLeafElement" => {
+            // TStreamerInfo codes; +20 marks a fixed-size array member.
+            let code = if (21..40).contains(&leaf.element_type) { leaf.element_type - 20 } else { leaf.element_type };
+            match code {
+                1 => Kind::I8,
+                2 => Kind::I16,
+                3 | 6 => Kind::I32,
+                4 | 16 => Kind::I64,
+                5 => Kind::F32,
+                8 => Kind::F64,
+                // Double32_t without a range is written as a float.
+                9 => Kind::F32,
+                11 => Kind::U8,
+                12 => Kind::U16,
+                13 | 15 => Kind::U32,
+                14 | 17 => Kind::U64,
+                18 => Kind::Bool,
+                other => {
+                    let what = match other {
+                        61..=64 => " (an object)",
+                        65 => " (a TString)",
+                        66 | 67 => " (a TObject)",
+                        300..=399 => " (an STL container)",
+                        500 => " (a streamed member)",
+                        _ => "",
+                    };
+                    return Err(format!("streamer type {other}{what} is not a basic type"));
+                }
+            }
+        }
+        other => return Err(format!("leaf class {other} is not a basic type")),
+    };
+    Ok((kind, Layout::Plain))
+}
+
+fn decode<T>(bytes: &[u8], size: usize, f: impl Fn(&[u8]) -> T) -> Vec<T> {
+    bytes.chunks_exact(size).map(f).collect()
+}
+
+/// Decode the serialized bytes of one entry as numbers.
+pub fn values(kind: Kind, bytes: &[u8]) -> Result<Vec<f64>> {
+    let size = kind.size();
+    if bytes.len() % size != 0 {
+        return Err(Error::format(0, format!("{} bytes are not a whole number of {size}-byte values", bytes.len())));
+    }
+    let b = |c: &[u8], n: usize| -> [u8; 8] {
+        let mut a = [0u8; 8];
+        a[..n].copy_from_slice(c);
+        a
+    };
+    Ok(match kind {
+        Kind::Bool | Kind::U8 => decode(bytes, 1, |c| c[0] as f64),
+        Kind::I8 => decode(bytes, 1, |c| c[0] as i8 as f64),
+        Kind::I16 => decode(bytes, 2, |c| i16::from_be_bytes([c[0], c[1]]) as f64),
+        Kind::U16 => decode(bytes, 2, |c| u16::from_be_bytes([c[0], c[1]]) as f64),
+        Kind::I32 => decode(bytes, 4, |c| i32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f64),
+        Kind::U32 => decode(bytes, 4, |c| u32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f64),
+        Kind::F32 => decode(bytes, 4, |c| f32::from_be_bytes([c[0], c[1], c[2], c[3]]) as f64),
+        Kind::I64 => decode(bytes, 8, |c| i64::from_be_bytes(b(c, 8)) as f64),
+        Kind::U64 => decode(bytes, 8, |c| u64::from_be_bytes(b(c, 8)) as f64),
+        Kind::F64 => decode(bytes, 8, |c| f64::from_be_bytes(b(c, 8))),
+    })
+}
+
+/// The values of one entry of an unsplit `std::vector<T>` branch: `u32` byte count (`0x40000000 | n`), `u16` header
+/// version (9 from ROOT 6.14 to 6.3x, 10 from 6.38: not needed), `i32` length, then the items big-endian (a `bool` is
+/// one byte). The byte count must be exactly the header plus the items and fill the entry.
+pub fn vector_values(kind: Kind, bytes: &[u8]) -> Result<Vec<f64>> {
+    let mut c = Cursor::new(bytes, 0);
+    let count = c.u32()?;
+    if count & BYTE_COUNT_MASK == 0 {
+        return Err(c.error("std::vector entry without a byte count"));
+    }
+    let count = (count & !BYTE_COUNT_MASK) as usize;
+    let _version = c.u16()?;
+    let n = c.i32()?;
+    let items = usize::try_from(n).ok().and_then(|n| n.checked_mul(kind.size()));
+    if items.map(|items| items + 6) != Some(count) || bytes.len() != 4 + count {
+        return Err(c.error(format!("std::vector entry of {} bytes: byte count {count} does not hold {n} {} values", bytes.len(), kind.name())));
+    }
+    values(kind, c.bytes(count - 6)?)
+}
+
+/// One integer scalar entry of a branch of type `kind`: any integer width and signedness, or an integral float or
+/// double (an event number stored as a double is read as that number, never as its bit pattern). A fraction, a
+/// negative value, or an entry that is not exactly one value is an error, saying why.
+fn integer_value(kind: Kind, bytes: &[u8]) -> std::result::Result<u64, String> {
+    if bytes.len() != kind.size() {
+        return Err(format!("an entry of {} bytes is not one number per entry", bytes.len()));
+    }
+    let mut a = [0u8; 8];
+    a[8 - bytes.len()..].copy_from_slice(bytes);
+    let unsigned = u64::from_be_bytes(a);
+    let signed = |bits: u32| -> std::result::Result<u64, String> {
+        let value = (unsigned << (64 - bits)) as i64 >> (64 - bits);
+        u64::try_from(value).map_err(|_| format!("{value} is not an integer of 0 or more"))
+    };
+    let float = |value: f64| -> std::result::Result<u64, String> {
+        if value.fract() != 0.0 || !value.is_finite() {
+            Err(format!("{value} is not an integer"))
+        } else if !(0.0..18_446_744_073_709_551_616.0).contains(&value) {
+            Err(format!("{value} is not an integer of 0 or more that fits 64 bits"))
+        } else {
+            Ok(value as u64)
+        }
+    };
+    match kind {
+        Kind::Bool | Kind::U8 | Kind::U16 | Kind::U32 | Kind::U64 => Ok(unsigned),
+        Kind::I8 => signed(8),
+        Kind::I16 => signed(16),
+        Kind::I32 => signed(32),
+        Kind::I64 => signed(64),
+        Kind::F32 => float(f32::from_bits(unsigned as u32) as f64),
+        Kind::F64 => float(f64::from_bits(unsigned)),
+    }
+}
+
+/// One integer scalar entry of `branch` (`integer_value`), read as the branch's type says.
+pub fn integer(branch: &Branch, bytes: &[u8]) -> Result<u64> {
+    if layout(branch) == Layout::Vector {
+        return Err(refused(branch, "a vector, not one number per entry".into()));
+    }
+    integer_value(Kind::of(branch)?, bytes).map_err(|why| refused(branch, why))
+}
+
+/// A custom ntuple's event number: as `integer`, except that an `Int_t` that wrapped negative (an event number above
+/// 2^31 in a signed 32-bit column) is its unsigned 32-bit value. Other types keep `integer`'s refusal of a negative
+/// value: a 64-bit column does not wrap, so -1 there is a placeholder, not an event number.
+pub fn event_number(branch: &Branch, bytes: &[u8]) -> Result<u64> {
+    if layout(branch) == Layout::Vector || Kind::of(branch)? != Kind::I32 {
+        return integer(branch, bytes);
+    }
+    integer_value(Kind::U32, bytes).map_err(|why| refused(branch, why))
+}
+
+/// What one branch holds, for choosing branches (the ntuple mapping editor).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BranchInfo {
+    /// The name `Tree::branch` finds it by: its own name, or its `parent/.../name` path when that name finds another
+    /// branch (a member `x` of a split object `a` beside a top-level `x` is `a/x`).
+    pub path: String,
+    /// `float`, `uint32`, `float[3]`, `float[nJet]`, `float[n][3]`, `vector<double>`; for an unreadable branch its
+    /// class (`vector<vector<float> >`, `string`) or `<class> member`.
+    pub type_name: String,
+    pub shape: Shape,
+}
+
+/// The shape of a branch's values per entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Shape {
+    /// One value.
+    Scalar,
+    /// A variable number of values, `counter` giving the count: a counted leaf (`Jet_pt[nJet]`) or a member of a
+    /// split collection (`mus.fE`, counted by the collection's top branch `mus`). `counter` is the counter's branch.
+    Jagged { counter: String },
+    /// `len` values per counted element, `counter` × `len` values in all: `xy[n][3]/F`, or a fixed-array member of a
+    /// split collection (`coll.arr[3]`).
+    JaggedFixed { counter: String, len: usize },
+    /// A fixed number of values (`pv[3]/F`).
+    Fixed(usize),
+    /// An unsplit `std::vector` of this type (as many values as the vector holds).
+    Vector(Kind),
+    /// Not read, and why (naming the type).
+    Unreadable { reason: String },
+}
+
+/// Every branch of `tree` (depth first, as `Tree::walk`) with its type and shape. Each `path` finds its own branch
+/// through `Tree::branch`; a branch that no path can single out (a sibling of the same name comes first) is
+/// `Unreadable`.
+pub fn inventory(tree: &Tree) -> Vec<BranchInfo> {
+    let walk = tree.walk();
+    // What `Tree::branch` finds for a bare name: a top-level branch of that name, else the first one depth first.
+    let mut named = HashMap::new();
+    for (i, &(depth, branch)) in walk.iter().enumerate() {
+        if depth == 0 {
+            named.entry(branch.name.as_str()).or_insert(i);
+        }
+    }
+    for (i, (_, branch)) in walk.iter().enumerate() {
+        named.entry(branch.name.as_str()).or_insert(i);
+    }
+    // Each branch's path and parent; a full path finds the first branch of that path in walk order.
+    let mut paths = Vec::with_capacity(walk.len());
+    let mut parent = Vec::with_capacity(walk.len());
+    let mut first = HashMap::new();
+    let mut stack: Vec<usize> = Vec::new();
+    let mut names: Vec<&str> = Vec::new();
+    for (i, &(depth, branch)) in walk.iter().enumerate() {
+        stack.truncate(depth);
+        names.truncate(depth);
+        parent.push(stack.last().copied());
+        stack.push(i);
+        names.push(&branch.name);
+        let full = names.join("/");
+        let found = *first.entry(full.clone()).or_insert(i);
+        paths.push(if named.get(branch.name.as_str()) == Some(&i) { (branch.name.clone(), true) } else { (full, found == i) });
+    }
+    // A counter leaf belongs to the first branch that has it among its leaves.
+    let mut counters = HashMap::new();
+    for (i, (_, branch)) in walk.iter().enumerate() {
+        for leaf in &branch.leaves {
+            counters.entry(leaf.name.as_str()).or_insert(i);
+        }
+    }
+    let mut out = Vec::with_capacity(walk.len());
+    for (i, &(_, branch)) in walk.iter().enumerate() {
+        let (path, unique) = paths[i].clone();
+        // A member of a split TClonesArray (31) or STL collection (41): one value per element.
+        let split_member = branch.kind == "TBranchElement" && matches!(branch.element_type, 31 | 41);
+        let (type_name, shape) = match column(branch) {
+            Err(reason) => {
+                // A member of a split object or collection (a basic or streamed member, not a whole object).
+                let type_name = if split_member || (branch.kind == "TBranchElement" && branch.streamer_type != -1) {
+                    format!("{} member", branch.class_name)
+                } else if !branch.class_name.is_empty() {
+                    branch.class_name.clone()
+                } else {
+                    branch.leaves.iter().map(|l| l.class.as_str()).collect::<Vec<_>>().join(", ")
+                };
+                (type_name, Shape::Unreadable { reason })
+            }
+            Ok((kind, Layout::Vector)) => (format!("vector<{}>", kind.name()), Shape::Vector(kind)),
+            Ok((kind, Layout::Plain)) => {
+                let leaf = branch.leaves.first();
+                // The path of the branch holding the counter leaf (`nJet` for uproot and NanoAOD, where leaf and branch
+                // share the name; `mus` for the leaf `mus_` of a split TClonesArray), else the leaf's name; a split
+                // member without one is counted by its collection.
+                let counter = leaf.and_then(|l| l.count.as_deref()).map(|name| counters.get(name).map_or(name.to_string(), |&c| paths[c].0.clone()))
+                    .or_else(|| split_member.then(|| parent[i].map(|p| paths[p].0.clone())).flatten());
+                match (counter, leaf.map_or(1, |l| l.len.max(1) as usize)) {
+                    (Some(counter), 1) => (format!("{}[{counter}]", kind.name()), Shape::Jagged { counter }),
+                    (Some(counter), len) => (format!("{}[{counter}][{len}]", kind.name()), Shape::JaggedFixed { counter, len }),
+                    (None, 1) => (kind.name().to_string(), Shape::Scalar),
+                    (None, len) => (format!("{}[{len}]", kind.name()), Shape::Fixed(len)),
+                }
+            }
+        };
+        let shape = if unique { shape } else { Shape::Unreadable { reason: format!("another branch comes first with the path {path}") } };
+        out.push(BranchInfo { path, type_name, shape });
+    }
+    out
+}
+
+/// The signature of a tree's layout, identical for every file of one ntuple production: the lowercase hex sha256 of
+/// the tree path, a newline, then the sorted `path:type` of its branches, each followed by a newline.
+pub fn signature(tree_path: &str, inventory: &[BranchInfo]) -> String {
+    let mut lines: Vec<String> = inventory.iter().map(|b| format!("{}:{}\n", b.path, b.type_name)).collect();
+    lines.sort();
+    let mut hash = Sha256::new();
+    hash.update(format!("{tree_path}\n"));
+    for line in lines {
+        hash.update(line);
+    }
+    hash.finalize().iter().map(|b| format!("{b:02x}")).collect()
+}
+
+/// The elements of one entry of an STL member of a split collection (a `std::bitset<N>` or a `std::vector` of a
+/// basic type inside, e.g., `std::vector<reco::GenParticle>`): a byte count and version, then for every element a
+/// `u32` size and that many `item_bytes`-byte items, big-endian. One slice of items per element; an empty entry has
+/// none. `reco::GenStatusFlags::flags_` (bitset<15>, one byte per bit) and `edm::RefVector` keys
+/// (`mom.refVector_.keys_`, u32) are stored this way.
+pub fn stl_items(bytes: &[u8], item_bytes: usize) -> Result<Vec<&[u8]>> {
+    if bytes.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut c = Cursor::new(bytes, 0);
+    let header = c.version()?;
+    if header.end != Some(bytes.len()) {
+        return Err(c.error(format!("STL member entry of {} bytes has byte count ending at {:?}", bytes.len(), header.end)));
+    }
+    let mut out = Vec::new();
+    while !c.at_end() {
+        let n = c.u32()? as usize;
+        if n.saturating_mul(item_bytes) > c.remaining() {
+            return Err(c.error(format!("STL member element claims {n} items in {} bytes", c.remaining())));
+        }
+        out.push(c.bytes(n * item_bytes)?);
+    }
+    Ok(out)
+}
+
+/// A `std::bitset` element of `stl_items` (one byte per bit, bit 0 first) as a number.
+pub fn bitset(item: &[u8]) -> u32 {
+    item.iter().take(32).enumerate().filter(|(_, b)| **b != 0).fold(0, |bits, (i, _)| bits | 1 << i)
+}
+
+/// A `std::vector<unsigned int>` element of `stl_items`.
+pub fn u32_items(item: &[u8]) -> Vec<u32> {
+    item.chunks_exact(4).map(|c| u32::from_be_bytes([c[0], c[1], c[2], c[3]])).collect()
+}
+
+impl<S: ByteSource> RootFile<S> {
+    /// Every value of one entry of a basic-type branch or `std::vector` of
+    /// one, as `f64` (exact for every type but 64-bit integers above 2^53; use
+    /// `read_u64` for those).
+    pub fn read_values(&self, branch: &Branch, entry: i64) -> Result<Vec<f64>> {
+        let (kind, layout) = column(branch).map_err(|why| refused(branch, why))?;
+        let bytes = self.read_entry(branch, entry)?;
+        match layout {
+            Layout::Plain => values(kind, &bytes),
+            Layout::Vector => vector_values(kind, &bytes),
+        }
+    }
+
+    /// One integer scalar entry (`run`, `luminosityBlock`, `event`), exactly: any integer type, or an integral float
+    /// or double (`integer`).
+    pub fn read_u64(&self, branch: &Branch, entry: i64) -> Result<u64> {
+        integer(branch, &self.read_entry(branch, entry)?)
+    }
+
+    /// The event number of one entry of a custom ntuple, an `Int_t` that wrapped negative read unsigned
+    /// (`event_number`).
+    pub fn read_event_number(&self, branch: &Branch, entry: i64) -> Result<u64> {
+        event_number(branch, &self.read_entry(branch, entry)?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn decodes_big_endian_values() {
+        assert_eq!(values(Kind::F32, &[0x3f, 0x80, 0, 0, 0xc0, 0, 0, 0]).unwrap(), vec![1.0, -2.0]);
+        assert_eq!(values(Kind::I32, &[0xff, 0xff, 0xff, 0xfd]).unwrap(), vec![-3.0]);
+        assert_eq!(values(Kind::U8, &[200, 1]).unwrap(), vec![200.0, 1.0]);
+        assert_eq!(values(Kind::I8, &[0xff]).unwrap(), vec![-1.0]);
+        assert_eq!(values(Kind::F64, &1.5f64.to_be_bytes()).unwrap(), vec![1.5]);
+        assert!(values(Kind::F32, &[0, 0, 0]).is_err());
+    }
+
+    fn counted(body: &[u8]) -> Vec<u8> {
+        let mut out = (0x4000_0000u32 | (body.len() as u32 + 2)).to_be_bytes().to_vec();
+        out.extend(9u16.to_be_bytes());
+        out.extend(body);
+        out
+    }
+
+    #[test]
+    fn decodes_stl_members_of_split_collections() {
+        // Two `reco::GenStatusFlags::flags_` (std::bitset<15>, one byte per bit): bits 0, 7, 13, then bit 12 only.
+        let mut body = Vec::new();
+        for bits in [&[0usize, 7, 13][..], &[12]] {
+            body.extend(15u32.to_be_bytes());
+            body.extend((0..15).map(|i| bits.contains(&i) as u8));
+        }
+        let entry = counted(&body);
+        let items = stl_items(&entry, 1).unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(bitset(items[0]), (1 << 0) | (1 << 7) | (1 << 13));
+        assert_eq!(bitset(items[1]), 1 << 12);
+        // `edm::RefVector` keys (std::vector<unsigned int>): none, then [2, 3].
+        let mut body = 0u32.to_be_bytes().to_vec();
+        body.extend(2u32.to_be_bytes());
+        body.extend([0, 0, 0, 2, 0, 0, 0, 3]);
+        let entry = counted(&body);
+        let items = stl_items(&entry, 4).unwrap();
+        assert_eq!(items.iter().map(|i| u32_items(i)).collect::<Vec<_>>(), vec![vec![], vec![2, 3]]);
+        // An empty entry holds no element; a byte count that disagrees with the entry, or a size past its end, fails.
+        assert!(stl_items(&[], 4).unwrap().is_empty());
+        let mut bad = counted(&body);
+        bad.push(0);
+        assert!(stl_items(&bad, 4).is_err());
+        let mut short = counted(&body);
+        short.truncate(short.len() - 4);
+        assert!(stl_items(&short, 4).is_err());
+    }
+
+    /// One entry of an unsplit `std::vector<T>` branch: byte count, header version, length, items.
+    fn vector_entry(version: u16, n: i32, items: &[u8]) -> Vec<u8> {
+        let mut out = (0x4000_0000u32 | (6 + items.len()) as u32).to_be_bytes().to_vec();
+        out.extend(version.to_be_bytes());
+        out.extend(n.to_be_bytes());
+        out.extend(items);
+        out
+    }
+
+    fn hex(s: &str) -> Vec<u8> {
+        (0..s.len()).step_by(2).map(|i| u8::from_str_radix(&s[i..i + 2], 16).unwrap()).collect()
+    }
+
+    #[test]
+    fn decodes_unsplit_vectors_of_every_basic_type() {
+        fn be<const N: usize>(values: &[[u8; N]]) -> Vec<u8> {
+            values.concat()
+        }
+        // ROOT 6.14 and 6.26 write header version 9, ROOT 6.38 version 10: both decode the same.
+        for version in [9u16, 10] {
+            let cases: Vec<(Kind, i32, Vec<u8>, Vec<f64>)> = vec![
+                (Kind::F64, 2, be(&[140.5397969876622f64.to_be_bytes(), 20.002166309670425f64.to_be_bytes()]), vec![140.5397969876622, 20.002166309670425]),
+                (Kind::F32, 2, be(&[30.5f32.to_be_bytes(), (-1.25f32).to_be_bytes()]), vec![30.5, -1.25]),
+                (Kind::I32, 2, be(&[(-1i32).to_be_bytes(), 1i32.to_be_bytes()]), vec![-1.0, 1.0]),
+                (Kind::U32, 1, be(&[4_000_000_001u32.to_be_bytes()]), vec![4_000_000_001.0]),
+                (Kind::I16, 2, be(&[(-301i16).to_be_bytes(), 7i16.to_be_bytes()]), vec![-301.0, 7.0]),
+                (Kind::U16, 1, be(&[65001u16.to_be_bytes()]), vec![65001.0]),
+                (Kind::I64, 1, be(&[(-5_000_000_001i64).to_be_bytes()]), vec![-5_000_000_001.0]),
+                (Kind::U64, 1, be(&[((1u64 << 40) + 1).to_be_bytes()]), vec![1_099_511_627_777.0]),
+                (Kind::I8, 2, vec![0xfb, b'A'], vec![-5.0, 65.0]),
+                (Kind::U8, 2, vec![200, 1], vec![200.0, 1.0]),
+                // std::vector<bool>: one byte per element.
+                (Kind::Bool, 3, vec![1, 0, 1], vec![1.0, 0.0, 1.0]),
+            ];
+            for (kind, n, items, expected) in cases {
+                assert_eq!(vector_values(kind, &vector_entry(version, n, &items)).unwrap(), expected, "{kind:?} v{version}");
+                // An empty vector is a header and a zero length.
+                assert_eq!(vector_values(kind, &vector_entry(version, 0, &[])).unwrap(), Vec::<f64>::new(), "{kind:?} v{version}");
+            }
+        }
+        // Real entries: vector-style.root (ROOT 6.14) JetPt and MuonTight entry 0, tests/vectors/stl_vectors.root
+        // (ROOT 6.38) jet_pt entry 3.
+        assert_eq!(vector_values(Kind::F32, &hex("400000120009000000034282a000419fc00041836000")).unwrap(), vec![65.3125, 19.96875, 16.421875]);
+        assert_eq!(vector_values(Kind::Bool, &hex("400000080009000000020100")).unwrap(), vec![1.0, 0.0]);
+        assert_eq!(vector_values(Kind::F32, &hex("40000012000a0000000341f4000041fc000042020000")).unwrap(), vec![30.5, 31.5, 32.5]);
+    }
+
+    #[test]
+    fn refuses_a_vector_whose_byte_count_disagrees() {
+        let items = [0, 0, 0, 1, 0, 0, 0, 2];
+        let good = vector_entry(9, 2, &items);
+        assert_eq!(vector_values(Kind::I32, &good).unwrap(), vec![1.0, 2.0]);
+        // The byte count one too large or too small for the entry.
+        for delta in [1i32, -1] {
+            let mut bad = good.clone();
+            let count = (u32::from_be_bytes(bad[..4].try_into().unwrap()) as i32 + delta) as u32;
+            bad[..4].copy_from_slice(&count.to_be_bytes());
+            let error = vector_values(Kind::I32, &bad).unwrap_err().to_string();
+            assert!(error.contains("byte count"), "{error}");
+        }
+        // A length that the byte count does not hold, a trailing byte, a truncated entry, a negative length.
+        assert!(vector_values(Kind::I32, &vector_entry(9, 3, &items)).is_err());
+        assert!(vector_values(Kind::I32, &vector_entry(9, 1, &items)).is_err());
+        let mut trailing = good.clone();
+        trailing.push(0);
+        assert!(vector_values(Kind::I32, &trailing).is_err());
+        assert!(vector_values(Kind::I32, &good[..good.len() - 1]).is_err());
+        assert!(vector_values(Kind::I32, &vector_entry(9, -1, &[])).is_err());
+        // The item size decides: two i32 are not two f64.
+        assert!(vector_values(Kind::F64, &good).is_err());
+        // No byte-count flag, or no header at all.
+        let mut unflagged = good.clone();
+        unflagged[0] &= !0x40;
+        assert!(vector_values(Kind::I32, &unflagged).is_err());
+        assert!(vector_values(Kind::I32, &[]).is_err());
+    }
+
+    /// A branch as the tree parser returns it: `kind` TBranch or TBranchElement, the element's class, `fType`,
+    /// `fStreamerType`, and one leaf `(class, TLeafElement type)`.
+    fn branch(kind: &str, class: &str, element_type: i32, streamer_type: i32, leaf: (&str, i32)) -> Branch {
+        let mut b = crate::tree::Tree::with_branches("t", &["b"]).branches.remove(0);
+        b.kind = kind.into();
+        b.class_name = class.into();
+        b.element_type = element_type;
+        b.streamer_type = streamer_type;
+        b.leaves = vec![crate::tree::Leaf { name: "b".into(), class: leaf.0.into(), len: 1, unsigned: false, element_type: leaf.1, count: None }];
+        b
+    }
+
+    fn vector(class: &str) -> Branch {
+        branch("TBranchElement", class, 0, -1, ("TLeafElement", -1))
+    }
+
+    #[test]
+    fn vectors_are_classified_by_their_class_name() {
+        let kinds = [
+            ("vector<float>", Kind::F32),
+            ("vector<double>", Kind::F64),
+            ("vector<int>", Kind::I32),
+            ("vector<unsigned int>", Kind::U32),
+            ("vector<bool>", Kind::Bool),
+            ("vector<short>", Kind::I16),
+            ("vector<unsigned short>", Kind::U16),
+            ("vector<Long64_t>", Kind::I64),
+            ("vector<long long>", Kind::I64),
+            ("vector<long>", Kind::I64),
+            ("vector<ULong64_t>", Kind::U64),
+            ("vector<unsigned long>", Kind::U64),
+            ("vector<char>", Kind::I8),
+            ("vector<unsigned char>", Kind::U8),
+            ("std::vector<float>", Kind::F32),
+            ("vector<Float_t>", Kind::F32),
+        ];
+        for (class, kind) in kinds {
+            let b = vector(class);
+            assert_eq!(Kind::of(&b).unwrap(), kind, "{class}");
+            assert_eq!(layout(&b), Layout::Vector, "{class}");
+        }
+        // Everything else that needs a streamer stays refused, naming its type.
+        for (class, why) in [
+            ("vector<vector<float> >", "vector<vector<float> >: nested vectors are not read"),
+            ("vector<string>", "vector<string>: strings are not read"),
+            ("vector<TLorentzVector>", "vector<TLorentzVector>: vectors of objects are not read"),
+            ("TLorentzVector", "TLorentzVector: objects are not read, only numbers"),
+        ] {
+            assert_eq!(Kind::of(&vector(class)).unwrap_err().to_string(), format!("unsupported ROOT layout: branch b: {why}"), "{class}");
+        }
+        let string = branch("TBranchElement", "string", -1, -1, ("TLeafElement", -1));
+        assert_eq!(Kind::of(&string).unwrap_err().to_string(), "unsupported ROOT layout: branch b: string: strings are not read");
+        // The top branch of a split TClonesArray (fType 3) or STL collection (4) holds the element count.
+        for element_type in [3, 4] {
+            let top = branch("TBranchElement", "TClonesArray", element_type, -1, ("TLeafElement", -1));
+            assert_eq!((Kind::of(&top).unwrap(), layout(&top)), (Kind::I32, Layout::Plain));
+        }
+        // Flat leaves and members of split collections are unchanged.
+        assert_eq!(Kind::of(&branch("TBranch", "", 0, -1, ("TLeafF", -1))).unwrap(), Kind::F32);
+        let member = branch("TBranchElement", "TLorentzVector", 31, 8, ("TLeafElement", 8));
+        assert_eq!((Kind::of(&member).unwrap(), layout(&member)), (Kind::F64, Layout::Plain));
+        let object_member = branch("TBranchElement", "TLorentzVector", 31, 61, ("TLeafElement", 61));
+        assert_eq!(Kind::of(&object_member).unwrap_err().to_string(), "unsupported ROOT layout: branch b: streamer type 61 (an object) is not a basic type");
+    }
+
+    #[test]
+    fn integers_of_any_width_and_integral_floats() {
+        assert_eq!(integer_value(Kind::U32, &316877u32.to_be_bytes()), Ok(316877));
+        assert_eq!(integer_value(Kind::I32, &315322i32.to_be_bytes()), Ok(315322));
+        assert_eq!(integer_value(Kind::I16, &30i16.to_be_bytes()), Ok(30));
+        assert_eq!(integer_value(Kind::U16, &65001u16.to_be_bytes()), Ok(65001));
+        assert_eq!(integer_value(Kind::I8, &[127]), Ok(127));
+        assert_eq!(integer_value(Kind::U8, &[200]), Ok(200));
+        assert_eq!(integer_value(Kind::Bool, &[1]), Ok(1));
+        assert_eq!(integer_value(Kind::I64, &102439165i64.to_be_bytes()), Ok(102439165));
+        assert_eq!(integer_value(Kind::U64, &u64::MAX.to_be_bytes()), Ok(u64::MAX));
+        // An event number stored as a double or float is read as that number, not as its bit pattern.
+        assert_eq!(integer_value(Kind::F64, &553313218.0f64.to_be_bytes()), Ok(553313218));
+        assert_eq!(integer_value(Kind::F32, &368.0f32.to_be_bytes()), Ok(368));
+        // Not an integer: a fraction, a negative value, NaN, too large; or not one value.
+        for (kind, bytes) in [
+            (Kind::F64, 0.5f64.to_be_bytes().to_vec()),
+            (Kind::F32, 2.25f32.to_be_bytes().to_vec()),
+            (Kind::I32, (-1i32).to_be_bytes().to_vec()),
+            (Kind::I8, vec![0x80]),
+            (Kind::F64, f64::NAN.to_be_bytes().to_vec()),
+            (Kind::F64, 1e20f64.to_be_bytes().to_vec()),
+            (Kind::F64, 7u32.to_be_bytes().to_vec()),
+            (Kind::U32, vec![0, 0, 0, 1, 0, 0, 0, 2]),
+        ] {
+            assert!(integer_value(kind, &bytes).is_err(), "{kind:?} {bytes:?}");
+        }
+        assert!(integer_value(Kind::F64, &0.5f64.to_be_bytes()).unwrap_err().contains("0.5 is not an integer"));
+        // A vector is not a scalar, whatever its length.
+        let mut b = vector("vector<int>");
+        b.name = "PDGID_lep".into();
+        assert_eq!(integer(&b, &vector_entry(9, 1, &11i32.to_be_bytes())).unwrap_err().to_string(), "unsupported ROOT layout: branch PDGID_lep: a vector, not one number per entry");
+    }
+
+    /// A custom ntuple's event number above 2^31 in an `Int_t` column wrapped negative: it is read as its unsigned
+    /// 32-bit value; everything else as `integer` reads it (a negative value of another type is refused).
+    #[test]
+    fn wrapped_event_numbers_are_read_unsigned() {
+        let leaf = |class: &str| branch("TBranch", "", 0, -1, (class, -1));
+        let int = leaf("TLeafI");
+        let wrapped = (3_000_000_000u32 as i32).to_be_bytes();
+        assert_eq!(event_number(&int, &wrapped).unwrap(), 3_000_000_000);
+        assert!(integer(&int, &wrapped).is_err());
+        assert_eq!(event_number(&int, &553313218i32.to_be_bytes()).unwrap(), 553313218);
+        assert_eq!(event_number(&leaf("TLeafL"), &3_000_000_000i64.to_be_bytes()).unwrap(), 3_000_000_000);
+        assert_eq!(event_number(&leaf("TLeafL"), &(-1i64).to_be_bytes()).unwrap_err().to_string(), "unsupported ROOT layout: branch b: -1 is not an integer of 0 or more");
+        assert!(event_number(&leaf("TLeafS"), &(-1i16).to_be_bytes()).is_err(), "only Int_t wraps");
+        assert_eq!(event_number(&leaf("TLeafD"), &368.0f64.to_be_bytes()).unwrap(), 368);
+        assert!(event_number(&leaf("TLeafD"), &(-1.0f64).to_be_bytes()).is_err(), "a negative double is no event number");
+        assert!(event_number(&int, &[0, 0, 0, 1, 0, 0, 0, 2]).is_err(), "not one number");
+        assert!(event_number(&vector("vector<int>"), &vector_entry(9, 1, &11i32.to_be_bytes())).is_err());
+    }
+
+    #[test]
+    fn signatures_are_stable_and_ignore_order() {
+        let rows = vec![
+            BranchInfo { path: "PT_jet".into(), type_name: "vector<double>".into(), shape: Shape::Vector(Kind::F64) },
+            BranchInfo { path: "MET".into(), type_name: "double".into(), shape: Shape::Scalar },
+        ];
+        let reversed: Vec<BranchInfo> = rows.iter().rev().cloned().collect();
+        let a = signature("KUAnalysis", &rows);
+        assert_eq!(a, signature("KUAnalysis", &reversed));
+        assert_eq!(a.len(), 64);
+        assert!(a.chars().all(|c| c.is_ascii_hexdigit() && !c.is_ascii_uppercase()));
+        // sha256("KUAnalysis\nMET:double\nPT_jet:vector<double>\n")
+        assert_eq!(a, "fc48d62e393727ceb030f736e52c60ba91683ebbc332f55dc9619f7aec7d2a56");
+        assert_ne!(a, signature("dir/KUAnalysis", &rows));
+        let mut retyped = rows.clone();
+        retyped[1].type_name = "float".into();
+        assert_ne!(a, signature("KUAnalysis", &retyped));
+    }
+}
