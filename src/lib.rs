@@ -5,6 +5,7 @@
 //! Positioned local or remote reads are counted. No experiment formats or EDM classes are assumed.
 #![forbid(unsafe_code)]
 
+pub mod bulk;
 pub mod columns;
 pub mod cursor;
 pub mod decompress;
@@ -17,4 +18,5 @@ pub mod tree;
 pub use error::{Error, Result};
 pub use file::RootFile;
 pub use source::{ByteSource, LocalFile, ReadRange, ReadStats};
+pub use bulk::Values;
 pub use tree::{Branch, Tree};
