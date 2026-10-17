@@ -270,7 +270,7 @@ impl<S: ByteSource> RootFile<S> {
     }
 
     /// A tree's entries without reading its branch records, which are most of a large tree's record (5.6 MB of a
-    /// 600-branch ntuple): the record's first kilobytes hold fEntries, and zlib and zstd decode from the start. Any
+    /// 275-branch ntuple): the record's first kilobytes hold fEntries, and zlib and zstd decode from the start. Any
     /// other compression, class or layout reads the whole tree, as `tree_at`.
     pub fn tree_entries(&self, path: &str) -> Result<i64> {
         let key = self.tree_key(path)?;
