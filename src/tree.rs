@@ -767,6 +767,23 @@ fn count_objects(c: &mut Cursor, refs: &mut Refs) -> Result<usize> {
     Ok(count)
 }
 
+/// A TTree's fEntries from the start of its record alone (a few hundred bytes are enough): the
+/// record's own version, its TNamed, TAttLine, TAttFill and TAttMarker, then fEntries, as
+/// `parse_tree` reads them. The record's byte count is not checked against what is given, since it
+/// runs to the end of every branch record; `None` when the start does not read as a TTree.
+pub fn entries_from_start(start: &[u8]) -> Option<i64> {
+    let mut c = Cursor::new(start, 0);
+    let first = c.u32().ok()?;
+    if first & crate::cursor::BYTE_COUNT_MASK == 0 || !(19..=20).contains(&c.u16().ok()?) {
+        return None;
+    }
+    c.tnamed().ok()?;
+    c.skip_versioned("TAttLine").ok()?;
+    c.skip_versioned("TAttFill").ok()?;
+    c.skip_versioned("TAttMarker").ok()?;
+    c.i64().ok()
+}
+
 pub fn parse_tree(object: &[u8], origin: u64) -> Result<Tree> {
     let mut c = Cursor::new(object, origin);
     let mut refs = Refs::default();

@@ -55,6 +55,29 @@ pub fn decompress(body: &[u8], object_len: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// The first `want` bytes of a compressed object, from as much of its body as is given, for the
+/// algorithms that decode as a stream (zlib, zstd); `None` for the others (lz4 and xz need their
+/// whole block). Fewer bytes come back when the body given ends first.
+pub fn decompress_prefix(body: &[u8], want: usize) -> Result<Option<Vec<u8>>> {
+    if body.len() < HEADER {
+        return Ok(None);
+    }
+    let (algorithm, compressed, uncompressed) = (&body[0..2], u24(&body[3..6]), u24(&body[6..9]));
+    let block = &body[HEADER..(HEADER + compressed).min(body.len())];
+    let want = want.min(uncompressed) as u64;
+    let mut out = Vec::new();
+    // A stream cut short ends in an error; what it produced before that is still the object's start.
+    let _ = match algorithm {
+        b"ZL" => flate2::read::ZlibDecoder::new(block).take(want).read_to_end(&mut out),
+        b"ZS" => match ruzstd::decoding::StreamingDecoder::new(block) {
+            Ok(decoder) => decoder.take(want).read_to_end(&mut out),
+            Err(_) => return Ok(None),
+        },
+        _ => return Ok(None),
+    };
+    Ok(Some(out))
+}
+
 fn zlib(block: &[u8], uncompressed: usize) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(uncompressed);
     flate2::read::ZlibDecoder::new(block)

@@ -4,7 +4,7 @@
 use std::collections::HashMap;
 
 use crate::cursor::Cursor;
-use crate::decompress::decompress;
+use crate::decompress::{decompress, decompress_prefix};
 use crate::error::{Error, Result};
 use crate::source::{ByteSource, Counting, ReadStats};
 use crate::tree::{parse_tree, BasketCache, Tree};
@@ -172,7 +172,9 @@ fn source_error(error: &Error) -> bool {
     matches!(error, Error::Io(_) | Error::Remote(_) | Error::SourceChanged(_))
 }
 
-const FIRST_READ: u64 = 300;
+/// Enough for the header and the top directory record even under a long file name (a CMS ntuple name puts it near
+/// byte 412), so a remote open costs two requests, not three.
+const FIRST_READ: u64 = 2048;
 /// Baskets kept per file across all branches (a RAW basket is up to ~10 MB inflated).
 pub const DEFAULT_BASKET_CACHE: usize = 6;
 
@@ -262,8 +264,37 @@ impl<S: ByteSource> RootFile<S> {
     /// The tree at `path`: a top-level `name` or `dir/sub/name` inside TDirectories (the highest cycle of each
     /// name, as `key`). Any depth; a leading `/` is ignored.
     pub fn tree_at(&self, path: &str) -> Result<Tree> {
+        let key = self.tree_key(path)?;
+        let (object, origin) = self.read_object(&key)?;
+        tree_from_object(&key, &object, origin)
+    }
+
+    /// A tree's entries without reading its branch records, which are most of a large tree's record (5.6 MB of a
+    /// 600-branch ntuple): the record's first kilobytes hold fEntries, and zlib and zstd decode from the start. Any
+    /// other compression, class or layout reads the whole tree, as `tree_at`.
+    pub fn tree_entries(&self, path: &str) -> Result<i64> {
+        let key = self.tree_key(path)?;
+        if key.class_name == "TTree" {
+            let raw = self.read(key.seek_key, (key.nbytes as usize).min(key.key_len as usize + 16 * 1024))?;
+            let body = raw.get(key.key_len as usize..).unwrap_or_default();
+            let prefix = if key.compressed() { decompress_prefix(body, 4096)? } else { Some(body.to_vec()) };
+            if let Some(entries) = prefix.as_deref().and_then(crate::tree::entries_from_start) {
+                return Ok(entries);
+            }
+        }
+        Ok(self.tree_at(path)?.entries)
+    }
+
+    /// The key of the tree at `path`, as `tree_at` finds it.
+    pub fn tree_key(&self, path: &str) -> Result<Key> {
         let path = path.trim_matches('/');
-        let Some((dirs, name)) = path.rsplit_once('/') else { return self.tree(path) };
+        let Some((dirs, name)) = path.rsplit_once('/') else {
+            let key = self.key(path)?;
+            if !is_tree(&key.class_name) {
+                return Err(Error::KeyNotFound(format!("{path} is a {} not a TTree", key.class_name)));
+            }
+            return Ok(key.clone());
+        };
         let mut keys: Vec<Key> = Vec::new();
         for (i, dir) in dirs.split('/').enumerate() {
             let list = if i == 0 { &self.keys } else { &keys };
@@ -275,8 +306,7 @@ impl<S: ByteSource> RootFile<S> {
         if !is_tree(&key.class_name) {
             return Err(Error::KeyNotFound(format!("{path} is a {} not a TTree", key.class_name)));
         }
-        let (object, origin) = self.read_object(key)?;
-        tree_from_object(key, &object, origin)
+        Ok(key.clone())
     }
 
     /// The keys of the TDirectory behind `key`.

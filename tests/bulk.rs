@@ -115,3 +115,37 @@ fn bulk_reads_agree_with_the_one_entry_reader() {
 fn big_endian(bytes: &[u8], width: usize) -> Vec<u8> {
     bytes.chunks_exact(width).flat_map(|c| c.iter().rev().copied()).collect()
 }
+
+/// `tree_entries`, read from the start of a tree's record, agrees with the whole tree for every
+/// codec (zlib and zstd take the short read; lz4, lzma and an uncompressed record are covered too),
+/// an empty tree, and a tree inside a directory.
+#[test]
+fn tree_entries_agrees_with_the_whole_tree() {
+    let mut checked = 0;
+    for name in ["codecs-zlib.root", "codecs-lz4.root", "codecs-zstd.root", "codecs-lzma.root", "codecs-none.root", "stl_vectors.root", "uproot_flat.root"] {
+        let file = open(name);
+        for path in ["Events", "Empty", "ntuple/Events"] {
+            let Ok(tree) = file.tree_at(path) else { continue };
+            assert_eq!(file.tree_entries(path).unwrap(), tree.entries, "{name} {path}");
+            checked += 1;
+        }
+        assert!(file.tree_entries("no such tree").is_err());
+    }
+    assert!(checked >= 12, "only {checked} trees checked");
+}
+
+/// fEntries reads from a few hundred bytes of a tree's record, however short of the whole record
+/// they are; nothing that is not a TTree's start reads as one.
+#[test]
+fn entries_read_from_the_start_of_a_tree_record_alone() {
+    for (name, path) in [("codecs-zlib.root", "Events"), ("codecs-none.root", "Events"), ("stl_vectors.root", "ntuple/Events")] {
+        let file = open(name);
+        let tree = file.tree_at(path).unwrap();
+        let (object, _) = file.read_object(&file.tree_key(path).unwrap()).unwrap();
+        for cut in [200, 400, object.len() / 2, object.len()] {
+            assert_eq!(hep_root::tree::entries_from_start(&object[..cut.min(object.len())]), Some(tree.entries), "{name} first {cut} bytes");
+        }
+        assert_eq!(hep_root::tree::entries_from_start(&object[..20]), None, "{name}: too short");
+    }
+    assert_eq!(hep_root::tree::entries_from_start(b"not a tree at all, just some bytes"), None);
+}
