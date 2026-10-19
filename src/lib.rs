@@ -20,3 +20,8 @@ pub use file::RootFile;
 pub use source::{ByteSource, LocalFile, ReadRange, ReadStats};
 pub use bulk::Values;
 pub use tree::{Branch, Tree};
+
+/// The README's examples, compiled and run as tests.
+#[cfg(doctest)]
+#[doc = include_str!("../README.md")]
+pub struct ReadmeDoctests;

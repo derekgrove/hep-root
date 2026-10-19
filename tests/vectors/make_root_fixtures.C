@@ -10,8 +10,8 @@
 //
 // With any ROOT 6 (6.38.04 wrote the committed files, so their vectors carry header version 10):
 //
-//   cd <scratch dir> && root -l -b -q <repo>/crates/cms-root/tests/vectors/make_root_fixtures.C
-//   mv stl_vectors.root split_clones.root <repo>/crates/cms-root/tests/vectors/
+//   cd <scratch dir> && root -l -b -q <repo>/crates/cms-edm/tests/vectors/make_root_fixtures.C
+//   mv stl_vectors.root split_clones.root <repo>/crates/cms-edm/tests/vectors/
 //
 // GenerateDictionary leaves AutoDict_* files in the working directory, hence the scratch dir. The values the tests
 // expect are printed by make_ntuple_fixtures.py (read back with uproot).

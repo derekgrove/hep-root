@@ -1,6 +1,6 @@
 # ROOT reader test vectors
 
-These files are copied byte-for-byte from cms-root's committed vectors. `uproot_flat.root` is made by
+These files are copied byte-for-byte from cms-edm's committed vectors. `uproot_flat.root` is made by
 `make_ntuple_fixtures.py`; `stl_vectors.root` is made by `make_root_fixtures.C` with ROOT 6.38.
 The tests compare numeric values and types with uproot. The block files exercise zstd and xz decompression.
 No experiment reader or detector data is needed to run these tests.
