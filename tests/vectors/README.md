@@ -10,8 +10,8 @@ tree with std::string and TString branches: empty, ASCII, Unicode, 300-byte and 
 Both branches preserve `a\0b`, including its embedded NUL.
 A vector<string> branch verifies that string containers remain unsupported by the scalar API.
 
-`codecs-zlib.root`, `codecs-lz4.root`, `codecs-zstd.root`, `codecs-lzma.root` and `codecs-none.root` are the files
-rapidity keeps as `tests/fixtures/root-*.hex` (uproot 5.7.5, 2026-10-16), byte for byte: a seven-entry `Events` tree in
+`codecs-zlib.root`, `codecs-lz4.root`, `codecs-zstd.root`, `codecs-lzma.root` and `codecs-none.root` were written
+with uproot 5.7.5 on 2026-10-16: a seven-entry `Events` tree in
 two baskets per branch, with a flat branch of every number kind and three jagged branches whose values are simple
 functions of their position, an empty tree, and an object that is not a tree. `make_codec_fixtures.py` regenerates
 them (each gets a new UUID, recorded in `codecs-uuids.txt`). `tests/bulk.rs` reads them.

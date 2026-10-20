@@ -4,8 +4,7 @@
 //!
 //! The bulk form of `columns::values` and `columns::vector_values`: uproot's
 //! `branch.array(entry_start=, entry_stop=)` for `AsDtype` and `AsJagged(AsDtype)`, the latter with
-//! `header_bytes=10` for an unsplit `std::vector`. Ported in its basket walk from rapidity's `rootio`
-//! (`basket.rs`, `Tree::read_entries`), onto this crate's branches and baskets.
+//! `header_bytes=10` for an unsplit `std::vector`.
 
 use crate::columns::{layout, Kind, Layout};
 use crate::cursor::BYTE_COUNT_MASK;
