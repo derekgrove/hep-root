@@ -1,0 +1,6 @@
+# Build and test on every push, with the Rust image from CERN's mirror of Docker Hub.
+test:
+  image: registry.cern.ch/docker.io/library/rust:1.91
+  script:
+    - cargo test --all-targets --locked
+    - cargo test --doc --locked

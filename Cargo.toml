@@ -5,20 +5,26 @@ description = "A pure-Rust ROOT file reader: TFile, TTree, compressed baskets, a
 keywords = ["root", "cern", "hep", "ttree", "physics"]
 categories = ["science", "parser-implementations", "encoding"]
 readme = "README.md"
-authors.workspace = true
-repository.workspace = true
-edition.workspace = true
-# Older than the workspace, so apps with an older minimum can read ROOT files; ruzstd 0.8.3
-# needs 1.87 (checked with cargo +1.87 test on 2026-10-19).
+authors = ["Derek Grove <derek.william.grove@cern.ch>"]
+repository = "https://gitlab.cern.ch/dgrove/hep-root"
+edition = "2021"
+# ruzstd 0.8.3 needs 1.87 (checked with cargo +1.87 test on 2026-10-19).
 rust-version = "1.87"
-license.workspace = true
+license = "MIT"
 
 [dependencies]
 thiserror = "2"
-flate2.workspace = true
+flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 lz4_flex = { version = "0.11", default-features = false, features = ["safe-decode", "std"] }
 ruzstd = "0.8.3"
 lzma-rs = "0.3"
 xxhash-rust = { version = "0.8", features = ["xxh64"] }
 serde_json = "1"
 sha2 = "0.10"
+
+[profile.release]
+debug = 1
+
+# Dependencies (decompression, TLS, JSON) optimized in dev and test builds; this crate as usual.
+[profile.dev.package."*"]
+opt-level = 2

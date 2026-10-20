@@ -28,5 +28,4 @@ It knows nothing of any experiment; [`cms-edm`](https://crates.io/crates/cms-edm
 data tiers and EDM objects on top of it. Not read: RNTuples, vectors of strings, nested vectors
 and vectors of arbitrary objects. Minimum Rust version: 1.87.
 
-Part of [hep-crates](https://gitlab.cern.ch/dgrove/hep-crates), Rust tools for high-energy
-physics that are published one crate per tool. Licensed under the MIT license.
+Source: <https://gitlab.cern.ch/dgrove/hep-root>. Licensed under the MIT license.
