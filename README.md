@@ -2,7 +2,8 @@
 
 A pure-Rust reader for ROOT files: no ROOT installation, no C++. It opens a TFile, finds its
 trees (also inside directories), and reads branches of numbers, flat or jagged (counted arrays,
-split members, `std::vector`), plus scalar `std::string` and `TString` values. Compressed baskets
+split members, `std::vector`), plus scalar `std::string` and `TString` values, and one-dimensional
+histograms (`TH1F`, `TH1D`: contents, sums of squared weights, axis) anywhere in its directories. Compressed baskets
 are read in every codec ROOT writes (zlib, LZ4, zstd, LZMA). Use it to get event columns out of
 NanoAOD files or analysis ntuples from Rust, quickly: a whole run of entries of a branch comes
 back in one call, with its baskets fetched in as few reads as possible.
@@ -17,6 +18,19 @@ fn main() -> Result<(), hep_root::Error> {
     // Every entry's values as little-endian bytes, and how many each entry holds.
     let values = file.read_range(pt, 0, events.entries)?;
     println!("{} muons in {} events", values.counts.map_or(0, |c| c.iter().sum()), events.entries);
+    Ok(())
+}
+```
+
+A histogram is found by its path, as a tree is:
+
+```rust,no_run
+use hep_root::{LocalFile, RootFile};
+
+fn main() -> Result<(), hep_root::Error> {
+    let file = RootFile::open(LocalFile::open("shapes.root")?)?;
+    let h = file.histogram_at("bin1/ttbar")?;
+    println!("{} bins: {:?} ± {:?}", h.bins, h.values(), h.errors());
     Ok(())
 }
 ```

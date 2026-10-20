@@ -103,6 +103,10 @@ impl<'a> Cursor<'a> {
         Ok(self.u64()? as i64)
     }
 
+    pub fn f32(&mut self) -> Result<f32> {
+        Ok(f32::from_bits(self.u32()?))
+    }
+
     pub fn f64(&mut self) -> Result<f64> {
         Ok(f64::from_bits(self.u64()?))
     }

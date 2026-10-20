@@ -1,11 +1,14 @@
 //! TFile header, top directory, key list and object retrieval; trees (also
-//! `TNtuple`) inside TDirectories (`tree_at`, `trees_listing`).
+//! `TNtuple`) inside TDirectories (`tree_at`, `trees_listing`); any object by
+//! its path (`key_at`) and one-dimensional histograms (`histogram_at`).
 
 use std::collections::HashMap;
+use std::sync::OnceLock;
 
 use crate::cursor::Cursor;
 use crate::decompress::{decompress, decompress_prefix};
 use crate::error::{Error, Result};
+use crate::histogram::{parse_histogram1d, Histogram1D};
 use crate::source::{ByteSource, Counting, ReadStats};
 use crate::tree::{parse_tree, BasketCache, Tree};
 
@@ -97,6 +100,9 @@ pub struct RootFile<S: ByteSource> {
     /// Recently decompressed baskets (RAW baskets hold 1-7 entries; paging
     /// through neighbours must not transfer or inflate the basket again).
     pub(crate) baskets: BasketCache,
+    /// The index in `keys` of the highest cycle of each top-level name, built on first lookup (a flat shapes file
+    /// holds hundreds of thousands of keys).
+    names: OnceLock<HashMap<String, usize>>,
 }
 
 /// A tree (a `TTree`, `TNtuple` or `TNtupleD`) found by `RootFile::trees_listing`.
@@ -151,7 +157,7 @@ pub fn is_rntuple(class: &str) -> bool {
 
 /// The key of each name with the highest cycle (a tree saved twice keeps its older copy as cycle 1), in the order
 /// the names first appear.
-fn latest_cycles(keys: &[Key]) -> Vec<&Key> {
+pub fn latest_cycles(keys: &[Key]) -> Vec<&Key> {
     let mut out: Vec<&Key> = Vec::new();
     let mut at: HashMap<&str, usize> = HashMap::new();
     for key in keys {
@@ -205,7 +211,7 @@ impl<S: ByteSource> RootFile<S> {
         let mut list = vec![0u8; directory.nbytes_keys as usize];
         source.read_at(directory.seek_keys, &mut list)?;
         let keys = parse_key_list(&list, directory.seek_keys)?;
-        Ok(RootFile { source, header, directory, keys, baskets: BasketCache::new(DEFAULT_BASKET_CACHE) })
+        Ok(RootFile { source, header, directory, keys, baskets: BasketCache::new(DEFAULT_BASKET_CACHE), names: OnceLock::new() })
     }
 
     pub fn header(&self) -> &FileHeader {
@@ -234,13 +240,21 @@ impl<S: ByteSource> RootFile<S> {
         Ok(buf)
     }
 
-    /// Highest cycle of the named key.
+    /// Highest cycle of the named top-level key.
     pub fn key(&self, name: &str) -> Result<&Key> {
-        self.keys
-            .iter()
-            .filter(|k| k.name == name)
-            .max_by_key(|k| k.cycle)
-            .ok_or_else(|| Error::KeyNotFound(name.to_string()))
+        let names = self.names.get_or_init(|| {
+            let mut names: HashMap<String, usize> = HashMap::with_capacity(self.keys.len());
+            for (i, key) in self.keys.iter().enumerate() {
+                match names.get(&key.name) {
+                    Some(&j) if self.keys[j].cycle > key.cycle => {}
+                    _ => {
+                        names.insert(key.name.clone(), i);
+                    }
+                }
+            }
+            names
+        });
+        names.get(name).map(|&i| &self.keys[i]).ok_or_else(|| Error::KeyNotFound(name.to_string()))
     }
 
     /// Read and decompress the object behind `key`; returns the object bytes
@@ -287,26 +301,54 @@ impl<S: ByteSource> RootFile<S> {
 
     /// The key of the tree at `path`, as `tree_at` finds it.
     pub fn tree_key(&self, path: &str) -> Result<Key> {
+        let key = self.key_at(path)?;
+        if !is_tree(&key.class_name) {
+            return Err(Error::KeyNotFound(format!("{} is a {} not a TTree", path.trim_matches('/'), key.class_name)));
+        }
+        Ok(key)
+    }
+
+    /// The key of the object at `path`: a top-level `name` or `dir/sub/name` inside TDirectories, the highest cycle
+    /// of each name. Any depth; a leading `/` is ignored.
+    pub fn key_at(&self, path: &str) -> Result<Key> {
         let path = path.trim_matches('/');
         let Some((dirs, name)) = path.rsplit_once('/') else {
-            let key = self.key(path)?;
-            if !is_tree(&key.class_name) {
-                return Err(Error::KeyNotFound(format!("{path} is a {} not a TTree", key.class_name)));
-            }
-            return Ok(key.clone());
+            return self.key(path).cloned();
         };
+        let keys = self.directory_keys_at(dirs)?;
+        let key = latest_cycles(&keys).into_iter().find(|k| k.name == name).ok_or_else(|| Error::KeyNotFound(path.to_string()))?;
+        Ok(key.clone())
+    }
+
+    /// The keys of the TDirectory at `path` (`dir/sub`; `""` or `/` for the top directory), every cycle, in the
+    /// order of its key list (`latest_cycles` keeps the highest cycle of each name).
+    pub fn directory_keys_at(&self, path: &str) -> Result<Vec<Key>> {
+        let path = path.trim_matches('/');
+        if path.is_empty() {
+            return Ok(self.keys.clone());
+        }
         let mut keys: Vec<Key> = Vec::new();
-        for (i, dir) in dirs.split('/').enumerate() {
-            let list = if i == 0 { &self.keys } else { &keys };
-            let key = latest_cycles(list).into_iter().find(|k| k.name == dir).cloned();
+        for (i, dir) in path.split('/').enumerate() {
+            let key = if i == 0 { self.key(dir).ok().cloned() } else { latest_cycles(&keys).into_iter().find(|k| k.name == dir).cloned() };
             let key = key.filter(|k| k.class_name.starts_with("TDirectory")).ok_or_else(|| Error::KeyNotFound(format!("{path}: no directory {dir}")))?;
             keys = self.directory_keys(&key)?;
         }
-        let key = latest_cycles(&keys).into_iter().find(|k| k.name == name).ok_or_else(|| Error::KeyNotFound(path.to_string()))?;
-        if !is_tree(&key.class_name) {
-            return Err(Error::KeyNotFound(format!("{path} is a {} not a TTree", key.class_name)));
-        }
-        Ok(key.clone())
+        Ok(keys)
+    }
+
+    /// The one-dimensional histogram (`TH1F`, `TH1D`) behind `key`.
+    pub fn histogram(&self, key: &Key) -> Result<Histogram1D> {
+        let (object, origin) = self.read_object(key)?;
+        parse_histogram1d(&key.class_name, &object, origin).map_err(|e| match e {
+            Error::Format { offset, message } => Error::format(offset, format!("histogram {}: {message}", key.name)),
+            other => other,
+        })
+    }
+
+    /// The one-dimensional histogram (`TH1F`, `TH1D`) at `path`, found as `key_at` finds it.
+    pub fn histogram_at(&self, path: &str) -> Result<Histogram1D> {
+        let key = self.key_at(path)?;
+        self.histogram(&key)
     }
 
     /// The keys of the TDirectory behind `key`.
