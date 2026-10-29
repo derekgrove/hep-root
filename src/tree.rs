@@ -286,7 +286,15 @@ impl<S: ByteSource> RootFile<S> {
             return Err(c.error("basket header longer than its key length"));
         }
         let body = &raw[key_len..];
-        let data = if key.compressed() { decompress(body, key.obj_len as usize)? } else {
+        let data = if key.compressed() {
+            decompress(body, key.obj_len as usize).map_err(|e| match e {
+                Error::Compression { algorithm, message } => {
+                    let entries = branch.basket_entry.get(index + 1).map_or(String::new(), |end| format!("entries {} to {}, ", branch.basket_entry[index], end - 1));
+                    Error::Compression { algorithm, message: format!("{message}, in basket {index} of branch {} ({entries}{nbytes} bytes at byte {seek})", branch.name) }
+                }
+                e => e,
+            })?
+        } else {
             if body.len() < key.obj_len as usize {
                 return Err(Error::format(seek as u64, "uncompressed basket shorter than its object length"));
             }

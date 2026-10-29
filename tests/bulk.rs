@@ -149,3 +149,24 @@ fn entries_read_from_the_start_of_a_tree_record_alone() {
     }
     assert_eq!(hep_root::tree::entries_from_start(b"not a tree at all, just some bytes"), None);
 }
+
+/// A damaged basket says which basket, branch, entries and bytes it is.
+#[test]
+fn a_damaged_basket_says_where_it_is() {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/codecs-zlib.root");
+    let mut bytes = std::fs::read(path).unwrap();
+    let (seek, nbytes, name) = {
+        let file = open("codecs-zlib.root");
+        let tree = file.tree_at("Events").unwrap();
+        let branch = tree.walk().into_iter().map(|(_, b)| b).filter(|b| b.basket_bytes.first().is_some()).max_by_key(|b| b.basket_bytes[0]).unwrap();
+        (branch.basket_seek[0] as usize, branch.basket_bytes[0] as usize, branch.name.clone())
+    };
+    for b in &mut bytes[seek + nbytes - 12..seek + nbytes] {
+        *b ^= 0x5a;
+    }
+    let file = RootFile::open(hep_root::source::MemorySource(bytes)).unwrap();
+    let tree = file.tree_at("Events").unwrap();
+    let error = file.read_range(tree.branch(&name).unwrap(), 0, tree.entries).unwrap_err().to_string();
+    assert!(error.contains(&format!("in basket 0 of branch {name} (entries 0 to ")), "{error}");
+    assert!(error.contains(&format!("{nbytes} bytes at byte {seek})")), "{error}");
+}
