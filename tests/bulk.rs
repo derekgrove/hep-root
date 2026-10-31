@@ -84,6 +84,7 @@ fn bulk_reads_agree_with_the_one_entry_reader() {
         ("codecs-zlib.root", "Events"),
         ("stl_vectors.root", "ntuple/Events"),
         ("uproot_flat.root", "Events"),
+        ("embedded_basket.root", "Events"),
     ];
     let mut checked = 0;
     for (name, path) in files {
@@ -108,7 +109,51 @@ fn bulk_reads_agree_with_the_one_entry_reader() {
             checked += 1;
         }
     }
-    assert!(checked >= 20, "only {checked} branches checked");
+    assert!(checked >= 25, "only {checked} branches checked");
+}
+
+/// The last basket ROOT kept in the branch record, still in memory at close, reads with those in the file:
+/// `make_embedded_fixture.C`'s values over any range, flat and jagged, in bulk and one entry at a time.
+#[test]
+fn a_basket_kept_in_the_branch_record_is_read() {
+    let file = open("embedded_basket.root");
+    let tree = file.tree_at("Events").unwrap();
+    assert_eq!(tree.entries, 100);
+    let n = |e: usize| if e % 4 == 3 { 0 } else { e % 4 };
+    let jagged = |kind, counts: Vec<usize>, bytes| Values { kind, bytes, counts: Some(counts) };
+    let wanted = [
+        ("x", Values { kind: Kind::F32, bytes: bytes(100, |e| e as f32 * 0.5, f32::to_le_bytes), counts: None }),
+        ("n", Values { kind: Kind::I32, bytes: bytes(100, |e| n(e) as i32, i32::to_le_bytes), counts: None }),
+        ("pt", jagged(Kind::F32, (0..100).map(n).collect(), (0..100).flat_map(|e| (0..n(e)).flat_map(move |i| (e as f32 + 0.25 * i as f32).to_le_bytes())).collect())),
+        ("xyz", jagged(Kind::F64, vec![3; 100], (0..100).flat_map(|e| [e as f64, -e as f64, 0.5 * e as f64]).flat_map(f64::to_le_bytes).collect())),
+        ("ids", jagged(Kind::I32, (0..100).map(|e| e % 3).collect(), (0..100i32).flat_map(|e| (0..e % 3).flat_map(move |i| (10 * e + i).to_le_bytes())).collect())),
+    ];
+    for (name, whole) in wanted {
+        let branch = tree.branch(name).unwrap();
+        // The last basket of xyz filled up and went to the file; each other branch keeps its last one.
+        assert_eq!(branch.embedded_baskets.len(), usize::from(name != "xyz"), "{name}");
+        assert!(branch.write_basket >= 7, "{name}: {} baskets in the file", branch.write_basket);
+        assert_eq!(file.read_range(branch, 0, 100).unwrap(), whole, "{name}");
+        // Where the kept basket starts (for xyz, the last basket in the file): ranges after, across and before it.
+        let wb = branch.write_basket as usize;
+        let kept = branch.embedded_baskets.first().map_or(branch.basket_entry[wb - 1], |b| b.first_entry);
+        assert!(branch.embedded_baskets.iter().all(|b| b.index == wb && b.first_entry == branch.basket_entry[wb]), "{name}");
+        for (first, last) in [(kept, 100), (kept - 1, 100), (99, 100), (0, kept + 1), (kept, kept)] {
+            assert_eq!(file.read_range(branch, first, last).unwrap(), slice(&whole, whole.kind.size(), first as usize, last as usize),
+                       "{name} {first}..{last}");
+        }
+        assert_eq!(file.read_values(branch, 99).unwrap().len(), whole.counts.as_ref().map_or(1, |c| c[99]), "{name}");
+        // Entries picked one by one across the kept basket are served from it, as from the file.
+        let picked = [kept - 1, kept, 99];
+        let held = file.baskets_for_entries(&[branch], &picked).unwrap();
+        let mut served: Vec<i64> = held[0].iter().flat_map(|(_, entries)| entries.clone()).collect();
+        served.sort_unstable();
+        assert_eq!(served, picked, "{name}");
+        let holds = |basket: &hep_root::tree::Basket, e: &i64| (basket.first_entry..basket.first_entry + i64::from(basket.nev_buf)).contains(e);
+        assert!(held[0].iter().all(|(basket, entries)| entries.iter().all(|e| holds(basket, e))), "{name}");
+        assert!(branch.kept_unread.is_none(), "{name}");
+    }
+    assert!(file.read_values(tree.branch("x").unwrap(), 100).is_err());
 }
 
 /// Little-endian values back to the big-endian bytes ROOT stores, for `columns::values`.

@@ -115,8 +115,8 @@ fn take(branch: &Branch, basket: &Basket, from: usize, to: usize, values: &mut V
 
 impl<S: ByteSource> RootFile<S> {
     /// Entries `first..last` of a branch of numbers, every basket they lie in read at once with
-    /// coalesced requests. Refused as `columns::Kind::of` refuses a branch, and when a basket is
-    /// embedded in the tree object rather than written to the file.
+    /// coalesced requests (one kept in the branch record is in memory already). Refused as
+    /// `columns::Kind::of` refuses a branch.
     pub fn read_range(&self, branch: &Branch, first: i64, last: i64) -> Result<Values> {
         let kind = Kind::of(branch)?;
         if first < 0 || first > last || last > branch.entries {
@@ -127,9 +127,12 @@ impl<S: ByteSource> RootFile<S> {
         if branch.basket_entry.len() < baskets + 1 {
             return Err(Error::format(0, format!("branch {}: its basket table is shorter than its baskets", branch.name)));
         }
+        let kept = branch.embedded_baskets.iter().map(|b| (b.index, b.first_entry, b.first_entry + i64::from(b.nev_buf)));
         let wanted: Vec<(&Branch, usize)> = (0..baskets)
-            .filter(|&i| branch.basket_entry[i] < last && branch.basket_entry[i + 1] > first)
-            .map(|i| (branch, i))
+            .map(|i| (i, branch.basket_entry[i], branch.basket_entry[i + 1]))
+            .chain(kept)
+            .filter(|&(_, start, end)| start < last && end > first)
+            .map(|(i, _, _)| (branch, i))
             .collect();
         for basket in self.read_baskets(&wanted)? {
             let start = basket.first_entry;
@@ -140,6 +143,9 @@ impl<S: ByteSource> RootFile<S> {
         }
         let read = values.counts.as_ref().map_or(values.bytes.len() / kind.size(), Vec::len);
         if read as i64 != last - first {
+            if let Some(why) = &branch.kept_unread {
+                return Err(Error::Unsupported(format!("branch {}: entries {first} to {last}: {why}", branch.name)));
+            }
             return Err(Error::format(0, format!("branch {}: its baskets do not hold entries {first} to {last}", branch.name)));
         }
         Ok(values)

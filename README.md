@@ -4,7 +4,8 @@ A pure-Rust reader for ROOT files: no ROOT installation, no C++. It opens a TFil
 trees (also inside directories), and reads branches of numbers, flat or jagged (counted arrays,
 split members, `std::vector`), plus scalar `std::string` and `TString` values, and one-dimensional
 histograms (`TH1F`, `TH1D`: contents, sums of squared weights, axis) anywhere in its directories. Compressed baskets
-are read in every codec ROOT writes (zlib, LZ4, zstd, LZMA). Use it to get event columns out of
+are read in every codec ROOT writes (zlib, LZ4, zstd, LZMA), and so is the last basket of a branch when ROOT kept it,
+uncompressed, inside the tree record instead of the file. Use it to get event columns out of
 NanoAOD files or analysis ntuples from Rust, quickly: a whole run of entries of a branch comes
 back in one call, with its baskets fetched in as few reads as possible.
 
