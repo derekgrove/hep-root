@@ -16,7 +16,8 @@ pub trait ByteSource {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()>;
     /// Stable description for receipts (path or URL, never credentials).
     fn describe(&self) -> String;
-    /// Several `(offset, length)` ranges; a remote source serves them in one round trip where it can.
+    /// Several `(offset, length)` ranges; a remote source serves them in one round trip where it can. `RootFile`
+    /// joins ranges only across gaps of 8 kB or less, so a source that pays per request may join them further.
     fn read_ranges(&self, ranges: &[(u64, usize)]) -> Result<Vec<Vec<u8>>> {
         ranges
             .iter()

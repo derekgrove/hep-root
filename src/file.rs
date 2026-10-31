@@ -451,12 +451,13 @@ impl<S: ByteSource> RootFile<S> {
             .collect()
     }
 
-    /// Read byte spans `(offset, length)`, merging spans less than 256 kB
-    /// apart into one range of at most 32 MB and asking for all ranges at
+    /// Read byte spans `(offset, length)`, merging spans at most 8 kB apart
+    /// (one more read costs about what 8 kB more of one does, from the page
+    /// cache) into one range of at most 32 MB, and asking for all ranges at
     /// once (`ByteSource::read_ranges`: one round trip over XRootD); returns
     /// each span's bytes in the order given.
     pub fn read_spans(&self, spans: &[(u64, u64)]) -> Result<Vec<Vec<u8>>> {
-        const GAP: u64 = 256 * 1024;
+        const GAP: u64 = 8 * 1024;
         const MAX_SPAN: u64 = 32 * 1024 * 1024;
         let mut order: Vec<usize> = (0..spans.len()).collect();
         order.sort_by_key(|&i| spans[i].0);
