@@ -203,7 +203,7 @@ fn a_damaged_basket_says_where_it_is() {
     let (seek, nbytes, name) = {
         let file = open("codecs-zlib.root");
         let tree = file.tree_at("Events").unwrap();
-        let branch = tree.walk().into_iter().map(|(_, b)| b).filter(|b| b.basket_bytes.first().is_some()).max_by_key(|b| b.basket_bytes[0]).unwrap();
+        let branch = tree.walk().into_iter().map(|(_, b)| b).filter(|b| !b.basket_bytes.is_empty()).max_by_key(|b| b.basket_bytes[0]).unwrap();
         (branch.basket_seek[0] as usize, branch.basket_bytes[0] as usize, branch.name.clone())
     };
     for b in &mut bytes[seek + nbytes - 12..seek + nbytes] {

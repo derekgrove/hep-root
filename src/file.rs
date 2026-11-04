@@ -453,42 +453,23 @@ impl<S: ByteSource> RootFile<S> {
 
     /// Read byte spans `(offset, length)`, merging spans at most 8 kB apart
     /// (one more read costs about what 8 kB more of one does, from the page
-    /// cache) into one range of at most 32 MB, and asking for all ranges at
+    /// cache) into ranges of at most `MOST_JOINED` (`source::joined`), asking for all ranges at
     /// once (`ByteSource::read_ranges`: one round trip over XRootD); returns
     /// each span's bytes in the order given.
     pub fn read_spans(&self, spans: &[(u64, u64)]) -> Result<Vec<Vec<u8>>> {
         const GAP: u64 = 8 * 1024;
-        const MAX_SPAN: u64 = 32 * 1024 * 1024;
-        let mut order: Vec<usize> = (0..spans.len()).collect();
-        order.sort_by_key(|&i| spans[i].0);
-        // (first, last, members start..end in `order`) of each merged range.
-        let mut merged = Vec::new();
-        let mut start = 0;
-        while start < order.len() {
-            let first = spans[order[start]].0;
-            let mut last = first + spans[order[start]].1;
-            let mut end = start + 1;
-            while end < order.len() {
-                let (offset, len) = spans[order[end]];
-                if offset > last + GAP || (offset + len).max(last) - first > MAX_SPAN {
-                    break;
-                }
-                last = last.max(offset + len);
-                end += 1;
-            }
-            merged.push((first, last, start..end));
-            start = end;
-        }
-        let ranges: Vec<(u64, usize)> = merged.iter().map(|(first, last, _)| (*first, (last - first) as usize)).collect();
+        let asked: Vec<(u64, usize)> = spans.iter().map(|&(offset, len)| (offset, len as usize)).collect();
+        let ranges = crate::source::joined(&asked, GAP);
         let raws = self.source.read_ranges(&ranges)?;
-        let mut out = vec![Vec::new(); spans.len()];
-        for ((first, _, members), raw) in merged.into_iter().zip(raws) {
-            for &i in &order[members] {
-                let at = (spans[i].0 - first) as usize;
-                out[i] = raw[at..at + spans[i].1 as usize].to_vec();
-            }
-        }
-        Ok(out)
+        // Each span lies whole in the last range that begins at or before it.
+        Ok(asked
+            .iter()
+            .map(|&(offset, len)| {
+                let at = ranges.partition_point(|(first, _)| *first <= offset) - 1;
+                let from = (offset - ranges[at].0) as usize;
+                raws[at][from..from + len].to_vec()
+            })
+            .collect())
     }
 }
 

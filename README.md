@@ -38,6 +38,7 @@ fn main() -> Result<(), hep_root::Error> {
 
 Files can also be read from anywhere that serves byte ranges (an HTTPS door, an XRootD client):
 implement `ByteSource` for it, and `RootFile::stats` says how many reads and bytes a job cost.
+`source::joined` joins byte ranges across short gaps as the reader does, for a source that fetches ahead.
 
 It knows nothing of any experiment; [`cms-edm`](https://crates.io/crates/cms-edm) adds CMS's
 data tiers and EDM objects on top of it. Not read: RNTuples, vectors of strings, nested vectors

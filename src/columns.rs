@@ -205,7 +205,7 @@ fn decode<T>(bytes: &[u8], size: usize, f: impl Fn(&[u8]) -> T) -> Vec<T> {
 /// Decode the serialized bytes of one entry as numbers.
 pub fn values(kind: Kind, bytes: &[u8]) -> Result<Vec<f64>> {
     let size = kind.size();
-    if bytes.len() % size != 0 {
+    if !bytes.len().is_multiple_of(size) {
         return Err(Error::format(0, format!("{} bytes are not a whole number of {size}-byte values", bytes.len())));
     }
     let b = |c: &[u8], n: usize| -> [u8; 8] {

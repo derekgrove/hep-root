@@ -165,6 +165,24 @@ impl<S: ByteSource> ByteSource for Counting<S> {
     }
 }
 
+/// The longest range `joined` makes: 32 MiB.
+pub const MOST_JOINED: u64 = 32 * 1024 * 1024;
+
+/// Byte ranges `(offset, length)` sorted and joined where they lie within `gap` of each other, each at most `MOST_JOINED`.
+pub fn joined(ranges: &[(u64, usize)], gap: u64) -> Vec<(u64, usize)> {
+    let mut sorted = ranges.to_vec();
+    sorted.sort_unstable();
+    let mut out: Vec<(u64, u64)> = Vec::new();
+    for (at, len) in sorted {
+        let end = at + len as u64;
+        match out.last_mut() {
+            Some((first, last)) if at <= *last + gap && end.max(*last) - *first <= MOST_JOINED => *last = end.max(*last),
+            _ => out.push((at, end)),
+        }
+    }
+    out.into_iter().map(|(first, last)| (first, (last - first) as usize)).collect()
+}
+
 /// In-memory source for unit tests.
 pub struct MemorySource(pub Vec<u8>);
 
@@ -187,5 +205,19 @@ impl ByteSource for MemorySource {
 
     fn describe(&self) -> String {
         "memory".into()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ranges_are_joined_within_the_gap_and_never_past_the_most() {
+        assert_eq!(joined(&[(100, 10), (0, 10), (15, 5)], 10), [(0, 20), (100, 10)]);
+        assert_eq!(joined(&[(0, 10), (5, 10)], 0), [(0, 15)]);
+        let half = (MOST_JOINED / 2) as usize;
+        assert_eq!(joined(&[(0, half), (half as u64, half), (2 * half as u64, 1)], 0).len(), 2);
+        assert!(joined(&[], 8).is_empty());
     }
 }

@@ -205,6 +205,9 @@ impl Branch {
     }
 }
 
+/// A basket held for some entries, and those of them it holds.
+pub type Held = (Arc<Basket>, Vec<i64>);
+
 /// One decompressed basket.
 #[derive(Clone)]
 pub struct Basket {
@@ -409,7 +412,7 @@ impl<S: ByteSource> RootFile<S> {
 
     /// The baskets of each branch holding `entries` (sorted), each with the entries it holds;
     /// those not in the basket cache are read at once.
-    pub fn baskets_for_entries(&self, branches: &[&Branch], entries: &[i64]) -> Result<Vec<Vec<(Arc<Basket>, Vec<i64>)>>> {
+    pub fn baskets_for_entries(&self, branches: &[&Branch], entries: &[i64]) -> Result<Vec<Vec<Held>>> {
         let mut out: Vec<Vec<(Arc<Basket>, Vec<i64>)>> = vec![Vec::new(); branches.len()];
         // (branch number, basket index, entries) of the baskets not in the cache.
         let mut missing = Vec::new();

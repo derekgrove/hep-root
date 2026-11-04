@@ -1,6 +1,6 @@
 [package]
 name = "hep-root"
-version = "0.2.0"
+version = "0.2.1"
 description = "A pure-Rust ROOT file reader: TFile, TTree, compressed baskets, and flat or jagged numeric columns, read locally or by byte range from anywhere"
 keywords = ["root", "cern", "hep", "ttree", "physics"]
 categories = ["science", "parser-implementations", "encoding"]
