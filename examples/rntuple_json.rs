@@ -26,19 +26,18 @@ fn num(v: f64) -> Value {
 fn items(data: &FieldData, from: usize, to: usize) -> Vec<Value> {
     match data {
         FieldData::Values(v) => {
+            use hep_root::columns::Kind;
             let size = v.kind.size();
-            let numbers = hep_root::columns::values(v.kind, &v.bytes[from * size..to * size]).expect("whole values");
-            let integer = !matches!(v.kind, hep_root::columns::Kind::F32 | hep_root::columns::Kind::F64);
+            // Values are little-endian.
             let raw = |i: usize| -> u64 { v.bytes[i * size..(i + 1) * size].iter().rev().fold(0, |s, b| s << 8 | *b as u64) };
+            let signed = |i: usize| -> i64 { let shift = 64 - 8 * size as u32; ((raw(i) << shift) as i64) >> shift };
             (from..to)
-                .zip(numbers)
-                .map(|(i, x)| match v.kind {
-                    hep_root::columns::Kind::Bool => json!(x != 0.0),
-                    // Exact 64-bit integers, which an f64 does not hold.
-                    hep_root::columns::Kind::U64 => json!(raw(i)),
-                    hep_root::columns::Kind::I64 => json!(raw(i) as i64),
-                    _ if integer => json!(x as i64),
-                    _ => num(x),
+                .map(|i| match v.kind {
+                    Kind::Bool => json!(raw(i) != 0),
+                    Kind::U8 | Kind::U16 | Kind::U32 | Kind::U64 => json!(raw(i)),
+                    Kind::I8 | Kind::I16 | Kind::I32 | Kind::I64 => json!(signed(i)),
+                    Kind::F32 => num(f32::from_bits(raw(i) as u32) as f64),
+                    Kind::F64 => num(f64::from_bits(raw(i))),
                 })
                 .collect()
         }
