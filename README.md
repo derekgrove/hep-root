@@ -64,7 +64,8 @@ Besides trees, hep-root reads the objects an analysis usually saves next to them
 `classify` tells an explorer what a key holds from its class name alone: a tree, an RNTuple, a histogram of some
 dimension, a profile, an efficiency, a graph, a directory, a class recognised but not read (a canvas, a function,
 `THnSparse`, `TH2Poly`, RooFit objects, ...) or an unknown one. The layouts read are those ROOT 5.22 to 6.38 write
-(the class versions of each release are listed in the `histogram` module); any other class version is refused with
+(the class versions of each release are listed in the `histogram` module), and the histograms and profiles Geant4
+writes with its own ROOT writer (`tools::wroot`); any other class version is refused with
 `Error::Unsupported` naming it, and so is a histogram whose fills are still in its buffer (`fBuffer[0]` positive).
 
 ```rust,no_run

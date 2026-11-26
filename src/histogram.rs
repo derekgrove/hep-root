@@ -40,6 +40,18 @@
 //!
 //! Contents of integer histograms are widened to `f64`; a count above 2^53 in a `TH1L`, `TH2L` or `TH3L` is
 //! rounded to the nearest `f64`.
+//!
+//! Geant4's analysis manager writes ROOT files with its own writer (`tools::wroot`, in Geant4's
+//! `source/externals/g4tools/include/tools/wroot/streamers`), not with ROOT. Its histograms differ from ROOT's in two
+//! ways: the records of the histogram classes themselves (`TH1F`, `TH1D`, `TH2F`, `TH2D`, `TH3F`, `TH3D`, `TH1`,
+//! `TH2`, `TH3`, `TProfile`, `TProfile2D`) have a version but no byte count, and they are the class versions of ROOT 3
+//! (described by the `StreamerInfo` the file carries): `TH1F` and `TH1D` 1, `TH2F`, `TH2D`, `TH3F` and `TH3D` 3, `TH1`
+//! 3, `TH2` 3, `TH3` 4, and `TAxis` 6 (with a byte count). `TH1` version 3 ends with `fFunctions` (an empty `TList`):
+//! it has no `fBufferSize`, `fBuffer`, `fBinStatErrOpt` or `fStatOverflows`. `TAxis` version 6 ends with `fFirst`,
+//! `fLast`, `fTimeDisplay` and `fTimeFormat`: it has no `fBits2` and no labels. A histogram whose outer record has no
+//! byte count is read in this layout, with exactly these versions and only the `F` and `D` kinds (the only ones
+//! `tools::wroot` writes); since nothing in it says where a record ends, the histogram must end exactly at the end
+//! of the key's object. Anything else without a byte count is refused.
 
 use crate::cursor::Cursor;
 use crate::error::{Error, Result};
@@ -369,6 +381,47 @@ pub fn is_histogram3d(class: &str) -> bool {
     histogram_dimension(class) == Some(3)
 }
 
+/// How a histogram's records were written.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Layout {
+    /// By ROOT: every record has a byte count.
+    Root,
+    /// By Geant4's `tools::wroot`: the histogram classes' records have none (see the module documentation).
+    Geant4,
+}
+
+impl Layout {
+    /// The layout of the record at the cursor: `Geant4` when its version has no byte count.
+    pub(crate) fn of(c: &Cursor) -> Result<Layout> {
+        Ok(if c.clone().version()?.end.is_some() { Layout::Root } else { Layout::Geant4 })
+    }
+}
+
+/// The version header of a histogram class's record: in the ROOT layout with a byte count, returning (version,
+/// end); in the Geant4 layout the version `geant4` without one, returning (version, `None`).
+pub(crate) fn record(c: &mut Cursor, class: &str, layout: Layout, geant4: u16) -> Result<(u16, Option<usize>)> {
+    if layout == Layout::Root {
+        let (version, end) = counted_version(c, class)?;
+        return Ok((version, Some(end)));
+    }
+    let header = c.version()?;
+    if header.end.is_some() {
+        return Err(c.error(format!("{class} with a byte count inside a histogram written without them (tools::wroot)")));
+    }
+    if header.version != geant4 {
+        return Err(Error::Unsupported(format!("{class} class version {} without a byte count (tools::wroot writes version {geant4})", header.version)));
+    }
+    Ok((header.version, None))
+}
+
+/// The end of a histogram class's record: exactly at its byte count when it has one.
+pub(crate) fn close(c: &mut Cursor, end: Option<usize>, class: &str, version: u16) -> Result<()> {
+    match end {
+        Some(end) => exact(c, end, class, version),
+        None => Ok(()),
+    }
+}
+
 /// `TAttAxis` version 4.
 fn axis_attributes(c: &mut Cursor) -> Result<AxisAttributes> {
     let (version, end) = counted_version(c, "TAttAxis")?;
@@ -393,10 +446,10 @@ fn axis_attributes(c: &mut Cursor) -> Result<AxisAttributes> {
 }
 
 /// A `TAxis`: versions 9 and 10 whole (9 has no `fModLabs`); versions 6 to 8 up to `fXbins` only, without labels,
-/// and the rest skipped by the byte count.
-fn axis(c: &mut Cursor) -> Result<Axis> {
+/// and the rest skipped by the byte count; in the Geant4 layout version 6 only, whole.
+fn axis(c: &mut Cursor, layout: Layout) -> Result<Axis> {
     let (version, end) = counted_version(c, "TAxis")?;
-    if !(6..=10).contains(&version) {
+    if !(6..=10).contains(&version) || (layout == Layout::Geant4 && version != 6) {
         return Err(Error::Unsupported(format!("TAxis version {version}")));
     }
     let (name, title, _) = tnamed(c)?;
@@ -413,6 +466,14 @@ fn axis(c: &mut Cursor) -> Result<Axis> {
         return Err(c.error(format!("axis {name}: {} edges for {bins} bins", edges.len())));
     }
     let mut labels = Vec::new();
+    if layout == Layout::Geant4 {
+        let _first = c.i32()?;
+        let _last = c.i32()?;
+        let _time_display = c.u8()?;
+        let _time_format = c.string()?;
+        exact(c, end, "TAxis", version)?;
+        return Ok(Axis { name, title, bins, min, max, edges, labels, attributes });
+    }
     if version < 9 {
         finish(c, end, "TAxis")?;
         return Ok(Axis { name, title, bins, min, max, edges, labels, attributes });
@@ -450,10 +511,10 @@ struct Th1 {
     bin_error_option: BinErrorOption,
 }
 
-/// The `TH1` base record at the cursor, versions 6 to 8, read whole.
-fn th1(c: &mut Cursor) -> Result<Th1> {
-    let (version, end) = counted_version(c, "TH1")?;
-    if version < 6 {
+/// The `TH1` base record at the cursor, read whole: versions 6 to 8, or 3 in the Geant4 layout.
+fn th1(c: &mut Cursor, layout: Layout) -> Result<Th1> {
+    let (version, end) = record(c, "TH1", layout, 3)?;
+    if layout == Layout::Root && version < 6 {
         return Err(Error::Unsupported(format!("TH1 class version {version} (written before ROOT 5.10)")));
     }
     if version > 8 {
@@ -464,7 +525,7 @@ fn th1(c: &mut Cursor) -> Result<Th1> {
     c.skip_versioned("TAttFill")?;
     c.skip_versioned("TAttMarker")?;
     let cells = count(c, "TH1::fNcells")?;
-    let axes = [axis(c)?, axis(c)?, axis(c)?];
+    let axes = [axis(c, layout)?, axis(c, layout)?, axis(c, layout)?];
     let _bar_offset = c.i16()?;
     let _bar_width = c.i16()?;
     let entries = c.f64()?;
@@ -476,6 +537,10 @@ fn th1(c: &mut Cursor) -> Result<Th1> {
     let sumw2 = array_f64(c, "TH1::fSumw2")?;
     let _option = c.string()?;
     c.skip_versioned("TH1::fFunctions")?;
+    // Version 3 ends with fFunctions.
+    if layout == Layout::Geant4 {
+        return Ok(Th1 { name, title, cells, axes, entries, stats, sumw2, bin_error_option: BinErrorOption::Normal });
+    }
     let buffer_size = count(c, "TH1::fBufferSize")?;
     // fBuffer[0] is the number of fills held in the buffer: positive while they are not in the bins yet, minus that
     // number once TH1::BufferEmpty has filled them in and kept the buffer.
@@ -497,7 +562,7 @@ fn th1(c: &mut Cursor) -> Result<Th1> {
     if version == 8 {
         let _stat_overflows = c.i32()?;
     }
-    exact(c, end, "TH1", version)?;
+    close(c, end, "TH1", version)?;
     Ok(Th1 { name, title, cells, axes, entries, stats, sumw2, bin_error_option })
 }
 
@@ -520,8 +585,15 @@ fn contents(c: &mut Cursor, class: &str, cells: usize) -> Result<Vec<f64>> {
 }
 
 /// The outer record of a `THnX` class: versions 1 to 3 for one-dimensional `C`, `S`, `I`, `F`, `D` kinds, 3 to 4
-/// for two and three dimensions (the same two bases in each), 0 for the `L` kinds. Returns (version, end).
-pub(crate) fn outer(c: &mut Cursor, class: &str, dimension: usize) -> Result<(u16, usize)> {
+/// for two and three dimensions (the same two bases in each), 0 for the `L` kinds; in the Geant4 layout 1 for `TH1F`
+/// and `TH1D`, 3 for `TH2F`, `TH2D`, `TH3F` and `TH3D`. Returns (version, end).
+pub(crate) fn outer(c: &mut Cursor, class: &str, dimension: usize, layout: Layout) -> Result<(u16, Option<usize>)> {
+    if layout == Layout::Geant4 {
+        if !class.ends_with(['F', 'D']) {
+            return Err(Error::Unsupported(format!("{class} without a byte count (tools::wroot writes only F and D kinds)")));
+        }
+        return record(c, class, layout, if dimension == 1 { 1 } else { 3 });
+    }
     let (version, end) = counted_version(c, class)?;
     let accepted = if class.ends_with('L') {
         0..=0
@@ -533,7 +605,7 @@ pub(crate) fn outer(c: &mut Cursor, class: &str, dimension: usize) -> Result<(u1
     if !accepted.contains(&version) {
         return Err(Error::Unsupported(format!("{class} class version {version}")));
     }
-    Ok((version, end))
+    Ok((version, Some(end)))
 }
 
 fn check_cells(c: &Cursor, th1: &Th1, dimension: usize) -> Result<()> {
@@ -549,8 +621,8 @@ fn check_cells(c: &Cursor, th1: &Th1, dimension: usize) -> Result<()> {
 }
 
 /// The `TH1` record and contents of a one-dimensional histogram of `class` (also a `TProfile`'s `TH1D` base).
-pub(crate) fn read_histogram1d(c: &mut Cursor, class: &str, content_class: &str) -> Result<Histogram1D> {
-    let th1 = th1(c)?;
+pub(crate) fn read_histogram1d(c: &mut Cursor, class: &str, content_class: &str, layout: Layout) -> Result<Histogram1D> {
+    let th1 = th1(c, layout)?;
     check_cells(c, &th1, 1)?;
     let contents = contents(c, content_class, th1.cells)?;
     let [x_axis, y_axis, z_axis] = th1.axes;
@@ -577,16 +649,17 @@ pub(crate) fn read_histogram1d(c: &mut Cursor, class: &str, content_class: &str)
     })
 }
 
-/// The `TH2` record (version 4 or 5) and contents of a two-dimensional histogram (also a `TProfile2D`'s `TH2D` base).
-pub(crate) fn read_histogram2d(c: &mut Cursor, class: &str, content_class: &str) -> Result<Histogram2D> {
-    let (version, end) = counted_version(c, "TH2")?;
-    if !(4..=5).contains(&version) {
+/// The `TH2` record (version 4 or 5, 3 in the Geant4 layout) and contents of a two-dimensional histogram (also a
+/// `TProfile2D`'s `TH2D` base).
+pub(crate) fn read_histogram2d(c: &mut Cursor, class: &str, content_class: &str, layout: Layout) -> Result<Histogram2D> {
+    let (version, end) = record(c, "TH2", layout, 3)?;
+    if layout == Layout::Root && !(4..=5).contains(&version) {
         return Err(Error::Unsupported(format!("TH2 class version {version}")));
     }
-    let th1 = th1(c)?;
+    let th1 = th1(c, layout)?;
     let _scale_factor = c.f64()?;
     let (tsumwy, tsumwy2, tsumwxy) = (c.f64()?, c.f64()?, c.f64()?);
-    exact(c, end, "TH2", version)?;
+    close(c, end, "TH2", version)?;
     check_cells(c, &th1, 2)?;
     let contents = contents(c, content_class, th1.cells)?;
     let [x_axis, y_axis, z_axis] = th1.axes;
@@ -612,19 +685,19 @@ pub(crate) fn read_histogram2d(c: &mut Cursor, class: &str, content_class: &str)
     })
 }
 
-/// The `TH3` record (version 5 or 6) and contents of a three-dimensional histogram.
-fn read_histogram3d(c: &mut Cursor, class: &str) -> Result<Histogram3D> {
-    let (version, end) = counted_version(c, "TH3")?;
-    if !(5..=6).contains(&version) {
+/// The `TH3` record (version 5 or 6, 4 in the Geant4 layout) and contents of a three-dimensional histogram.
+fn read_histogram3d(c: &mut Cursor, class: &str, layout: Layout) -> Result<Histogram3D> {
+    let (version, end) = record(c, "TH3", layout, 4)?;
+    if layout == Layout::Root && !(5..=6).contains(&version) {
         return Err(Error::Unsupported(format!("TH3 class version {version}")));
     }
-    let th1 = th1(c)?;
+    let th1 = th1(c, layout)?;
     let att3d = c.skip_versioned("TAtt3D")?;
     if att3d.version != 1 {
         return Err(Error::Unsupported(format!("TAtt3D version {}", att3d.version)));
     }
     let s = [c.f64()?, c.f64()?, c.f64()?, c.f64()?, c.f64()?, c.f64()?, c.f64()?];
-    exact(c, end, "TH3", version)?;
+    close(c, end, "TH3", version)?;
     check_cells(c, &th1, 3)?;
     let contents = contents(c, class, th1.cells)?;
     let [x_axis, y_axis, z_axis] = th1.axes;
@@ -654,22 +727,35 @@ fn read_histogram3d(c: &mut Cursor, class: &str) -> Result<Histogram3D> {
     })
 }
 
-/// A histogram of `class` read from the cursor's outer record on.
-pub(crate) fn read_histogram(c: &mut Cursor, class: &str) -> Result<AnyHistogram> {
+/// A histogram of `class` read from the cursor's outer record on, in the layout of that record.
+pub(crate) fn read_histogram(c: &mut Cursor, class: &str) -> Result<(AnyHistogram, Layout)> {
     let dimension = histogram_dimension(class).ok_or_else(|| c.error(format!("{class} is not a histogram (TH1, TH2 or TH3 of kind C, S, I, L, F or D)")))?;
-    let (version, end) = outer(c, class, dimension)?;
+    let layout = Layout::of(c)?;
+    let (version, end) = outer(c, class, dimension, layout)?;
     let h = match dimension {
-        1 => AnyHistogram::One(read_histogram1d(c, class, class)?),
-        2 => AnyHistogram::Two(read_histogram2d(c, class, class)?),
-        _ => AnyHistogram::Three(read_histogram3d(c, class)?),
+        1 => AnyHistogram::One(read_histogram1d(c, class, class, layout)?),
+        2 => AnyHistogram::Two(read_histogram2d(c, class, class, layout)?),
+        _ => AnyHistogram::Three(read_histogram3d(c, class, layout)?),
     };
-    exact(c, end, class, version)?;
-    Ok(h)
+    close(c, end, class, version)?;
+    Ok((h, layout))
+}
+
+/// In the Geant4 layout, where no record says where it ends, the object must end exactly at the end of the key's
+/// bytes.
+pub(crate) fn whole(c: &Cursor, layout: Layout, class: &str) -> Result<()> {
+    if layout == Layout::Geant4 && !c.at_end() {
+        return Err(c.error(format!("{class} written without byte counts (tools::wroot): {} bytes left after its last member", c.remaining())));
+    }
+    Ok(())
 }
 
 /// The histogram of any dimension in a key's object bytes (`RootFile::read_object`); `class` is the key's class.
 pub fn parse_histogram(class: &str, object: &[u8], origin: u64) -> Result<AnyHistogram> {
-    read_histogram(&mut Cursor::new(object, origin), class)
+    let mut c = Cursor::new(object, origin);
+    let (h, layout) = read_histogram(&mut c, class)?;
+    whole(&c, layout, class)?;
+    Ok(h)
 }
 
 /// The one-dimensional histogram in a key's object bytes (`RootFile::read_object`); `class` is the key's class name.

@@ -109,7 +109,7 @@ def compare_axis(out, path, ours, axis):
     compare_value(out, path, "bins", ours["bins"], axis.member("fNbins"))
     compare_numbers(out, path, "min/max", [ours["min"], ours["max"]], [axis.member("fXmin"), axis.member("fXmax")])
     compare_numbers(out, path, "edges", ours["edges"], array(axis.member("fXbins")))
-    labels = axis.member("fLabels")
+    labels = axis.member("fLabels") if axis.has_member("fLabels") else None  # TAxis 6 (Geant4) has none
     theirs = [[int(s.member("@fUniqueID")), str(s)] for s in labels] if labels is not None else []
     compare_value(out, path, "labels", ours["labels"], theirs)
     names = ["fNdivisions", "fAxisColor", "fLabelColor", "fLabelFont", "fLabelOffset", "fLabelSize", "fTickLength", "fTitleOffset", "fTitleSize", "fTitleColor", "fTitleFont"]
@@ -139,7 +139,7 @@ def compare_histogram(out, path, ours, h):
 def compare_profile(out, path, ours, p):
     compare_histogram(out, path, ours, p)
     entries = array(p.member("fBinEntries"))
-    sumw2 = array(p.member("fBinSumw2"))
+    sumw2 = array(p.member("fBinSumw2")) if p.has_member("fBinSumw2") else []  # TProfile 4, TProfile2D 5 (Geant4) have none
     compare_numbers(out, path, "bin_entries", ours["bin_entries"], entries)
     compare_numbers(out, path, "bin_sumw2", ours["bin_sumw2"], sumw2)
     mode = p.member("fErrorMode")

@@ -11,7 +11,7 @@
 
 use crate::cursor::Cursor;
 use crate::error::{Error, Result};
-use crate::histogram::{read_histogram, AnyHistogram};
+use crate::histogram::{read_histogram, AnyHistogram, Layout};
 use crate::streamed::{count, counted_version, exact, finish, pointer, tnamed, values, Pointer};
 use crate::cursor::STREAMED_MEMBER_WISE;
 
@@ -119,7 +119,10 @@ fn pairs(c: &mut Cursor) -> Result<Vec<(f64, f64)>> {
 fn histogram_pointer(c: &mut Cursor, what: &str) -> Result<AnyHistogram> {
     match pointer(c)? {
         Pointer::Object { class, end } => {
-            let h = read_histogram(c, &class)?;
+            let (h, layout) = read_histogram(c, &class)?;
+            if layout != Layout::Root {
+                return Err(Error::Unsupported(format!("TEfficiency {what}: a {class} without byte counts")));
+            }
             if c.pos() != end {
                 return Err(c.error(format!("TEfficiency {what}: the {class} does not end where its pointer's byte count does")));
             }

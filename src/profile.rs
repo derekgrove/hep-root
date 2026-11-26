@@ -10,13 +10,17 @@
 //! the profile was never filled with weights other than 1 and `TProfile::Sumw2` was not called). Each record must
 //! end exactly at its byte count. Other versions are refused with `Error::Unsupported`.
 //!
+//! Geant4's `tools::wroot` writes a `TProfile` as version 4 and a `TProfile2D` as version 5, without byte counts,
+//! around a `TH1D` (`TH2D`) base in the layout `histogram` describes, and without `fBinSumw2` (those versions have
+//! none; `bin_sumw2` is empty). The profile must then end exactly at the end of the key's object.
+//!
 //! `bin_content` and `bin_error` compute what `TProfile::GetBinContent` and `TProfile::GetBinError` return
 //! (ROOT's `TProfileHelper::GetBinError`), without the `TProfile::Approximate` option.
 
 use crate::cursor::Cursor;
 use crate::error::{Error, Result};
-use crate::histogram::{outer, read_histogram1d, read_histogram2d, Histogram1D, Histogram2D};
-use crate::streamed::{array_f64, counted_version, exact};
+use crate::histogram::{close, outer, read_histogram1d, read_histogram2d, record, whole, Histogram1D, Histogram2D, Layout};
+use crate::streamed::array_f64;
 
 /// `TProfile::fErrorMode`, set by the option of `TProfile::BuildOptions` / `SetErrorOption`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -144,13 +148,14 @@ fn error_mode(c: &Cursor, mode: i32) -> Result<ProfileErrorMode> {
     })
 }
 
-/// The members after the base: (bins, range low, range high, tsum, tsum2).
-fn profile_members(c: &mut Cursor, sum_wy: &[f64], sum_wy2: &[f64]) -> Result<(ProfileBins, f64, f64, f64, f64)> {
+/// The members after the base: (bins, range low, range high, tsum, tsum2). `fBinSumw2` is not there in the Geant4
+/// layout.
+fn profile_members(c: &mut Cursor, sum_wy: &[f64], sum_wy2: &[f64], layout: Layout) -> Result<(ProfileBins, f64, f64, f64, f64)> {
     let bin_entries = array_f64(c, "fBinEntries")?;
     let mode = c.i32()?;
     let error_mode = error_mode(c, mode)?;
     let (low, high, tsum, tsum2) = (c.f64()?, c.f64()?, c.f64()?, c.f64()?);
-    let bin_sumw2 = array_f64(c, "fBinSumw2")?;
+    let bin_sumw2 = if layout == Layout::Root { array_f64(c, "fBinSumw2")? } else { Vec::new() };
     let cells = sum_wy.len();
     if bin_entries.len() != cells {
         return Err(c.error(format!("{} bin entries for {cells} cells", bin_entries.len())));
@@ -171,15 +176,17 @@ pub fn parse_profile(class: &str, object: &[u8], origin: u64) -> Result<Profile>
     if class != "TProfile" {
         return Err(c.error(format!("{class} is not a TProfile")));
     }
-    let (version, end) = counted_version(&mut c, "TProfile")?;
-    if !(6..=7).contains(&version) {
+    let layout = Layout::of(&c)?;
+    let (version, end) = record(&mut c, "TProfile", layout, 4)?;
+    if layout == Layout::Root && !(6..=7).contains(&version) {
         return Err(Error::Unsupported(format!("TProfile class version {version}")));
     }
-    let (base_version, base_end) = outer(&mut c, "TH1D", 1)?;
-    let histogram = read_histogram1d(&mut c, class, "TH1D")?;
-    exact(&mut c, base_end, "TH1D", base_version)?;
-    let (bins, y_min, y_max, tsumwy, tsumwy2) = profile_members(&mut c, &histogram.contents, &histogram.sumw2)?;
-    exact(&mut c, end, "TProfile", version)?;
+    let (base_version, base_end) = outer(&mut c, "TH1D", 1, layout)?;
+    let histogram = read_histogram1d(&mut c, class, "TH1D", layout)?;
+    close(&mut c, base_end, "TH1D", base_version)?;
+    let (bins, y_min, y_max, tsumwy, tsumwy2) = profile_members(&mut c, &histogram.contents, &histogram.sumw2, layout)?;
+    close(&mut c, end, "TProfile", version)?;
+    whole(&c, layout, class)?;
     Ok(Profile { histogram, bins, y_min, y_max, tsumwy, tsumwy2 })
 }
 
@@ -189,14 +196,16 @@ pub fn parse_profile2d(class: &str, object: &[u8], origin: u64) -> Result<Profil
     if class != "TProfile2D" {
         return Err(c.error(format!("{class} is not a TProfile2D")));
     }
-    let (version, end) = counted_version(&mut c, "TProfile2D")?;
-    if !(7..=8).contains(&version) {
+    let layout = Layout::of(&c)?;
+    let (version, end) = record(&mut c, "TProfile2D", layout, 5)?;
+    if layout == Layout::Root && !(7..=8).contains(&version) {
         return Err(Error::Unsupported(format!("TProfile2D class version {version}")));
     }
-    let (base_version, base_end) = outer(&mut c, "TH2D", 2)?;
-    let histogram = read_histogram2d(&mut c, class, "TH2D")?;
-    exact(&mut c, base_end, "TH2D", base_version)?;
-    let (bins, z_min, z_max, tsumwz, tsumwz2) = profile_members(&mut c, &histogram.contents, &histogram.sumw2)?;
-    exact(&mut c, end, "TProfile2D", version)?;
+    let (base_version, base_end) = outer(&mut c, "TH2D", 2, layout)?;
+    let histogram = read_histogram2d(&mut c, class, "TH2D", layout)?;
+    close(&mut c, base_end, "TH2D", base_version)?;
+    let (bins, z_min, z_max, tsumwz, tsumwz2) = profile_members(&mut c, &histogram.contents, &histogram.sumw2, layout)?;
+    close(&mut c, end, "TProfile2D", version)?;
+    whole(&c, layout, class)?;
     Ok(Profile2D { histogram, bins, z_min, z_max, tsumwz, tsumwz2 })
 }
