@@ -89,6 +89,7 @@ pub mod stl {
 
 /// The `TStreamerElement` subclass describing a member.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ElementKind {
     Base,
     BasicType,

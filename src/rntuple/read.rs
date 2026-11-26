@@ -16,6 +16,7 @@ use crate::source::ByteSource;
 /// The values of a field over a range of entries (`RootFile::read_field`). Offsets start at 0 and hold one more
 /// element than there are values: value `i` holds items `offsets[i]..offsets[i + 1]`.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub enum FieldData {
     /// One number per value, little-endian: `bool` (one byte, 0 or 1), the integers, `float`, `double`, `char` (as
     /// `int8`), `std::byte` (as `uint8`), and the collection sizes of a `ROOT::RNTupleCardinality` field (`uint32` or

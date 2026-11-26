@@ -51,6 +51,7 @@ pub const MAX_ZEROS_PER_READ: u64 = 1 << 26;
 
 /// The structural role of a field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Structure {
     /// A leaf (a number, a string, the size of a collection) or a wrapper of one subfield (an enum, `std::atomic`),
     /// or a fixed-size array (`repetitions` set).

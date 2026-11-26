@@ -5,6 +5,7 @@ use crate::columns::Kind;
 
 /// The type of a column's elements on disk (the format's column type codes).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[non_exhaustive]
 pub enum ColumnType {
     Bit,
     Byte,

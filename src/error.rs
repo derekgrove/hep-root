@@ -3,6 +3,7 @@ use std::fmt;
 /// Every failure names where in the file (or stream) it happened, so a
 /// malformed basket is diagnosable without a debugger and never a panic.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum Error {
     #[error("I/O error: {0}")]
     Io(#[from] std::io::Error),

@@ -11,6 +11,7 @@ use crate::source::ByteSource;
 
 /// The kind of object behind a key's class name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum ObjectKind {
     /// A `TTree`, `TNtuple` or `TNtupleD` (`RootFile::tree_at`).
     Tree,

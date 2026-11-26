@@ -82,6 +82,8 @@ fn items(data: &FieldData, from: usize, to: usize) -> Vec<Value> {
                 })
                 .collect()
         }
+        // `FieldData` can gain kinds in a later version of the crate.
+        _ => vec![json!("a kind of field this example does not print"); to - from],
     }
 }
 
