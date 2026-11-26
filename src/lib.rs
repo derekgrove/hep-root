@@ -19,6 +19,7 @@ pub mod graph;
 pub mod histogram;
 pub mod objects;
 pub mod profile;
+pub mod rntuple;
 pub mod source;
 pub mod special;
 mod streamed;
@@ -34,6 +35,7 @@ pub use graph::Graph;
 pub use histogram::{AnyHistogram, Axis, AxisAttributes, BinErrorOption, Histogram1D, Histogram2D, Histogram3D};
 pub use objects::{classify, ObjectKind};
 pub use profile::{Profile, Profile2D, ProfileBins, ProfileErrorMode};
+pub use rntuple::{FieldData, RNTuple};
 pub use source::{ByteSource, LocalFile, ReadRange, ReadStats};
 pub use tree::{Branch, Tree};
 

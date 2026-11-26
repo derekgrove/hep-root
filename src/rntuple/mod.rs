@@ -1,0 +1,465 @@
+//! RNTuples (`ROOT::RNTuple`, format version 1, which ROOT writes since 6.34): the schema (`RootFile::rntuple`,
+//! `rntuple_at`) and the values of any field over a range of entries (`RootFile::read_field`), from a local file or
+//! by byte range.
+//!
+//! Opening an RNTuple reads its anchor, its header and footer envelopes and the page lists of its cluster groups
+//! (three coalesced reads); every checksum the format carries is verified (the anchor's, each envelope's, and each
+//! page's when the page list says it has one). Reading a field fetches only the pages its columns need for the
+//! entries asked, all of them in one coalesced read per level of nested collections, and returns them as
+//! `FieldData`: numbers as `Values`, strings, collections as offsets and items, records as their members,
+//! optionals with their validity, variants with their tags. The values of fields whose types this reader does not
+//! interpret (fields stored by the ROOT streamer, unknown column types or field structures) are refused with
+//! `Error::Unsupported` naming the field and its type; the rest of the RNTuple reads as usual.
+//!
+//! Refused when the RNTuple is opened: the pre-release format (`ROOT::Experimental::RNTuple`, format 0.x), a format
+//! epoch above 1, any feature flag (format 1.0 defines none), sharded clusters, DAOS and other locators that are not
+//! file ranges, and blobs longer than the anchor's maximum key size (split over several keys).
+
+mod column;
+mod format;
+mod read;
+
+use std::collections::BTreeMap;
+
+pub use column::ColumnType;
+pub use format::{parse_anchor, Anchor, Locator, Page};
+pub use read::FieldData;
+
+use crate::decompress::decompress;
+use crate::error::{Error, Result};
+use crate::file::{Key, RootFile};
+use crate::source::ByteSource;
+use format::{ColumnPages, ColumnRecord, FieldRecord, Schema};
+
+/// The structural role of a field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Structure {
+    /// A leaf (a number, a string, the size of a collection) or a wrapper of one subfield (an enum, `std::atomic`),
+    /// or a fixed-size array (`repetitions` set).
+    Plain,
+    /// A collection: `std::vector`, `ROOT::RVec`, sets, maps, `std::optional`, `std::unique_ptr`, untyped
+    /// collections.
+    Collection,
+    /// A record: a class or struct (its base classes are subfields `:_0`, `:_1`, ...), `std::pair`, `std::tuple`,
+    /// an untyped record.
+    Record,
+    /// A `std::variant`.
+    Variant,
+    /// An object stored by the ROOT streamer (not read).
+    Streamer,
+    /// A structural role this format version does not define.
+    Unknown(u16),
+}
+
+/// One field of the schema.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Field {
+    /// Its index in `RNTuple::fields` (the field ID on disk).
+    pub id: usize,
+    pub name: String,
+    /// The normalized C++ type (`std::int32_t`, `std::vector<float>`, `ROOT::VecOps::RVec<float>`, `MyClass`); empty
+    /// for an untyped collection or record.
+    pub type_name: String,
+    /// The type as the user spelled it, when it differs (`Double32_t`, `std::size_t`).
+    pub type_alias: String,
+    pub description: String,
+    pub structure: Structure,
+    /// Elements per value of a fixed-size array (`std::array<T, N>`, `std::bitset<N>`); 0 when not repetitive.
+    pub repetitions: u64,
+    /// The parent field; `None` for a top-level field.
+    pub parent: Option<usize>,
+    pub children: Vec<usize>,
+    /// For a projected field (another name or type for the values of a field, as `RNTupleCardinality` or the
+    /// `Muon_pt` that RNTupleImporter projects out of `_collection0._0.Muon_pt`): the field it projects.
+    pub projected_from: Option<usize>,
+    pub field_version: u32,
+    pub type_version: u32,
+    pub type_checksum: Option<u32>,
+    /// Whether the field was added while writing (the footer's schema extension).
+    pub extension: bool,
+    /// The columns holding the field's own values (not its subfields'), indices in `RNTuple::columns`, ordered by
+    /// representation, then by their index in it. A projected field lists the columns its alias columns name.
+    pub columns: Vec<usize>,
+}
+
+/// One physical column.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Column {
+    /// Its index in `RNTuple::columns` (the physical column ID on disk).
+    pub id: usize,
+    pub column_type: ColumnType,
+    /// Bits per element on disk.
+    pub bits: u16,
+    pub field: usize,
+    /// Which of the field's column representations it belongs to (0 unless the field has several).
+    pub representation: u16,
+    /// Its index among the columns of that representation (an index column is 0, a string's characters 1).
+    pub index: u16,
+    /// For a column added while writing (deferred): the index of its first element; the elements before it read as
+    /// zero bytes. 0 otherwise.
+    pub first_element: u64,
+    /// A deferred column whose representation is suppressed up to and including the cluster of `first_element`.
+    pub suppressed_until_first: bool,
+    /// The values a `Real32Quant` column spans, `(min, max)`.
+    pub value_range: Option<(f64, f64)>,
+    /// Whether the column was added while writing (the footer's schema extension).
+    pub extension: bool,
+}
+
+/// One cluster: a run of entries whose pages belong together.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Cluster {
+    pub first_entry: u64,
+    pub entries: u64,
+    /// Its cluster group (index of the page list it is described in).
+    pub group: usize,
+    pub(crate) columns: Vec<ColumnRange>,
+}
+
+/// One column in one cluster.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct ColumnRange {
+    /// Another representation of the field holds the values in this cluster.
+    pub suppressed: bool,
+    /// Elements before the first page that read as zero bytes (a deferred column, in the clusters before and of its
+    /// first element).
+    pub zeros: u64,
+    pub compression: u32,
+    pub pages: Vec<Page>,
+    /// The cluster-local index of each page's first element (`zeros` included), then of the end.
+    pub starts: Vec<u64>,
+    /// Set when the column is deferred under a collection or variant, where the elements before the first are not
+    /// known (format 1.1's nested deferred columns).
+    pub unknown_zeros: bool,
+}
+
+impl ColumnRange {
+    /// Elements of the column in the cluster.
+    pub(crate) fn elements(&self) -> u64 {
+        *self.starts.last().unwrap_or(&self.zeros)
+    }
+}
+
+impl Cluster {
+    /// The pages of physical column `column` in this cluster (none when suppressed or not written in it).
+    pub fn pages(&self, column: usize) -> &[Page] {
+        self.columns.get(column).map_or(&[][..], |c| &c.pages)
+    }
+
+    /// The compression settings of `column`'s pages in this cluster (`algorithm * 100 + level`; 0 uncompressed).
+    pub fn compression(&self, column: usize) -> u32 {
+        self.columns.get(column).map_or(0, |c| c.compression)
+    }
+}
+
+/// An RNTuple's schema and clusters, as `RootFile::rntuple` reads them.
+#[derive(Debug, Clone, PartialEq)]
+pub struct RNTuple {
+    pub name: String,
+    pub description: String,
+    /// The program that wrote it (`ROOT v6.38.04`).
+    pub writer: String,
+    pub anchor: Anchor,
+    pub entries: u64,
+    /// Every field, the header's then the footer's (schema extension), by ID.
+    pub fields: Vec<Field>,
+    /// Every physical column, by ID.
+    pub columns: Vec<Column>,
+    /// Every cluster, in entry order.
+    pub clusters: Vec<Cluster>,
+}
+
+impl RNTuple {
+    /// The top-level fields, in ID order.
+    pub fn top_fields(&self) -> Vec<&Field> {
+        self.fields.iter().filter(|f| f.parent.is_none()).collect()
+    }
+
+    /// The field at `path`: a top-level name, or the names of its ancestors and its own joined by `.`
+    /// (`jets._0.pt`, `pair._1`, `child.:_0.base_a1`), as ROOT qualifies field names.
+    pub fn field(&self, path: &str) -> Option<&Field> {
+        self.chain(path).map(|chain| &self.fields[*chain.last().unwrap()])
+    }
+
+    /// The IDs of the fields from the top-level field of `path` down to its own.
+    pub(crate) fn chain(&self, path: &str) -> Option<Vec<usize>> {
+        let mut parts = path.split('.');
+        let top = parts.next()?;
+        let mut chain = vec![self.fields.iter().find(|f| f.parent.is_none() && f.name == top)?.id];
+        for part in parts {
+            let at = *chain.last().unwrap();
+            chain.push(*self.fields[at].children.iter().find(|&&c| self.fields[c].name == part)?);
+        }
+        Some(chain)
+    }
+
+    /// The qualified name of field `id` (what `field` takes).
+    pub fn path(&self, id: usize) -> String {
+        let mut names = vec![self.fields[id].name.as_str()];
+        let mut at = id;
+        while let Some(parent) = self.fields[at].parent {
+            names.push(&self.fields[parent].name);
+            at = parent;
+        }
+        names.reverse();
+        names.join(".")
+    }
+
+    /// Every field depth first, each with its qualified name (what `field` and `RootFile::read_field` take).
+    pub fn walk(&self) -> Vec<(String, &Field)> {
+        let mut out = Vec::new();
+        let mut stack: Vec<usize> = self.top_fields().iter().rev().map(|f| f.id).collect();
+        while let Some(id) = stack.pop() {
+            out.push((self.path(id), &self.fields[id]));
+            stack.extend(self.fields[id].children.iter().rev());
+        }
+        out
+    }
+}
+
+/// `body` (`nbytes` on disk) as the `len` bytes it holds: as it is when the two are equal, else the ROOT compression
+/// blocks it holds, one at a time, so that memory grows with what the blocks produce and not with what a length
+/// claims.
+pub(crate) fn inflate(body: &[u8], len: u64, what: &str, at: u64) -> Result<Vec<u8>> {
+    if body.len() as u64 == len {
+        return Ok(body.to_vec());
+    }
+    let wrong = |message: String| Error::format(at, format!("{what}: {message}"));
+    let mut out = Vec::new();
+    let mut pos = 0;
+    while pos < body.len() {
+        let header = body.get(pos..pos + 9).ok_or_else(|| wrong(format!("a compression block header cut short at byte {pos} of {}", body.len())))?;
+        let u24 = |b: &[u8]| b[0] as usize | (b[1] as usize) << 8 | (b[2] as usize) << 16;
+        let (compressed, uncompressed) = (u24(&header[3..6]), u24(&header[6..9]));
+        let block = body.get(pos..pos + 9 + compressed).ok_or_else(|| wrong(format!("a compression block of {compressed} bytes at byte {pos} runs past the {} bytes", body.len())))?;
+        if out.len() as u64 + uncompressed as u64 > len {
+            return Err(wrong(format!("compression blocks hold more than the {len} bytes expected")));
+        }
+        out.extend(decompress(block, uncompressed).map_err(|e| match e {
+            Error::Compression { algorithm, message } => Error::Compression { algorithm, message: format!("{message}, in {what} at byte {at}") },
+            other => other,
+        })?);
+        pos += 9 + compressed;
+    }
+    if out.len() as u64 != len {
+        return Err(wrong(format!("compression blocks hold {} bytes, {len} expected", out.len())));
+    }
+    Ok(out)
+}
+
+fn structure(code: u16) -> Structure {
+    match code {
+        0 => Structure::Plain,
+        1 => Structure::Collection,
+        2 => Structure::Record,
+        3 => Structure::Variant,
+        4 => Structure::Streamer,
+        other => Structure::Unknown(other),
+    }
+}
+
+/// Adds a schema description (the header's, or the footer's extension) to the fields and columns so far: field IDs
+/// and physical column IDs continue from those before.
+fn add_schema(fields: &mut Vec<Field>, columns: &mut Vec<Column>, aliases: &mut Vec<(usize, usize)>, schema: Schema, extension: bool) -> Result<()> {
+    let base = fields.len();
+    for (i, FieldRecord { field_version, type_version, parent, structure: code, name, type_name, type_alias, description, repetitions, source, checksum }) in schema.fields.into_iter().enumerate() {
+        let id = base + i;
+        let parent = parent as usize;
+        let parent = if parent == id { None } else if parent < id { Some(parent) } else {
+            return Err(Error::Unsupported(format!("RNTuple field {id} ({name}): its parent {parent} comes after it")));
+        };
+        fields.push(Field {
+            id, name, type_name, type_alias, description, structure: structure(code), repetitions, parent, children: Vec::new(),
+            projected_from: source.map(|s| s as usize), field_version, type_version, type_checksum: checksum, extension, columns: Vec::new(),
+        });
+        if let Some(parent) = parent {
+            fields[parent].children.push(id);
+        }
+    }
+    for ColumnRecord { kind, bits, field, representation, first_element, range } in schema.columns {
+        let id = columns.len();
+        columns.push(Column {
+            id, column_type: ColumnType::from_code(kind), bits, field: field as usize, representation, index: 0,
+            first_element: first_element.unsigned_abs(), suppressed_until_first: first_element < 0, value_range: range, extension,
+        });
+    }
+    aliases.extend(schema.aliases.into_iter().map(|(physical, field)| (physical as usize, field as usize)));
+    Ok(())
+}
+
+/// The fields' columns (physical columns first, in ID order, then alias columns), each column's index within its
+/// representation, and checks that every ID named exists.
+fn attach_columns(fields: &mut [Field], columns: &mut [Column], aliases: &[(usize, usize)], at: u64) -> Result<()> {
+    let n = fields.len();
+    for field in fields.iter() {
+        if let Some(source) = field.projected_from.filter(|s| *s >= n) {
+            return Err(Error::format(at, format!("RNTuple field {} is projected from field {source}, of {n}", field.name)));
+        }
+    }
+    let attach = |fields: &mut [Field], columns: &mut [Column], field: usize, column: usize| -> Result<()> {
+        let f = fields.get_mut(field).ok_or_else(|| Error::format(at, format!("RNTuple column {column} belongs to field {field}, of {n}")))?;
+        let representation = columns[column].representation;
+        let index = match f.columns.last().map(|&c| &columns[c]) {
+            Some(last) if last.representation == representation => last.index + 1,
+            _ => 0,
+        };
+        if columns[column].field == field {
+            columns[column].index = index;
+        }
+        f.columns.push(column);
+        Ok(())
+    };
+    for column in 0..columns.len() {
+        attach(fields, columns, columns[column].field, column)?;
+    }
+    for &(physical, field) in aliases {
+        if physical >= columns.len() {
+            return Err(Error::format(at, format!("RNTuple alias column names physical column {physical}, of {}", columns.len())));
+        }
+        attach(fields, columns, field, physical)?;
+    }
+    Ok(())
+}
+
+/// Elements per entry of a field's columns, the repetitions of the field and its ancestors multiplied, and whether
+/// a collection or variant is among its ancestors (then the count is per item, not per entry).
+fn per_entry(fields: &[Field], id: usize) -> (Option<u64>, bool) {
+    let mut product = Some(1u64);
+    let mut nested = false;
+    let mut at = Some(id);
+    while let Some(f) = at {
+        product = product.and_then(|p| p.checked_mul(fields[f].repetitions.max(1)));
+        nested |= f != id && matches!(fields[f].structure, Structure::Collection | Structure::Variant);
+        at = fields[f].parent;
+    }
+    (product, nested)
+}
+
+/// The clusters of the page lists, in entry order, each column's range in each; checked against the footer's cluster
+/// groups: the clusters follow each other from entry 0, and each group holds the clusters and entries it says.
+fn assemble_clusters(groups: &[format::GroupRecord], lists: Vec<Vec<format::ClusterRecord>>, fields: &[Field], columns: &[Column]) -> Result<(Vec<Cluster>, u64)> {
+    let mut clusters = Vec::new();
+    let mut next = 0u64;
+    for (g, (group, list)) in groups.iter().zip(lists).enumerate() {
+        if list.len() != group.clusters as usize {
+            return Err(Error::format(group.page_list.offset, format!("RNTuple cluster group {g}: the footer says {} clusters, the page list holds {}", group.clusters, list.len())));
+        }
+        let span: u64 = list.iter().try_fold(0u64, |s, c| s.checked_add(c.entries)).ok_or_else(|| Error::format(group.page_list.offset, "RNTuple cluster entries overflow"))?;
+        if span != group.entry_span || list.first().is_some_and(|c| c.first_entry != group.min_entry) {
+            return Err(Error::format(group.page_list.offset, format!("RNTuple cluster group {g}: entries {} + {} in the footer, the page list's clusters say otherwise", group.min_entry, group.entry_span)));
+        }
+        for record in list {
+            if record.first_entry != next {
+                return Err(Error::format(group.page_list.offset, format!("RNTuple cluster of group {g} starts at entry {}, the one before ends at {next}", record.first_entry)));
+            }
+            next = record.first_entry + record.entries;
+            if record.columns.len() > columns.len() {
+                return Err(Error::format(group.page_list.offset, format!("RNTuple page list holds {} columns, the schema {}", record.columns.len(), columns.len())));
+            }
+            let mut ranges = Vec::with_capacity(columns.len());
+            let mut pages = record.columns.into_iter();
+            for column in columns {
+                let found = pages.next();
+                let (suppressed, compression, pages) = match found {
+                    Some(ColumnPages { first_element: None, .. }) => (true, 0, Vec::new()),
+                    Some(ColumnPages { first_element: Some(_), compression, pages }) => (false, compression, pages),
+                    None => (column.suppressed_until_first, 0, Vec::new()),
+                };
+                let mut range = ColumnRange { suppressed, zeros: 0, compression, pages, starts: Vec::new(), unknown_zeros: false };
+                if column.first_element > 0 && !suppressed {
+                    // A deferred column: its elements in this cluster are those of the cluster's entries, the pages
+                    // holding the last of them and zero bytes the others.
+                    let (per_entry, nested) = per_entry(fields, column.field);
+                    let held: u64 = range.pages.iter().map(|p| p.elements as u64).sum();
+                    match per_entry.and_then(|p| p.checked_mul(record.entries)) {
+                        _ if nested => range.unknown_zeros = true,
+                        Some(all) if all >= held => range.zeros = all - held,
+                        _ => return Err(Error::format(group.page_list.offset, format!("RNTuple deferred column {} holds {held} elements in a cluster of {} entries", column.id, record.entries))),
+                    }
+                }
+                let mut start = range.zeros;
+                range.starts.push(start);
+                for page in &range.pages {
+                    start += page.elements as u64;
+                    range.starts.push(start);
+                }
+                ranges.push(range);
+            }
+            clusters.push(Cluster { first_entry: record.first_entry, entries: record.entries, group: g, columns: ranges });
+        }
+    }
+    Ok((clusters, next))
+}
+
+impl<S: ByteSource> RootFile<S> {
+    /// Bytes `(offset, length)` of the file, each checked to lie inside it before anything is read.
+    fn rntuple_spans(&self, spans: &[(u64, u64)], what: &str) -> Result<Vec<Vec<u8>>> {
+        let size = self.source().len();
+        for &(offset, len) in spans {
+            if offset.checked_add(len).is_none_or(|end| end > size) {
+                return Err(Error::format(offset, format!("{what} of {len} bytes at byte {offset} runs past the end of the file ({size} bytes)")));
+            }
+        }
+        self.read_spans(spans)
+    }
+
+    /// The RNTuple behind `key` (class `ROOT::RNTuple`): its schema and clusters, from its anchor, header, footer
+    /// and page lists.
+    pub fn rntuple(&self, key: &Key) -> Result<RNTuple> {
+        match key.class_name.as_str() {
+            "ROOT::RNTuple" => {}
+            "ROOT::Experimental::RNTuple" => return Err(Error::Unsupported(format!("{}: a pre-release RNTuple (ROOT::Experimental::RNTuple, format 0.x)", key.name))),
+            other => return Err(Error::KeyNotFound(format!("{} is a {other} not an RNTuple", key.name))),
+        }
+        let (object, origin) = self.read_object(key)?;
+        let anchor = parse_anchor(&object, key.seek_key + origin)?;
+        let max = anchor.max_key_size;
+        for (what, nbytes) in [("header", anchor.nbytes_header), ("footer", anchor.nbytes_footer)] {
+            if max > 0 && nbytes > max {
+                return Err(Error::Unsupported(format!("RNTuple {}: its {what} envelope of {nbytes} bytes spans several keys (maximum key size {max})", key.name)));
+            }
+        }
+        let raw = self.rntuple_spans(&[(anchor.seek_header, anchor.nbytes_header), (anchor.seek_footer, anchor.nbytes_footer)], "an RNTuple envelope")?;
+        let header = format::parse_header(&inflate(&raw[0], anchor.len_header, "RNTuple header envelope", anchor.seek_header)?, anchor.seek_header)?;
+        let footer = format::parse_footer(&inflate(&raw[1], anchor.len_footer, "RNTuple footer envelope", anchor.seek_footer)?, anchor.seek_footer, header.checksum)?;
+        let (mut fields, mut columns, mut aliases) = (Vec::new(), Vec::new(), Vec::new());
+        add_schema(&mut fields, &mut columns, &mut aliases, header.schema, false)?;
+        add_schema(&mut fields, &mut columns, &mut aliases, footer.extension, true)?;
+        attach_columns(&mut fields, &mut columns, &aliases, anchor.seek_header)?;
+        for group in &footer.groups {
+            if max > 0 && group.page_list.size > max {
+                return Err(Error::Unsupported(format!("RNTuple {}: a page list of {} bytes spans several keys (maximum key size {max})", key.name, group.page_list.size)));
+            }
+        }
+        let spans: Vec<(u64, u64)> = footer.groups.iter().map(|g| (g.page_list.offset, g.page_list.size)).collect();
+        let mut lists = Vec::with_capacity(spans.len());
+        for (group, raw) in footer.groups.iter().zip(self.rntuple_spans(&spans, "an RNTuple page list")?) {
+            let data = inflate(&raw, group.page_list_length, "RNTuple page list envelope", group.page_list.offset)?;
+            lists.push(format::parse_page_list(&data, group.page_list.offset, header.checksum)?);
+        }
+        let (clusters, entries) = assemble_clusters(&footer.groups, lists, &fields, &columns)?;
+        Ok(RNTuple { name: header.name, description: header.description, writer: header.writer, anchor, entries, fields, columns, clusters })
+    }
+
+    /// The RNTuple at `path` (`name` or `dir/sub/name`), found as `key_at` finds it.
+    pub fn rntuple_at(&self, path: &str) -> Result<RNTuple> {
+        self.rntuple(&self.key_at(path)?)
+    }
+
+    /// The values of the field at `path` (a top-level field, or a subfield by its qualified name, as
+    /// `RNTuple::field` takes it) for entries `first..last`, reading only the pages that hold them. A subfield comes
+    /// inside its ancestors, each holding only the branch that leads to it: `jets._0.pt` of a `std::vector<Jet>` is a
+    /// `Collection` of `Record`s holding `pt` alone.
+    pub fn read_field(&self, ntuple: &RNTuple, path: &str, first: u64, last: u64) -> Result<FieldData> {
+        read::read_field(self, ntuple, path, first, last)
+    }
+}
+
+/// The physical columns of each representation of a field, by representation index.
+pub(crate) fn representations(ntuple: &RNTuple, field: &Field) -> BTreeMap<u16, Vec<usize>> {
+    let mut out: BTreeMap<u16, Vec<usize>> = BTreeMap::new();
+    for &c in &field.columns {
+        out.entry(ntuple.columns[c].representation).or_default().push(c);
+    }
+    out
+}

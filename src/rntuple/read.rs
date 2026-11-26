@@ -1,0 +1,556 @@
+//! One field over a range of entries. Each cluster is read on its own, in cluster-local element indices (index and
+//! switch columns count from the start of their cluster). The pages wanted are found level by level: those of the
+//! field's own columns and of the index columns of its collections first, then, from the offsets they hold, those
+//! of the items, and so on down; each level's pages are fetched in one coalesced read.
+
+use std::collections::{BTreeSet, HashMap};
+
+use super::column::{append, compatible, decode, packed_len, ColumnType, Elements};
+use super::format::xxh3;
+use super::{inflate, representations, Field, RNTuple, Structure};
+use crate::bulk::Values;
+use crate::columns::Kind;
+use crate::error::{Error, Result};
+use crate::file::RootFile;
+use crate::source::ByteSource;
+
+/// The values of a field over a range of entries (`RootFile::read_field`). Offsets start at 0 and hold one more
+/// element than there are values: value `i` holds items `offsets[i]..offsets[i + 1]`.
+#[derive(Debug, Clone, PartialEq)]
+pub enum FieldData {
+    /// One number per value, little-endian: `bool` (one byte, 0 or 1), the integers, `float`, `double`, `char` (as
+    /// `int8`), `std::byte` (as `uint8`), and the collection sizes of a `ROOT::RNTupleCardinality` field (`uint32` or
+    /// `uint64`). `counts` is `None`.
+    Values(Values),
+    /// `std::string`: value `i` is `bytes[offsets[i]..offsets[i + 1]]`, as written (UTF-8 for ROOT).
+    Strings { offsets: Vec<u64>, bytes: Vec<u8> },
+    /// A collection (`std::vector`, `ROOT::RVec`, sets, maps as collections of pairs, untyped collections): value `i`
+    /// holds `items` `offsets[i]..offsets[i + 1]`.
+    Collection { offsets: Vec<u64>, items: Box<FieldData> },
+    /// `std::optional` or `std::unique_ptr`: whether each value holds one; `items` holds those held, in order.
+    Optional { valid: Vec<bool>, items: Box<FieldData> },
+    /// A fixed-size array (`std::array<T, N>`, a C array; `std::bitset<N>`, as `N` booleans from the least
+    /// significant bit): `items` holds `size` per value.
+    Array { size: usize, items: Box<FieldData> },
+    /// A record (a class or struct, `std::pair`, `std::tuple`, an untyped record): its members (base classes as
+    /// `:_0`, `:_1`, ...) in field order, each over the same `len` values.
+    Record { len: usize, fields: Vec<(String, FieldData)> },
+    /// `std::variant`: `tags[i]` is 0 when value `i` holds nothing, else 1 plus the alternative it holds;
+    /// `alternatives[k]` holds the values of alternative `k`, in order.
+    Variant { tags: Vec<u8>, alternatives: Vec<FieldData> },
+}
+
+impl FieldData {
+    /// The number of values.
+    pub fn len(&self) -> usize {
+        match self {
+            FieldData::Values(v) => v.bytes.len() / v.kind.size(),
+            FieldData::Strings { offsets, .. } | FieldData::Collection { offsets, .. } => offsets.len().saturating_sub(1),
+            FieldData::Optional { valid, .. } => valid.len(),
+            FieldData::Array { size, items } => items.len() / (*size).max(1),
+            FieldData::Record { len, .. } => *len,
+            FieldData::Variant { tags, .. } => tags.len(),
+        }
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Numbers as the tree reader returns them (`RootFile::read_range`): `Values` as they are, and a collection of
+    /// numbers (a NanoAOD `ROOT::RVec<float>`) as its items with each value's count. `None` for anything else.
+    pub fn into_values(self) -> Option<Values> {
+        match self {
+            FieldData::Values(values) => Some(values),
+            FieldData::Collection { offsets, items } => match *items {
+                FieldData::Values(values) => Some(Values { counts: Some(offsets.windows(2).map(|w| (w[1] - w[0]) as usize).collect()), ..values }),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Append the values of `other`, read from the same field.
+    fn extend(&mut self, other: FieldData) {
+        fn offsets(a: &mut Vec<u64>, b: Vec<u64>) {
+            let base = *a.last().unwrap_or(&0);
+            a.extend(b.into_iter().skip(1).map(|o| o + base));
+        }
+        match (self, other) {
+            (FieldData::Values(a), FieldData::Values(b)) => a.bytes.extend(b.bytes),
+            (FieldData::Strings { offsets: ao, bytes: ab }, FieldData::Strings { offsets: bo, bytes: bb }) => {
+                offsets(ao, bo);
+                ab.extend(bb);
+            }
+            (FieldData::Collection { offsets: ao, items: ai }, FieldData::Collection { offsets: bo, items: bi }) => {
+                offsets(ao, bo);
+                ai.extend(*bi);
+            }
+            (FieldData::Optional { valid: av, items: ai }, FieldData::Optional { valid: bv, items: bi }) => {
+                av.extend(bv);
+                ai.extend(*bi);
+            }
+            (FieldData::Array { items: ai, .. }, FieldData::Array { items: bi, .. }) => ai.extend(*bi),
+            (FieldData::Record { len: al, fields: af }, FieldData::Record { len: bl, fields: bf }) => {
+                *al += bl;
+                af.iter_mut().zip(bf).for_each(|((_, a), (_, b))| a.extend(b));
+            }
+            (FieldData::Variant { tags: at, alternatives: aa }, FieldData::Variant { tags: bt, alternatives: ba }) => {
+                at.extend(bt);
+                aa.iter_mut().zip(ba).for_each(|(a, b)| a.extend(b));
+            }
+            _ => unreachable!("one field reads to one shape"),
+        }
+    }
+}
+
+/// How a field's values are laid out in its columns and subfields.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Shape {
+    /// A number: one column.
+    Leaf(Kind),
+    /// `std::bitset<N>`: `N` elements of its one column per value.
+    Bits(usize),
+    /// `std::string`: an index column and a `Char` column.
+    String,
+    /// `ROOT::RNTupleCardinality<SizeT>`: an index column, read as sizes.
+    Cardinality(Kind),
+    /// An index column and one subfield of items.
+    Collection,
+    Optional,
+    /// A repetitive field of `N` elements of its one subfield per value.
+    Array(usize),
+    Record,
+    /// A switch column and one subfield per alternative.
+    Variant,
+    /// No columns and one subfield (an enum, `std::atomic`): the subfield's values.
+    Wrapper,
+}
+
+/// A number type by its normalized C++ name.
+fn kind_of(type_name: &str) -> Option<(Kind, bool)> {
+    Some(match type_name {
+        "bool" => (Kind::Bool, false),
+        "std::byte" => (Kind::U8, true),
+        "char" | "std::int8_t" | "int8_t" => (Kind::I8, false),
+        "std::uint8_t" | "uint8_t" => (Kind::U8, false),
+        "std::int16_t" | "int16_t" => (Kind::I16, false),
+        "std::uint16_t" | "uint16_t" => (Kind::U16, false),
+        "std::int32_t" | "int32_t" => (Kind::I32, false),
+        "std::uint32_t" | "uint32_t" => (Kind::U32, false),
+        "std::int64_t" | "int64_t" => (Kind::I64, false),
+        "std::uint64_t" | "uint64_t" => (Kind::U64, false),
+        "float" => (Kind::F32, false),
+        "double" => (Kind::F64, false),
+        _ => return None,
+    })
+}
+
+/// A field's shape, from its structural role, type, columns and subfields; a combination not checked against ROOT
+/// is refused.
+fn shape(nt: &RNTuple, f: &Field) -> Result<Shape> {
+    let name = || format!("RNTuple {}, field {} ({})", nt.name, nt.path(f.id), if f.type_name.is_empty() { "untyped" } else { &f.type_name });
+    let refuse = |why: String| Err(Error::Unsupported(format!("{}: {why}", name())));
+    let malformed = |why: String| Err(Error::format(nt.anchor.seek_header, format!("{}: {why}", name())));
+    let reps = representations(nt, f);
+    if reps.keys().enumerate().any(|(i, r)| i != *r as usize) {
+        return malformed(format!("column representations {:?} are not numbered from 0", reps.keys().collect::<Vec<_>>()));
+    }
+    let width = reps.values().next().map_or(0, Vec::len);
+    if reps.values().any(|r| r.len() != width) {
+        return malformed("its column representations hold different numbers of columns".into());
+    }
+    for &c in &f.columns {
+        let column = &nt.columns[c];
+        match column.column_type.bit_range() {
+            None => return refuse(format!("column {c} is of type {:?}, which this format version does not define", column.column_type)),
+            Some((lo, hi)) if column.bits < lo || column.bits > hi => return malformed(format!("column {c} of type {:?} has {} bits per element", column.column_type, column.bits)),
+            _ => {}
+        }
+        if column.column_type == ColumnType::Real32Quant && !column.value_range.is_some_and(|(min, max)| min.is_finite() && max.is_finite() && min < max) {
+            return malformed(format!("quantized column {c} has the value range {:?}", column.value_range));
+        }
+    }
+    // The type of the `i`-th column of every representation.
+    let types = |i: usize| reps.values().map(move |r| nt.columns[r[i]].column_type);
+    let index = || width == 1 && types(0).all(ColumnType::is_index);
+    let children = f.children.len();
+    match f.structure {
+        Structure::Streamer => refuse("an object stored by the ROOT streamer, which this reader does not interpret".into()),
+        Structure::Unknown(code) => refuse(format!("structural role {code:#x}, which this format version does not define")),
+        Structure::Collection if index() && children == 1 => {
+            let optional = f.type_name.starts_with("std::optional<") || f.type_name.starts_with("std::unique_ptr<");
+            Ok(if optional { Shape::Optional } else { Shape::Collection })
+        }
+        Structure::Record if width == 0 => Ok(Shape::Record),
+        Structure::Variant if width == 1 && types(0).all(|t| t == ColumnType::Switch) && (1..=125).contains(&children) => Ok(Shape::Variant),
+        Structure::Plain if f.repetitions > 0 => {
+            let size = usize::try_from(f.repetitions).map_err(|_| Error::Unsupported(format!("{}: {} repetitions", name(), f.repetitions)))?;
+            if width == 0 && children == 1 {
+                Ok(Shape::Array(size))
+            } else if width == 1 && children == 0 && f.type_name.starts_with("std::bitset<") && types(0).all(|t| compatible(Kind::Bool, false, t)) {
+                Ok(Shape::Bits(size))
+            } else {
+                refuse(format!("a repetitive field with {width} columns and {children} subfields"))
+            }
+        }
+        Structure::Plain if f.type_name == "std::string" => {
+            if width == 2 && children == 0 && types(0).all(ColumnType::is_index) && types(1).all(|t| t == ColumnType::Char) {
+                Ok(Shape::String)
+            } else {
+                refuse(format!("a string with columns {:?}", f.columns.iter().map(|&c| nt.columns[c].column_type).collect::<Vec<_>>()))
+            }
+        }
+        Structure::Plain if f.type_name.starts_with("ROOT::RNTupleCardinality<") => match f.type_name.as_str() {
+            "ROOT::RNTupleCardinality<std::uint32_t>" if index() => Ok(Shape::Cardinality(Kind::U32)),
+            "ROOT::RNTupleCardinality<std::uint64_t>" if index() => Ok(Shape::Cardinality(Kind::U64)),
+            _ => refuse(format!("a cardinality of {width} columns")),
+        },
+        Structure::Plain if width == 0 && children == 1 => Ok(Shape::Wrapper),
+        Structure::Plain if width == 1 && children == 0 => match kind_of(&f.type_name) {
+            Some((kind, byte)) if types(0).all(|t| compatible(kind, byte, t)) => Ok(Shape::Leaf(kind)),
+            Some(_) => refuse(format!("a number stored in a {:?} column", types(0).find(|&t| !compatible(kind_of(&f.type_name).unwrap().0, kind_of(&f.type_name).unwrap().1, t)).unwrap())),
+            None => refuse("a type this reader does not interpret".into()),
+        },
+        _ => refuse(format!("a {:?} field with {width} columns and {children} subfields", f.structure)),
+    }
+}
+
+/// Elements of one column as read: its type in the cluster, the elements and where its first page lies.
+struct Got {
+    column_type: ColumnType,
+    elements: Elements,
+    at: u64,
+}
+
+/// (cluster, physical column, page).
+type PageKey = (usize, usize, usize);
+
+struct Reader<'a, S: ByteSource> {
+    file: &'a RootFile<S>,
+    nt: &'a RNTuple,
+    /// Pages read, decoded.
+    pages: HashMap<PageKey, Elements>,
+    /// Pages found missing on this pass.
+    wanted: BTreeSet<PageKey>,
+    /// Whether this pass builds the values (all pages are read) or only finds the pages wanted.
+    building: bool,
+    shapes: HashMap<usize, Shape>,
+}
+
+impl<S: ByteSource> Reader<'_, S> {
+    fn name(&self, field: usize) -> String {
+        format!("RNTuple {}, field {}", self.nt.name, self.nt.path(field))
+    }
+
+    fn shape(&mut self, field: usize) -> Result<Shape> {
+        if let Some(shape) = self.shapes.get(&field) {
+            return Ok(*shape);
+        }
+        let shape = shape(self.nt, &self.nt.fields[field])?;
+        self.shapes.insert(field, shape);
+        Ok(shape)
+    }
+
+    /// The columns of the representation of `field` that holds `cluster` (exactly one does).
+    fn columns(&self, field: usize, cluster: usize) -> Result<Vec<usize>> {
+        let ranges = &self.nt.clusters[cluster].columns;
+        let mut primary = Vec::new();
+        for (r, columns) in representations(self.nt, &self.nt.fields[field]) {
+            let suppressed = columns.iter().filter(|&&c| ranges[c].suppressed).count();
+            if suppressed == 0 {
+                primary.push(columns);
+            } else if suppressed < columns.len() {
+                return Err(Error::format(self.nt.anchor.seek_footer, format!("{}: representation {r} is suppressed in part in cluster {cluster}", self.name(field))));
+            }
+        }
+        match primary.len() {
+            1 => Ok(primary.pop().unwrap()),
+            n => Err(Error::format(self.nt.anchor.seek_footer, format!("{}: {n} column representations hold cluster {cluster}, one should", self.name(field)))),
+        }
+    }
+
+    /// Elements `from..to` (cluster-local) of the `index`-th column of `field` in `cluster`; `None` when a page is
+    /// not read yet (it is then wanted). With `collect` false the pages are only looked up (a pass finding pages).
+    fn column(&mut self, field: usize, cluster: Option<usize>, index: usize, from: u64, to: u64, collect: bool) -> Result<Option<Got>> {
+        let nt = self.nt;
+        let (Some(cluster), true) = (cluster, from < to) else {
+            let c = &nt.columns[representations(nt, &nt.fields[field])[&0][index]];
+            let elements = decode(c.column_type, c.bits, c.value_range, &[], 0).map_err(|m| Error::Unsupported(format!("{}: {m}", self.name(field))))?;
+            return Ok(Some(Got { column_type: c.column_type, elements, at: 0 }));
+        };
+        let id = self.columns(field, cluster)?[index];
+        let column = &nt.columns[id];
+        let range = &nt.clusters[cluster].columns[id];
+        let at = range.pages.first().map_or(nt.anchor.seek_footer, |p| p.locator.offset);
+        if range.unknown_zeros {
+            return Err(Error::Unsupported(format!("{}: column {id} is deferred inside a collection or variant (format 1.1's nested deferred columns)", self.name(field))));
+        }
+        if to > range.elements() {
+            let c = &nt.clusters[cluster];
+            return Err(Error::format(at, format!("{}: column {id} holds {} elements in cluster {cluster} (entries {} to {}), elements {from} to {to} are asked for", self.name(field), range.elements(), c.first_entry, c.first_entry + c.entries)));
+        }
+        let mut out: Option<Elements> = None;
+        if from < range.zeros {
+            // The elements before a deferred column's first: zero bytes, decoded as the column's type decodes them.
+            let n = to.min(range.zeros) - from;
+            let len = packed_len(n, column.bits).and_then(|l| usize::try_from(l).ok()).ok_or_else(|| Error::format(at, format!("{}: {n} elements", self.name(field))))?;
+            if collect {
+                out = Some(decode(column.column_type, column.bits, column.value_range, &vec![0; len], n as usize).map_err(|m| Error::format(at, format!("{}: {m}", self.name(field))))?);
+            }
+        }
+        let low = from.max(range.zeros);
+        let mut missing = false;
+        if low < to {
+            let first = range.starts.partition_point(|&s| s <= low) - 1;
+            for page in first..range.pages.len() {
+                let (start, end) = (range.starts[page], range.starts[page + 1]);
+                if start >= to {
+                    break;
+                }
+                match self.pages.get(&(cluster, id, page)) {
+                    Some(elements) if collect && !missing => {
+                        let part = elements.slice((low.max(start) - start) as usize, (to.min(end) - start) as usize);
+                        match &mut out {
+                            Some(out) => out.extend(part),
+                            None => out = Some(part),
+                        }
+                    }
+                    Some(_) => {}
+                    None => {
+                        missing = true;
+                        self.wanted.insert((cluster, id, page));
+                    }
+                }
+            }
+        }
+        Ok(match (missing, out) {
+            (false, Some(elements)) => Some(Got { column_type: column.column_type, elements, at }),
+            _ => None,
+        })
+    }
+
+    /// The offsets of an index column for values `from..to`: where the first value's items start and where each
+    /// value's end; `None` when a page is not read yet.
+    fn offsets(&mut self, field: usize, cluster: Option<usize>, from: u64, to: u64) -> Result<Option<(u64, Vec<u64>, u64)>> {
+        if from == to {
+            return Ok(Some((0, Vec::new(), 0)));
+        }
+        let Some(got) = self.column(field, cluster, 0, from.saturating_sub(1), to, true)? else { return Ok(None) };
+        let values = got.elements.unsigned().expect("index columns decode to unsigned integers");
+        let (start, ends) = if from > 0 { (values[0], &values[1..]) } else { (0, values) };
+        let mut last = start;
+        for &end in ends {
+            if end < last {
+                return Err(Error::format(got.at, format!("{}: collection offsets decrease ({last} then {end}) in cluster {}", self.name(field), cluster.unwrap_or(0))));
+            }
+            last = end;
+        }
+        Ok(Some((start, ends.to_vec(), got.at)))
+    }
+
+    /// Read every page wanted, verify, decompress and decode it.
+    fn fetch(&mut self) -> Result<()> {
+        let nt = self.nt;
+        let keys: Vec<PageKey> = std::mem::take(&mut self.wanted).into_iter().collect();
+        let mut spans = Vec::with_capacity(keys.len());
+        for &(cluster, column, page) in &keys {
+            let page = &nt.clusters[cluster].columns[column].pages[page];
+            let size = page.locator.size.saturating_add(if page.checksum { 8 } else { 0 });
+            if nt.anchor.max_key_size > 0 && size > nt.anchor.max_key_size {
+                return Err(Error::Unsupported(format!("{}: a page of {size} bytes spans several keys (maximum key size {})", self.name(nt.columns[column].field), nt.anchor.max_key_size)));
+            }
+            spans.push((page.locator.offset, size));
+        }
+        let raws = self.file.rntuple_spans(&spans, "an RNTuple page")?;
+        for ((cluster, id, index), raw) in keys.into_iter().zip(raws) {
+            let page = nt.clusters[cluster].columns[id].pages[index];
+            let column = &nt.columns[id];
+            let what = format!("{}, page {index} of column {id} in cluster {cluster}", self.name(column.field));
+            let at = page.locator.offset;
+            let (body, tail) = raw.split_at(page.locator.size as usize);
+            if page.checksum {
+                let stored = u64::from_le_bytes(tail.try_into().unwrap());
+                if xxh3(body) != stored {
+                    return Err(Error::format(at, format!("{what}: checksum {stored:016x} does not match the page ({:016x})", xxh3(body))));
+                }
+            }
+            let len = packed_len(page.elements as u64, column.bits).ok_or_else(|| Error::format(at, format!("{what}: {} elements", page.elements)))?;
+            let data = inflate(body, len, &what, at)?;
+            let elements = decode(column.column_type, column.bits, column.value_range, &data, page.elements as usize).map_err(|m| Error::format(at, format!("{what}: {m}")))?;
+            self.pages.insert((cluster, id, index), elements);
+        }
+        Ok(())
+    }
+
+    /// Values `from..to` (cluster-local) of `field` in `cluster`, of `below` only when it is given (the IDs from
+    /// one of the field's subfields down to the one asked for). `None` on a pass that only finds pages.
+    fn walk(&mut self, field: usize, below: &[usize], cluster: Option<usize>, from: u64, to: u64) -> Result<Option<FieldData>> {
+        let shape = self.shape(field)?;
+        let nt = self.nt;
+        let f = &nt.fields[field];
+        let n = usize::try_from(to - from).map_err(|_| Error::Unsupported(format!("{}: {} values", self.name(field), to - from)))?;
+        let times = |value: u64, size: usize| value.checked_mul(size as u64).ok_or_else(|| Error::format(0, format!("{}: {value} values of {size} overflow", self.name(field))));
+        let child = |k: usize| -> (usize, &[usize]) {
+            match below.split_first() {
+                Some((&next, rest)) => (next, rest),
+                None => (f.children[k], &[]),
+            }
+        };
+        Ok(match shape {
+            Shape::Leaf(kind) => {
+                let Some(got) = self.column(field, cluster, 0, from, to, self.building)? else { return Ok(None) };
+                Some(FieldData::Values(self.values(field, kind, got)?))
+            }
+            Shape::Bits(size) => {
+                let Some(got) = self.column(field, cluster, 0, times(from, size)?, times(to, size)?, self.building)? else { return Ok(None) };
+                Some(FieldData::Array { size, items: Box::new(FieldData::Values(self.values(field, Kind::Bool, got)?)) })
+            }
+            Shape::String => {
+                let Some((start, ends, _)) = self.offsets(field, cluster, from, to)? else { return Ok(None) };
+                let end = *ends.last().unwrap_or(&start);
+                let Some(got) = self.column(field, cluster, 1, start, end, self.building)? else { return Ok(None) };
+                let Elements::Signed(chars) = got.elements else { unreachable!("Char columns decode to signed integers") };
+                Some(FieldData::Strings { offsets: rebase(start, &ends), bytes: chars.into_iter().map(|c| c as u8).collect() })
+            }
+            Shape::Cardinality(kind) => {
+                let Some((start, ends, at)) = self.offsets(field, cluster, from, to)? else { return Ok(None) };
+                let mut bytes = Vec::with_capacity(n * kind.size());
+                let mut last = start;
+                for end in ends {
+                    let size = end - last;
+                    last = end;
+                    match kind {
+                        Kind::U32 => bytes.extend(u32::try_from(size).map_err(|_| Error::format(at, format!("{}: a collection of {size} items is not a 32-bit size", self.name(field))))?.to_le_bytes()),
+                        _ => bytes.extend(size.to_le_bytes()),
+                    }
+                }
+                Some(FieldData::Values(Values { kind, bytes, counts: None }))
+            }
+            Shape::Collection | Shape::Optional => {
+                let Some((start, ends, at)) = self.offsets(field, cluster, from, to)? else { return Ok(None) };
+                let end = *ends.last().unwrap_or(&start);
+                let (id, rest) = child(0);
+                let Some(items) = self.walk(id, rest, cluster, start, end)? else { return Ok(None) };
+                let offsets = rebase(start, &ends);
+                if shape == Shape::Collection {
+                    Some(FieldData::Collection { offsets, items: Box::new(items) })
+                } else {
+                    let counts = offsets.windows(2).map(|w| w[1] - w[0]);
+                    let valid = counts.map(|c| if c <= 1 { Ok(c == 1) } else { Err(Error::format(at, format!("{}: an optional value holds {c} items", self.name(field)))) }).collect::<Result<_>>()?;
+                    Some(FieldData::Optional { valid, items: Box::new(items) })
+                }
+            }
+            Shape::Array(size) => {
+                let (id, rest) = child(0);
+                let Some(items) = self.walk(id, rest, cluster, times(from, size)?, times(to, size)?)? else { return Ok(None) };
+                Some(FieldData::Array { size, items: Box::new(items) })
+            }
+            Shape::Wrapper => {
+                let (id, rest) = child(0);
+                self.walk(id, rest, cluster, from, to)?
+            }
+            Shape::Record => {
+                let members: Vec<(usize, &[usize])> = match below.split_first() {
+                    Some((&next, rest)) => vec![(next, rest)],
+                    None => f.children.iter().map(|&c| (c, &[][..])).collect(),
+                };
+                let mut fields = Vec::with_capacity(members.len());
+                let mut pending = false;
+                for (id, rest) in members {
+                    match self.walk(id, rest, cluster, from, to)? {
+                        Some(data) => fields.push((nt.fields[id].name.clone(), data)),
+                        None => pending = true,
+                    }
+                }
+                (!pending).then_some(FieldData::Record { len: n, fields })
+            }
+            Shape::Variant => {
+                if !below.is_empty() {
+                    return Err(Error::Unsupported(format!("{}: an alternative of a variant is read with the variant, not on its own", self.name(field))));
+                }
+                let Some(got) = self.column(field, cluster, 0, from, to, true)? else { return Ok(None) };
+                let Elements::Switch(switch) = got.elements else { unreachable!("Switch columns decode to switches") };
+                let mut tags = Vec::with_capacity(n);
+                let mut ranges: Vec<Option<(u64, u64)>> = vec![None; f.children.len()];
+                for (index, tag) in switch {
+                    if tag as usize > f.children.len() {
+                        return Err(Error::format(got.at, format!("{}: variant tag {tag} of {} alternatives", self.name(field), f.children.len())));
+                    }
+                    tags.push(tag as u8);
+                    if tag == 0 {
+                        continue;
+                    }
+                    // The items of one alternative follow each other within the cluster, as ROOT writes them.
+                    let range = &mut ranges[tag as usize - 1];
+                    match range {
+                        Some((_, end)) if *end == index => *end += 1,
+                        Some((start, end)) => return Err(Error::Unsupported(format!("{}: alternative {} holds items {start} to {end} then {index}, not one run", self.name(field), tag - 1))),
+                        None => *range = Some((index, index + 1)),
+                    }
+                }
+                let mut alternatives = Vec::with_capacity(f.children.len());
+                let mut pending = false;
+                for (k, range) in ranges.into_iter().enumerate() {
+                    let (start, end) = range.unwrap_or((0, 0));
+                    match self.walk(f.children[k], &[], cluster, start, end)? {
+                        Some(data) => alternatives.push(data),
+                        None => pending = true,
+                    }
+                }
+                (!pending && self.building).then_some(FieldData::Variant { tags, alternatives })
+            }
+        })
+    }
+
+    /// The elements of a number column as `kind`, little-endian.
+    fn values(&self, field: usize, kind: Kind, got: Got) -> Result<Values> {
+        let mut bytes = Vec::with_capacity(got.elements.len() * kind.size());
+        append(&got.elements, got.column_type, kind, &mut bytes).map_err(|m| Error::format(got.at, format!("{}: {m}", self.name(field))))?;
+        Ok(Values { kind, bytes, counts: None })
+    }
+}
+
+/// Offsets from 0: `start` and each end, less `start`.
+fn rebase(start: u64, ends: &[u64]) -> Vec<u64> {
+    std::iter::once(0).chain(ends.iter().map(|e| e - start)).collect()
+}
+
+pub(crate) fn read_field<S: ByteSource>(file: &RootFile<S>, nt: &RNTuple, path: &str, first: u64, last: u64) -> Result<FieldData> {
+    let chain = nt.chain(path).ok_or_else(|| Error::KeyNotFound(format!("RNTuple {} has no field {path}", nt.name)))?;
+    if first > last || last > nt.entries {
+        return Err(Error::Unsupported(format!("RNTuple {}, field {path}: entries {first} to {last} are not in the RNTuple ({} entries)", nt.name, nt.entries)));
+    }
+    let at = nt.clusters.partition_point(|c| c.first_entry + c.entries <= first);
+    let parts: Vec<(usize, u64, u64)> = nt.clusters[at..]
+        .iter()
+        .enumerate()
+        .take_while(|(_, c)| c.first_entry < last)
+        .filter(|(_, c)| c.entries > 0)
+        .map(|(i, c)| (at + i, first.max(c.first_entry) - c.first_entry, last.min(c.first_entry + c.entries) - c.first_entry))
+        .collect();
+    let mut reader = Reader { file, nt, pages: HashMap::new(), wanted: BTreeSet::new(), building: false, shapes: HashMap::new() };
+    let (top, below) = (chain[0], &chain[1..]);
+    loop {
+        for &(cluster, from, to) in &parts {
+            reader.walk(top, below, Some(cluster), from, to)?;
+        }
+        if reader.wanted.is_empty() {
+            break;
+        }
+        reader.fetch()?;
+    }
+    reader.building = true;
+    let mut out: Option<FieldData> = None;
+    for &(cluster, from, to) in &parts {
+        let data = reader.walk(top, below, Some(cluster), from, to)?.expect("every page wanted is read");
+        match &mut out {
+            Some(out) => out.extend(data),
+            None => out = Some(data),
+        }
+    }
+    match out {
+        Some(out) => Ok(out),
+        None => Ok(reader.walk(top, below, None, 0, 0)?.expect("an empty range reads no page")),
+    }
+}

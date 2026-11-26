@@ -120,7 +120,7 @@ pub struct ListedTree {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TreeListing {
     pub trees: Vec<ListedTree>,
-    /// Paths of RNTuple keys (`ROOT::RNTuple`, `ROOT::Experimental::RNTuple`), which this reader cannot read.
+    /// Paths of RNTuple keys (`ROOT::RNTuple`, read by `rntuple_at`; `ROOT::Experimental::RNTuple`, the pre-release format, which it refuses).
     pub rntuples: Vec<String>,
     /// Directories left unopened because of the listing's bounds (`LISTING_DEPTH`, `LISTING_DIRECTORIES`): trees
     /// inside them are not listed.
