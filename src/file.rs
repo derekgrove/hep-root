@@ -477,7 +477,12 @@ impl<S: ByteSource> RootFile<S> {
 fn object_from_raw(key: &Key, raw: &[u8]) -> Result<(Vec<u8>, u64)> {
     let mut c = Cursor::new(raw, 0);
     let on_disk = parse_key(&mut c).map_err(|e| Error::format(key.seek_key, format!("re-reading key {}: {e}", key.name)))?;
-    if on_disk.name != key.name || on_disk.class_name != key.class_name || on_disk.obj_len != key.obj_len {
+    // ROOT writes the class of a directory's own key header as `TDirectory` whatever the directory's class ("so that
+    // the file can be read by ancient version of ROOT", TKey::FillBuffer), while the key lists of ROOT 5 files name
+    // it `TDirectoryFile`: the two are the same class here.
+    let directory = |class: &str| matches!(class, "TDirectory" | "TDirectoryFile");
+    let same_class = on_disk.class_name == key.class_name || (directory(&on_disk.class_name) && directory(&key.class_name));
+    if on_disk.name != key.name || !same_class || on_disk.obj_len != key.obj_len {
         return Err(Error::SourceChanged(format!("key {} at {} no longer matches the directory listing", key.name, key.seek_key)));
     }
     let body = raw.get(key.key_len as usize..).ok_or_else(|| Error::format(key.seek_key, "key shorter than its header"))?;
@@ -572,5 +577,45 @@ mod tests {
         let keys = [key("Events", 1), key("other", 1), key("Events", 2)];
         let latest: Vec<(&str, u16)> = latest_cycles(&keys).iter().map(|k| (k.name.as_str(), k.cycle)).collect();
         assert_eq!(latest, [("Events", 2), ("other", 1)]);
+    }
+
+    /// A key header as ROOT writes it (small file: 32-bit seeks), followed by `body`.
+    fn key_bytes(class: &str, name: &str, key_len: u16, body: &[u8]) -> Vec<u8> {
+        let mut b = Vec::new();
+        b.extend((key_len as u32 + body.len() as u32).to_be_bytes()); // fNbytes
+        b.extend(4u16.to_be_bytes()); // fVersion
+        b.extend((body.len() as u32).to_be_bytes()); // fObjlen
+        b.extend(0u32.to_be_bytes()); // fDatime
+        b.extend(key_len.to_be_bytes());
+        b.extend(1u16.to_be_bytes()); // fCycle
+        b.extend(801u32.to_be_bytes()); // fSeekKey
+        b.extend(100u32.to_be_bytes()); // fSeekPdir
+        for s in [class, name, name] {
+            b.push(s.len() as u8);
+            b.extend(s.as_bytes());
+        }
+        assert!(b.len() <= key_len as usize);
+        b.resize(key_len as usize, 0);
+        b.extend(body);
+        b
+    }
+
+    /// ROOT 5 files list a directory's key as `TDirectoryFile` while the key header at its position says
+    /// `TDirectory` (in the space of the longer name, so the listed key length holds): the same key, not a changed
+    /// file. Any other difference of class, name or length is still a changed source.
+    #[test]
+    fn a_directory_key_is_tdirectory_on_disk_and_tdirectoryfile_in_the_list() {
+        let body: Vec<u8> = (0u8..60).collect();
+        // "events" as ROOT 5.28 wrote it: key length 51, as if the class name were the 10 letters of TDirectory
+        let listed = |class: &str| Key { nbytes: 111, version: 4, obj_len: 60, datime: 0, key_len: 51, cycle: 1, seek_key: 801, seek_pdir: 100, class_name: class.into(), name: "events".into(), title: "events".into() };
+        let raw = key_bytes("TDirectory", "events", 51, &body);
+        for class in ["TDirectoryFile", "TDirectory"] {
+            assert_eq!(object_from_raw(&listed(class), &raw).unwrap(), (body.clone(), 51), "{class}");
+        }
+        let changed = |key: &Key, raw: &[u8]| matches!(object_from_raw(key, raw), Err(Error::SourceChanged(_)));
+        assert!(changed(&listed("TH1F"), &raw));
+        assert!(changed(&listed("TDirectoryFile"), &key_bytes("TH1F", "events", 51, &body)));
+        assert!(changed(&listed("TDirectoryFile"), &key_bytes("TDirectory", "other", 51, &body)));
+        assert!(changed(&Key { obj_len: 59, ..listed("TDirectoryFile") }, &raw));
     }
 }
