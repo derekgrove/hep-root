@@ -248,10 +248,12 @@ fn outcome(rho: f64, x: i32, n: i32) -> (f64, f64, i32) {
 /// ROOT's `BinomialNeymanInterval::Find_rho_set` with the Feldman-Cousins ordering: the outcomes of `n` trials in
 /// decreasing likelihood ratio, added until their probability reaches `1 - alpha`; returns the lowest and highest
 /// outcome added. ROOT sorts with `std::sort`, which leaves the order of equal ratios to the implementation; this
-/// sort keeps equal ratios in increasing `x`.
+/// sort keeps equal ratios in increasing `x`. Ratios are equal at an efficiency of exactly 0.5, the first one the
+/// search tries: an edge that lies there (30 passed of 48 at 90%) can come out 2e-9 from ROOT's, on the other side
+/// of 0.5.
 fn acceptance(rho: f64, n: i32, alpha: f64) -> (i32, i32) {
     let mut outcomes: Vec<(f64, f64, i32)> = (0..=n).map(|x| outcome(rho, x, n)).collect();
-    outcomes.sort_by(|l, r| r.0.partial_cmp(&l.0).unwrap_or(std::cmp::Ordering::Equal));
+    outcomes.sort_by(|l, r| r.0.total_cmp(&l.0));
     let target = 1.0 - alpha;
     let (mut low, mut high, mut sum) = (n, 0, 0.0);
     for &(_, prob, x) in &outcomes {
@@ -371,6 +373,9 @@ pub fn beta_central_interval(level: f64, a: f64, b: f64) -> (f64, f64) {
 /// the mode is there, the central interval when `a == b <= 1`, otherwise the lower edge in [0,
 /// `beta_quantile_c(level)`] that minimises the length, found with ROOT's `BrentMinimizer1D` (2 grid points, 100
 /// iterations, tolerances 1e-10). [0, 1] unless both are positive or when the minimisation fails, as in ROOT.
+///
+/// The length hardly changes around its minimum, so the last bits of the Beta functions decide where the minimum is
+/// found: the edges agree with ROOT's to about 1e-7 (the same interval moved by that much), the length to rounding.
 pub fn beta_shortest_interval(level: f64, a: f64, b: f64) -> (f64, f64) {
     if a <= 0.0 || b <= 0.0 {
         return (0.0, 1.0);

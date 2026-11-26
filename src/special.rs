@@ -4,9 +4,13 @@
 //! with ROOT's own changes to it (`incbet` returns 1 above `x = 1` and uses its power series only after swapping `a`
 //! and `b`). Each function is named after the `ROOT::Math` function it gives the value of.
 //!
-//! The results agree with ROOT's to the last bit or two: ROOT's C++ may be compiled with fused multiply-adds, which
-//! Rust never uses, and both call the platform's `exp`, `log` and `pow`. `tests/special.rs` compares them with
-//! ROOT 6.38.04 on a grid.
+//! The steps are ROOT's, the last bits are not always: ROOT's C++ may be compiled with fused multiply-adds, which
+//! Rust never uses, and for large parameters the Cephes formulas subtract logarithms of gamma functions that are
+//! nearly equal, which makes a difference in a last bit a larger one in the result. Against ROOT 6.38.04 for arm64,
+//! on parameters up to a million: `normal_quantile` and `lgamma` agree to their last digits (relative differences
+//! up to 2e-14), `beta_cdf`, `beta_cdf_c` and `beta_pdf` to 3e-10 relative, `beta_quantile` and `beta_quantile_c`
+//! to 5e-13 absolute. That is the accuracy of ROOT's own values there. `tests/special.rs` compares with ROOT on a
+//! grid.
 
 // The Cephes coefficients are kept as Cephes and ROOT write them (they read as the same doubles).
 #![allow(clippy::excessive_precision)]
