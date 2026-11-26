@@ -1,17 +1,23 @@
 """Check the files hep_root::write wrote with independent readers: uproot, ROOT (PyROOT and RDataFrame, in a
-subprocess whose stderr must stay empty), hadd, and TTree::Scan / TTree::Draw in a ROOT macro.
+subprocess whose stderr must stay empty), hadd, TFile::Map, a file opened in update mode, and TTree::Scan /
+TTree::Draw in a ROOT macro.
 
     cargo run --release --example write_vectors -- <dir>
-    python tests/vectors/check_written.py <dir>        # in an environment with ROOT and uproot
+    python tests/vectors/check_written.py <dir>                    # in an environment with ROOT and uproot
+    python tests/vectors/check_written.py --without-uproot <dir>   # in an environment with ROOT alone
 
-Every value is compared with what examples/write_vectors.rs and tests/common/content.rs put in. The histograms of
-copied.root, which hep-root read from objects.root (next to this script) and wrote back, are compared with the
-originals, both files read by the same reader. Exits non-zero on the first mismatch, on any warning uproot raises,
-and on any output ROOT or hadd writes to stderr.
+Every value is compared with what examples/write_vectors.rs and tests/common/content.rs put in: the trees and the
+one-dimensional histograms of tests/common/content.rs value by value, and every histogram, profile and graph of
+written.root with ROOT's own object of the same content in write_reference.root (next to this script), each file
+read by the same reader. The objects of copied.root, which hep-root read from objects.root (next to this script)
+and wrote back, are compared with the originals likewise. Exits non-zero on the first mismatch, on any warning
+uproot raises, and on any output ROOT or hadd writes to stderr.
 """
 
 import math
 import os
+import re
+import shutil
 import subprocess
 import sys
 import warnings
@@ -70,10 +76,27 @@ TREES = {
 
 # copied.root: the one-dimensional histograms of objects.root (every content kind, labels, titles, weights, variable
 # bins, the three bin error options), read with hep-root and written back
-OBJECTS = os.path.join(os.path.dirname(os.path.abspath(__file__)), "objects.root")
+HERE = os.path.dirname(os.path.abspath(__file__))
+OBJECTS = os.path.join(HERE, "objects.root")
 COPIED = ["h1/c", "h1/s", "h1/i", "h1/l", "h1/f", "h1/d", "flushed"]
+# ROOT's file of the content tests/common/content.rs builds (tests/write.rs compares their records byte for byte)
+REFERENCE = os.path.join(HERE, "write_reference.root")
+# ROOT 6.38.04 on arm64 wrote the reference: its compiler fuses a multiplication into the addition that follows,
+# so the sums it computed from the bins of these three histograms differ from this crate's (and from those of a
+# ROOT that rounds every operation, as on x86-64) in the last digit; what ROOT derives from them (means, deviations,
+# effective entries, correlations) is compared to 1e-14 relative there, everything else exactly
+FUSED = {"kinds/th1s", "kinds/th3s", "th3d_var"}
+# the histograms whose fEntries tests/common/content.rs sets (the other fEntries are TH1::ResetStats')
+ENTRIES_SET = {"th1d_var", "th2d_var"}
+# what the conversions do not carry from objects.root (see Histogram::from, Profile::from, Graph::from): the
+# functions attached, a graph's histogram, a histogram's buffer, an axis's fFirst and fLast (the auto-binned
+# "flushed" has 1 and 4 there, without TAxis::kAxisRange, so nothing ROOT computes depends on them), and the object's
+# TObject::fBits (written with kMustCleanup, as ROOT writes an object held by a directory; objects.root's were not)
+NOT_CARRIED = {"fFunctions", "fHistogram", "fBuffer", "fBufferSize", "fFirst", "fLast", "@fBits"}
+# objects hep-root wrote that ROOT's merge and update are checked on
+WRITTEN_KINDS = ("TH1", "TH2", "TH3", "TProfile", "TProfile2D", "TGraph", "TGraphErrors", "TGraphAsymmErrors")
 
-MERGED_HISTOGRAMS = {"bin1/sig": ([0, 3, 6, 0], [0, 3, 3, 0]), "bin1/bkg": ([0, 30, 0.75, 0], None)}
+MERGED_HISTOGRAMS = {"bin1/sig": ([0, 3, 6, 0], [0, 3, 3, 0]), "bin1/bkg": ([0, 30, 0.75, 0], None), "bin1/yields": ([0, 3, 9, 0], None)}
 MERGED_LIMIT = {"limit": np.array([10.0, 11, 12, 20, 21, 22]), "iToy": np.array([1, 1, 1, 2, 2, 2], np.int32)}
 
 
@@ -88,6 +111,65 @@ def edges_of(spec):
         n, lo, hi = spec
         return np.linspace(lo, hi, n + 1)
     return np.array(spec)
+
+
+def uproot_paths(f, kinds):
+    """Every key path of a file whose class starts with one of `kinds`, directories walked, sorted."""
+    return sorted(k for k, c in f.classnames(recursive=True, cycle=False).items() if c.startswith(kinds))
+
+
+def arrays(obj):
+    """The `TArray` bases of an object (a histogram's contents), its bases' bases walked."""
+    for base in getattr(obj, "bases", []):
+        if type(base).__name__.startswith("Model_TArray"):
+            yield np.asarray(base)
+        else:
+            yield from arrays(base)
+
+
+def flat(obj, prefix, out, skip=()):
+    """Every member uproot reads of an object, its bases' and its members' too, as (path, value)."""
+    import uproot
+
+    if isinstance(obj, uproot.model.Model) and hasattr(obj, "all_members"):
+        for k, v in obj.all_members.items():
+            if k not in skip:
+                flat(v, f"{prefix}.{k}", out, skip)
+        for i, array in enumerate(arrays(obj)):
+            out[f"{prefix}.fArray{i}"] = array
+        if isinstance(obj, (uproot.models.TList.Model_TList, uproot.models.THashList.Model_THashList)):
+            for i, item in enumerate(obj):
+                flat(item, f"{prefix}[{i}]", out, skip)
+        if isinstance(obj, uproot.models.TObjString.Model_TObjString):
+            out[prefix + ".fString"] = str(obj)
+    elif obj is None or isinstance(obj, (str, bool, int, float, np.number)):
+        out[prefix] = obj
+    else:
+        out[prefix] = np.asarray(obj)
+
+
+def same_members(what, a, b, tolerant=False, skip=(), doubles=False):
+    """Every member uproot reads equal: exactly, or the statistics to 1e-14 relative when `tolerant`; with
+    `doubles`, 64-bit integer contents as the doubles hep-root reads them as."""
+    x, y = {}, {}
+    flat(a, "", x, skip)
+    flat(b, "", y, skip)
+    if sorted(x) != sorted(y):
+        sys.exit(f"MISMATCH {what}: members {sorted(set(x) ^ set(y))}")
+    for k in x:
+        u, v = x[k], y[k]
+        if isinstance(u, np.ndarray) or isinstance(v, np.ndarray):
+            u, v = np.asarray(u), np.asarray(v)
+            if doubles and u.dtype.kind == "i" and u.dtype.itemsize == 8:
+                u, v = u.astype(np.float64), v.astype(np.float64)
+            if u.shape != v.shape or not (np.array_equal(u, v, equal_nan=True) if u.dtype.kind != "O" else all(map(str.__eq__, map(str, u), map(str, v)))):
+                sys.exit(f"MISMATCH {what}{k}: {u.tolist()} != {v.tolist()}")
+        elif tolerant and k.split(".")[-1] in ("fEntries", "fTsumw", "fTsumw2", "fTsumwx", "fTsumwx2", "fTsumwy", "fTsumwy2", "fTsumwxy", "fTsumwz", "fTsumwz2", "fTsumwxz", "fTsumwyz"):
+            if not math.isclose(u, v, rel_tol=1e-14, abs_tol=1e-300):
+                sys.exit(f"MISMATCH {what}{k}: {u!r} != {v!r}")
+        elif u != v and not (isinstance(u, float) and math.isnan(u) and math.isnan(v)):
+            sys.exit(f"MISMATCH {what}{k}: {u!r} != {v!r}")
+    return len(x)
 
 
 def check_uproot(directory):
@@ -117,6 +199,10 @@ def check_uproot(directory):
                 if got.dtype != want.dtype or not np.array_equal(got, want):
                     sys.exit(f"MISMATCH uproot {name}:{tree}/{branch}: {got.dtype} {got[:5]} want {want.dtype} {want[:5]}")
         print(f"uproot {uproot.__version__}: {name}: {len(HISTOGRAMS)} histograms and {len(TREES)} trees, every value as written")
+        reference = uproot.open(REFERENCE)
+        paths = uproot_paths(reference, WRITTEN_KINDS)
+        members = sum(same_members(f"uproot {name}:{p}", f[p], reference[p], tolerant=p in FUSED) for p in paths)
+        print(f"uproot: {name}: {len(paths)} histograms, profiles and graphs, {members} members, equal to ROOT's write_reference.root")
 
     x = uproot.open(os.path.join(directory, "blocks_zlib.root"))["t"]["x"].array(library="np")
     if x.dtype != np.float64 or not np.array_equal(x, np.arange(BLOCKS) % 1000):
@@ -134,10 +220,16 @@ def check_uproot(directory):
     print("uproot: many.root: 100000 histograms listed in bins, sampled values as written")
 
     original, copy = uproot.open(OBJECTS), uproot.open(os.path.join(directory, "copied.root"))
+    paths = uproot_paths(copy, WRITTEN_KINDS)
+    if paths != [p for p in uproot_paths(original, WRITTEN_KINDS) if p != "buffered"] or len(paths) != 45:
+        sys.exit(f"MISMATCH uproot copied.root: {paths}")
+    # the TH1L count of 2^53 + 1 was read (and written) as the double 2^53
+    members = sum(same_members(f"uproot copied.root:{p}", copy[p], original[p], skip=NOT_CARRIED, doubles=True) for p in paths)
+    print(f"uproot: copied.root: {len(paths)} histograms, profiles and graphs of objects.root, {members} members equal (all but {sorted(NOT_CARRIED)})")
     for path in COPIED:
         o, c = original[path], copy[path]
         what = f"uproot copied.root:{path}"
-        if c.classname != ("TH1F" if o.classname == "TH1F" else "TH1D") or c.member("fName") != o.member("fName") or c.member("fTitle") != o.member("fTitle"):
+        if c.classname != o.classname or c.member("fName") != o.member("fName") or c.member("fTitle") != o.member("fTitle"):
             sys.exit(f"MISMATCH {what}: {c.classname} {c.member('fName')!r} {c.member('fTitle')!r}")
         same(what + " contents", c.values(flow=True), o.values(flow=True))
         same(what + " sumw2", c.member("fSumw2"), o.member("fSumw2"))
@@ -158,7 +250,104 @@ def check_uproot(directory):
     for branch, want in MERGED_LIMIT.items():
         if not np.array_equal(arrays[branch], want) or arrays[branch].dtype != want.dtype:
             sys.exit(f"MISMATCH uproot merged.root:limit/{branch}: {arrays[branch]}")
-    print("uproot: merged.root (hadd of part1 and part2): histograms summed, limit trees concatenated")
+    if [l for l in merged["bin1/yields"].axis().labels()] != ["ee", "mumu"]:
+        sys.exit("MISMATCH uproot merged.root:bin1/yields labels")
+    same("uproot merged.root:bin1/sig2d", merged["bin1/sig2d"].values(), [[3, 9], [6, 12]])
+    same("uproot merged.root:bin1/prof", merged["bin1/prof"].values(), [1.5, 3])
+    print("uproot: merged.root (hadd of part1 and part2): histograms and profiles summed, labels kept, limit trees concatenated")
+
+    updated = uproot.open(os.path.join(directory, "updated.root"))
+    reference = uproot.open(REFERENCE)
+    paths = uproot_paths(reference, WRITTEN_KINDS)
+    for p in paths:
+        same_members(f"uproot updated.root:{p}", updated[p + ";1"], reference[p], tolerant=p in FUSED)
+    same("uproot updated.root:added/h", updated["added/h"].values(), [[1, 0], [0, 0]])
+    same("uproot updated.root:th2f;2", updated["th2f;2"].values(flow=True)[1, 1], 0.5 + 1 + 2)
+    print(f"uproot: updated.root: the {len(paths)} objects as written, and what ROOT added in update mode")
+
+
+def root_paths(d, prefix=""):
+    """Every key path of a ROOT directory (highest cycles), directories walked, with its class."""
+    out = []
+    for key in d.GetListOfKeys():
+        path = prefix + key.GetName()
+        if key.GetClassName().startswith("TDirectory"):
+            out += root_paths(d.Get(key.GetName()), path + "/")
+        elif not any(p == path for p, _ in out):
+            out.append((path, key.GetClassName()))
+    return out
+
+
+def root_facts(o):
+    """What ROOT says about a histogram, profile or graph: (fact, value, tolerant) triples, tolerant for what is
+    derived from the stored statistics."""
+    import ROOT
+
+    facts = [("class", o.ClassName(), False), ("name", o.GetName(), False), ("title", o.GetTitle(), False)]
+    if o.InheritsFrom("TGraph"):
+        n = o.GetN()
+        facts += [("points", n, False), ("minimum and maximum", (o.GetMinimum(), o.GetMaximum()), False)]
+        for i in range(n):
+            point = (o.GetPointX(i), o.GetPointY(i), o.GetErrorXlow(i), o.GetErrorXhigh(i), o.GetErrorYlow(i), o.GetErrorYhigh(i))
+            facts.append((f"point {i}", point, False))
+        return facts
+    d = o.GetDimension()
+    for k, a in enumerate([o.GetXaxis(), o.GetYaxis(), o.GetZaxis()]):
+        n = a.GetNbins()
+        labels = [(s.GetUniqueID(), s.GetName()) for s in a.GetLabels()] if a.GetLabels() else []
+        facts.append((f"axis {k}", (n, a.GetTitle(), bool(a.IsAlphanumeric()), bool(a.CanExtend()), labels), False))
+        facts.append((f"axis {k} edges", [a.GetBinLowEdge(i) for i in range(1, n + 2)], False))
+    cells = range(o.GetNcells())
+    facts += [("contents", [o.GetBinContent(i) for i in cells], False), ("errors", [o.GetBinError(i) for i in cells], False)]
+    facts += [("fSumw2", o.GetSumw2N(), False), ("bin error option", int(o.GetBinErrorOption()), False), ("entries", o.GetEntries(), False)]
+    profile = o.InheritsFrom("TProfile") or o.InheritsFrom("TProfile2D")
+    if profile:
+        facts += [("bin entries", [o.GetBinEntries(i) for i in cells], False), ("bin effective entries", [o.GetBinEffectiveEntries(i) for i in cells], False)]
+        facts.append(("error option", o.GetErrorOption(), False))
+    stats = np.zeros(13)
+    o.GetStats(stats)
+    facts.append(("statistics", stats.tolist(), True))
+    facts.append(("effective entries", o.GetEffectiveEntries(), True))
+    for axis in range(1, d + 1 + profile):
+        facts.append((f"mean and deviation {axis}", (o.GetMean(axis), o.GetStdDev(axis), o.GetMeanError(axis)), True))
+    for i, j in [(1, 2), (1, 3), (2, 3)][: {1: 0, 2: 1, 3: 3}[d]]:
+        facts.append((f"correlation and covariance {i}{j}", (o.GetCorrelationFactor(i, j), o.GetCovariance(i, j)), True))
+    return facts
+
+
+def same_facts(what, a, b, tolerant=False):
+    """The facts of two objects equal; those derived from statistics to 1e-14 relative when `tolerant`. Returns
+    how many values were compared."""
+    fa, fb = root_facts(a), root_facts(b)
+    if [f[0] for f in fa] != [f[0] for f in fb]:
+        sys.exit(f"MISMATCH {what}: facts {[f[0] for f in fa]} != {[f[0] for f in fb]}")
+    n = 0
+    for (fact, x, derived), (_, y, _) in zip(fa, fb):
+        if isinstance(x, str) or (isinstance(x, tuple) and any(isinstance(v, (str, list)) for v in x)):
+            if x != y:
+                sys.exit(f"MISMATCH {what} {fact}: {x!r} != {y!r}")
+            n += 1
+            continue
+        u, v = np.asarray(x, dtype=float), np.asarray(y, dtype=float)
+        ok = np.allclose(u, v, rtol=1e-14, atol=0, equal_nan=True) if (derived and tolerant) else np.array_equal(u, v, equal_nan=True)
+        if u.shape != v.shape or not ok:
+            sys.exit(f"MISMATCH {what} {fact}: {u.tolist()} != {v.tolist()}")
+        n += u.size
+    return n
+
+
+def reset_stats_equal(what, h, tolerant, entries=True):
+    """The statistics stored with a histogram or profile equal those TH1::ResetStats computes from its bins, and
+    so does fEntries unless it was set (`entries` false)."""
+    stored, recomputed = np.zeros(13), np.zeros(13)
+    h.GetStats(stored)
+    c = h.Clone(h.GetName() + "_reset")
+    c.ResetStats()
+    c.GetStats(recomputed)
+    if entries:
+        stored, recomputed = np.append(stored, h.GetEntries()), np.append(recomputed, c.GetEntries())
+    if not (np.allclose(stored, recomputed, rtol=1e-14, atol=0) if tolerant else np.array_equal(stored, recomputed)):
+        sys.exit(f"MISMATCH {what}: stored statistics {stored.tolist()}, TH1::ResetStats {recomputed.tolist()}")
 
 
 def check_pyroot(directory):
@@ -200,20 +389,37 @@ def check_pyroot(directory):
                 sys.exit(f"MISMATCH ROOT {name}:{tree}")
             if t.GetEntries() == 0:
                 continue
-            # PyROOT's AsNumpy cannot hand over a Char_t column: read it as an int
+            # PyROOT's AsNumpy cannot hand over a Char_t column, and ROOT 6.34's hands a UChar_t column over as bools
+            # (for ROOT's own files too): read them as ints
             df = ROOT.RDataFrame(t)
-            read = {b: (b + "_as_int" if w.dtype == np.int8 else b) for b, w in columns.items()}
+            read = {b: (b + "_as_int" if w.dtype in (np.int8, np.uint8) else b) for b, w in columns.items()}
             for branch, as_int in read.items():
                 if as_int != branch:
                     df = df.Define(as_int, f"(int){branch}")
             arrays = df.AsNumpy(list(read.values()))
             for branch, want in columns.items():
                 got = np.asarray(arrays[read[branch]])
+                if got.dtype == object:
+                    # ROOT 6.34's AsNumpy hands a bool column over as Python objects
+                    got = got.astype(want.dtype)
                 if read[branch] != branch:
-                    got = got.astype(np.int8)
+                    got = got.astype(want.dtype)
                 if not np.array_equal(got.astype(want.dtype), want) or got.dtype.itemsize != want.dtype.itemsize:
                     sys.exit(f"MISMATCH ROOT {name}:{tree}/{branch}: {got.dtype} {got[:5]} want {want[:5]}")
         print(f"ROOT {ROOT.gROOT.GetVersion()}: {name}: {len(HISTOGRAMS)} histograms and {len(TREES)} trees, every value as written; stored statistics equal TH1::ResetStats")
+        reference = ROOT.TFile.Open(REFERENCE)
+        objects = [(p, c) for p, c in root_paths(reference) if c.startswith(WRITTEN_KINDS)]
+        values, reset = 0, 0
+        for path, cls in objects:
+            ours, theirs = f.Get(path), reference.Get(path)
+            values += same_facts(f"ROOT {name}:{path}", ours, theirs, tolerant=path in FUSED)
+            # ROOT 6.34's TH1::ResetStats of a TH1L, TH2L or TH3L whose counts reach 2^62 computes other sums than
+            # 6.38's, for ROOT's own write_reference.root too (fTsumw -1 for -2^62 + 2^62 + 0): not compared there
+            l_kind_on_634 = cls.endswith("L") and ROOT.gROOT.GetVersionInt() < 63600
+            if not cls.startswith("TGraph") and not l_kind_on_634:
+                reset_stats_equal(f"ROOT {name}:{path}", ours, tolerant=path in FUSED, entries=path not in ENTRIES_SET)
+                reset += 1
+        print(f"ROOT: {name}: {len(objects)} histograms, profiles and graphs, {values} values (contents, errors, labels, titles, points, entries, statistics, means, deviations, correlations, covariances) equal to ROOT's write_reference.root; the stored statistics of {reset} equal TH1::ResetStats")
 
     x = ROOT.RDataFrame("t", os.path.join(directory, "blocks_zlib.root")).AsNumpy(["x"])["x"]
     same("ROOT blocks_zlib.root:t/x", x, np.arange(BLOCKS) % 1000)
@@ -229,11 +435,16 @@ def check_pyroot(directory):
     print("ROOT: many.root: 100000 keys in bins, sampled values as written")
 
     original, copy = ROOT.TFile.Open(OBJECTS), ROOT.TFile.Open(os.path.join(directory, "copied.root"))
+    copied = sorted(root_paths(copy))
+    if [p for p, _ in copied] != sorted(p for p, c in root_paths(original) if c.startswith(WRITTEN_KINDS) and p != "buffered") or len(copied) != 45:
+        sys.exit(f"MISMATCH ROOT copied.root: {copied}")
+    values = sum(same_facts(f"ROOT copied.root:{p}", copy.Get(p), original.Get(p)) for p, _ in copied)
+    print(f"ROOT: copied.root: {len(copied)} histograms, profiles and graphs read from objects.root and written back, {values} values as in the original")
     for path in COPIED:
         o, c = original.Get(path), copy.Get(path)
         what = f"ROOT copied.root:{path}"
         n = o.GetNbinsX()
-        if c.ClassName() != ("TH1F" if o.ClassName() == "TH1F" else "TH1D") or c.GetName() != o.GetName() or c.GetTitle() != o.GetTitle() or c.GetNbinsX() != n:
+        if c.ClassName() != o.ClassName() or c.GetName() != o.GetName() or c.GetTitle() != o.GetTitle() or c.GetNbinsX() != n:
             sys.exit(f"MISMATCH {what}: {c.ClassName()} {c.GetName()!r} {c.GetTitle()!r} {c.GetNbinsX()} bins")
         cells = range(n + 2)
         same(what + " contents", [c.GetBinContent(i) for i in cells], [o.GetBinContent(i) for i in cells])
@@ -262,7 +473,72 @@ def check_pyroot(directory):
     arrays = ROOT.RDataFrame("limit", os.path.join(directory, "merged.root")).AsNumpy(["limit", "iToy"])
     for branch, want in MERGED_LIMIT.items():
         same(f"ROOT merged.root:limit/{branch}", arrays[branch], want)
-    print("ROOT: merged.root: histograms summed, limit trees concatenated")
+    yields = merged.Get("bin1/yields")
+    if [yields.GetXaxis().GetBinLabel(i) for i in (1, 2)] != ["ee", "mumu"]:
+        sys.exit("MISMATCH ROOT merged.root:bin1/yields labels")
+    sig2d, prof, g = merged.Get("bin1/sig2d"), merged.Get("bin1/prof"), merged.Get("bin1/g")
+    same("ROOT merged.root:bin1/sig2d", [sig2d.GetBinContent(i, j) for j in (1, 2) for i in (1, 2)], [3, 6, 9, 12])
+    same("ROOT merged.root:bin1/prof", [prof.GetBinContent(i) for i in (1, 2)] + [prof.GetBinEntries(i) for i in (1, 2)], [1.5, 3, 2, 2])
+    same("ROOT merged.root:bin1/g", [(g.GetPointX(i), g.GetPointY(i)) for i in range(g.GetN())], [(1, 10), (2, 20)])
+    print("ROOT: merged.root: histograms, profiles and graphs merged, labels kept, limit trees concatenated")
+
+    updated = ROOT.TFile.Open(os.path.join(directory, "updated.root"))
+    reference = ROOT.TFile.Open(REFERENCE)
+    objects = [(p, c) for p, c in root_paths(reference) if c.startswith(WRITTEN_KINDS)]
+    for path, _ in objects:
+        same_facts(f"ROOT updated.root:{path}", updated.Get(path + ";1"), reference.Get(path), tolerant=path in FUSED)
+    same("ROOT updated.root:added/h", updated.Get("added/h").GetBinContent(1, 1), 1)
+    same("ROOT updated.root:th2f;2", updated.Get("th2f;2").GetBinContent(1, 1), 0.5 + 1 + 2)
+    print(f"ROOT: updated.root: the {len(objects)} objects as written, and what ROOT added in update mode")
+
+
+UPDATE_MACRO = r"""
+void update(const char *path) {
+  TH1::AddDirectory(false);
+  TFile f(path, "UPDATE");
+  TDirectory *added = f.mkdir("added");
+  added->cd();
+  TH2D h("h", "added in update mode", 2, 0, 2, 2, 0, 2);
+  h.Fill(0.5, 0.5);
+  h.Write();
+  double x[2] = {1, 2}, y[2] = {3, 4};
+  TGraph g(2, x, y);
+  g.Write("g");
+  f.cd();
+  TH2F *th2f = f.Get<TH2F>("th2f");
+  th2f->Fill(0.5, -0.5, 2);
+  th2f->Write();
+  f.Close();
+}
+"""
+
+MAP_MACRO = r"""
+void file_map(const char *path) {
+  TFile f(path);
+  f.Map();
+}
+"""
+
+
+def check_map(directory, names, updated=()):
+    """TFile::Map of each file: one record after another from byte 100 to the end, no gap, no overlap; in a file
+    ROOT updated (`updated`), no overlap, and gaps only where ROOT freed the records it replaced."""
+    macro = os.path.join(directory, "file_map.C")
+    with open(macro, "w") as out:
+        out.write(MAP_MACRO)
+    for name in names + list(updated):
+        p = subprocess.run(["root", "-l", "-b", "-q", f'{macro}("{os.path.join(directory, name)}")'], capture_output=True, text=True)
+        if p.returncode != 0 or p.stderr.strip():
+            sys.exit(f"TFile::Map {name}: exit {p.returncode}, stderr:\n{p.stderr}")
+        records = [(int(a), int(n)) for a, n in re.findall(r"At:(\d+)\s+N=(\d+)", p.stdout)]
+        gaps = [(int(a), -int(n)) for a, n in re.findall(r"Address = (\d+)\s+Nbytes = (-?\d+)\s+=+G A P", p.stdout)]
+        if not records or records[0][0] != 100 or records[-1][1] != 1 or (gaps and name not in updated):
+            sys.exit(f"MISMATCH TFile::Map {name}:\n{p.stdout[:2000]}")
+        pieces = sorted(records + gaps)
+        for (a, n), (b, _) in zip(pieces, pieces[1:]):
+            if a + n != b:
+                sys.exit(f"MISMATCH TFile::Map {name}: the record at {a} of {n} bytes is followed by one at {b}")
+        print(f"TFile::Map {name}: {len(records) - 1} records from byte 100 to {records[-1][0]}, no overlap, {len(gaps)} gaps ({sum(n for _, n in gaps)} bytes)")
 
 
 SCAN_MACRO = r"""
@@ -300,18 +576,27 @@ def main():
     if sys.argv[1] == "--pyroot":
         check_pyroot(sys.argv[2])
         return
-    directory = os.path.abspath(sys.argv[1])
+    with_uproot = sys.argv[1] != "--without-uproot"
+    directory = os.path.abspath(sys.argv[-1])
     merged = os.path.join(directory, "merged.root")
     # -fk keeps the sources' compression setting: with hadd's default (101) it warns that sources and target
     # differ, as it does for any uncompressed file ROOT writes too; its "Info in <hadd>" lines are allowed
     run("hadd", ["hadd", "-fk", merged, os.path.join(directory, "part1.root"), os.path.join(directory, "part2.root")], allowed=("Info in <hadd>",))
+    updated = os.path.join(directory, "updated.root")
+    shutil.copyfile(os.path.join(directory, "written.root"), updated)
+    update = os.path.join(directory, "update.C")
+    with open(update, "w") as out:
+        out.write(UPDATE_MACRO)
+    run("update mode", ["root", "-l", "-b", "-q", f'{update}("{updated}")'])
+    check_map(directory, ["written.root", "written_zlib.root", "blocks_zlib.root", "part1.root", "part2.root", "many.root", "copied.root", "merged.root"], updated=["updated.root"])
     macro = os.path.join(directory, "scan.C")
     with open(macro, "w") as out:
         out.write(SCAN_MACRO)
     run("TTree::Scan and Draw", ["root", "-l", "-b", "-q", f'{macro}("{directory}")'])
     run("PyROOT", [sys.executable, os.path.abspath(__file__), "--pyroot", directory])
-    check_uproot(directory)
-    print("all checks passed")
+    if with_uproot:
+        check_uproot(directory)
+    print("all checks passed" + ("" if with_uproot else " (uproot not run)"))
 
 
 if __name__ == "__main__":
