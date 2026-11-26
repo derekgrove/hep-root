@@ -1,7 +1,7 @@
 [package]
 name = "hep-root"
-version = "0.3.0"
-description = "ROOT files in pure Rust: read trees, histograms, profiles, efficiencies and graphs locally or by byte range from anywhere, and write histograms and flat trees"
+version = "0.4.0"
+description = "ROOT files in pure Rust: read trees, RNTuples, histograms, profiles, efficiencies, graphs and RooFit fit results and workspaces, locally or by byte range from anywhere, and write histograms, profiles, graphs and flat trees"
 keywords = ["root", "cern", "hep", "ttree", "physics"]
 categories = ["science", "parser-implementations", "encoding"]
 readme = "README.md"

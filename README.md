@@ -1,17 +1,23 @@
 # hep-root
 
-ROOT files in pure Rust: no ROOT installation, no C++. hep-root opens a TFile, finds its
-trees (also inside directories), and reads branches of numbers, flat or jagged (counted arrays,
-split members, `std::vector`), plus scalar `std::string` and `TString` values. It reads the histograms, profiles,
-efficiencies and graphs saved anywhere in the file's directories
-([below](#histograms-profiles-efficiencies-and-graphs)), RooFit fit results, sets of variables and the contents of
-workspaces ([below](#roofit-fit-results-and-workspaces)), and it writes files of histograms and flat trees that ROOT,
-uproot, `hadd` and CMS Combine read ([below](#writing-files)). Compressed baskets
-are read in every codec ROOT writes (zlib, LZ4, zstd, LZMA), and so is the last basket of a branch when ROOT kept it,
-uncompressed, inside the tree record instead of the file. It reads RNTuples too ([below](#rntuples)). Use it to get
-event columns out of
-NanoAOD files or analysis ntuples from Rust, quickly: a whole run of entries of a branch comes
-back in one call, with its baskets fetched in as few reads as possible.
+ROOT files in pure Rust: no ROOT installation, no C++. hep-root opens a TFile and reads
+
+- trees, also inside directories: branches of numbers, flat or jagged (counted arrays, split members,
+  `std::vector`), and scalar `std::string` and `TString` values;
+- RNTuples ([below](#rntuples));
+- the histograms, profiles, efficiencies and graphs saved anywhere in the file's directories
+  ([below](#histograms-profiles-efficiencies-and-graphs));
+- RooFit fit results, sets of variables and the contents of workspaces
+  ([below](#roofit-fit-results-and-workspaces)).
+
+It writes files of histograms, profiles, graphs and flat trees that ROOT, uproot, `hadd` and CMS Combine read
+([below](#writing-files)).
+
+Compressed records are read in every codec ROOT writes (zlib, LZ4, zstd, LZMA), and so is the last basket of a
+branch when ROOT kept it, uncompressed, inside the tree record instead of the file. An LZMA stream is decoded with a
+dictionary of at most 64 MiB, the most ROOT asks for; one that declares more is refused. Use it to get event columns
+out of NanoAOD files or analysis ntuples from Rust, quickly: a whole run of entries of a branch comes back in one
+call, with its baskets fetched in as few reads as possible.
 
 ```rust,no_run
 use hep_root::{LocalFile, RootFile};
@@ -155,7 +161,9 @@ byte count. A class, version or layout not read is `Error::Unsupported` naming i
 refused, never in part. What one object can make the reader allocate is bounded by its size (about 64 bytes per
 byte of the object, plus 1 MiB), whatever the file's streamer infos say. A dataset's `sum_entries` is ROOT's
 `sumEntries()` where it can be read with the same bits (a `RooDataHist`'s bin weights, a `RooDataSet`'s saved sum or,
-without weights, its entries), and `None` elsewhere.
+without weights, its entries), and `None` elsewhere. Workspaces that ROOT 5.22 to 5.28 wrote are read too, but ROOT 6
+itself fails to read their sets of variables, so what is read from them was not compared with ROOT
+(`tests/vectors/README.md`).
 
 Each of `fit_result`, `variables` and `workspace` (and their `_at` forms) reads the file's streamer-info record
 again; for many objects of one file, read `streamer_infos` once and call `roofit::parse_fit_result`,
