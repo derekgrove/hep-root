@@ -261,7 +261,8 @@ fn element(c: &mut Cursor, class: &str, end: usize) -> Result<StreamerElement> {
                 ElementKind::BasicType => {
                     let code = if types::OFFSET_L < e.type_code && e.type_code < types::OFFSET_P { e.type_code - types::OFFSET_L } else { e.type_code };
                     if let Some(size) = basic_size(code) {
-                        e.size = if e.array_length != 0 { size * e.array_length } else { size };
+                        // ROOT's `int` product, which wraps for a length no real member has.
+                        e.size = if e.array_length != 0 { size.wrapping_mul(e.array_length) } else { size };
                     }
                 }
                 ElementKind::BasicPointer | ElementKind::Loop => {
@@ -395,5 +396,51 @@ impl<S: ByteSource> RootFile<S> {
         let key = parse_key(&mut Cursor::new(&raw, 0)).map_err(|e| Error::format(header.seek_info, format!("streamer info key: {e}")))?;
         let (object, origin) = object_from_raw(&key, &raw)?;
         parse_streamer_infos(&object, origin)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A record with a byte count and version around `body`.
+    fn record(version: u16, body: &[u8]) -> Vec<u8> {
+        let mut out = (0x4000_0000u32 | (body.len() as u32 + 2)).to_be_bytes().to_vec();
+        out.extend(version.to_be_bytes());
+        out.extend(body);
+        out
+    }
+
+    fn string(s: &str) -> Vec<u8> {
+        let mut out = vec![s.len() as u8];
+        out.extend(s.as_bytes());
+        out
+    }
+
+    /// A `TStreamerBasicType` record of a `double[array_length]` member.
+    fn basic_type(array_length: i32) -> Vec<u8> {
+        let mut named = vec![0, 1, 0, 0, 0, 0, 3, 0, 0, 0];
+        named.extend(string("fValues"));
+        named.extend(string(""));
+        let mut base = record(1, &named);
+        base.extend((types::OFFSET_L + types::DOUBLE).to_be_bytes());
+        base.extend(0i32.to_be_bytes());
+        base.extend(array_length.to_be_bytes());
+        base.extend(1i32.to_be_bytes());
+        base.extend(array_length.to_be_bytes());
+        base.extend([0u8; 16]);
+        base.extend(string("double"));
+        record(2, &record(2, &base))
+    }
+
+    #[test]
+    fn a_basic_type_size_is_its_array_length_times_its_width() {
+        let bytes = basic_type(3);
+        let e = element(&mut Cursor::new(&bytes, 0), "TStreamerBasicType", bytes.len()).unwrap();
+        assert_eq!((e.name.as_str(), e.type_code, e.array_length, e.size), ("fValues", 28, 3, 24));
+        // A length no real member has wraps as ROOT's `int` product does, instead of overflowing.
+        let bytes = basic_type(i32::MAX);
+        let e = element(&mut Cursor::new(&bytes, 0), "TStreamerBasicType", bytes.len()).unwrap();
+        assert_eq!(e.size, i32::MAX.wrapping_mul(8));
     }
 }
