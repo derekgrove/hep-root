@@ -252,7 +252,9 @@ pub(crate) fn decode(column: ColumnType, bits: u16, range: Option<(f64, f64)>, d
             Elements::F32((0..n).map(|i| f32::from_bits(bit_packed(data, bits as u32, i) << shift)).collect())
         }
         Real32Quant => {
-            // Integers of `bits` bits mapping 0 ..= 2^bits - 1 linearly onto min ..= max (ROOT's `UnquantizeReals`).
+            // Integers of `bits` bits mapping 0 ..= 2^bits - 1 linearly onto min ..= max (ROOT's `UnquantizeReals`),
+            // multiplied then added as the source writes it. A ROOT built to fuse the two (as clang does for arm64)
+            // differs in the last bits (-2.8e-17 where this gives 0).
             let (min, max) = range.ok_or("a Real32Quant column without a value range")?;
             let scale = (max - min) / ((1u64 << bits) - 1) as f64;
             Elements::F64((0..n).map(|i| (bit_packed(data, bits as u32, i) as f64 * scale + min).min(max)).collect())
