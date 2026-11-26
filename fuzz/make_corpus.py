@@ -1,16 +1,20 @@
 """Seed the fuzz corpora with the object bytes of every histogram, profile, efficiency and graph in the fixtures.
 
-    python fuzz/make_corpus.py        (from the repository root; writes fuzz/corpus/<target>/)
+    python fuzz/make_corpus.py [<corpus directory>]   (from the repository root; default fuzz/corpus; writes <target>/)
 
 Each seed is the target's input: a class selector byte (not for `efficiency`), the key length as two bytes (the
 object's buffer origin) and the uncompressed object bytes. For `decompress` it is the object's length in three
 bytes and its compressed bytes: every compressed object of the fixtures (zlib, LZ4, zstd and LZMA among them) and
-the block files.
+the block files. The `rntuple` seeds are each RNTuple of the fixtures as that target takes it (its anchor's links, its
+first page list and the whole file) and one page of every column type.
 """
 
 import glob
 import os
+import random
 import re
+import struct
+import sys
 
 import uproot
 
@@ -32,6 +36,7 @@ def target(classname):
 
 
 here = os.path.dirname(os.path.abspath(__file__))
+corpus = sys.argv[1] if len(sys.argv) > 1 else os.path.join(here, "corpus")
 for path in sorted(glob.glob(os.path.join(here, "..", "tests", "vectors", "*.root"))):
     file = uproot.open(path)
     for name, classname in file.iterclassnames(recursive=True, cycle=True):
@@ -42,12 +47,12 @@ for path in sorted(glob.glob(os.path.join(here, "..", "tests", "vectors", "*.roo
         chunk, cursor = key.get_uncompressed_chunk_cursor()
         data = chunk.raw_data.tobytes()[cursor.index:]
         assert len(data) == key.fObjlen, (path, name, len(data), key.fObjlen)
-        os.makedirs(os.path.join(here, "corpus", which), exist_ok=True)
+        os.makedirs(os.path.join(corpus, which), exist_ok=True)
         seed = re.sub(r"[^A-Za-z0-9]+", "_", f"{os.path.basename(path)}_{name}")
-        with open(os.path.join(here, "corpus", which, seed), "wb") as out:
+        with open(os.path.join(corpus, which, seed), "wb") as out:
             out.write(selector + key.fKeylen.to_bytes(2, "big") + data)
 
-os.makedirs(os.path.join(here, "corpus", "decompress"), exist_ok=True)
+os.makedirs(os.path.join(corpus, "decompress"), exist_ok=True)
 for path in sorted(glob.glob(os.path.join(here, "..", "tests", "vectors", "*.root"))):
     with open(path, "rb") as raw:
         content = raw.read()
@@ -58,7 +63,7 @@ for path in sorted(glob.glob(os.path.join(here, "..", "tests", "vectors", "*.roo
             continue
         body = content[key.fSeekKey + key.fKeylen:key.fSeekKey + key.fNbytes]
         seed = re.sub(r"[^A-Za-z0-9]+", "_", f"{os.path.basename(path)}_{name}")
-        with open(os.path.join(here, "corpus", "decompress", seed), "wb") as out:
+        with open(os.path.join(corpus, "decompress", seed), "wb") as out:
             out.write(key.fObjlen.to_bytes(3, "little") + body)
 vectors = os.path.join(here, "..", "tests", "vectors")
 plain = os.path.getsize(os.path.join(vectors, "block.bin"))
@@ -66,5 +71,28 @@ for name, algorithm in [("block.xz", b"XZ"), ("block-crc32.xz", b"XZ"), ("block-
     with open(os.path.join(vectors, name), "rb") as raw:
         stream = raw.read()
     block = algorithm + b"\0" + len(stream).to_bytes(3, "little") + plain.to_bytes(3, "little") + stream
-    with open(os.path.join(here, "corpus", "decompress", name.replace(".", "_")), "wb") as out:
+    with open(os.path.join(corpus, "decompress", name.replace(".", "_")), "wb") as out:
         out.write(plain.to_bytes(3, "little") + block)
+
+os.makedirs(os.path.join(corpus, "rntuple"), exist_ok=True)
+for path in sorted(glob.glob(os.path.join(here, "..", "tests", "vectors", "rntuple_*.root"))):
+    file = uproot.open(path)
+    whole = open(path, "rb").read()
+    for name, classname in file.iterclassnames(cycle=False):
+        if classname != "ROOT::RNTuple":
+            continue
+        ntuple = file[name]
+        links = [ntuple.member(m) for m in ["fSeekHeader", "fNBytesHeader", "fLenHeader", "fSeekFooter", "fNBytesFooter", "fLenFooter", "fMaxKeySize"]]
+        groups = ntuple.footer.cluster_group_records
+        page_list = groups[0].page_list_link.locator if groups else None
+        links += [page_list.offset, page_list.num_bytes] if page_list else [0, 0]
+        seed = re.sub(r"[^A-Za-z0-9]+", "_", f"{os.path.basename(path)}_{name}")
+        with open(os.path.join(corpus, "rntuple", seed), "wb") as out:
+            out.write(b"\x01" + struct.pack("<9Q", *links) + whole)
+# One page of each column type, of random bytes: (code, bits).
+generator = random.Random(1)
+for code, bits in [(0, 1), (1, 8), (2, 8), (3, 8), (4, 8), (5, 16), (6, 16), (7, 32), (8, 32), (9, 64), (10, 64), (11, 16), (12, 32), (13, 64), (14, 32), (15, 64), (16, 96), (17, 16), (18, 16), (19, 32), (20, 32), (21, 64), (22, 64), (23, 16), (24, 32), (25, 64), (26, 32), (27, 64), (28, 12), (29, 7)]:
+    elements = 37
+    body = bytes(generator.randrange(256) for _ in range((elements * bits + 7) // 8))
+    with open(os.path.join(corpus, "rntuple", f"page_{code:02x}"), "wb") as out:
+        out.write(b"\x00" + struct.pack("<HHI", code, bits, elements) + body)

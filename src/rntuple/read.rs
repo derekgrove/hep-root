@@ -7,11 +7,10 @@ use std::collections::{BTreeSet, HashMap};
 
 use super::column::{append, compatible, decode, packed_len, ColumnType, Elements};
 use super::format::xxh3;
-use super::{inflate, representations, Field, RNTuple, Structure};
+use super::{inflate, read_spans, representations, Field, RNTuple, Structure};
 use crate::bulk::Values;
 use crate::columns::Kind;
 use crate::error::{Error, Result};
-use crate::file::RootFile;
 use crate::source::ByteSource;
 
 /// The values of a field over a range of entries (`RootFile::read_field`). Offsets start at 0 and hold one more
@@ -226,8 +225,8 @@ struct Got {
 /// (cluster, physical column, page).
 type PageKey = (usize, usize, usize);
 
-struct Reader<'a, S: ByteSource> {
-    file: &'a RootFile<S>,
+struct Reader<'a, B: ByteSource + ?Sized> {
+    source: &'a B,
     nt: &'a RNTuple,
     /// Pages read, decoded.
     pages: HashMap<PageKey, Elements>,
@@ -238,7 +237,7 @@ struct Reader<'a, S: ByteSource> {
     shapes: HashMap<usize, Shape>,
 }
 
-impl<S: ByteSource> Reader<'_, S> {
+impl<B: ByteSource + ?Sized> Reader<'_, B> {
     fn name(&self, field: usize) -> String {
         format!("RNTuple {}, field {}", self.nt.name, self.nt.path(field))
     }
@@ -362,7 +361,7 @@ impl<S: ByteSource> Reader<'_, S> {
             }
             spans.push((page.locator.offset, size));
         }
-        let raws = self.file.rntuple_spans(&spans, "an RNTuple page")?;
+        let raws = read_spans(self.source, &spans, "an RNTuple page")?;
         for ((cluster, id, index), raw) in keys.into_iter().zip(raws) {
             let page = nt.clusters[cluster].columns[id].pages[index];
             let column = &nt.columns[id];
@@ -481,12 +480,13 @@ impl<S: ByteSource> Reader<'_, S> {
                     if tag == 0 {
                         continue;
                     }
+                    let next = index.checked_add(1).ok_or_else(|| Error::format(got.at, format!("{}: variant item index {index}", self.name(field))))?;
                     // The items of one alternative follow each other within the cluster, as ROOT writes them.
                     let range = &mut ranges[tag as usize - 1];
                     match range {
-                        Some((_, end)) if *end == index => *end += 1,
+                        Some((_, end)) if *end == index => *end = next,
                         Some((start, end)) => return Err(Error::Unsupported(format!("{}: alternative {} holds items {start} to {end} then {index}, not one run", self.name(field), tag - 1))),
-                        None => *range = Some((index, index + 1)),
+                        None => *range = Some((index, next)),
                     }
                 }
                 let mut alternatives = Vec::with_capacity(f.children.len());
@@ -516,10 +516,11 @@ fn rebase(start: u64, ends: &[u64]) -> Vec<u64> {
     std::iter::once(0).chain(ends.iter().map(|e| e - start)).collect()
 }
 
-pub(crate) fn read_field<S: ByteSource>(file: &RootFile<S>, nt: &RNTuple, path: &str, first: u64, last: u64) -> Result<FieldData> {
+pub(crate) fn read_field<B: ByteSource + ?Sized>(source: &B, nt: &RNTuple, path: &str, first: u64, last: u64) -> Result<FieldData> {
     let chain = nt.chain(path).ok_or_else(|| Error::KeyNotFound(format!("RNTuple {} has no field {path}", nt.name)))?;
     if first > last || last > nt.entries {
-        return Err(Error::Unsupported(format!("RNTuple {}, field {path}: entries {first} to {last} are not in the RNTuple ({} entries)", nt.name, nt.entries)));
+        let entry = if first > last { first } else { last };
+        return Err(Error::EntryOutOfRange { entry: entry.min(i64::MAX as u64) as i64, entries: nt.entries.min(i64::MAX as u64) as i64 });
     }
     let at = nt.clusters.partition_point(|c| c.first_entry + c.entries <= first);
     let parts: Vec<(usize, u64, u64)> = nt.clusters[at..]
@@ -529,7 +530,7 @@ pub(crate) fn read_field<S: ByteSource>(file: &RootFile<S>, nt: &RNTuple, path: 
         .filter(|(_, c)| c.entries > 0)
         .map(|(i, c)| (at + i, first.max(c.first_entry) - c.first_entry, last.min(c.first_entry + c.entries) - c.first_entry))
         .collect();
-    let mut reader = Reader { file, nt, pages: HashMap::new(), wanted: BTreeSet::new(), building: false, shapes: HashMap::new() };
+    let mut reader = Reader { source, nt, pages: HashMap::new(), wanted: BTreeSet::new(), building: false, shapes: HashMap::new() };
     let (top, below) = (chain[0], &chain[1..]);
     loop {
         for &(cluster, from, to) in &parts {

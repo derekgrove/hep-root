@@ -2,7 +2,8 @@
 //!
 //! Read: TFile headers and keys, directory trees, TTree/TBranch metadata, compressed TBaskets,
 //! flat and jagged numeric columns, split members, unsplit numeric `std::vector` values and scalar strings;
-//! histograms (TH1, TH2, TH3 of every kind), profiles, efficiencies and graphs anywhere in the directory tree.
+//! histograms (TH1, TH2, TH3 of every kind), profiles, efficiencies and graphs anywhere in the directory tree;
+//! RNTuples of format 1 ([`mod@rntuple`]: the schema, and any field over a range of entries).
 //! Positioned local or remote reads are counted. Written ([`mod@write`]): directories, histograms (TH1, TH2, TH3 of
 //! every kind, with axis titles and bin labels), profiles, graphs and flat trees of numbers, as ROOT 6 writes them.
 //! No experiment formats or EDM classes are assumed.

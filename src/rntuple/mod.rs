@@ -23,6 +23,8 @@ use std::collections::BTreeMap;
 
 pub use column::ColumnType;
 pub use format::{parse_anchor, Anchor, Locator, Page};
+#[doc(hidden)]
+pub use format::xxh3;
 pub use read::FieldData;
 
 use crate::decompress::decompress;
@@ -352,7 +354,7 @@ fn assemble_clusters(groups: &[format::GroupRecord], lists: Vec<Vec<format::Clus
             if record.first_entry != next {
                 return Err(Error::format(group.page_list.offset, format!("RNTuple cluster of group {g} starts at entry {}, the one before ends at {next}", record.first_entry)));
             }
-            next = record.first_entry + record.entries;
+            next = record.first_entry.checked_add(record.entries).ok_or_else(|| Error::format(group.page_list.offset, "RNTuple cluster entries overflow"))?;
             if record.columns.len() > columns.len() {
                 return Err(Error::format(group.page_list.offset, format!("RNTuple page list holds {} columns, the schema {}", record.columns.len(), columns.len())));
             }
@@ -391,18 +393,99 @@ fn assemble_clusters(groups: &[format::GroupRecord], lists: Vec<Vec<format::Clus
     Ok((clusters, next))
 }
 
-impl<S: ByteSource> RootFile<S> {
-    /// Bytes `(offset, length)` of the file, each checked to lie inside it before anything is read.
-    fn rntuple_spans(&self, spans: &[(u64, u64)], what: &str) -> Result<Vec<Vec<u8>>> {
-        let size = self.source().len();
-        for &(offset, len) in spans {
-            if offset.checked_add(len).is_none_or(|end| end > size) {
-                return Err(Error::format(offset, format!("{what} of {len} bytes at byte {offset} runs past the end of the file ({size} bytes)")));
+/// Bytes `(offset, length)` of `source`, each checked to lie inside it before anything is read, read as
+/// `RootFile::read_spans` reads them: joined where less than 8 kB apart, all ranges asked for at once.
+pub(crate) fn read_spans<B: ByteSource + ?Sized>(source: &B, spans: &[(u64, u64)], what: &str) -> Result<Vec<Vec<u8>>> {
+    const GAP: u64 = 8 * 1024;
+    let size = source.len();
+    let mut asked = Vec::with_capacity(spans.len());
+    for &(offset, len) in spans {
+        match offset.checked_add(len) {
+            Some(end) if end <= size => asked.push((offset, len as usize)),
+            _ => return Err(Error::format(offset, format!("{what} of {len} bytes at byte {offset} runs past the end of the file ({size} bytes)"))),
+        }
+    }
+    let ranges = crate::source::joined(&asked, GAP);
+    let raws = source.read_ranges(&ranges)?;
+    // Each span lies whole in the last range that begins at or before it.
+    Ok(asked
+        .iter()
+        .map(|&(offset, len)| {
+            let at = ranges.partition_point(|(first, _)| *first <= offset) - 1;
+            let from = (offset - ranges[at].0) as usize;
+            raws[at][from..from + len].to_vec()
+        })
+        .collect())
+}
+
+/// The RNTuple `name` whose anchor is `anchor`, its envelopes read from `source`: what `RootFile::rntuple` does once
+/// it has the anchor. Public for the fuzz targets, which make the bytes of an RNTuple without a ROOT file around it.
+#[doc(hidden)]
+pub fn open_with_anchor<B: ByteSource + ?Sized>(source: &B, anchor: Anchor, name: &str) -> Result<RNTuple> {
+    let max = anchor.max_key_size;
+    for (what, nbytes) in [("header", anchor.nbytes_header), ("footer", anchor.nbytes_footer)] {
+        if max > 0 && nbytes > max {
+            return Err(Error::Unsupported(format!("RNTuple {name}: its {what} envelope of {nbytes} bytes spans several keys (maximum key size {max})")));
+        }
+    }
+    let raw = read_spans(source, &[(anchor.seek_header, anchor.nbytes_header), (anchor.seek_footer, anchor.nbytes_footer)], "an RNTuple envelope")?;
+    let header = format::parse_header(&inflate(&raw[0], anchor.len_header, "RNTuple header envelope", anchor.seek_header)?, anchor.seek_header)?;
+    let footer = format::parse_footer(&inflate(&raw[1], anchor.len_footer, "RNTuple footer envelope", anchor.seek_footer)?, anchor.seek_footer, header.checksum)?;
+    let (mut fields, mut columns, mut aliases) = (Vec::new(), Vec::new(), Vec::new());
+    add_schema(&mut fields, &mut columns, &mut aliases, header.schema, false)?;
+    add_schema(&mut fields, &mut columns, &mut aliases, footer.extension, true)?;
+    attach_columns(&mut fields, &mut columns, &aliases, anchor.seek_header)?;
+    for group in &footer.groups {
+        if max > 0 && group.page_list.size > max {
+            return Err(Error::Unsupported(format!("RNTuple {name}: a page list of {} bytes spans several keys (maximum key size {max})", group.page_list.size)));
+        }
+    }
+    let spans: Vec<(u64, u64)> = footer.groups.iter().map(|g| (g.page_list.offset, g.page_list.size)).collect();
+    let mut lists = Vec::with_capacity(spans.len());
+    for (group, raw) in footer.groups.iter().zip(read_spans(source, &spans, "an RNTuple page list")?) {
+        let data = inflate(&raw, group.page_list_length, "RNTuple page list envelope", group.page_list.offset)?;
+        lists.push(format::parse_page_list(&data, group.page_list.offset, header.checksum)?);
+    }
+    let (clusters, entries) = assemble_clusters(&footer.groups, lists, &fields, &columns)?;
+    Ok(RNTuple { name: header.name, description: header.description, writer: header.writer, anchor, entries, fields, columns, clusters })
+}
+
+/// `RootFile::read_field` over any source holding the RNTuple's pages. Public for the fuzz targets.
+#[doc(hidden)]
+pub fn read_field_from<B: ByteSource + ?Sized>(source: &B, ntuple: &RNTuple, path: &str, first: u64, last: u64) -> Result<FieldData> {
+    read::read_field(source, ntuple, path, first, last)
+}
+
+/// One page's bytes on disk (`body`, compressed unless it holds exactly the elements' bytes) decoded as a column of
+/// `code` and `bits`, then converted to every field type the column can be read as; returns the number of elements.
+/// Public for the fuzz targets.
+#[doc(hidden)]
+pub fn decode_page(code: u16, bits: u16, range: Option<(f64, f64)>, body: &[u8], elements: u32) -> Result<usize> {
+    let column_type = ColumnType::from_code(code);
+    match column_type.bit_range() {
+        None => return Err(Error::Unsupported(format!("column type {code:#x}"))),
+        Some((lo, hi)) if bits < lo || bits > hi => return Err(Error::format(0, format!("{column_type:?} column of {bits} bits"))),
+        _ => {}
+    }
+    if column_type == ColumnType::Real32Quant && !range.is_some_and(|(min, max)| min.is_finite() && max.is_finite() && min < max) {
+        return Err(Error::format(0, format!("quantized column of value range {range:?}")));
+    }
+    let len = column::packed_len(elements as u64, bits).ok_or_else(|| Error::format(0, "page length overflows"))?;
+    let data = inflate(body, len, "page", 0)?;
+    let decoded = column::decode(column_type, bits, range, &data, elements as usize).map_err(|m| Error::format(0, m))?;
+    use crate::columns::Kind::*;
+    for kind in [Bool, I8, U8, I16, U16, I32, U32, I64, U64, F32, F64] {
+        if column::compatible(kind, false, column_type) {
+            let mut out = Vec::new();
+            if column::append(&decoded, column_type, kind, &mut out).is_ok() {
+                assert_eq!(out.len(), decoded.len() * kind.size());
             }
         }
-        self.read_spans(spans)
     }
+    Ok(decoded.len())
+}
 
+impl<S: ByteSource> RootFile<S> {
     /// The RNTuple behind `key` (class `ROOT::RNTuple`): its schema and clusters, from its anchor, header, footer
     /// and page lists.
     pub fn rntuple(&self, key: &Key) -> Result<RNTuple> {
@@ -413,32 +496,7 @@ impl<S: ByteSource> RootFile<S> {
         }
         let (object, origin) = self.read_object(key)?;
         let anchor = parse_anchor(&object, key.seek_key + origin)?;
-        let max = anchor.max_key_size;
-        for (what, nbytes) in [("header", anchor.nbytes_header), ("footer", anchor.nbytes_footer)] {
-            if max > 0 && nbytes > max {
-                return Err(Error::Unsupported(format!("RNTuple {}: its {what} envelope of {nbytes} bytes spans several keys (maximum key size {max})", key.name)));
-            }
-        }
-        let raw = self.rntuple_spans(&[(anchor.seek_header, anchor.nbytes_header), (anchor.seek_footer, anchor.nbytes_footer)], "an RNTuple envelope")?;
-        let header = format::parse_header(&inflate(&raw[0], anchor.len_header, "RNTuple header envelope", anchor.seek_header)?, anchor.seek_header)?;
-        let footer = format::parse_footer(&inflate(&raw[1], anchor.len_footer, "RNTuple footer envelope", anchor.seek_footer)?, anchor.seek_footer, header.checksum)?;
-        let (mut fields, mut columns, mut aliases) = (Vec::new(), Vec::new(), Vec::new());
-        add_schema(&mut fields, &mut columns, &mut aliases, header.schema, false)?;
-        add_schema(&mut fields, &mut columns, &mut aliases, footer.extension, true)?;
-        attach_columns(&mut fields, &mut columns, &aliases, anchor.seek_header)?;
-        for group in &footer.groups {
-            if max > 0 && group.page_list.size > max {
-                return Err(Error::Unsupported(format!("RNTuple {}: a page list of {} bytes spans several keys (maximum key size {max})", key.name, group.page_list.size)));
-            }
-        }
-        let spans: Vec<(u64, u64)> = footer.groups.iter().map(|g| (g.page_list.offset, g.page_list.size)).collect();
-        let mut lists = Vec::with_capacity(spans.len());
-        for (group, raw) in footer.groups.iter().zip(self.rntuple_spans(&spans, "an RNTuple page list")?) {
-            let data = inflate(&raw, group.page_list_length, "RNTuple page list envelope", group.page_list.offset)?;
-            lists.push(format::parse_page_list(&data, group.page_list.offset, header.checksum)?);
-        }
-        let (clusters, entries) = assemble_clusters(&footer.groups, lists, &fields, &columns)?;
-        Ok(RNTuple { name: header.name, description: header.description, writer: header.writer, anchor, entries, fields, columns, clusters })
+        open_with_anchor(self.source(), anchor, &key.name)
     }
 
     /// The RNTuple at `path` (`name` or `dir/sub/name`), found as `key_at` finds it.
@@ -451,7 +509,7 @@ impl<S: ByteSource> RootFile<S> {
     /// inside its ancestors, each holding only the branch that leads to it: `jets._0.pt` of a `std::vector<Jet>` is a
     /// `Collection` of `Record`s holding `pt` alone.
     pub fn read_field(&self, ntuple: &RNTuple, path: &str, first: u64, last: u64) -> Result<FieldData> {
-        read::read_field(self, ntuple, path, first, last)
+        read::read_field(self.source(), ntuple, path, first, last)
     }
 }
 

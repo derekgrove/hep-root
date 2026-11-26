@@ -6,7 +6,7 @@ use crate::cursor::{Cursor, BYTE_COUNT_MASK};
 use crate::error::{Error, Result};
 
 /// The XxHash-3 (64 bits, seed 0) the format uses for every checksum.
-pub(crate) fn xxh3(data: &[u8]) -> u64 {
+pub fn xxh3(data: &[u8]) -> u64 {
     xxhash_rust::xxh3::xxh3_64(data)
 }
 

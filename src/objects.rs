@@ -14,7 +14,8 @@ use crate::source::ByteSource;
 pub enum ObjectKind {
     /// A `TTree`, `TNtuple` or `TNtupleD` (`RootFile::tree_at`).
     Tree,
-    /// An RNTuple, which this crate does not read.
+    /// An RNTuple: `ROOT::RNTuple`, format 1 (`RootFile::rntuple_at`, `read_field`), or the pre-release
+    /// `ROOT::Experimental::RNTuple`, which `rntuple_at` refuses.
     RNTuple,
     /// A `TH1`, `TH2` or `TH3` of kind C, S, I, L, F or D (`RootFile::histogram_at`, `histogram2d_at`,
     /// `histogram3d_at`, `any_histogram_at`).

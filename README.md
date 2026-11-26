@@ -7,7 +7,8 @@ efficiencies and graphs saved anywhere in the file's directories
 ([below](#histograms-profiles-efficiencies-and-graphs)), and it writes files of histograms and flat trees that ROOT,
 uproot, `hadd` and CMS Combine read ([below](#writing-files)). Compressed baskets
 are read in every codec ROOT writes (zlib, LZ4, zstd, LZMA), and so is the last basket of a branch when ROOT kept it,
-uncompressed, inside the tree record instead of the file. Use it to get event columns out of
+uncompressed, inside the tree record instead of the file. It reads RNTuples too ([below](#rntuples)). Use it to get
+event columns out of
 NanoAOD files or analysis ntuples from Rust, quickly: a whole run of entries of a branch comes
 back in one call, with its baskets fetched in as few reads as possible.
 
@@ -43,7 +44,7 @@ implement `ByteSource` for it, and `RootFile::stats` says how many reads and byt
 `source::joined` joins byte ranges across short gaps as the reader does, for a source that fetches ahead.
 
 It knows nothing of any experiment; [`cms-edm`](https://crates.io/crates/cms-edm) adds CMS's
-data tiers and EDM objects on top of it. Not read: RNTuples, vectors of strings, nested vectors
+data tiers and EDM objects on top of it. Not read in trees: vectors of strings, nested vectors
 and vectors of arbitrary objects. Minimum Rust version: 1.87.
 
 ## Histograms, profiles, efficiencies and graphs
@@ -93,6 +94,44 @@ fn main() -> Result<(), hep_root::Error> {
 
 `examples/objects_json.rs` prints every such object of a file as one JSON line, and
 `tests/vectors/compare_with_uproot.py` checks those lines against uproot.
+
+## RNTuples
+
+`rntuple_at` opens an RNTuple (`ROOT::RNTuple`, the format ROOT 6.34 and later write): its name, description,
+entries, clusters and the tree of its fields, each with its C++ type. `read_field` reads one field (or a subfield, by
+its dotted name) over a range of entries, fetching only the pages those entries need, in one coalesced read per level
+of nesting. The values come back as `FieldData`: numbers as `Values` (as the tree reader returns them), strings,
+collections as offsets and items, records as their members, optionals with their validity, fixed-size arrays and
+variants with their tags. Every checksum is verified, every column encoding is decoded (split, zigzag, delta,
+half-precision, truncated and quantized reals, bits), and fields added while writing, projected fields and fields
+with several column representations read as ROOT reads them.
+
+```rust
+use hep_root::{FieldData, LocalFile, RootFile};
+
+fn main() -> Result<(), hep_root::Error> {
+    let file = RootFile::open(LocalFile::open("tests/vectors/rntuple_projected.root")?)?;
+    let ntuple = file.rntuple_at("projected")?;
+    for (path, field) in ntuple.walk() {
+        println!("{path}: {}", field.type_name);
+    }
+    // A collection of numbers, as the tree reader returns a jagged branch: items and their counts.
+    let jet_pt = file.read_field(&ntuple, "jet_pt", 0, ntuple.entries)?.into_values().expect("numbers");
+    assert_eq!(jet_pt.counts.as_deref(), Some(&[0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3][..]));
+    // A collection of records: offsets, then each member over all the items.
+    let FieldData::Collection { offsets, items } = file.read_field(&ntuple, "jets", 4, 8)? else { unreachable!() };
+    assert_eq!(offsets, [0, 0, 1, 3, 6]);
+    assert!(matches!(*items, FieldData::Record { len: 6, .. }));
+    Ok(())
+}
+```
+
+Refused with `Error::Unsupported`, naming what: the pre-release format (`ROOT::Experimental::RNTuple`), a format
+epoch above 1, feature flags (format 1.0 defines none), sharded clusters, locators that are not file ranges (DAOS),
+blobs split over several keys (longer than the anchor's maximum key size, 1 GiB by default), and the values of
+fields stored by the ROOT streamer or of types this reader does not interpret; the other fields of the RNTuple read
+as usual. `examples/rntuple_json.rs` prints every RNTuple of a file as JSON lines, and
+`tests/vectors/compare_rntuple.py` compares them with uproot and with ROOT's own `RNTupleReader`.
 
 ## Writing files
 

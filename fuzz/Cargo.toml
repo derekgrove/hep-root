@@ -51,3 +51,10 @@ path = "fuzz_targets/decompress.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "rntuple"
+path = "fuzz_targets/rntuple.rs"
+test = false
+doc = false
+bench = false
