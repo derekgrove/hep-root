@@ -19,7 +19,8 @@ thiserror = "2"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 lz4_flex = { version = "0.11", default-features = false, features = ["safe-decode", "std"] }
 ruzstd = "0.8.3"
-lzma-rs = "0.3"
+# XZ streams are decoded into a buffer of the size the block gives and with a capped dictionary (src/decompress.rs).
+xz4rust = { version = "0.2.3", default-features = false, features = ["alloc", "crc64", "sha256", "no_unsafe"] }
 xxhash-rust = { version = "0.8", features = ["xxh64"] }
 serde_json = "1"
 sha2 = "0.10"

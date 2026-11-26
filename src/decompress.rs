@@ -16,10 +16,17 @@ fn failure(algorithm: &str, message: impl std::fmt::Display) -> Error {
     Error::Compression { algorithm: algorithm.to_string(), message: message.to_string() }
 }
 
+/// The most bytes one block holds, compressed or not: its sizes are 24 bits wide.
+const BLOCK_LIMIT: usize = 0xff_ffff;
+
 /// Decompress `body` (the bytes following a `TKey` header) into exactly
 /// `object_len` bytes.
+///
+/// Memory follows what the blocks produce, not what `object_len` claims: an object of one block (most are) is
+/// allocated whole, a longer one grows block by block, and each block is decoded into no more than the bytes its own
+/// header says (less than 16 MiB), plus for XZ the dictionary its stream declares (at most [`XZ_DICTIONARY_LIMIT`]).
 pub fn decompress(body: &[u8], object_len: usize) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(object_len);
+    let mut out = Vec::with_capacity(object_len.min(BLOCK_LIMIT));
     let mut pos = 0;
     while out.len() < object_len {
         if body.len() < pos + HEADER {
@@ -112,10 +119,38 @@ fn zstd(block: &[u8], uncompressed: usize) -> Result<Vec<u8>> {
     Ok(out)
 }
 
+/// The largest LZMA2 dictionary an XZ stream may declare: 64 MiB, what the highest xz preset declares and so the most
+/// ROOT (compression levels 1 to 9) and Python's `lzma` write. A stream declaring more is refused before anything is
+/// allocated for it.
+pub const XZ_DICTIONARY_LIMIT: usize = 64 << 20;
+
 fn xz(block: &[u8], uncompressed: usize) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(uncompressed);
-    let mut reader = std::io::BufReader::new(block);
-    lzma_rs::xz_decompress(&mut reader, &mut out).map_err(|error| failure("xz", format!("{error:?}")))?;
+    // Decoded into a buffer of exactly the bytes the block header gives (a 24-bit size, so less than 16 MiB): a
+    // stream that would produce more stops there. The dictionary is allocated once the stream's own header is read,
+    // as large as that header says and never above the limit.
+    let mut decoder = xz4rust::XzDecoder::in_heap_with_alloc_dict_size(0, XZ_DICTIONARY_LIMIT);
+    let mut out = vec![0u8; uncompressed];
+    let (mut read, mut written) = (0, 0);
+    loop {
+        let step = decoder.decode(&block[read..], &mut out[written..]).map_err(|error| match error {
+            xz4rust::XzError::NeedsLargerInputBuffer => failure("xz", format!("the stream is cut short after {} bytes ({written} bytes produced)", block.len())),
+            xz4rust::XzError::DictionaryTooLarge(size) => failure("xz", format!("the stream declares a dictionary of {size} bytes; at most {XZ_DICTIONARY_LIMIT} are allocated")),
+            other => failure("xz", other),
+        })?;
+        read += step.input_consumed();
+        written += step.output_produced();
+        if step.is_end_of_stream() {
+            break;
+        }
+        if !step.made_progress() {
+            let why = if read == block.len() { "is cut short" } else { "holds more than the block header says" };
+            return Err(failure("xz", format!("the stream {why} ({read} of {} bytes read, {written} of {uncompressed} produced)", block.len())));
+        }
+    }
+    if read != block.len() {
+        return Err(failure("xz", format!("{} bytes follow the end of the stream", block.len() - read)));
+    }
+    out.truncate(written);
     Ok(out)
 }
 
@@ -180,6 +215,76 @@ mod tests {
         assert_eq!(decompress(&zst, plain.len()).unwrap(), plain);
         let xz = block(b"XZ", include_bytes!("../tests/vectors/block.xz"), plain.len());
         assert_eq!(decompress(&xz, plain.len()).unwrap(), plain);
+    }
+
+    /// The message of the error decompressing an XZ `stream` in a block that says it holds `uncompressed` bytes.
+    fn xz_error(stream: &[u8], uncompressed: usize) -> String {
+        match decompress(&block(b"XZ", stream, uncompressed), uncompressed) {
+            Err(Error::Compression { algorithm, message }) if algorithm == "xz" || algorithm == "XZ" => message,
+            other => panic!("an xz error expected, not {other:?}"),
+        }
+    }
+
+    #[test]
+    fn xz_with_each_integrity_check() {
+        let plain = include_bytes!("../tests/vectors/block.bin");
+        // CRC32 as ROOT writes, CRC64 as Python's lzma and the xz program write, and SHA-256.
+        for stream in [&include_bytes!("../tests/vectors/block-crc32.xz")[..], include_bytes!("../tests/vectors/block.xz"), include_bytes!("../tests/vectors/block-sha256.xz")] {
+            assert_eq!(decompress(&block(b"XZ", stream, plain.len()), plain.len()).unwrap(), plain);
+            // A changed byte of the content fails the check.
+            let mut changed = stream.to_vec();
+            changed[40] ^= 1;
+            xz_error(&changed, plain.len());
+        }
+    }
+
+    #[test]
+    fn xz_streams_that_are_not_what_their_block_says() {
+        let plain = include_bytes!("../tests/vectors/block.bin");
+        let stream = include_bytes!("../tests/vectors/block-crc32.xz");
+        // Cut short anywhere, or followed by another byte.
+        for len in 0..stream.len() {
+            xz_error(&stream[..len], plain.len());
+        }
+        let mut longer = stream.to_vec();
+        longer.push(0);
+        assert!(xz_error(&longer, plain.len()).contains("1 bytes follow the end of the stream"));
+        // More content than the block says, and less.
+        assert!(xz_error(stream, plain.len() - 1).contains("holds more than the block header says"));
+        assert!(matches!(decompress(&block(b"XZ", stream, plain.len() + 1), plain.len() + 1), Err(Error::Compression { .. })));
+        // 64 MiB of zeros in a block that says 100 bytes, and in one that says the most a block can.
+        let zeros = include_bytes!("../tests/vectors/zeros.xz");
+        assert!(xz_error(zeros, 100).contains("holds more than the block header says"));
+        assert!(xz_error(zeros, 0xff_ffff).contains("holds more than the block header says"));
+        // The stream footer's backward size at its largest (the decoder used before 0.4 overflowed adding one to it).
+        let mut footer = stream.to_vec();
+        let at = footer.len() - 8;
+        footer[at..at + 4].copy_from_slice(&[0xff; 4]);
+        xz_error(&footer, plain.len());
+    }
+
+    #[test]
+    fn xz_dictionary_limit() {
+        let plain = include_bytes!("../tests/vectors/block.bin");
+        // block.xz declares 64 MiB, the limit, and is read (xz_with_each_integrity_check). The next size up, 96 MiB,
+        // is refused: the dictionary byte of the block header (after the 12-byte stream header: its size, flags,
+        // filter 0x21 with one byte of properties) is changed and the header's CRC32 set again.
+        let mut stream = include_bytes!("../tests/vectors/block-crc32.xz").to_vec();
+        assert_eq!(stream[12..17], [0x02, 0x00, 0x21, 0x01, 22], "an 8 MiB dictionary in a 12-byte block header");
+        // 28 is 64 MiB, 29 is 96 MiB, 39 is 3 GiB, and 40 (4 GiB less one byte) is a size the decoder does not know.
+        for (byte, refusal) in [(28, None), (29, Some("declares a dictionary of 100663296 bytes")), (39, Some("declares a dictionary of 3221225472 bytes")), (40, Some(""))] {
+            stream[16] = byte;
+            let mut crc = flate2::Crc::new();
+            crc.update(&stream[12..20]);
+            stream[20..24].copy_from_slice(&crc.sum().to_le_bytes());
+            let read = decompress(&block(b"XZ", &stream, plain.len()), plain.len());
+            match (refusal, read) {
+                (None, Ok(read)) => assert_eq!(read, plain),
+                (Some(why), Err(Error::Compression { message, .. })) => assert!(message.contains(why), "{message}"),
+                (_, other) => panic!("dictionary byte {byte}: {other:?}"),
+            }
+        }
+        assert_eq!(XZ_DICTIONARY_LIMIT, 64 << 20);
     }
 
     #[test]
