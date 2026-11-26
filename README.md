@@ -93,15 +93,19 @@ fn main() -> Result<(), hep_root::Error> {
 
 ## Writing files
 
-`hep_root::write` writes ROOT files without ROOT: nested directories, `TH1F` and `TH1D` histograms (fixed or
-variable bins, with or without sums of squared weights, axis titles) and flat trees of numbers (one value per entry,
-`bool`, 8- to 64-bit integers, `f32`, `f64`), uncompressed or zlib-compressed. ROOT (6.34 and 6.38), uproot, `hadd`
-and CMS Combine read them; the records are laid out as ROOT 6.38 writes them, and `tests/write.rs` compares them byte
-for byte with a file ROOT wrote for the same content. A histogram's `contents` hold the underflow and overflow cells,
-as `Histogram1D`'s do, so one read with `histogram_at` is written back with `Histogram::from(&h)`: its numbers, the
-statistics ROOT stored with it, its axis titles and its bin error option (an integer kind as a `TH1D`; bin labels and
-drawing attributes are not written). Files are built in memory and written in one go, with 32-bit positions: up to
-2,000,000,000 bytes in all, and 1 GiB for one histogram or one column of a tree.
+`hep_root::write` writes ROOT files without ROOT: nested directories; histograms of one, two and three dimensions
+and every content kind (`TH1C` to `TH3D`: fixed or variable bins, with or without sums of squared weights, titles
+and bin labels on any axis they bin); profiles (`TProfile`, `TProfile2D`); graphs (`TGraph`, `TGraphErrors`,
+`TGraphAsymmErrors`); and flat trees of numbers (one value per entry, `bool`, 8- to 64-bit integers, `f32`, `f64`),
+uncompressed or zlib-compressed. ROOT (6.34 and 6.38), uproot, `hadd` and CMS Combine read them, and ROOT can open
+them in update mode; the records are laid out as ROOT 6.38 writes them, and `tests/write.rs` compares them byte for
+byte with a file ROOT wrote for the same content. Statistics not given are those `TH1::ResetStats` computes from the
+bins. A histogram's `contents` hold the underflow and overflow cells, in ROOT's global-bin order, as the readers'
+do, so one read is written back with `Histogram::from(&h)` (likewise `Profile::from`, `Graph::from`): its class,
+numbers, the statistics ROOT stored with it, its axis titles and bin labels, its bin error option (and a profile's
+bin entries and error mode, a graph's points and errors); drawing attributes, attached functions and a graph's
+histogram are not written. Files are built in memory and written in one go, with 32-bit positions: up to
+2,000,000,000 bytes in all, and 1 GiB for one object or one column of a tree.
 
 ```rust,no_run
 use hep_root::write::{Axis, Column, Directory, Histogram, HistogramClass, Options, Tree};

@@ -36,8 +36,9 @@ const CLIP_FRAME: u32 = 1 << 10;
 /// `ex_low` and `ex_high` (and `ey_low` and `ey_high`), which must be equal; a `TGraph` has no errors (the four
 /// vectors empty). Values are written as given, non-finite ones included.
 ///
-/// Written as ROOT writes a graph it has not drawn: ROOT's default attributes, an empty list of functions, no
-/// histogram (`fHistogram`, which holds the axis titles of a drawn graph) and no drawing option.
+/// Written as ROOT writes a graph it has not drawn and its directory holds: ROOT's default attributes, the `TObject`
+/// bits `kMustCleanup` and `kClipFrame`, an empty list of functions, no histogram (`fHistogram`, which holds the axis
+/// titles of a drawn graph) and no drawing option.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Graph {
     pub class: GraphClass,
@@ -193,10 +194,13 @@ fn points(b: &mut Buf, v: &[f64]) {
 }
 
 impl From<&crate::graph::Graph> for Graph {
-    /// The graph as read, to write back: its class, name, title, points, errors, `fMinimum` and `fMaximum`.
+    /// The graph as read, to write back: its class, name, title, points, errors, `fMinimum` and `fMaximum`. Read
+    /// back, it equals the graph read (`tests/write.rs` checks this on every graph of `objects.root`).
     ///
-    /// Not carried: the drawing attributes (ROOT's defaults are written), the functions fitted to it, its histogram
-    /// (`fHistogram`: axis titles and ranges of a drawn graph) and its drawing option, none of which the reader keeps.
+    /// Not carried: the drawing attributes (ROOT's defaults are written), the `TObject` bits (written with
+    /// `kMustCleanup` and `kClipFrame`, as ROOT writes a graph its directory holds), and what the reader does not
+    /// keep: the functions fitted to it, its histogram (`fHistogram`: axis titles and ranges of a drawn graph) and
+    /// its drawing option.
     fn from(g: &crate::graph::Graph) -> Self {
         let class = match g.class_name.as_str() {
             "TGraphErrors" => GraphClass::TGraphErrors,

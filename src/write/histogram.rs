@@ -219,6 +219,8 @@ pub struct Histogram {
     pub class: HistogramClass,
     /// The key and object name: not empty, without `/`.
     pub name: String,
+    /// The title, written as given (ROOT's constructors split a title `"title;x;y;z"` into the axis titles; this
+    /// writer does not: set `x_title`, `y_title` and `z_title`).
     pub title: String,
     /// The binning of x, then of y and z: one axis for each dimension of `class`.
     pub axes: Vec<Axis>,
@@ -656,14 +658,18 @@ fn taxis(b: &mut Buf, classes: &mut Classes, name: &str, title: &str, axis: &Axi
 
 impl From<&Histogram1D> for Histogram {
     /// The histogram as read, to write back: its class (a `TProfile`'s base as a `TH1D`), name, title, binning,
-    /// contents, `fSumw2`, `fEntries`, the stored statistics, the titles of its three axes, the bin labels of its x
-    /// axis and its bin error option.
+    /// contents (an integer kind's as the reader widened them: a `TH1L` count above 2^53 is the double it was rounded
+    /// to), `fSumw2`, `fEntries`, the stored statistics, the titles of its three axes, the bin labels of its x axis
+    /// (bin and text, in the order of the list) and its bin error option. Read back, it equals the histogram read
+    /// in every field the reader returns, given ROOT's default drawing attributes (`tests/write.rs` checks this on
+    /// every histogram of `objects.root`).
     ///
-    /// Not carried: the drawing attributes of the histogram and its axes (ROOT's defaults are written), the axes'
-    /// `fBits2` (set from the labels as `TAxis::SetBinLabel` sets it, see [`Histogram`]), labels on its y and z
-    /// axes, the range of those axes (ROOT gives them one bin from 0 to 1), and what the reader does not keep either:
-    /// the functions attached to the histogram, its drawing option, contour levels, fixed minimum and maximum,
-    /// buffer and `fStatOverflows`.
+    /// Not carried: the drawing attributes of the histogram and of its axes (`AxisAttributes`: ROOT's defaults are
+    /// written), the axes' `fBits2` (set from the labels as `TAxis::SetBinLabel` sets it, see [`Histogram`]), an
+    /// axis range (`fFirst`, `fLast`: none is written), labels on its y and z axes and the range of those axes (ROOT
+    /// gives them one bin from 0 to 1), the `TObject` bits (written with `kMustCleanup`, as ROOT writes an object
+    /// its directory holds), and what the reader does not keep: the functions attached to the histogram, its
+    /// drawing option, contour levels, fixed minimum and maximum, normalisation factor, buffer and `fStatOverflows`.
     fn from(h: &Histogram1D) -> Self {
         let class = HistogramClass::from_name(&h.class_name).filter(|c| c.dimension() == 1).unwrap_or(TH1D);
         let mut w = Histogram::new(class, h.name.clone(), h.title.clone(), Axis::of(&h.x_axis));
@@ -682,7 +688,8 @@ impl From<&Histogram1D> for Histogram {
 
 impl From<&Histogram2D> for Histogram {
     /// The histogram as read, to write back: as for [`Histogram1D`], with the binning, title and labels of its x
-    /// and y axes, the title of its z axis, and the seven stored sums (a `TProfile2D`'s base as a `TH2D`).
+    /// and y axes, the title of its z axis, and the seven stored sums (a `TProfile2D`'s base as a `TH2D`). Not
+    /// carried: as for [`Histogram1D`], with `fScalefactor` (written as 1, what the `TH2` constructors set).
     fn from(h: &Histogram2D) -> Self {
         let class = HistogramClass::from_name(&h.class_name).filter(|c| c.dimension() == 2).unwrap_or(TH2D);
         let mut w = Histogram::new_2d(class, h.name.clone(), h.title.clone(), Axis::of(&h.x_axis), Axis::of(&h.y_axis));

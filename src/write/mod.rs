@@ -1,27 +1,35 @@
-//! Writing ROOT files without ROOT: nested directories, one-dimensional histograms (`TH1F`, `TH1D`) and flat trees
-//! of numbers, as ROOT 6 writes them, so ROOT, uproot, `hadd` and CMS Combine read them.
+//! Writing ROOT files without ROOT: nested directories, histograms of one, two and three dimensions and every
+//! content kind (`TH1C` ... `TH3D`, with axis titles and bin labels), profiles (`TProfile`, `TProfile2D`), graphs
+//! (`TGraph`, `TGraphErrors`, `TGraphAsymmErrors`) and flat trees of numbers, as ROOT 6 writes them, so ROOT,
+//! uproot, `hadd` and CMS Combine read them.
 //!
-//! A file is built in memory as a top [`Directory`] holding histograms ([`Histogram`]), trees ([`Tree`]) and
-//! further directories, each under a name unique in its directory, and then written in one go by
-//! [`Directory::write_file`] or [`Directory::to_bytes`]. Everything added is checked when it is added, so an
-//! inconsistent histogram or tree is an error ([`WriteError::Invalid`]) and never a file a reader would misread.
+//! A file is built in memory as a top [`Directory`] holding histograms ([`Histogram`]), profiles ([`Profile`]),
+//! graphs ([`Graph`]), trees ([`Tree`]) and further directories, each under a name unique in its directory, and then
+//! written in one go by [`Directory::write_file`] or [`Directory::to_bytes`]. Everything added is checked when it is
+//! added, so an inconsistent object is an error ([`WriteError::Invalid`]) and never a file a reader would misread.
+//! What the readers return converts to what is written (`Histogram::from` a [`crate::Histogram1D`],
+//! [`crate::Histogram2D`] or [`crate::Histogram3D`], `Profile::from` a [`crate::Profile`] or [`crate::Profile2D`],
+//! `Graph::from` a [`crate::Graph`]); each conversion's documentation says what it carries.
 //!
 //! The layout is a small ROOT file (format version 63804, 32-bit positions): the 100-byte header; the top
 //! directory's `TFile` key and record; then for each item in order its key and object (a subdirectory's key and
 //! `TDirectory` record, its contents, and its list of keys; a tree's baskets, one per branch, before the tree's
 //! key); the top directory's list of keys; the `StreamerInfo` key; and the free-segments record.
 //! Every key is cycle 1 (a basket's cycle 0, as ROOT's). Objects are uncompressed by default; with
-//! [`Compression::Zlib`] the histograms, trees, baskets and streamer list are compressed in ROOT's block framing
-//! (directories and key lists never are); an object of 256 bytes or less, or one that compressing does not make
-//! smaller, is kept uncompressed, as ROOT does.
+//! [`Compression::Zlib`] the histograms, profiles, graphs, trees, baskets and streamer list are compressed in ROOT's
+//! block framing (directories and key lists never are); an object of 256 bytes or less, or one that compressing does
+//! not make smaller, is kept uncompressed, as ROOT does.
 //!
-//! The `StreamerInfo` list is the one ROOT 6.38.04 wrote for `tests/vectors/write_reference.root` (the classes
-//! `TH1F` and `TH1D` 3, `TH1` 8, `TAxis` 10, `TTree` 20, `TBranch` 13, `TLeaf` 2 and every `TLeaf*` written here,
-//! and their bases and members), copied verbatim: its object references count from the start of its key, whose
-//! length is the same in every file. It lets a later ROOT whose classes have moved on still read these versions.
+//! The `StreamerInfo` list is the one ROOT 6.38.04 wrote for `tests/vectors/write_reference.root`, copied verbatim
+//! (`tests/vectors/extract_streamer_info.py` cuts it out): the classes `TH1C`, `TH1S`, `TH1I`, `TH1F`, `TH1D` 3 and
+//! `TH1L` 0, their `TH2` (4, `TH2L` 0) and `TH3` (4, `TH3L` 0) counterparts, `TH1` 8, `TH2` 5, `TH3` 6, `TAxis` 10,
+//! `THashList`, `TObjString`, `TGraph` 5, `TGraphErrors` and `TGraphAsymmErrors` 3, `TProfile` 7, `TProfile2D` 8,
+//! `TTree` 20, `TBranch` 13, `TLeaf` 2 and every `TLeaf*` written here, and their bases and members. Every file lists
+//! them all, whatever it holds. Its object references count from the start of its key, whose length is the same in
+//! every file. It lets a later ROOT whose classes have moved on still read these versions.
 //!
 //! ```no_run
-//! use hep_root::write::{Axis, Column, Directory, Histogram, HistogramClass, Options, Tree};
+//! use hep_root::write::{Axis, Column, Directory, Graph, Histogram, HistogramClass, Options, Tree};
 //!
 //! let mut file = Directory::new();
 //! let bin1 = file.add_directory("bin1", Directory::new())?;
@@ -30,6 +38,18 @@
 //!         .with_values(&[10.0, 4.5])
 //!         .with_variances(&[1.0, 0.5]),
 //! )?;
+//! let mut yields = Histogram::new_2d(
+//!     HistogramClass::TH2D,
+//!     "yields",
+//!     "yields",
+//!     Axis::Fixed { bins: 2, min: 0.0, max: 2.0 },
+//!     Axis::Variable(vec![0.0, 1.0, 3.0]),
+//! )
+//! .with_values(&[1.0, 2.0, 3.0, 4.0]);
+//! (yields.x_title, yields.y_title) = ("channel".into(), "region".into());
+//! yields.labels[0] = vec![(1, "ee".into()), (2, "mumu".into())];
+//! file.add_histogram(yields)?;
+//! file.add_graph(Graph::with_errors("scan", "scan", vec![1.0, 2.0], vec![0.5, 0.25], vec![0.0; 2], vec![0.1, 0.1]))?;
 //! file.add_tree(Tree::new("limit", vec![("limit".into(), Column::F64(vec![1.5, 2.5]))]))?;
 //! file.write_file("shapes.root", &Options::default())?;
 //! # Ok::<(), hep_root::write::WriteError>(())

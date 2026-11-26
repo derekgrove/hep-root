@@ -151,6 +151,7 @@ impl Profile {
 impl From<&crate::Profile> for Profile {
     /// The profile as read, to write back: its base as [`Histogram`] carries it from a [`crate::Histogram1D`] (as
     /// a `TH1D`), with the six stored sums, and its bin entries, sums of squared weights, error mode and y range.
+    /// Read back, it equals the profile read (`tests/write.rs` checks this on every profile of `objects.root`).
     fn from(p: &crate::Profile) -> Self {
         let mut histogram = Histogram::from(&p.histogram);
         let h = &p.histogram;
