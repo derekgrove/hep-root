@@ -4,10 +4,12 @@ fixtures.
     python fuzz/make_corpus.py [<corpus directory>]   (from the repository root; default fuzz/corpus; writes <target>/)
 
 Each seed is the target's input: a class selector byte (not for `efficiency`), the key length as two bytes (the
-object's buffer origin) and the uncompressed object bytes. For `decompress` it is the object's length in three
-bytes and its compressed bytes: every compressed object of the fixtures (zlib, LZ4, zstd and LZMA among them) and
-the block files. The `rntuple` seeds are each RNTuple of the fixtures as that target takes it (its anchor's links, its
-first page list and the whole file) and one page of every column type.
+object's buffer origin) and the uncompressed object bytes. For `roofit`, each RooFit object is also seeded paired
+with its file's streamer-info record (selectors 5 to 8: the record's origin, length and bytes, then the object), and
+the record is seeded alone (selectors 4 and 9). For `decompress` a seed is the object's length in three bytes and its
+compressed bytes: every compressed object of the fixtures (zlib, LZ4, zstd and LZMA among them) and the block files.
+The `rntuple` seeds are each RNTuple of the fixtures as that target takes it (its anchor's links, its first page list
+and the whole file) and one page of every column type.
 """
 
 import glob
@@ -39,6 +41,15 @@ def target(classname):
     return None, None
 
 
+def streamer_record(file):
+    """A file's streamer-info record (the TList at fSeekInfo, uncompressed) and its key length."""
+    rf = file.file
+    chunk = rf.source.chunk(rf.fSeekInfo, rf.fSeekInfo + rf.fNbytesInfo)
+    key = uproot.reading.ReadOnlyKey(chunk, uproot.source.cursor.Cursor(rf.fSeekInfo), {}, rf, rf, read_strings=True)
+    chunk, cursor = key.get_uncompressed_chunk_cursor()
+    return chunk.raw_data.tobytes()[cursor.index:], key.fKeylen
+
+
 here = os.path.dirname(os.path.abspath(__file__))
 corpus = sys.argv[1] if len(sys.argv) > 1 else os.path.join(here, "corpus")
 for path in sorted(glob.glob(os.path.join(here, "..", "tests", "vectors", "*.root"))):
@@ -55,6 +66,15 @@ for path in sorted(glob.glob(os.path.join(here, "..", "tests", "vectors", "*.roo
         seed = re.sub(r"[^A-Za-z0-9]+", "_", f"{os.path.basename(path)}_{name}")
         with open(os.path.join(corpus, which, seed), "wb") as out:
             out.write(selector + key.fKeylen.to_bytes(2, "big") + data)
+        if which == "roofit":
+            record, keylen = streamer_record(file)
+            origins = key.fKeylen.to_bytes(2, "big") + keylen.to_bytes(2, "big")
+            with open(os.path.join(corpus, which, seed + "_with_infos"), "wb") as out:
+                out.write(bytes([selector[0] + 5]) + origins + len(record).to_bytes(4, "big") + record + data)
+            for s, head in ((4, keylen.to_bytes(2, "big")), (9, origins + len(record).to_bytes(4, "big"))):
+                name = re.sub(r"[^A-Za-z0-9]+", "_", f"{os.path.basename(path)}_streamer_infos_{s}")
+                with open(os.path.join(corpus, which, name), "wb") as out:
+                    out.write(bytes([s]) + head + record)
 
 os.makedirs(os.path.join(corpus, "decompress"), exist_ok=True)
 for path in sorted(glob.glob(os.path.join(here, "..", "tests", "vectors", "*.root"))):
