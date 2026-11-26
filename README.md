@@ -152,7 +152,18 @@ hep-root reads what CMS Combine and RooFit save, without evaluating anything:
 These objects are read member by member as the file's own streamer infos describe them (`streamer_infos`), with the
 RooFit classes whose `Streamer` is written by hand read as ROOT reads them, and each object must end exactly at its
 byte count. A class, version or layout not read is `Error::Unsupported` naming it: a workspace is listed whole or
-refused, never in part.
+refused, never in part. What one object can make the reader allocate is bounded by its size (about 64 bytes per
+byte of the object, plus 1 MiB), whatever the file's streamer infos say. A dataset's `sum_entries` is ROOT's
+`sumEntries()` where it can be read with the same bits (a `RooDataHist`'s bin weights, a `RooDataSet`'s saved sum or,
+without weights, its entries), and `None` elsewhere.
+
+Each of `fit_result`, `variables` and `workspace` (and their `_at` forms) reads the file's streamer-info record
+again; for many objects of one file, read `streamer_infos` once and call `roofit::parse_fit_result`,
+`parse_variables` or `parse_workspace` on each key's `read_object`. These three run on a thread of their own with a
+161 MiB stack reserved (address space, of which only what is used is committed): a workspace's objects point to one
+another and are read where they are first met, so the reader recurses as deep as the graph, 3,247 levels in a public
+Combine workspace, at up to 12 KiB a level in an unoptimised build. Where no such thread can be started, they return
+`Error::Unsupported` saying so.
 
 ```rust,no_run
 use hep_root::{LocalFile, RootFile};

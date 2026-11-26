@@ -9,6 +9,9 @@ const FILES: [(&str, &str); 2] = [
     ("roofit-6.34.root", include_str!("vectors/roofit-6.34_values.txt")),
 ];
 
+/// A dataset's class, name, title, entries, sum of entries and weight variable.
+type DatasetRow<'w> = (&'w str, &'w str, &'w str, Option<u64>, Option<f64>, Option<&'w str>);
+
 fn open(name: &str) -> RootFile<LocalFile> {
     RootFile::open(LocalFile::open(format!("{}/tests/vectors/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()).unwrap()
 }
@@ -134,25 +137,39 @@ fn workspaces_are_listed_whole() {
         assert_eq!((cat.name.as_str(), cat.title.as_str(), cat.index), ("cat", "channel", 3));
         assert_eq!(cat.states, [("C".to_string(), 7), ("A".to_string(), 3), ("B".to_string(), -1)]);
 
-        let datasets: Vec<(&str, &str, &str, Option<u64>)> =
-            w.datasets.iter().map(|d| (d.class_name.as_str(), d.name.as_str(), d.title.as_str(), d.entries)).collect();
+        let datasets: Vec<DatasetRow> = w
+            .datasets
+            .iter()
+            .map(|d| (d.class_name.as_str(), d.name.as_str(), d.title.as_str(), d.entries, d.sum_entries, d.weight_variable.as_deref()))
+            .collect();
         assert_eq!(
             datasets,
             [
-                ("RooDataSet", "data", "generated x and y", Some(250)),
-                ("RooDataHist", "hist", "x binned", Some(20)),
-                ("RooDataSet", "tdata", "x and cat in a tree", Some(5)),
+                ("RooDataSet", "data", "generated x and y", Some(250), Some(250.0), None),
+                ("RooDataHist", "hist", "x binned", Some(20), Some(250.0), None),
+                ("RooDataSet", "tdata", "x and cat in a tree", Some(5), Some(5.0), None),
+                // 0.1 + 0.2 + ... + 0.7, summed as the store summed them when it was filled.
+                ("RooDataSet", "wdata", "weighted x", Some(7), Some(2.8000000000000003), Some("weight")),
+                // A tree store with a weight variable: ROOT sums the weights in the tree, which are not read.
+                ("RooDataSet", "twdata", "weighted x in a tree", Some(7), None, Some("weight")),
+                // 20 bins of x times the 3 states of the category.
+                ("RooDataHist", "hist2", "x and cat binned", Some(60), Some(5.0), None),
             ]
         );
         for d in &w.datasets {
             let line = values.lines().find(|l| l.starts_with("w.data ") && l.split(' ').nth(2) == Some(&d.name)).unwrap();
-            assert_eq!(line, format!("w.data {} {} {}", d.class_name, d.name, d.entries.unwrap()));
+            let words: Vec<&str> = line.split(' ').collect();
+            assert_eq!(words[..4], ["w.data", &d.class_name, &d.name, &d.entries.unwrap().to_string()]);
+            if let Some(sum) = d.sum_entries {
+                assert_eq!(sum.to_bits(), words[4].parse::<f64>().unwrap().to_bits(), "{file}: {} sumEntries", d.name);
+            }
         }
         // The tree-stored dataset keeps its entries in a tree beside the workspace.
         assert_eq!(w.datasets[2].tree.as_deref(), Some("RooTreeDataStore_tdata_x_and_cat_in_a_tree"));
         assert_eq!(w.datasets[0].tree, None);
         assert_eq!(w.embedded_datasets.len(), 1);
-        assert_eq!((w.embedded_datasets[0].name.as_str(), w.embedded_datasets[0].entries), ("embedded", Some(20)));
+        let embedded = &w.embedded_datasets[0];
+        assert_eq!((embedded.name.as_str(), embedded.entries, embedded.sum_entries), ("embedded", Some(20), Some(250.0)));
 
         assert_eq!(w.snapshots.len(), 1);
         let snapshot = &w.snapshots[0];

@@ -53,7 +53,7 @@ fn named_set(s: &NamedSet) -> Value {
 }
 
 fn workspace(w: &Workspace) -> Value {
-    let datasets = |d: &[hep_root::Dataset]| d.iter().map(|d| json!({"class": d.class_name, "name": d.name, "title": d.title, "entries": d.entries})).collect::<Vec<_>>();
+    let datasets = |d: &[hep_root::Dataset]| d.iter().map(|d| json!({"class": d.class_name, "name": d.name, "title": d.title, "entries": d.entries, "sum_entries": d.sum_entries.map(num), "weight_variable": d.weight_variable})).collect::<Vec<_>>();
     let nodes = |n: &[hep_root::Node]| n.iter().map(|n| json!({"class": n.class_name, "name": n.name, "title": n.title})).collect::<Vec<_>>();
     json!({
         "name": w.name, "title": w.title, "nodes": nodes(&w.nodes), "variables": variables(&w.variables),

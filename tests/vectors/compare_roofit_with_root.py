@@ -16,7 +16,8 @@ cycle), `roofit_json` prints what hep-root reads, and the same object is read wi
   `hasAsymError()`, `getMin()`, `getMax()`, `isConstant()`;
 - a workspace's name and title, `components()` (class, name, title, in order), the variables and categories among
   them (states in their definition order, `getOrdinal`, and the current index), `allData()` and `allEmbeddedData()`
-  (class, name, title, `numEntries()`), `getSnapshots()` (name, members, the variables' values), `sets()` (name,
+  (class, name, title, `numEntries()`, a `RooDataSet`'s `weightVar()`, and `sumEntries()` where hep-root gives it, counted as `sum_entries`; where
+  it gives none, as `sum_entries_none`), `getSnapshots()` (name, members, the variables' values), `sets()` (name,
   members) and `allGenericObjects()` (class, name, title).
 
 Numbers must be equal (both read the same bits; NaN equals NaN). An object hep-root refuses is counted as refused,
@@ -97,11 +98,25 @@ def node(o):
     return {"class": o.ClassName(), "name": o.GetName(), "title": o.GetTitle() if o.InheritsFrom("TNamed") else ""}
 
 
-def dataset(d):
-    return {"class": d.ClassName(), "name": d.GetName(), "title": d.GetTitle(), "entries": d.numEntries()}
+def dataset(d, ours):
+    # sumEntries() is compared where hep-root gives it (it is None where it cannot be read with certainty); the
+    # number of such datasets is counted.
+    out = {"class": d.ClassName(), "name": d.GetName(), "title": d.GetTitle(), "entries": d.numEntries()}
+    weight = d.weightVar() if d.ClassName() == "RooDataSet" else None
+    out["weight_variable"] = weight.GetName() if weight else None
+    if ours is not None and ours.get("sum_entries") is not None:
+        out["sum_entries"] = num(d.sumEntries())
+        COUNTS["sum_entries"] += 1
+    elif ours is not None:
+        out["sum_entries"] = None
+        COUNTS["sum_entries_none"] += 1
+    return out
 
 
-def workspace(w):
+COUNTS = {"sum_entries": 0, "sum_entries_none": 0}
+
+
+def workspace(w, ours):
     nodes, real, cats = [], [], []
     for o in w.components():
         nodes.append(node(o))
@@ -119,9 +134,16 @@ def workspace(w):
     named = [{"name": str(k), "members": [m.GetName() for m in v], "variables": []} for k, v in w.sets()]
     return {
         "name": w.GetName(), "title": w.GetTitle(), "nodes": nodes, "variables": real, "categories": cats,
-        "datasets": [dataset(d) for d in w.allData()], "embedded_datasets": [dataset(d) for d in w.allEmbeddedData()],
+        "datasets": [dataset(d, mine(ours, "datasets", i)) for i, d in enumerate(w.allData())],
+        "embedded_datasets": [dataset(d, mine(ours, "embedded_datasets", i)) for i, d in enumerate(w.allEmbeddedData())],
         "snapshots": snapshots, "named_sets": named, "generic_objects": [node(o) for o in w.allGenericObjects()],
     }
+
+
+def mine(ours, what, i):
+    """hep-root's dataset `i` of list `what`, if it has one."""
+    items = ours.get(what, []) if isinstance(ours, dict) else []
+    return items[i] if i < len(items) else None
 
 
 def differences(ours, root, where, out):
@@ -188,7 +210,7 @@ def main():
                 print(f"ROOT FAILED {where}")
                 continue
             cls = ours["class"]
-            root = fit_result(obj) if cls == "RooFitResult" else workspace(obj) if cls == "RooWorkspace" else variables(obj)
+            root = fit_result(obj) if cls == "RooFitResult" else workspace(obj, ours["object"]) if cls == "RooWorkspace" else variables(obj)
             found = []
             differences(ours["object"], root, "", found)
             counts["values"] += leaves(root)
@@ -197,6 +219,7 @@ def main():
                 print(f"DIFFERENT {where} ({cls}): " + " | ".join(found[:6]))
             else:
                 counts["same"] += 1
+    counts.update(COUNTS)
     print("TOTAL " + " ".join(f"{k} {v}" for k, v in counts.items()))
 
 

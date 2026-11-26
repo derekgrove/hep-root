@@ -7,7 +7,21 @@
 //! and must end exactly at its byte count; the RooFit classes whose `Streamer` is written by hand (`RooRealVar`,
 //! `RooLinkedList`, `RooCategory`, `RooRefArray`, ...) are read as that `Streamer` reads them. A class, version or
 //! member kind this reader does not know is `Error::Unsupported` naming it, so a workspace is either listed whole or
-//! refused. Fit results of class version 4 and 5 (ROOT 5.22 to 6.38) are read; older ones are refused.
+//! refused. Fit results of class version 4 and 5 (ROOT 5.22 to 6.38) are read; older ones are refused. What one
+//! buffer can make the reader allocate is bounded by its length, whatever the streamer infos say (the bound is in
+//! the `members` module: about 64 bytes per byte plus 1 MiB).
+//!
+//! `parse_fit_result`, `parse_variables` and `parse_workspace` each run the reader on a thread of their own with a
+//! stack of 161 MiB reserved (10,000 levels of nesting at 16 KiB each, plus 1 MiB; only the pages used are
+//! committed). Objects that point to one another are read where they are first met, so the reader recurses as deep
+//! as a workspace's graph of pdfs and variables: 3,247 levels in the deepest public Combine workspace seen, at about
+//! 12 KiB a level unoptimised and 1.3 KiB optimised, which a 2 MiB test thread or an 8 MiB main thread cannot hold.
+//! The call waits for the thread; if it cannot be started (no memory for its stack, a platform without threads), the
+//! result is `Error::Unsupported` saying so. The `RootFile` methods (`fit_result`, `variables`, `workspace` and their
+//! `_at` forms) read and parse the file's streamer-info record on every call; to read many objects of one file, call
+//! `RootFile::streamer_infos` once and these functions on each key's `RootFile::read_object`.
+
+use std::collections::{HashMap, HashSet};
 
 use crate::cursor::Cursor;
 use crate::error::{Error, Result};
@@ -105,7 +119,7 @@ pub struct Category {
 }
 
 /// A dataset of a workspace (`RooDataSet`, `RooDataHist`, ...).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct Dataset {
     pub class_name: String,
     pub name: String,
@@ -118,6 +132,22 @@ pub struct Dataset {
     /// The name of the key of the tree holding a `RooTreeDataStore`'s entries, when its record does not
     /// (`RooTreeDataStore_<name>_<title>`, spaces and dashes of the title made underscores).
     pub tree: Option<String>,
+    /// `sumEntries()`, as ROOT 6.34 and 6.38 compute it on reading the dataset, with the same bits:
+    ///
+    /// - a `RooDataHist`: the sum of its bin weights (`_wgt`), with ROOT's compensated (Kahan) sum in bin order;
+    ///   `None` unless the file holds one weight per bin and every variable's bins can be counted (a `RooRealVar`
+    ///   with a uniform or variable binning, or a `RooCategory`), as ROOT recounts them on reading;
+    /// - a `RooDataSet` in a vector store: the sum of weights the store saved (`_sumWeight`), which ROOT returns as
+    ///   it reads it;
+    /// - a `RooDataSet` in a tree store without a weight variable: its entries, when they are known (`entries`),
+    ///   since ROOT converts the store to a vector store as it reads it (as long as vector storage is its default,
+    ///   as it is unless a program changes it), adding a weight of 1 per entry.
+    ///
+    /// `None` for anything else: a tree store with a weight variable, a composite store, another class.
+    pub sum_entries: Option<f64>,
+    /// The name of the weight variable of a `RooDataSet`'s vector or tree store (`_wgtVar`); `None` when it has
+    /// none, or for another class or store.
+    pub weight_variable: Option<String>,
 }
 
 /// A named set of a workspace, or a snapshot: its name and the names of its members.
@@ -167,7 +197,7 @@ impl Workspace {
 /// The object of class `class` in a key's object bytes, and its reader.
 fn read_top<'i>(infos: &'i Infos, class: &str, object: &[u8], origin: u64) -> Result<(Reader<'i>, usize)> {
     let mut c = Cursor::new(object, origin);
-    let mut reader = Reader::new(infos);
+    let mut reader = Reader::new(infos, object.len());
     let index = reader.top(&mut c, class)?;
     if !c.at_end() {
         return Err(c.error(format!("{} bytes after the {class}", c.remaining())));
@@ -301,12 +331,13 @@ fn elements(r: &Reader, o: &Object, name: &str) -> Result<Vec<f64>> {
 }
 
 /// The `RooFitResult` in a key's object bytes (`RootFile::read_object`), with the file's streamer infos.
+/// Runs on a thread of its own with a 161 MiB stack reserved (see the module documentation).
 pub fn parse_fit_result(infos: &[StreamerInfo], object: &[u8], origin: u64) -> Result<FitResult> {
     on_deep_stack(|| read_fit_result(infos, object, origin))
 }
 
 fn read_fit_result(infos: &[StreamerInfo], object: &[u8], origin: u64) -> Result<FitResult> {
-    let infos = Infos::new(infos.to_vec());
+    let infos = Infos::new(infos);
     let (r, top) = read_top(&infos, "RooFitResult", object, origin)?;
     let o = r.object(top)?;
     if !(4..=5).contains(&o.version) {
@@ -349,6 +380,7 @@ fn read_fit_result(infos: &[StreamerInfo], object: &[u8], origin: u64) -> Result
 }
 
 /// The `RooRealVar`s of the `RooArgSet` or `RooArgList` (`class`) in a key's object bytes, in its order.
+/// Runs on a thread of its own with a 161 MiB stack reserved (see the module documentation).
 pub fn parse_variables(infos: &[StreamerInfo], class: &str, object: &[u8], origin: u64) -> Result<Vec<Variable>> {
     on_deep_stack(|| read_variables(infos, class, object, origin))
 }
@@ -357,7 +389,7 @@ fn read_variables(infos: &[StreamerInfo], class: &str, object: &[u8], origin: u6
     if class != "RooArgSet" && class != "RooArgList" {
         return Err(Error::Unsupported(format!("{class} is not a RooArgSet or RooArgList")));
     }
-    let infos = Infos::new(infos.to_vec());
+    let infos = Infos::new(infos);
     let (r, top) = read_top(&infos, class, object, origin)?;
     let set = r.object(top)?;
     collection(&r, set)?.into_iter().map(|v| variable(&r, v)).collect()
@@ -372,7 +404,7 @@ fn node(o: &Object) -> Node {
         _ => None,
     };
     let name = text("fName").or_else(|| text("_name")).unwrap_or_default();
-    Node { class_name: o.class.clone(), name, title: text("fTitle").unwrap_or_default() }
+    Node { class_name: o.class.to_string(), name, title: text("fTitle").unwrap_or_default() }
 }
 
 /// The states of a `RooCategory` (or other `RooAbsCategory`): from `_stateNames` and `_insertionOrder` (class
@@ -389,8 +421,16 @@ fn category(r: &Reader, o: &Object) -> Result<Category> {
         }
         if let Some(Value::Array(order)) = o.get("_insertionOrder") {
             let order: Vec<&str> = order.iter().filter_map(|v| if let Value::Str(s) = v { Some(s.as_str()) } else { None }).collect();
-            if order.len() == states.len() && order.iter().all(|l| states.iter().any(|(s, _)| s == l)) {
-                states.sort_by_key(|(s, _)| order.iter().position(|l| l == s));
+            // Each label's first place in the insertion order (a map: the file sets how many states there are).
+            let mut place: HashMap<&str, usize> = HashMap::with_capacity(order.len());
+            for (i, l) in order.iter().enumerate() {
+                place.entry(l).or_insert(i);
+            }
+            let labels: HashSet<&str> = states.iter().map(|(s, _)| s.as_str()).collect();
+            if order.len() == states.len() && order.iter().all(|l| labels.contains(l)) {
+                let mut sorted: Vec<(usize, (String, i32))> = states.into_iter().map(|s| (place.get(s.0.as_str()).copied().unwrap_or(usize::MAX), s)).collect();
+                sorted.sort_by_key(|(i, _)| *i);
+                states = sorted.into_iter().map(|(_, s)| s).collect();
             }
         }
         return Ok(Category { name, title, states, index: int(o, "_currentIndex")? as i32 });
@@ -486,7 +526,57 @@ fn dataset(r: &Reader, d: &Object) -> Result<Dataset> {
         }
         _ => None,
     };
-    Ok(Dataset { class_name, name, title, entries, tree })
+    let weight_variable = match store {
+        Some(store) if d.class == "RooDataSet" && (store.class == "RooVectorDataStore" || store.class == "RooTreeDataStore") => {
+            store.get("_wgtVar").map(|v| r.pointee(v, "_wgtVar")).transpose()?.flatten().map(|v| node(v).name)
+        }
+        _ => None,
+    };
+    let sum_entries = match (d.class.as_str(), store) {
+        ("RooDataHist", _) => hist_sum(r, d)?,
+        ("RooDataSet", Some(store)) if store.class == "RooVectorDataStore" => match store.get("_sumWeight") {
+            Some(Value::Float(sum)) => Some(*sum),
+            _ => None,
+        },
+        ("RooDataSet", Some(store)) if store.class == "RooTreeDataStore" && weight_variable.is_none() => entries.map(|n| n as f64),
+        _ => None,
+    };
+    Ok(Dataset { class_name, name, title, entries, tree, sum_entries, weight_variable })
+}
+
+/// `RooDataHist::sumEntries()`: `ROOT::Math::KahanSum<double>::Accumulate(_wgt, _wgt + _arrSize).Sum()`, where
+/// `_arrSize` is what `RooDataHist::initialize` recomputes on reading, the product of its variables' bin counts.
+/// `None` when those cannot be counted here or do not match the weights in the file.
+fn hist_sum(r: &Reader, d: &Object) -> Result<Option<f64>> {
+    let (Some(Value::Doubles(weights)), Some(Value::Int(size))) = (d.get("_wgt"), d.get("_arrSize")) else { return Ok(None) };
+    let Some(Value::Object(vars)) = d.get("_vars") else { return Ok(None) };
+    let mut bins: u64 = 1;
+    for v in collection(r, vars)? {
+        let n = match v.class.as_str() {
+            "RooRealVar" => match v.get("_binning").map(|b| r.pointee(b, "RooRealVar::_binning")).transpose()?.flatten() {
+                Some(b) if b.class == "RooUniformBinning" || b.class == "RooBinning" => match b.get("_nbins") {
+                    Some(Value::Int(n)) if *n >= 0 => *n as u64,
+                    _ => return Ok(None),
+                },
+                _ => return Ok(None),
+            },
+            "RooCategory" => category(r, v)?.states.len() as u64,
+            _ => return Ok(None),
+        };
+        bins = bins.saturating_mul(n);
+    }
+    if u64::try_from(*size).ok() != Some(bins) || weights.len() as u64 != bins {
+        return Ok(None);
+    }
+    // KahanSum<double, 1>: Add, then Sum() = 0. + the sum.
+    let (mut sum, mut carry) = (0.0f64, 0.0f64);
+    for &x in weights {
+        let y = x - carry;
+        let t = sum + y;
+        carry = (t - sum) - y;
+        sum = t;
+    }
+    Ok(Some(0.0 + sum))
 }
 
 /// A generic object of a workspace as `allGenericObjects` gives it: the object a `RooTObjWrap` wraps (the first
@@ -502,12 +592,13 @@ fn generic(r: &Reader, o: &Object) -> Result<Node> {
 }
 
 /// The `RooWorkspace` in a key's object bytes (`RootFile::read_object`), with the file's streamer infos.
+/// Runs on a thread of its own with a 161 MiB stack reserved (see the module documentation).
 pub fn parse_workspace(infos: &[StreamerInfo], object: &[u8], origin: u64) -> Result<Workspace> {
     on_deep_stack(|| read_workspace(infos, object, origin))
 }
 
 fn read_workspace(infos: &[StreamerInfo], object: &[u8], origin: u64) -> Result<Workspace> {
-    let infos = Infos::new(infos.to_vec());
+    let infos = Infos::new(infos);
     let (r, top) = read_top(&infos, "RooWorkspace", object, origin)?;
     let w = r.object(top)?;
     let owned = match w.get("_allOwnedNodes") {
@@ -580,7 +671,8 @@ impl<S: ByteSource> RootFile<S> {
         })
     }
 
-    /// The `RooFitResult` behind `key`.
+    /// The `RooFitResult` behind `key`. Reads the file's streamer-info record on each call (as `variables` and
+    /// `workspace` do); see the module documentation.
     pub fn fit_result(&self, key: &Key) -> Result<FitResult> {
         self.roofit(key, &["RooFitResult"], parse_fit_result)
     }
@@ -626,7 +718,14 @@ impl<S: ByteSource> RootFile<S> {
             let Some(tree) = d.tree.as_ref().filter(|_| d.entries.is_none()) else { continue };
             let path = if dir.is_empty() { tree.clone() } else { format!("{dir}/{tree}") };
             match self.tree_entries(&path) {
-                Ok(n) => d.entries = Some(u64::try_from(n).map_err(|_| Error::Unsupported(format!("tree {path} of {n} entries")))?),
+                Ok(n) => {
+                    let n = u64::try_from(n).map_err(|_| Error::Unsupported(format!("tree {path} of {n} entries")))?;
+                    d.entries = Some(n);
+                    // A tree store without a weight variable (see `Dataset::sum_entries`).
+                    if d.class_name == "RooDataSet" && d.weight_variable.is_none() {
+                        d.sum_entries = Some(n as f64);
+                    }
+                }
                 Err(Error::KeyNotFound(_)) => {}
                 Err(e) => return Err(e),
             }

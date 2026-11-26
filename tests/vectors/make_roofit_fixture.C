@@ -4,7 +4,8 @@
 //
 // The file holds a workspace `w` (variables of every kind of range and error, a category with states out of order,
 // a sum and a product of pdfs, a RooDataSet in a vector store, a RooDataSet in a tree store, a RooDataHist, an
-// embedded RooDataHist, a snapshot, two named sets and a generic object), the fit result `fit` of the product pdf
+// embedded RooDataHist, a snapshot, two named sets, a generic object, and for sumEntries a weighted RooDataSet in
+// a vector store and one in a tree store and a RooDataHist of x and the category), the fit result `fit` of the product pdf
 // to the dataset (MINOS on `mean`), and the fit's final parameters as a RooArgSet `params` and a RooArgList
 // `plist`. The values file has one line per value, `name value`, numbers with 17 significant digits.
 
@@ -108,6 +109,22 @@ void make_roofit_fixture(const char *file = "roofit.root", const char *values = 
    TNamed note("note", "a generic object");
    w.import(note);
 
+   // Datasets for sumEntries(): weighted in a vector store and in a tree store, and binned in x and the category.
+   RooRealVar weight("weight", "event weight", 0, 10);
+   RooDataSet weighted("wdata", "weighted x", RooArgSet(x, weight), WeightVar("weight"));
+   RooAbsData::setDefaultStorageType(RooAbsData::Tree);
+   RooDataSet tree_weighted("twdata", "weighted x in a tree", RooArgSet(x, weight), WeightVar("weight"));
+   RooAbsData::setDefaultStorageType(RooAbsData::Vector);
+   for (int i = 0; i < 7; i++) {
+      x.setVal(1.25 * i + 0.5);
+      weighted.add(RooArgSet(x), 0.1 * (i + 1));
+      tree_weighted.add(RooArgSet(x), 0.1 * (i + 1));
+   }
+   RooDataHist hist2("hist2", "x and cat binned", RooArgSet(x, cat), tree_data);
+   w.import(weighted);
+   w.import(tree_weighted);
+   w.import(hist2);
+
    TFile out(file, "RECREATE");
    w.Write();
    fit->Write("fit");
@@ -138,7 +155,9 @@ void make_roofit_fixture(const char *file = "roofit.root", const char *values = 
    }
    put_set(v, "w", w.allVars());
    put_set(v, "fitted", *w.getSnapshot("fitted"));
-   for (auto *d : w.allData()) fprintf(v, "w.data %s %s %d\n", d->ClassName(), d->GetName(), d->numEntries());
-   for (auto *d : w.allEmbeddedData()) fprintf(v, "w.embedded %s %s %d\n", d->ClassName(), d->GetName(), d->numEntries());
+   for (auto *d : w.allData()) fprintf(v, "w.data %s %s %d %.17g\n", d->ClassName(), d->GetName(), d->numEntries(), d->sumEntries());
+   for (auto *d : w.allEmbeddedData()) {
+      fprintf(v, "w.embedded %s %s %d %.17g\n", d->ClassName(), d->GetName(), d->numEntries(), d->sumEntries());
+   }
    fclose(v);
 }
