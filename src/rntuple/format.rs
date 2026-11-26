@@ -473,6 +473,10 @@ pub(crate) mod tests {
     pub(crate) struct Writer(pub Vec<u8>);
 
     impl Writer {
+        pub(crate) fn u16(&mut self, v: u16) -> &mut Self {
+            self.0.extend(v.to_le_bytes());
+            self
+        }
         pub(crate) fn u32(&mut self, v: u32) -> &mut Self {
             self.0.extend(v.to_le_bytes());
             self

@@ -7,7 +7,7 @@ use std::collections::{BTreeSet, HashMap};
 
 use super::column::{append, compatible, decode, packed_len, ColumnType, Elements};
 use super::format::xxh3;
-use super::{inflate, read_spans, representations, Field, RNTuple, Structure};
+use super::{inflate, read_spans, representations, Field, RNTuple, Structure, MAX_ZEROS_PER_READ};
 use crate::bulk::Values;
 use crate::columns::Kind;
 use crate::error::{Error, Result};
@@ -235,6 +235,8 @@ struct Reader<'a, B: ByteSource + ?Sized> {
     /// Whether this pass builds the values (all pages are read) or only finds the pages wanted.
     building: bool,
     shapes: HashMap<usize, Shape>,
+    /// Elements made up of zeros on this pass (deferred columns), at most `MAX_ZEROS_PER_READ`.
+    zeros: u64,
 }
 
 impl<B: ByteSource + ?Sized> Reader<'_, B> {
@@ -253,10 +255,10 @@ impl<B: ByteSource + ?Sized> Reader<'_, B> {
 
     /// The columns of the representation of `field` that holds `cluster` (exactly one does).
     fn columns(&self, field: usize, cluster: usize) -> Result<Vec<usize>> {
-        let ranges = &self.nt.clusters[cluster].columns;
+        let (nt, c) = (self.nt, &self.nt.clusters[cluster]);
         let mut primary = Vec::new();
-        for (r, columns) in representations(self.nt, &self.nt.fields[field]) {
-            let suppressed = columns.iter().filter(|&&c| ranges[c].suppressed).count();
+        for (r, columns) in representations(nt, &nt.fields[field]) {
+            let suppressed = columns.iter().map(|&id| c.range(nt, id).map(|r| r.suppressed as usize)).sum::<Result<usize>>()?;
             if suppressed == 0 {
                 primary.push(columns);
             } else if suppressed < columns.len() {
@@ -280,7 +282,7 @@ impl<B: ByteSource + ?Sized> Reader<'_, B> {
         };
         let id = self.columns(field, cluster)?[index];
         let column = &nt.columns[id];
-        let range = &nt.clusters[cluster].columns[id];
+        let range = nt.clusters[cluster].range(nt, id)?;
         let at = range.pages.first().map_or(nt.anchor.seek_footer, |p| p.locator.offset);
         if range.unknown_zeros {
             return Err(Error::Unsupported(format!("{}: column {id} is deferred inside a collection or variant (format 1.1's nested deferred columns)", self.name(field))));
@@ -295,6 +297,14 @@ impl<B: ByteSource + ?Sized> Reader<'_, B> {
         if from < range.zeros {
             // The elements before a deferred column's first: zero bytes, decoded as the column's type decodes them.
             let n = to.min(range.zeros) - from;
+            if collect {
+                self.zeros = self.zeros.saturating_add(n);
+                if self.zeros > MAX_ZEROS_PER_READ {
+                    let c = &nt.clusters[cluster];
+                    let entries = format!("entries {} to {}", c.first_entry, c.first_entry + c.entries);
+                    return Err(Error::Unsupported(format!("{}: the entries asked for hold more than {MAX_ZEROS_PER_READ} elements of columns added while writing, before their first (they read as zeros; cluster {cluster}, {entries}): ask for fewer entries per call", self.name(field))));
+                }
+            }
             let len = packed_len(n, column.bits).and_then(|l| usize::try_from(l).ok()).ok_or_else(|| Error::format(at, format!("{}: {n} elements", self.name(field))))?;
             if collect {
                 out = Some(decode(column.column_type, column.bits, column.value_range, &vec![0; len], n as usize).map_err(|m| Error::format(at, format!("{}: {m}", self.name(field))))?);
@@ -535,9 +545,10 @@ pub(crate) fn read_field<B: ByteSource + ?Sized>(source: &B, nt: &RNTuple, path:
         .filter(|(_, c)| c.entries > 0)
         .map(|(i, c)| (at + i, first.max(c.first_entry) - c.first_entry, last.min(c.first_entry + c.entries) - c.first_entry))
         .collect();
-    let mut reader = Reader { source, nt, pages: HashMap::new(), wanted: BTreeSet::new(), building: false, shapes: HashMap::new() };
+    let mut reader = Reader { source, nt, pages: HashMap::new(), wanted: BTreeSet::new(), building: false, shapes: HashMap::new(), zeros: 0 };
     let (top, below) = (chain[0], &chain[1..]);
     loop {
+        reader.zeros = 0;
         for &(cluster, from, to) in &parts {
             reader.walk(top, below, Some(cluster), from, to)?;
         }
@@ -546,7 +557,7 @@ pub(crate) fn read_field<B: ByteSource + ?Sized>(source: &B, nt: &RNTuple, path:
         }
         reader.fetch()?;
     }
-    reader.building = true;
+    (reader.building, reader.zeros) = (true, 0);
     let mut out: Option<FieldData> = None;
     for &(cluster, from, to) in &parts {
         let data = reader.walk(top, below, Some(cluster), from, to)?.expect("every page wanted is read");

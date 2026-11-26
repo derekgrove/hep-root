@@ -13,12 +13,16 @@
 //!
 //! Refused when the RNTuple is opened: the pre-release format (`ROOT::Experimental::RNTuple`, format 0.x), a format
 //! epoch above 1, any feature flag (format 1.0 defines none), sharded clusters, DAOS and other locators that are not
-//! file ranges, and blobs longer than the anchor's maximum key size (split over several keys).
+//! file ranges, blobs longer than the anchor's maximum key size (split over several keys), and field trees deeper
+//! than [`MAX_FIELD_DEPTH`].
 
 mod column;
 mod format;
 mod read;
+#[cfg(test)]
+mod tests;
 
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 
 pub use column::ColumnType;
@@ -32,6 +36,18 @@ use crate::error::{Error, Result};
 use crate::file::{Key, RootFile};
 use crate::source::ByteSource;
 use format::{ColumnPages, ColumnRecord, FieldRecord, Schema};
+
+/// The deepest field tree read: a top-level field is at depth 1, its subfields at 2, and so on. Deeper schemas are
+/// refused when the RNTuple is opened, as reading a field takes stack in proportion to its depth. Real schemas nest
+/// a few tens deep at most. A level takes about 11 kB of stack in a debug build (a chain of 191 records over a
+/// leaf reads on a thread of 2 MiB, Rust's default for spawned threads, and one of 192 overflows it; 1709 read in a
+/// release build), so a field at this depth takes a third of such a thread.
+pub const MAX_FIELD_DEPTH: usize = 64;
+
+/// The most elements one `RootFile::read_field` call makes up without pages behind them: the zeros a deferred
+/// column (one added while writing) reads as in the entries before it was added. Asking for fewer entries per call
+/// keeps a read under it.
+pub const MAX_ZEROS_PER_READ: u64 = 1 << 26;
 
 /// The structural role of a field.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -115,6 +131,8 @@ pub struct Cluster {
     pub entries: u64,
     /// Its cluster group (index of the page list it is described in).
     pub group: usize,
+    /// The ranges of the columns the page list lists for this cluster, by column ID; the columns after them (added
+    /// after the cluster was written) are answered by `range`.
     pub(crate) columns: Vec<ColumnRange>,
 }
 
@@ -128,7 +146,7 @@ pub(crate) struct ColumnRange {
     pub zeros: u64,
     pub compression: u32,
     pub pages: Vec<Page>,
-    /// The cluster-local index of each page's first element (`zeros` included), then of the end.
+    /// The cluster-local index of each page's first element (`zeros` included), then of the end; empty without pages.
     pub starts: Vec<u64>,
     /// Set when the column is deferred under a collection or variant, where the elements before the first are not
     /// known (format 1.1's nested deferred columns).
@@ -143,6 +161,15 @@ impl ColumnRange {
 }
 
 impl Cluster {
+    /// The range of column `id` in this cluster: as the page list lists it, or for a column it does not list (one
+    /// added after the cluster was written) as `column_range` makes it.
+    pub(crate) fn range<'a>(&'a self, ntuple: &RNTuple, id: usize) -> Result<Cow<'a, ColumnRange>> {
+        match self.columns.get(id) {
+            Some(range) => Ok(Cow::Borrowed(range)),
+            None => Ok(Cow::Owned(column_range(&ntuple.fields, &ntuple.columns[id], self.entries, None, ntuple.anchor.seek_footer)?)),
+        }
+    }
+
     /// The pages of physical column `column` in this cluster (none when suppressed or not written in it).
     pub fn pages(&self, column: usize) -> &[Page] {
         self.columns.get(column).map_or(&[][..], |c| &c.pages)
@@ -324,6 +351,18 @@ fn attach_columns(fields: &mut [Field], columns: &mut [Column], aliases: &[(usiz
     Ok(())
 }
 
+/// Refuses a field tree deeper than `MAX_FIELD_DEPTH` (each field's parent comes before it).
+fn check_depth(fields: &[Field], name: &str) -> Result<()> {
+    let mut depth = vec![0usize; fields.len()];
+    for f in fields {
+        depth[f.id] = f.parent.map_or(0, |p| depth[p]) + 1;
+        if depth[f.id] > MAX_FIELD_DEPTH {
+            return Err(Error::Unsupported(format!("RNTuple {name}: field {} is nested {} deep, deeper than the {MAX_FIELD_DEPTH} levels read", f.id, depth[f.id])));
+        }
+    }
+    Ok(())
+}
+
 /// Elements per entry of a field's columns, the repetitions of the field and its ancestors multiplied, and whether
 /// a collection or variant is among its ancestors (then the count is per item, not per entry).
 fn per_entry(fields: &[Field], id: usize) -> (Option<u64>, bool) {
@@ -360,39 +399,46 @@ fn assemble_clusters(groups: &[format::GroupRecord], lists: Vec<Vec<format::Clus
             if record.columns.len() > columns.len() {
                 return Err(Error::format(group.page_list.offset, format!("RNTuple page list holds {} columns, the schema {}", record.columns.len(), columns.len())));
             }
-            let mut ranges = Vec::with_capacity(columns.len());
-            let mut pages = record.columns.into_iter();
-            for column in columns {
-                let found = pages.next();
-                let (suppressed, compression, pages) = match found {
-                    Some(ColumnPages { first_element: None, .. }) => (true, 0, Vec::new()),
-                    Some(ColumnPages { first_element: Some(_), compression, pages }) => (false, compression, pages),
-                    None => (column.suppressed_until_first, 0, Vec::new()),
-                };
-                let mut range = ColumnRange { suppressed, zeros: 0, compression, pages, starts: Vec::new(), unknown_zeros: false };
-                if column.first_element > 0 && !suppressed {
-                    // A deferred column: its elements in this cluster are those of the cluster's entries, the pages
-                    // holding the last of them and zero bytes the others.
-                    let (per_entry, nested) = per_entry(fields, column.field);
-                    let held: u64 = range.pages.iter().map(|p| p.elements as u64).sum();
-                    match per_entry.and_then(|p| p.checked_mul(record.entries)) {
-                        _ if nested => range.unknown_zeros = true,
-                        Some(all) if all >= held => range.zeros = all - held,
-                        _ => return Err(Error::format(group.page_list.offset, format!("RNTuple deferred column {} holds {held} elements in a cluster of {} entries", column.id, record.entries))),
-                    }
-                }
-                let mut start = range.zeros;
-                range.starts.push(start);
-                for page in &range.pages {
-                    start += page.elements as u64;
-                    range.starts.push(start);
-                }
-                ranges.push(range);
+            let mut ranges = Vec::with_capacity(record.columns.len());
+            for (column, found) in columns.iter().zip(record.columns) {
+                ranges.push(column_range(fields, column, record.entries, Some(found), group.page_list.offset)?);
             }
             clusters.push(Cluster { first_entry: record.first_entry, entries: record.entries, group: g, columns: ranges });
         }
     }
     Ok((clusters, next))
+}
+
+/// The range of `column` in a cluster of `entries`, from its pages there (`found`; `None` when the page list does
+/// not list it: the column was added after the cluster was written). `at` is where an error points.
+fn column_range(fields: &[Field], column: &Column, entries: u64, found: Option<ColumnPages>, at: u64) -> Result<ColumnRange> {
+    let (suppressed, compression, pages) = match found {
+        Some(ColumnPages { first_element: None, .. }) => (true, 0, Vec::new()),
+        Some(ColumnPages { first_element: Some(_), compression, pages }) => (false, compression, pages),
+        None => (column.suppressed_until_first, 0, Vec::new()),
+    };
+    let mut range = ColumnRange { suppressed, zeros: 0, compression, pages, starts: Vec::new(), unknown_zeros: false };
+    if column.first_element > 0 && !suppressed {
+        // A deferred column: its elements in this cluster are those of the cluster's entries, the pages holding the
+        // last of them and zero bytes the others.
+        let (per_entry, nested) = per_entry(fields, column.field);
+        let held: u64 = range.pages.iter().map(|p| p.elements as u64).sum();
+        match per_entry.and_then(|p| p.checked_mul(entries)) {
+            _ if nested => range.unknown_zeros = true,
+            Some(all) if all >= held => range.zeros = all - held,
+            _ => return Err(Error::format(at, format!("RNTuple deferred column {} holds {held} elements in a cluster of {entries} entries", column.id))),
+        }
+    }
+    if !range.pages.is_empty() {
+        let mut start = range.zeros;
+        range.starts.reserve_exact(range.pages.len() + 1);
+        range.starts.push(start);
+        for page in &range.pages {
+            start += page.elements as u64;
+            range.starts.push(start);
+        }
+    }
+    Ok(range)
 }
 
 /// Bytes `(offset, length)` of `source`, each checked to lie inside it before anything is read, read as
@@ -437,6 +483,7 @@ pub fn open_with_anchor<B: ByteSource + ?Sized>(source: &B, anchor: Anchor, name
     add_schema(&mut fields, &mut columns, &mut aliases, header.schema, false)?;
     add_schema(&mut fields, &mut columns, &mut aliases, footer.extension, true)?;
     attach_columns(&mut fields, &mut columns, &aliases, anchor.seek_header)?;
+    check_depth(&fields, name)?;
     for group in &footer.groups {
         if max > 0 && group.page_list.size > max {
             return Err(Error::Unsupported(format!("RNTuple {name}: a page list of {} bytes spans several keys (maximum key size {max})", group.page_list.size)));
@@ -510,6 +557,13 @@ impl<S: ByteSource> RootFile<S> {
     /// `RNTuple::field` takes it) for entries `first..last`, reading only the pages that hold them. A subfield comes
     /// inside its ancestors, each holding only the branch that leads to it: `jets._0.pt` of a `std::vector<Jet>` is a
     /// `Collection` of `Record`s holding `pt` alone.
+    ///
+    /// Memory follows the range asked for: the values of `last - first` entries, each holding the product of the
+    /// repetitions of its fixed-size arrays (a `std::array<float, 1024>` makes 1024 elements per entry) and the
+    /// items its collections hold, with the decoded pages they lie in. Collection items and page elements have
+    /// bytes in the file behind them; the zeros of a column added while writing, in the entries before it, do not,
+    /// and one call makes at most [`MAX_ZEROS_PER_READ`] of them: past that it is refused with `Error::Unsupported`,
+    /// and fewer entries per call read them.
     pub fn read_field(&self, ntuple: &RNTuple, path: &str, first: u64, last: u64) -> Result<FieldData> {
         read::read_field(self.source(), ntuple, path, first, last)
     }
