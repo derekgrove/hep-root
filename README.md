@@ -1,9 +1,11 @@
 # hep-root
 
-A pure-Rust reader for ROOT files: no ROOT installation, no C++. It opens a TFile, finds its
+ROOT files in pure Rust: no ROOT installation, no C++. hep-root opens a TFile, finds its
 trees (also inside directories), and reads branches of numbers, flat or jagged (counted arrays,
-split members, `std::vector`), plus scalar `std::string` and `TString` values, and one-dimensional
-histograms (`TH1F`, `TH1D`: contents, sums of squared weights, axis) anywhere in its directories. Compressed baskets
+split members, `std::vector`), plus scalar `std::string` and `TString` values. It reads the histograms, profiles,
+efficiencies and graphs saved anywhere in the file's directories
+([below](#histograms-profiles-efficiencies-and-graphs)), and it writes files of histograms and flat trees that ROOT,
+uproot, `hadd` and CMS Combine read ([below](#writing-files)). Compressed baskets
 are read in every codec ROOT writes (zlib, LZ4, zstd, LZMA), and so is the last basket of a branch when ROOT kept it,
 uncompressed, inside the tree record instead of the file. Use it to get event columns out of
 NanoAOD files or analysis ntuples from Rust, quickly: a whole run of entries of a branch comes
@@ -43,8 +45,6 @@ implement `ByteSource` for it, and `RootFile::stats` says how many reads and byt
 It knows nothing of any experiment; [`cms-edm`](https://crates.io/crates/cms-edm) adds CMS's
 data tiers and EDM objects on top of it. Not read: RNTuples, vectors of strings, nested vectors
 and vectors of arbitrary objects. Minimum Rust version: 1.87.
-
-Source: <https://gitlab.cern.ch/dgrove/hep-root>. Licensed under the MIT license.
 
 ## Histograms, profiles, efficiencies and graphs
 
@@ -90,3 +90,31 @@ fn main() -> Result<(), hep_root::Error> {
 
 `examples/objects_json.rs` prints every such object of a file as one JSON line, and
 `tests/vectors/compare_with_uproot.py` checks those lines against uproot.
+
+## Writing files
+
+`hep_root::write` writes ROOT files without ROOT: nested directories, `TH1F` and `TH1D` histograms (fixed or
+variable bins, with or without sums of squared weights, axis titles) and flat trees of numbers (one value per entry,
+`bool`, 8- to 64-bit integers, `f32`, `f64`), uncompressed or zlib-compressed. ROOT (6.34 and 6.38), uproot, `hadd`
+and CMS Combine read them; the records are laid out as ROOT 6.38 writes them, and `tests/write.rs` compares them byte
+for byte with a file ROOT wrote for the same content. A histogram's `contents` hold the underflow and overflow cells,
+as `Histogram1D`'s do, so one read with `histogram_at` is written back with `Histogram::from(&h)`: its numbers, the
+statistics ROOT stored with it, its axis titles and its bin error option (an integer kind as a `TH1D`; bin labels and
+drawing attributes are not written). Files are built in memory and written in one go, with 32-bit positions: up to
+2,000,000,000 bytes in all, and 1 GiB for one histogram or one column of a tree.
+
+```rust,no_run
+use hep_root::write::{Axis, Column, Directory, Histogram, HistogramClass, Options, Tree};
+
+fn main() -> Result<(), hep_root::write::WriteError> {
+    let mut file = Directory::new();
+    let bin1 = file.add_directory("bin1", Directory::new())?;
+    let ttbar = Histogram::new(HistogramClass::TH1D, "ttbar", "ttbar", Axis::Variable(vec![0.0, 50.0, 200.0]));
+    bin1.add_histogram(ttbar.with_values(&[120.0, 31.5]).with_variances(&[14.0, 3.2]))?;
+    file.add_tree(Tree::new("limit", vec![("limit".into(), Column::F64(vec![1.25])), ("iToy".into(), Column::I32(vec![0]))]))?;
+    file.write_file("shapes.root", &Options::default())?;
+    Ok(())
+}
+```
+
+Source: <https://gitlab.cern.ch/dgrove/hep-root>. Licensed under the MIT license.
