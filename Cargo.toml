@@ -11,6 +11,8 @@ edition = "2021"
 # ruzstd 0.8.3 needs 1.87 (checked with cargo +1.87 test on 2026-10-19).
 rust-version = "1.87"
 license = "MIT"
+# The fuzz crate (cargo-fuzz, nightly) is not part of the published package.
+exclude = ["fuzz"]
 
 [dependencies]
 thiserror = "2"

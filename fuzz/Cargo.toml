@@ -1,0 +1,46 @@
+[package]
+name = "hep-root-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2021"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+
+[dependencies.hep-root]
+path = ".."
+
+# Not part of the hep-root workspace: `cargo test` at the top level never builds this crate.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "histogram"
+path = "fuzz_targets/histogram.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "profile"
+path = "fuzz_targets/profile.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "efficiency"
+path = "fuzz_targets/efficiency.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "graph"
+path = "fuzz_targets/graph.rs"
+test = false
+doc = false
+bench = false

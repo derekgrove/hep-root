@@ -1,0 +1,1377 @@
+cell h1/c 0 1 -1
+cell h1/c 1 5 -1
+cell h1/c 2 1 -1
+cell h1/c 3 127 -1
+cell h1/c 4 4 -1
+cell h1/c 5 2 -1
+stats h1/c 145 142 142 348.5 879.875
+cell h1/s 0 0 0.25
+cell h1/s 1 2 4.5
+cell h1/s 2 9 31
+cell h1/s 3 29 173.5
+cell h1/s 4 14 112.5
+stats h1/s 15 46 209 116.25 362.0625
+cell h1/i 0 1 -1
+cell h1/i 1 5 -1
+cell h1/i 2 1 -1
+cell h1/i 3 2 -1
+cell h1/i 4 4 -1
+cell h1/i 5 2 -1
+stats h1/i 15 12 12 23.5 67.375
+cell h1/l 0 0 -1
+cell h1/l 1 9007199254740992 -1
+cell h1/l 2 -4.6116860184273879e+18 -1
+cell h1/l 3 0 -1
+cell h1/l 4 7 -1
+cell h1/f 0 0.5 0.25
+cell h1/f 1 10.5 23.25
+cell h1/f 2 3.5 12.25
+cell h1/f 3 9 40.5
+cell h1/f 4 23 133
+cell h1/f 5 15 112.5
+stats h1/f 15 46 209 116.25 362.0625
+cell h1/d 0 0 -1
+cell h1/d 1 1 -1
+cell h1/d 2 0 -1
+cell h1/d 3 2 -1
+cell h1/d 4 3 -1
+cell h1/d 5 0 -1
+cell h1/d 6 9 -1
+stats h1/d 15 6 6 1.75 2.8125
+cell h2/c 0 0 -1
+cell h2/c 1 1 -1
+cell h2/c 2 2 -1
+cell h2/c 3 3 -1
+cell h2/c 4 0 -1
+cell h2/c 5 2 -1
+cell h2/c 6 3 -1
+cell h2/c 7 0 -1
+cell h2/c 8 1 -1
+cell h2/c 9 2 -1
+cell h2/c 10 0 -1
+cell h2/c 11 1 -1
+cell h2/c 12 2 -1
+cell h2/c 13 3 -1
+cell h2/c 14 0 -1
+cell h2/c 15 2 -1
+cell h2/c 16 3 -1
+cell h2/c 17 0 -1
+cell h2/c 18 1 -1
+cell h2/c 19 2 -1
+cell h2/c 20 0 -1
+cell h2/c 21 0 -1
+cell h2/c 22 0 -1
+cell h2/c 23 0 -1
+cell h2/c 24 0 -1
+stats h2/c 28 14 14 19 37.5 32.200000000000003 89.740000000000009 43.699999999999996
+cell h2/s 0 0 -1
+cell h2/s 1 0 -1
+cell h2/s 2 3 -1
+cell h2/s 3 3 -1
+cell h2/s 4 0 -1
+cell h2/s 5 2 -1
+cell h2/s 6 0 -1
+cell h2/s 7 3 -1
+cell h2/s 8 1 -1
+cell h2/s 9 2 -1
+cell h2/s 10 0 -1
+cell h2/s 11 0 -1
+cell h2/s 12 3 -1
+cell h2/s 13 3 -1
+cell h2/s 14 0 -1
+cell h2/s 15 2 -1
+cell h2/s 16 0 -1
+cell h2/s 17 3 -1
+cell h2/s 18 1 -1
+cell h2/s 19 2 -1
+cell h2/s 20 0 -1
+cell h2/s 21 0 -1
+cell h2/s 22 0 -1
+cell h2/s 23 0 -1
+cell h2/s 24 0 -1
+stats h2/s 28 14 14 19 37.5 32.200000000000003 89.740000000000009 43.699999999999996
+cell h2/i 0 0 -1
+cell h2/i 1 1 -1
+cell h2/i 2 2 -1
+cell h2/i 3 3 -1
+cell h2/i 4 0 -1
+cell h2/i 5 2 -1
+cell h2/i 6 3 -1
+cell h2/i 7 0 -1
+cell h2/i 8 1 -1
+cell h2/i 9 2 -1
+cell h2/i 10 0 -1
+cell h2/i 11 1 -1
+cell h2/i 12 2 -1
+cell h2/i 13 3 -1
+cell h2/i 14 0 -1
+cell h2/i 15 2 -1
+cell h2/i 16 3 -1
+cell h2/i 17 0 -1
+cell h2/i 18 1 -1
+cell h2/i 19 2 -1
+cell h2/i 20 0 -1
+cell h2/i 21 0 -1
+cell h2/i 22 0 -1
+cell h2/i 23 0 -1
+cell h2/i 24 0 -1
+stats h2/i 28 14 14 19 37.5 32.200000000000003 89.740000000000009 43.699999999999996
+cell h2/l 0 0 -1
+cell h2/l 1 0 -1
+cell h2/l 2 3 -1
+cell h2/l 3 3 -1
+cell h2/l 4 0 -1
+cell h2/l 5 2 -1
+cell h2/l 6 0 -1
+cell h2/l 7 3 -1
+cell h2/l 8 1 -1
+cell h2/l 9 2 -1
+cell h2/l 10 0 -1
+cell h2/l 11 0 -1
+cell h2/l 12 3 -1
+cell h2/l 13 3 -1
+cell h2/l 14 0 -1
+cell h2/l 15 2 -1
+cell h2/l 16 0 -1
+cell h2/l 17 3 -1
+cell h2/l 18 1 -1
+cell h2/l 19 2 -1
+cell h2/l 20 0 -1
+cell h2/l 21 0 -1
+cell h2/l 22 0 -1
+cell h2/l 23 0 -1
+cell h2/l 24 0 -1
+stats h2/l 28 14 14 19 37.5 32.200000000000003 89.740000000000009 43.699999999999996
+cell h2/f 0 0 0
+cell h2/f 1 2.5 6.25
+cell h2/f 2 8 32.5
+cell h2/f 3 16.5 92.75
+cell h2/f 4 0 0
+cell h2/f 5 4 8.5
+cell h2/f 6 10.5 38.75
+cell h2/f 7 0 0
+cell h2/f 8 4.5 20.25
+cell h2/f 9 12 72.5
+cell h2/f 10 0 0
+cell h2/f 11 2.5 6.25
+cell h2/f 12 8 32.5
+cell h2/f 13 16.5 92.75
+cell h2/f 14 0 0
+cell h2/f 15 4 8.5
+cell h2/f 16 10.5 38.75
+cell h2/f 17 0 0
+cell h2/f 18 4.5 20.25
+cell h2/f 19 12 72.5
+cell h2/f 20 0 0
+cell h2/f 21 0 0
+cell h2/f 22 0 0
+cell h2/f 23 0 0
+cell h2/f 24 0 0
+stats h2/f 28 57 249.5 87.5 183.25 131.09999999999999 360.32999999999998 201.24999999999997
+cell h2/d 0 0 0
+cell h2/d 1 0 0
+cell h2/d 2 10.5 38.75
+cell h2/d 3 16.5 92.75
+cell h2/d 4 0 0
+cell h2/d 5 4 8.5
+cell h2/d 6 0 0
+cell h2/d 7 10.5 38.75
+cell h2/d 8 4.5 20.25
+cell h2/d 9 12 72.5
+cell h2/d 10 0 0
+cell h2/d 11 0 0
+cell h2/d 12 10.5 38.75
+cell h2/d 13 16.5 92.75
+cell h2/d 14 0 0
+cell h2/d 15 4 8.5
+cell h2/d 16 0 0
+cell h2/d 17 10.5 38.75
+cell h2/d 18 4.5 20.25
+cell h2/d 19 12 72.5
+cell h2/d 20 0 0
+cell h2/d 21 0 0
+cell h2/d 22 0 0
+cell h2/d 23 0 0
+cell h2/d 24 0 0
+stats h2/d 28 57 249.5 87.5 183.25 131.09999999999999 360.32999999999998 201.24999999999997
+cell h3/c 0 0 -1
+cell h3/c 1 1 -1
+cell h3/c 2 2 -1
+cell h3/c 3 0 -1
+cell h3/c 4 1 -1
+cell h3/c 5 2 -1
+cell h3/c 6 0 -1
+cell h3/c 7 1 -1
+cell h3/c 8 2 -1
+cell h3/c 9 0 -1
+cell h3/c 10 1 -1
+cell h3/c 11 2 -1
+cell h3/c 12 0 -1
+cell h3/c 13 1 -1
+cell h3/c 14 2 -1
+cell h3/c 15 0 -1
+cell h3/c 16 1 -1
+cell h3/c 17 2 -1
+cell h3/c 18 0 -1
+cell h3/c 19 1 -1
+cell h3/c 20 2 -1
+cell h3/c 21 0 -1
+cell h3/c 22 1 -1
+cell h3/c 23 2 -1
+cell h3/c 24 0 -1
+cell h3/c 25 1 -1
+cell h3/c 26 2 -1
+cell h3/c 27 0 -1
+cell h3/c 28 1 -1
+cell h3/c 29 2 -1
+cell h3/c 30 0 -1
+cell h3/c 31 1 -1
+cell h3/c 32 2 -1
+cell h3/c 33 0 -1
+cell h3/c 34 1 -1
+cell h3/c 35 2 -1
+cell h3/c 36 0 -1
+cell h3/c 37 1 -1
+cell h3/c 38 2 -1
+cell h3/c 39 0 -1
+cell h3/c 40 1 -1
+cell h3/c 41 3 -1
+cell h3/c 42 2 -1
+cell h3/c 43 1 -1
+cell h3/c 44 3 -1
+cell h3/c 45 2 -1
+cell h3/c 46 1 -1
+cell h3/c 47 3 -1
+cell h3/c 48 2 -1
+cell h3/c 49 1 -1
+cell h3/c 50 3 -1
+cell h3/c 51 2 -1
+cell h3/c 52 1 -1
+cell h3/c 53 3 -1
+cell h3/c 54 2 -1
+cell h3/c 55 1 -1
+cell h3/c 56 3 -1
+cell h3/c 57 2 -1
+cell h3/c 58 1 -1
+cell h3/c 59 3 -1
+cell h3/c 60 0 -1
+cell h3/c 61 0 -1
+cell h3/c 62 0 -1
+cell h3/c 63 0 -1
+cell h3/c 64 0 -1
+cell h3/c 65 0 -1
+cell h3/c 66 0 -1
+cell h3/c 67 0 -1
+cell h3/c 68 0 -1
+cell h3/c 69 0 -1
+cell h3/c 70 0 -1
+cell h3/c 71 0 -1
+cell h3/c 72 0 -1
+cell h3/c 73 0 -1
+cell h3/c 74 0 -1
+cell h3/c 75 0 -1
+cell h3/c 76 0 -1
+cell h3/c 77 0 -1
+cell h3/c 78 0 -1
+cell h3/c 79 0 -1
+stats h3/c 79 18 18 18 22.5 27 52.5 27 34.199999999999996 82.259999999999991 34.200000000000003 54.899999999999999
+cell h3/s 0 0 -1
+cell h3/s 1 0 -1
+cell h3/s 2 3 -1
+cell h3/s 3 0 -1
+cell h3/s 4 1 -1
+cell h3/s 5 0 -1
+cell h3/s 6 2 -1
+cell h3/s 7 1 -1
+cell h3/s 8 2 -1
+cell h3/s 9 0 -1
+cell h3/s 10 1 -1
+cell h3/s 11 2 -1
+cell h3/s 12 0 -1
+cell h3/s 13 0 -1
+cell h3/s 14 3 -1
+cell h3/s 15 0 -1
+cell h3/s 16 1 -1
+cell h3/s 17 0 -1
+cell h3/s 18 2 -1
+cell h3/s 19 1 -1
+cell h3/s 20 3 -1
+cell h3/s 21 0 -1
+cell h3/s 22 3 -1
+cell h3/s 23 3 -1
+cell h3/s 24 2 -1
+cell h3/s 25 0 -1
+cell h3/s 26 4 -1
+cell h3/s 27 2 -1
+cell h3/s 28 1 -1
+cell h3/s 29 0 -1
+cell h3/s 30 5 -1
+cell h3/s 31 1 -1
+cell h3/s 32 3 -1
+cell h3/s 33 0 -1
+cell h3/s 34 3 -1
+cell h3/s 35 3 -1
+cell h3/s 36 2 -1
+cell h3/s 37 0 -1
+cell h3/s 38 4 -1
+cell h3/s 39 2 -1
+cell h3/s 40 0 -1
+cell h3/s 41 0 -1
+cell h3/s 42 3 -1
+cell h3/s 43 0 -1
+cell h3/s 44 1 -1
+cell h3/s 45 0 -1
+cell h3/s 46 2 -1
+cell h3/s 47 1 -1
+cell h3/s 48 2 -1
+cell h3/s 49 0 -1
+cell h3/s 50 1 -1
+cell h3/s 51 2 -1
+cell h3/s 52 0 -1
+cell h3/s 53 0 -1
+cell h3/s 54 3 -1
+cell h3/s 55 0 -1
+cell h3/s 56 1 -1
+cell h3/s 57 0 -1
+cell h3/s 58 2 -1
+cell h3/s 59 1 -1
+cell h3/s 60 0 -1
+cell h3/s 61 0 -1
+cell h3/s 62 0 -1
+cell h3/s 63 0 -1
+cell h3/s 64 0 -1
+cell h3/s 65 0 -1
+cell h3/s 66 0 -1
+cell h3/s 67 0 -1
+cell h3/s 68 0 -1
+cell h3/s 69 0 -1
+cell h3/s 70 0 -1
+cell h3/s 71 0 -1
+cell h3/s 72 0 -1
+cell h3/s 73 0 -1
+cell h3/s 74 0 -1
+cell h3/s 75 0 -1
+cell h3/s 76 0 -1
+cell h3/s 77 0 -1
+cell h3/s 78 0 -1
+cell h3/s 79 0 -1
+stats h3/s 79 18 18 18 22.5 27 52.5 27 34.199999999999996 82.259999999999991 34.200000000000003 54.899999999999999
+cell h3/i 0 0 -1
+cell h3/i 1 1 -1
+cell h3/i 2 2 -1
+cell h3/i 3 0 -1
+cell h3/i 4 1 -1
+cell h3/i 5 2 -1
+cell h3/i 6 0 -1
+cell h3/i 7 1 -1
+cell h3/i 8 2 -1
+cell h3/i 9 0 -1
+cell h3/i 10 1 -1
+cell h3/i 11 2 -1
+cell h3/i 12 0 -1
+cell h3/i 13 1 -1
+cell h3/i 14 2 -1
+cell h3/i 15 0 -1
+cell h3/i 16 1 -1
+cell h3/i 17 2 -1
+cell h3/i 18 0 -1
+cell h3/i 19 1 -1
+cell h3/i 20 3 -1
+cell h3/i 21 2 -1
+cell h3/i 22 1 -1
+cell h3/i 23 3 -1
+cell h3/i 24 2 -1
+cell h3/i 25 1 -1
+cell h3/i 26 3 -1
+cell h3/i 27 2 -1
+cell h3/i 28 1 -1
+cell h3/i 29 3 -1
+cell h3/i 30 2 -1
+cell h3/i 31 1 -1
+cell h3/i 32 3 -1
+cell h3/i 33 2 -1
+cell h3/i 34 1 -1
+cell h3/i 35 3 -1
+cell h3/i 36 2 -1
+cell h3/i 37 1 -1
+cell h3/i 38 3 -1
+cell h3/i 39 2 -1
+cell h3/i 40 0 -1
+cell h3/i 41 1 -1
+cell h3/i 42 2 -1
+cell h3/i 43 0 -1
+cell h3/i 44 1 -1
+cell h3/i 45 2 -1
+cell h3/i 46 0 -1
+cell h3/i 47 1 -1
+cell h3/i 48 2 -1
+cell h3/i 49 0 -1
+cell h3/i 50 1 -1
+cell h3/i 51 2 -1
+cell h3/i 52 0 -1
+cell h3/i 53 1 -1
+cell h3/i 54 2 -1
+cell h3/i 55 0 -1
+cell h3/i 56 1 -1
+cell h3/i 57 2 -1
+cell h3/i 58 0 -1
+cell h3/i 59 1 -1
+cell h3/i 60 0 -1
+cell h3/i 61 0 -1
+cell h3/i 62 0 -1
+cell h3/i 63 0 -1
+cell h3/i 64 0 -1
+cell h3/i 65 0 -1
+cell h3/i 66 0 -1
+cell h3/i 67 0 -1
+cell h3/i 68 0 -1
+cell h3/i 69 0 -1
+cell h3/i 70 0 -1
+cell h3/i 71 0 -1
+cell h3/i 72 0 -1
+cell h3/i 73 0 -1
+cell h3/i 74 0 -1
+cell h3/i 75 0 -1
+cell h3/i 76 0 -1
+cell h3/i 77 0 -1
+cell h3/i 78 0 -1
+cell h3/i 79 0 -1
+stats h3/i 79 18 18 18 22.5 27 52.5 27 34.199999999999996 82.259999999999991 34.200000000000003 54.899999999999999
+cell h3/l 0 0 -1
+cell h3/l 1 1 -1
+cell h3/l 2 2 -1
+cell h3/l 3 0 -1
+cell h3/l 4 1 -1
+cell h3/l 5 2 -1
+cell h3/l 6 0 -1
+cell h3/l 7 1 -1
+cell h3/l 8 2 -1
+cell h3/l 9 0 -1
+cell h3/l 10 1 -1
+cell h3/l 11 2 -1
+cell h3/l 12 0 -1
+cell h3/l 13 1 -1
+cell h3/l 14 2 -1
+cell h3/l 15 0 -1
+cell h3/l 16 1 -1
+cell h3/l 17 2 -1
+cell h3/l 18 0 -1
+cell h3/l 19 1 -1
+cell h3/l 20 3 -1
+cell h3/l 21 2 -1
+cell h3/l 22 1 -1
+cell h3/l 23 3 -1
+cell h3/l 24 2 -1
+cell h3/l 25 1 -1
+cell h3/l 26 3 -1
+cell h3/l 27 2 -1
+cell h3/l 28 1 -1
+cell h3/l 29 3 -1
+cell h3/l 30 2 -1
+cell h3/l 31 1 -1
+cell h3/l 32 3 -1
+cell h3/l 33 2 -1
+cell h3/l 34 1 -1
+cell h3/l 35 3 -1
+cell h3/l 36 2 -1
+cell h3/l 37 1 -1
+cell h3/l 38 3 -1
+cell h3/l 39 2 -1
+cell h3/l 40 0 -1
+cell h3/l 41 1 -1
+cell h3/l 42 2 -1
+cell h3/l 43 0 -1
+cell h3/l 44 1 -1
+cell h3/l 45 2 -1
+cell h3/l 46 0 -1
+cell h3/l 47 1 -1
+cell h3/l 48 2 -1
+cell h3/l 49 0 -1
+cell h3/l 50 1 -1
+cell h3/l 51 2 -1
+cell h3/l 52 0 -1
+cell h3/l 53 1 -1
+cell h3/l 54 2 -1
+cell h3/l 55 0 -1
+cell h3/l 56 1 -1
+cell h3/l 57 2 -1
+cell h3/l 58 0 -1
+cell h3/l 59 1 -1
+cell h3/l 60 0 -1
+cell h3/l 61 0 -1
+cell h3/l 62 0 -1
+cell h3/l 63 0 -1
+cell h3/l 64 0 -1
+cell h3/l 65 0 -1
+cell h3/l 66 0 -1
+cell h3/l 67 0 -1
+cell h3/l 68 0 -1
+cell h3/l 69 0 -1
+cell h3/l 70 0 -1
+cell h3/l 71 0 -1
+cell h3/l 72 0 -1
+cell h3/l 73 0 -1
+cell h3/l 74 0 -1
+cell h3/l 75 0 -1
+cell h3/l 76 0 -1
+cell h3/l 77 0 -1
+cell h3/l 78 0 -1
+cell h3/l 79 0 -1
+stats h3/l 79 18 18 18 22.5 27 52.5 27 34.199999999999996 82.259999999999991 34.200000000000003 54.899999999999999
+cell h3/f 0 0 0
+cell h3/f 1 0 0
+cell h3/f 2 1.75 1.6875
+cell h3/f 3 0 0
+cell h3/f 4 0.25 0.0625
+cell h3/f 5 0 0
+cell h3/f 6 1.5 1.625
+cell h3/f 7 0.25 0.0625
+cell h3/f 8 1.5 1.625
+cell h3/f 9 0 0
+cell h3/f 10 2 1.75
+cell h3/f 11 1.5 1.625
+cell h3/f 12 0.25 0.0625
+cell h3/f 13 0 0
+cell h3/f 14 1.5 1.625
+cell h3/f 15 0.25 0.0625
+cell h3/f 16 0 0
+cell h3/f 17 0 0
+cell h3/f 18 0 0
+cell h3/f 19 0 0
+cell h3/f 20 3.5 6.625
+cell h3/f 21 0 0
+cell h3/f 22 1.25 1.5625
+cell h3/f 23 3.5 6.625
+cell h3/f 24 0 0
+cell h3/f 25 0 0
+cell h3/f 26 4.75 8.1875
+cell h3/f 27 0 0
+cell h3/f 28 4.75 8.1875
+cell h3/f 29 0 0
+cell h3/f 30 4.75 8.1875
+cell h3/f 31 4.75 8.1875
+cell h3/f 32 0 0
+cell h3/f 33 0 0
+cell h3/f 34 4.75 8.1875
+cell h3/f 35 0 0
+cell h3/f 36 0 0
+cell h3/f 37 0 0
+cell h3/f 38 0 0
+cell h3/f 39 0 0
+cell h3/f 40 2.25 5.0625
+cell h3/f 41 0 0
+cell h3/f 42 16.25 54.8125
+cell h3/f 43 2.25 5.0625
+cell h3/f 44 8.75 26.1875
+cell h3/f 45 0 0
+cell h3/f 46 9.75 33.6875
+cell h3/f 47 8.75 26.1875
+cell h3/f 48 9.75 33.6875
+cell h3/f 49 0 0
+cell h3/f 50 27.25 86.0625
+cell h3/f 51 9.75 33.6875
+cell h3/f 52 8.75 26.1875
+cell h3/f 53 0 0
+cell h3/f 54 9.75 33.6875
+cell h3/f 55 8.75 26.1875
+cell h3/f 56 0 0
+cell h3/f 57 0 0
+cell h3/f 58 0 0
+cell h3/f 59 0 0
+cell h3/f 60 0 0
+cell h3/f 61 0 0
+cell h3/f 62 0 0
+cell h3/f 63 0 0
+cell h3/f 64 0 0
+cell h3/f 65 0 0
+cell h3/f 66 0 0
+cell h3/f 67 0 0
+cell h3/f 68 0 0
+cell h3/f 69 0 0
+cell h3/f 70 0 0
+cell h3/f 71 0 0
+cell h3/f 72 0 0
+cell h3/f 73 0 0
+cell h3/f 74 0 0
+cell h3/f 75 0 0
+cell h3/f 76 0 0
+cell h3/f 77 0 0
+cell h3/f 78 0 0
+cell h3/f 79 0 0
+stats h3/f 79 61 178 59.5 73.25 123.5 323.25 119.75 133.59999999999999 349.75 124.89999999999999 275.89999999999992
+cell h3/d 0 0 0
+cell h3/d 1 0.25 0.0625
+cell h3/d 2 1.5 1.625
+cell h3/d 3 0 0
+cell h3/d 4 0.25 0.0625
+cell h3/d 5 1.5 1.625
+cell h3/d 6 0 0
+cell h3/d 7 0.25 0.0625
+cell h3/d 8 1.5 1.625
+cell h3/d 9 0 0
+cell h3/d 10 0.25 0.0625
+cell h3/d 11 1.5 1.625
+cell h3/d 12 0 0
+cell h3/d 13 0.25 0.0625
+cell h3/d 14 1.5 1.625
+cell h3/d 15 0 0
+cell h3/d 16 0.25 0.0625
+cell h3/d 17 1.5 1.625
+cell h3/d 18 0 0
+cell h3/d 19 0.25 0.0625
+cell h3/d 20 3.5 6.625
+cell h3/d 21 0 0
+cell h3/d 22 1.25 1.5625
+cell h3/d 23 3.5 6.625
+cell h3/d 24 0 0
+cell h3/d 25 1.25 1.5625
+cell h3/d 26 3.5 6.625
+cell h3/d 27 0 0
+cell h3/d 28 1.25 1.5625
+cell h3/d 29 3.5 6.625
+cell h3/d 30 0 0
+cell h3/d 31 1.25 1.5625
+cell h3/d 32 3.5 6.625
+cell h3/d 33 0 0
+cell h3/d 34 1.25 1.5625
+cell h3/d 35 3.5 6.625
+cell h3/d 36 0 0
+cell h3/d 37 1.25 1.5625
+cell h3/d 38 3.5 6.625
+cell h3/d 39 0 0
+cell h3/d 40 2.25 5.0625
+cell h3/d 41 8.75 26.1875
+cell h3/d 42 7.5 28.625
+cell h3/d 43 2.25 5.0625
+cell h3/d 44 8.75 26.1875
+cell h3/d 45 7.5 28.625
+cell h3/d 46 2.25 5.0625
+cell h3/d 47 8.75 26.1875
+cell h3/d 48 7.5 28.625
+cell h3/d 49 2.25 5.0625
+cell h3/d 50 8.75 26.1875
+cell h3/d 51 7.5 28.625
+cell h3/d 52 2.25 5.0625
+cell h3/d 53 8.75 26.1875
+cell h3/d 54 7.5 28.625
+cell h3/d 55 2.25 5.0625
+cell h3/d 56 8.75 26.1875
+cell h3/d 57 7.5 28.625
+cell h3/d 58 2.25 5.0625
+cell h3/d 59 8.75 26.1875
+cell h3/d 60 0 0
+cell h3/d 61 0 0
+cell h3/d 62 0 0
+cell h3/d 63 0 0
+cell h3/d 64 0 0
+cell h3/d 65 0 0
+cell h3/d 66 0 0
+cell h3/d 67 0 0
+cell h3/d 68 0 0
+cell h3/d 69 0 0
+cell h3/d 70 0 0
+cell h3/d 71 0 0
+cell h3/d 72 0 0
+cell h3/d 73 0 0
+cell h3/d 74 0 0
+cell h3/d 75 0 0
+cell h3/d 76 0 0
+cell h3/d 77 0 0
+cell h3/d 78 0 0
+cell h3/d 79 0 0
+stats h3/d 79 46.5 136.125 46.5 58.125 72.75 145.625 74.25 102.74999999999999 267.22499999999997 102.75 167.92499999999998
+profile profiles/mean 0 1 0 1
+profile profiles/mean 1 1.5 1.0801234497346435 3
+profile profiles/mean 2 11 0.70710678118654746 2
+profile profiles/mean 3 4 0 3
+profile profiles/mean 4 7.25 0 1
+profile profiles/mean 5 2 0.70710678118654746 2
+profile profiles2d/mean 0 0 0 1
+profile profiles2d/mean 1 1.25 0.17677669529663687 2
+profile profiles2d/mean 2 2.5 0.23570226039551609 3
+profile profiles2d/mean 3 3 0 1
+profile profiles2d/mean 4 0 0 0
+profile profiles2d/mean 5 0 0 0
+profile profiles2d/mean 6 0 0 0
+profile profiles2d/mean 7 0 0 0
+profile profiles2d/mean 8 0 0 0
+profile profiles2d/mean 9 0 0 0
+profile profiles2d/mean 10 -0.75 0.17677669529663687 2
+profile profiles2d/mean 11 5 0 3
+profile profiles2d/mean 12 1 0 1
+profile profiles2d/mean 13 2.25 0.17677669529663687 2
+profile profiles2d/mean 14 0 0 0
+profile profiles2d/mean 15 -1.875 0.36975498644372601 4
+profile profiles2d/mean 16 -1.5 0.23570226039551576 3
+profile profiles2d/mean 17 -0.20000000000000001 0.22803508501982761 5
+profile profiles2d/mean 18 1.125 0.36975498644372601 4
+profile profiles2d/mean 19 0 0 0
+profile profiles2d/mean 20 0 0 0
+profile profiles2d/mean 21 0 0 0
+profile profiles2d/mean 22 0 0 0
+profile profiles2d/mean 23 0 0 0
+profile profiles2d/mean 24 0 0 0
+profile profiles/s 0 1 0 1
+profile profiles/s 1 1.5 1.8708286933869707 3
+profile profiles/s 2 11 1 2
+profile profiles/s 3 4 0 3
+profile profiles/s 4 7.25 0 1
+profile profiles/s 5 2 1 2
+profile profiles2d/s 0 0 0 1
+profile profiles2d/s 1 1.25 0.25 2
+profile profiles2d/s 2 2.5 0.40824829046386341 3
+profile profiles2d/s 3 3 0 1
+profile profiles2d/s 4 0 0 0
+profile profiles2d/s 5 0 0 0
+profile profiles2d/s 6 0 0 0
+profile profiles2d/s 7 0 0 0
+profile profiles2d/s 8 0 0 0
+profile profiles2d/s 9 0 0 0
+profile profiles2d/s 10 -0.75 0.25 2
+profile profiles2d/s 11 5 0 3
+profile profiles2d/s 12 1 0 1
+profile profiles2d/s 13 2.25 0.25 2
+profile profiles2d/s 14 0 0 0
+profile profiles2d/s 15 -1.875 0.73950997288745202 4
+profile profiles2d/s 16 -1.5 0.40824829046386285 3
+profile profiles2d/s 17 -0.20000000000000001 0.50990195135927852 5
+profile profiles2d/s 18 1.125 0.73950997288745202 4
+profile profiles2d/s 19 0 0 0
+profile profiles2d/s 20 0 0 0
+profile profiles2d/s 21 0 0 0
+profile profiles2d/s 22 0 0 0
+profile profiles2d/s 23 0 0 0
+profile profiles2d/s 24 0 0 0
+profile profiles/i 0 1 0.28867513459481292 1
+profile profiles/i 1 1.5 1.0801234497346435 3
+profile profiles/i 2 11 0.70710678118654746 2
+profile profiles/i 3 4 0.16666666666666666 3
+profile profiles/i 4 7.25 0.28867513459481292 1
+profile profiles/i 5 2 0.70710678118654746 2
+profile profiles2d/i 0 0 0.28867513459481292 1
+profile profiles2d/i 1 1.25 0.17677669529663687 2
+profile profiles2d/i 2 2.5 0.23570226039551609 3
+profile profiles2d/i 3 3 0.28867513459481292 1
+profile profiles2d/i 4 0 0 0
+profile profiles2d/i 5 0 0 0
+profile profiles2d/i 6 0 0 0
+profile profiles2d/i 7 0 0 0
+profile profiles2d/i 8 0 0 0
+profile profiles2d/i 9 0 0 0
+profile profiles2d/i 10 -0.75 0.17677669529663687 2
+profile profiles2d/i 11 5 0.16666666666666666 3
+profile profiles2d/i 12 1 0.28867513459481292 1
+profile profiles2d/i 13 2.25 0.17677669529663687 2
+profile profiles2d/i 14 0 0 0
+profile profiles2d/i 15 -1.875 0.36975498644372601 4
+profile profiles2d/i 16 -1.5 0.23570226039551576 3
+profile profiles2d/i 17 -0.20000000000000001 0.22803508501982761 5
+profile profiles2d/i 18 1.125 0.36975498644372601 4
+profile profiles2d/i 19 0 0 0
+profile profiles2d/i 20 0 0 0
+profile profiles2d/i 21 0 0 0
+profile profiles2d/i 22 0 0 0
+profile profiles2d/i 23 0 0 0
+profile profiles2d/i 24 0 0 0
+profile profiles/g 0 1 1 1
+profile profiles/g 1 1.5 0.57735026918962584 3
+profile profiles/g 2 11 0.70710678118654746 2
+profile profiles/g 3 4 0.57735026918962584 3
+profile profiles/g 4 7.25 1 1
+profile profiles/g 5 2 0.70710678118654746 2
+profile profiles2d/g 0 0 1 1
+profile profiles2d/g 1 1.25 0.70710678118654746 2
+profile profiles2d/g 2 2.5 0.57735026918962584 3
+profile profiles2d/g 3 3 1 1
+profile profiles2d/g 4 0 0 0
+profile profiles2d/g 5 0 0 0
+profile profiles2d/g 6 0 0 0
+profile profiles2d/g 7 0 0 0
+profile profiles2d/g 8 0 0 0
+profile profiles2d/g 9 0 0 0
+profile profiles2d/g 10 -0.75 0.70710678118654746 2
+profile profiles2d/g 11 5 0.57735026918962584 3
+profile profiles2d/g 12 1 1 1
+profile profiles2d/g 13 2.25 0.70710678118654746 2
+profile profiles2d/g 14 0 0 0
+profile profiles2d/g 15 -1.875 0.5 4
+profile profiles2d/g 16 -1.5 0.57735026918962584 3
+profile profiles2d/g 17 -0.20000000000000001 0.44721359549995793 5
+profile profiles2d/g 18 1.125 0.5 4
+profile profiles2d/g 19 0 0 0
+profile profiles2d/g 20 0 0 0
+profile profiles2d/g 21 0 0 0
+profile profiles2d/g 22 0 0 0
+profile profiles2d/g 23 0 0 0
+profile profiles2d/g 24 0 0 0
+profile profiles/mean_w 0 1 0 1
+profile profiles/mean_w 1 1.125 1.224013739880671 2.7428571428571429
+profile profiles/mean_w 2 11.428571428571429 0.69507699452760052 1.6896551724137931
+profile profiles/mean_w 3 4 0 2.3333333333333335
+profile profiles/mean_w 4 7.25 0 1
+profile profiles/mean_w 5 1.8421052631578947 0.7068869986808457 1.9513513513513514
+profile profiles2d/mean_w 0 0 0 1
+profile profiles2d/mean_w 1 1.3500000000000001 0.17449928366615108 1.7241379310344827
+profile profiles2d/mean_w 2 2.6666666666666665 0.23240556292613274 2.5714285714285716
+profile profiles2d/mean_w 3 3 0 1
+profile profiles2d/mean_w 4 0 0 0
+profile profiles2d/mean_w 5 0 0 0
+profile profiles2d/mean_w 6 0 0 0
+profile profiles2d/mean_w 7 0 0 0
+profile profiles2d/mean_w 8 0 0 0
+profile profiles2d/mean_w 9 0 0 0
+profile profiles2d/mean_w 10 -0.625 0.17116329922036438 1.6000000000000001
+profile profiles2d/mean_w 11 5 0 2.4636871508379889
+profile profiles2d/mean_w 12 1 0 1
+profile profiles2d/mean_w 13 2.3214285714285716 0.17618670050848814 1.8490566037735849
+profile profiles2d/mean_w 14 0 0 0
+profile profiles2d/mean_w 15 -1.45 0.36619666847201121 2.7777777777777777
+profile profiles2d/mean_w 16 -1.5 0.21387892984529963 2.5223880597014925
+profile profiles2d/mean_w 17 -0.1111111111111111 0.22187902167421517 4.2631578947368425
+profile profiles2d/mean_w 18 1.390625 0.37508772777555921 3.4133333333333336
+profile profiles2d/mean_w 19 0 0 0
+profile profiles2d/mean_w 20 0 0 0
+profile profiles2d/mean_w 21 0 0 0
+profile profiles2d/mean_w 22 0 0 0
+profile profiles2d/mean_w 23 0 0 0
+profile profiles2d/mean_w 24 0 0 0
+profile profiles/s_w 0 1 0 1
+profile profiles/s_w 1 1.125 2.0271593425283569 2.7428571428571429
+profile profiles/s_w 2 11.428571428571429 0.9035079029052413 1.6896551724137931
+profile profiles/s_w 3 4 0 2.3333333333333335
+profile profiles/s_w 4 7.25 0 1
+profile profiles/s_w 5 1.8421052631578947 0.98745594943651149 1.9513513513513514
+profile profiles2d/s_w 0 0 0 1
+profile profiles2d/s_w 1 1.3500000000000001 0.22912878474779147 1.7241379310344827
+profile profiles2d/s_w 2 2.6666666666666665 0.372677996249966 2.5714285714285716
+profile profiles2d/s_w 3 3 0 1
+profile profiles2d/s_w 4 0 0 0
+profile profiles2d/s_w 5 0 0 0
+profile profiles2d/s_w 6 0 0 0
+profile profiles2d/s_w 7 0 0 0
+profile profiles2d/s_w 8 0 0 0
+profile profiles2d/s_w 9 0 0 0
+profile profiles2d/s_w 10 -0.625 0.21650635094610965 1.6000000000000001
+profile profiles2d/s_w 11 5 0 2.4636871508379889
+profile profiles2d/s_w 12 1 0 1
+profile profiles2d/s_w 13 2.3214285714285716 0.23957871187497509 1.8490566037735849
+profile profiles2d/s_w 14 0 0 0
+profile profiles2d/s_w 15 -1.45 0.61032778078668537 2.7777777777777777
+profile profiles2d/s_w 16 -1.5 0.33968311024337877 2.5223880597014925
+profile profiles2d/s_w 17 -0.1111111111111111 0.45812284729085118 4.2631578947368425
+profile profiles2d/s_w 18 1.390625 0.69298240192302141 3.4133333333333336
+profile profiles2d/s_w 19 0 0 0
+profile profiles2d/s_w 20 0 0 0
+profile profiles2d/s_w 21 0 0 0
+profile profiles2d/s_w 22 0 0 0
+profile profiles2d/s_w 23 0 0 0
+profile profiles2d/s_w 24 0 0 0
+profile profiles/i_w 0 1 0.28867513459481292 1
+profile profiles/i_w 1 1.125 1.224013739880671 2.7428571428571429
+profile profiles/i_w 2 11.428571428571429 0.69507699452760052 1.6896551724137931
+profile profiles/i_w 3 4 0.1889822365046136 2.3333333333333335
+profile profiles/i_w 4 7.25 0.28867513459481292 1
+profile profiles/i_w 5 1.8421052631578947 0.7068869986808457 1.9513513513513514
+profile profiles2d/i_w 0 0 0.28867513459481292 1
+profile profiles2d/i_w 1 1.3500000000000001 0.17449928366615108 1.7241379310344827
+profile profiles2d/i_w 2 2.6666666666666665 0.23240556292613274 2.5714285714285716
+profile profiles2d/i_w 3 3 0.28867513459481292 1
+profile profiles2d/i_w 4 0 0 0
+profile profiles2d/i_w 5 0 0 0
+profile profiles2d/i_w 6 0 0 0
+profile profiles2d/i_w 7 0 0 0
+profile profiles2d/i_w 8 0 0 0
+profile profiles2d/i_w 9 0 0 0
+profile profiles2d/i_w 10 -0.625 0.17116329922036438 1.6000000000000001
+profile profiles2d/i_w 11 5 0.18391476549613442 2.4636871508379889
+profile profiles2d/i_w 12 1 0.28867513459481292 1
+profile profiles2d/i_w 13 2.3214285714285716 0.17618670050848814 1.8490566037735849
+profile profiles2d/i_w 14 0 0 0
+profile profiles2d/i_w 15 -1.45 0.36619666847201121 2.7777777777777777
+profile profiles2d/i_w 16 -1.5 0.21387892984529963 2.5223880597014925
+profile profiles2d/i_w 17 -0.1111111111111111 0.22187902167421517 4.2631578947368425
+profile profiles2d/i_w 18 1.390625 0.37508772777555921 3.4133333333333336
+profile profiles2d/i_w 19 0 0 0
+profile profiles2d/i_w 20 0 0 0
+profile profiles2d/i_w 21 0 0 0
+profile profiles2d/i_w 22 0 0 0
+profile profiles2d/i_w 23 0 0 0
+profile profiles2d/i_w 24 0 0 0
+profile profiles/g_w 0 1 1.4142135623730949 1
+profile profiles/g_w 1 1.125 0.40824829046386307 2.7428571428571429
+profile profiles/g_w 2 11.428571428571429 0.7559289460184544 1.6896551724137931
+profile profiles/g_w 3 4 0.43643578047198478 2.3333333333333335
+profile profiles/g_w 4 7.25 0.89442719099991586 1
+profile profiles/g_w 5 1.8421052631578947 0.45883146774112349 1.9513513513513514
+profile profiles2d/g_w 0 0 1.4142135623730949 1
+profile profiles2d/g_w 1 1.3500000000000001 0.63245553203367588 1.7241379310344827
+profile profiles2d/g_w 2 2.6666666666666665 0.40824829046386307 2.5714285714285716
+profile profiles2d/g_w 3 3 0.89442719099991586 1
+profile profiles2d/g_w 4 0 0 0
+profile profiles2d/g_w 5 0 0 0
+profile profiles2d/g_w 6 0 0 0
+profile profiles2d/g_w 7 0 0 0
+profile profiles2d/g_w 8 0 0 0
+profile profiles2d/g_w 9 0 0 0
+profile profiles2d/g_w 10 -0.625 0.70710678118654746 1.6000000000000001
+profile profiles2d/g_w 11 5 0.43643578047198478 2.4636871508379889
+profile profiles2d/g_w 12 1 1 1
+profile profiles2d/g_w 13 2.3214285714285716 0.53452248382484879 1.8490566037735849
+profile profiles2d/g_w 14 0 0 0
+profile profiles2d/g_w 15 -1.45 0.44721359549995793 2.7777777777777777
+profile profiles2d/g_w 16 -1.5 0.55470019622522915 2.5223880597014925
+profile profiles2d/g_w 17 -0.1111111111111111 0.33333333333333331 4.2631578947368425
+profile profiles2d/g_w 18 1.390625 0.35355339059327373 3.4133333333333336
+profile profiles2d/g_w 19 0 0 0
+profile profiles2d/g_w 20 0 0 0
+profile profiles2d/g_w 21 0 0 0
+profile profiles2d/g_w 22 0 0 0
+profile profiles2d/g_w 23 0 0 0
+profile profiles2d/g_w 24 0 0 0
+eff eff/e1 2 0.94999999999999996 1 1 1 0 0 0 0 0 1
+effbin eff/e1 0 1 1
+effbin eff/e1 1 1 1
+effbin eff/e1 2 1 1
+effbin eff/e1 3 1 1
+effbin eff/e1 4 1 1
+effbin eff/e1 5 1 1
+effbin eff/e1 6 1 1
+cell eff/e1#passed 0 4 -1
+cell eff/e1#passed 1 3 -1
+cell eff/e1#passed 2 4 -1
+cell eff/e1#passed 3 4 -1
+cell eff/e1#passed 4 3 -1
+cell eff/e1#passed 5 4 -1
+cell eff/e1#passed 6 4 -1
+cell eff/e1#total 0 6 -1
+cell eff/e1#total 1 5 -1
+cell eff/e1#total 2 6 -1
+cell eff/e1#total 3 6 -1
+cell eff/e1#total 4 5 -1
+cell eff/e1#total 5 6 -1
+cell eff/e1#total 6 6 -1
+eff eff/e1w 7 0.68268949213700003 2 3.5 1 1 1 0 0 1 1
+effbin eff/e1w 0 2 3.5
+effbin eff/e1w 1 1.25 4
+effbin eff/e1w 2 2 3.5
+effbin eff/e1w 3 0.5 0.75
+effbin eff/e1w 4 2 3.5
+effbin eff/e1w 5 2 3.5
+cell eff/e1w#passed 0 5 5.625
+cell eff/e1w#passed 1 2.5 3.25
+cell eff/e1w#passed 2 5 5.625
+cell eff/e1w#passed 3 2.75 2.8125
+cell eff/e1w#passed 4 5 5.625
+cell eff/e1w#passed 5 2 2.125
+cell eff/e1w#total 0 5 5.625
+cell eff/e1w#total 1 5 5.625
+cell eff/e1w#total 2 5 5.625
+cell eff/e1w#total 3 5 5.625
+cell eff/e1w#total 4 5 5.625
+cell eff/e1w#total 5 5 5.625
+eff eff/e2 5 0.68268949213700003 0.5 0.5 1 0 1 1 1 0 2
+effbin eff/e2 0 0.5 0.5
+effbin eff/e2 1 0.5 0.5
+effbin eff/e2 2 0.5 0.5
+effbin eff/e2 3 0.5 0.5
+effbin eff/e2 4 0.5 0.5
+effbin eff/e2 5 0.5 0.5
+effbin eff/e2 6 0.5 0.5
+effbin eff/e2 7 0.5 0.5
+effbin eff/e2 8 0.5 0.5
+effbin eff/e2 9 0.5 0.5
+effbin eff/e2 10 0.5 0.5
+effbin eff/e2 11 0.5 0.5
+effbin eff/e2 12 0.5 0.5
+effbin eff/e2 13 0.5 0.5
+effbin eff/e2 14 0.5 0.5
+effbin eff/e2 15 0.5 0.5
+effbin eff/e2 16 0.5 0.5
+effbin eff/e2 17 0.5 0.5
+effbin eff/e2 18 0.5 0.5
+effbin eff/e2 19 0.5 0.5
+cell eff/e2#passed 0 0 -1
+cell eff/e2#passed 1 0 -1
+cell eff/e2#passed 2 0 -1
+cell eff/e2#passed 3 0 -1
+cell eff/e2#passed 4 0 -1
+cell eff/e2#passed 5 6 -1
+cell eff/e2#passed 6 5 -1
+cell eff/e2#passed 7 6 -1
+cell eff/e2#passed 8 0 -1
+cell eff/e2#passed 9 0 -1
+cell eff/e2#passed 10 4 -1
+cell eff/e2#passed 11 5 -1
+cell eff/e2#passed 12 4 -1
+cell eff/e2#passed 13 0 -1
+cell eff/e2#passed 14 0 -1
+cell eff/e2#passed 15 0 -1
+cell eff/e2#passed 16 0 -1
+cell eff/e2#passed 17 0 -1
+cell eff/e2#passed 18 0 -1
+cell eff/e2#passed 19 0 -1
+cell eff/e2#total 0 0 -1
+cell eff/e2#total 1 0 -1
+cell eff/e2#total 2 0 -1
+cell eff/e2#total 3 0 -1
+cell eff/e2#total 4 0 -1
+cell eff/e2#total 5 6 -1
+cell eff/e2#total 6 5 -1
+cell eff/e2#total 7 6 -1
+cell eff/e2#total 8 6 -1
+cell eff/e2#total 9 6 -1
+cell eff/e2#total 10 4 -1
+cell eff/e2#total 11 5 -1
+cell eff/e2#total 12 4 -1
+cell eff/e2#total 13 4 -1
+cell eff/e2#total 14 4 -1
+cell eff/e2#total 15 0 -1
+cell eff/e2#total 16 0 -1
+cell eff/e2#total 17 0 -1
+cell eff/e2#total 18 0 -1
+cell eff/e2#total 19 0 -1
+eff eff/e2w 1 0.68268949213700003 1 1 1 1 0 0 0 0 2
+effbin eff/e2w 0 1 1
+effbin eff/e2w 1 1 1
+effbin eff/e2w 2 1 1
+effbin eff/e2w 3 1 1
+effbin eff/e2w 4 1 1
+effbin eff/e2w 5 1 1
+effbin eff/e2w 6 1 1
+effbin eff/e2w 7 1 1
+effbin eff/e2w 8 1 1
+effbin eff/e2w 9 1 1
+effbin eff/e2w 10 1 1
+effbin eff/e2w 11 1 1
+effbin eff/e2w 12 1 1
+effbin eff/e2w 13 1 1
+effbin eff/e2w 14 1 1
+effbin eff/e2w 15 1 1
+effbin eff/e2w 16 1 1
+effbin eff/e2w 17 1 1
+effbin eff/e2w 18 1 1
+effbin eff/e2w 19 1 1
+cell eff/e2w#passed 0 2 2
+cell eff/e2w#passed 1 3 3
+cell eff/e2w#passed 2 2 2
+cell eff/e2w#passed 3 0 0
+cell eff/e2w#passed 4 0 0
+cell eff/e2w#passed 5 0 0
+cell eff/e2w#passed 6 0 0
+cell eff/e2w#passed 7 0 0
+cell eff/e2w#passed 8 1 1
+cell eff/e2w#passed 9 2 2
+cell eff/e2w#passed 10 4 4
+cell eff/e2w#passed 11 0 0
+cell eff/e2w#passed 12 0 0
+cell eff/e2w#passed 13 0 0
+cell eff/e2w#passed 14 0 0
+cell eff/e2w#passed 15 0 0
+cell eff/e2w#passed 16 0 0
+cell eff/e2w#passed 17 0 0
+cell eff/e2w#passed 18 0 0
+cell eff/e2w#passed 19 0 0
+cell eff/e2w#total 0 2 2
+cell eff/e2w#total 1 3 3
+cell eff/e2w#total 2 2 2
+cell eff/e2w#total 3 0 0
+cell eff/e2w#total 4 3.5 6.25
+cell eff/e2w#total 5 12 21
+cell eff/e2w#total 6 9 16.5
+cell eff/e2w#total 7 0 0
+cell eff/e2w#total 8 1 1
+cell eff/e2w#total 9 2 2
+cell eff/e2w#total 10 4 4
+cell eff/e2w#total 11 0 0
+cell eff/e2w#total 12 1.5 2.25
+cell eff/e2w#total 13 3 4.5
+cell eff/e2w#total 14 4.5 6.75
+cell eff/e2w#total 15 0 0
+cell eff/e2w#total 16 4 8
+cell eff/e2w#total 17 4 8
+cell eff/e2w#total 18 4 8
+cell eff/e2w#total 19 0 0
+eff eff/e3 0 0.68268949213700003 1 1 1 0 0 0 0 0 3
+effbin eff/e3 0 1 1
+effbin eff/e3 1 1 1
+effbin eff/e3 2 1 1
+effbin eff/e3 3 1 1
+effbin eff/e3 4 1 1
+effbin eff/e3 5 1 1
+effbin eff/e3 6 1 1
+effbin eff/e3 7 1 1
+effbin eff/e3 8 1 1
+effbin eff/e3 9 1 1
+effbin eff/e3 10 1 1
+effbin eff/e3 11 1 1
+effbin eff/e3 12 1 1
+effbin eff/e3 13 1 1
+effbin eff/e3 14 1 1
+effbin eff/e3 15 1 1
+effbin eff/e3 16 1 1
+effbin eff/e3 17 1 1
+effbin eff/e3 18 1 1
+effbin eff/e3 19 1 1
+effbin eff/e3 20 1 1
+effbin eff/e3 21 1 1
+effbin eff/e3 22 1 1
+effbin eff/e3 23 1 1
+effbin eff/e3 24 1 1
+effbin eff/e3 25 1 1
+effbin eff/e3 26 1 1
+effbin eff/e3 27 1 1
+effbin eff/e3 28 1 1
+effbin eff/e3 29 1 1
+effbin eff/e3 30 1 1
+effbin eff/e3 31 1 1
+effbin eff/e3 32 1 1
+effbin eff/e3 33 1 1
+effbin eff/e3 34 1 1
+effbin eff/e3 35 1 1
+effbin eff/e3 36 1 1
+effbin eff/e3 37 1 1
+effbin eff/e3 38 1 1
+effbin eff/e3 39 1 1
+effbin eff/e3 40 1 1
+effbin eff/e3 41 1 1
+effbin eff/e3 42 1 1
+effbin eff/e3 43 1 1
+effbin eff/e3 44 1 1
+effbin eff/e3 45 1 1
+effbin eff/e3 46 1 1
+effbin eff/e3 47 1 1
+effbin eff/e3 48 1 1
+effbin eff/e3 49 1 1
+effbin eff/e3 50 1 1
+effbin eff/e3 51 1 1
+effbin eff/e3 52 1 1
+effbin eff/e3 53 1 1
+effbin eff/e3 54 1 1
+effbin eff/e3 55 1 1
+effbin eff/e3 56 1 1
+effbin eff/e3 57 1 1
+effbin eff/e3 58 1 1
+effbin eff/e3 59 1 1
+effbin eff/e3 60 1 1
+effbin eff/e3 61 1 1
+effbin eff/e3 62 1 1
+effbin eff/e3 63 1 1
+cell eff/e3#passed 0 0 -1
+cell eff/e3#passed 1 0 -1
+cell eff/e3#passed 2 0 -1
+cell eff/e3#passed 3 0 -1
+cell eff/e3#passed 4 0 -1
+cell eff/e3#passed 5 0 -1
+cell eff/e3#passed 6 0 -1
+cell eff/e3#passed 7 0 -1
+cell eff/e3#passed 8 0 -1
+cell eff/e3#passed 9 0 -1
+cell eff/e3#passed 10 0 -1
+cell eff/e3#passed 11 0 -1
+cell eff/e3#passed 12 0 -1
+cell eff/e3#passed 13 0 -1
+cell eff/e3#passed 14 0 -1
+cell eff/e3#passed 15 0 -1
+cell eff/e3#passed 16 0 -1
+cell eff/e3#passed 17 0 -1
+cell eff/e3#passed 18 0 -1
+cell eff/e3#passed 19 0 -1
+cell eff/e3#passed 20 0 -1
+cell eff/e3#passed 21 1 -1
+cell eff/e3#passed 22 3 -1
+cell eff/e3#passed 23 0 -1
+cell eff/e3#passed 24 0 -1
+cell eff/e3#passed 25 2 -1
+cell eff/e3#passed 26 2 -1
+cell eff/e3#passed 27 0 -1
+cell eff/e3#passed 28 0 -1
+cell eff/e3#passed 29 2 -1
+cell eff/e3#passed 30 0 -1
+cell eff/e3#passed 31 0 -1
+cell eff/e3#passed 32 0 -1
+cell eff/e3#passed 33 0 -1
+cell eff/e3#passed 34 0 -1
+cell eff/e3#passed 35 0 -1
+cell eff/e3#passed 36 0 -1
+cell eff/e3#passed 37 2 -1
+cell eff/e3#passed 38 0 -1
+cell eff/e3#passed 39 0 -1
+cell eff/e3#passed 40 0 -1
+cell eff/e3#passed 41 2 -1
+cell eff/e3#passed 42 0 -1
+cell eff/e3#passed 43 0 -1
+cell eff/e3#passed 44 0 -1
+cell eff/e3#passed 45 0 -1
+cell eff/e3#passed 46 1 -1
+cell eff/e3#passed 47 0 -1
+cell eff/e3#passed 48 0 -1
+cell eff/e3#passed 49 0 -1
+cell eff/e3#passed 50 0 -1
+cell eff/e3#passed 51 0 -1
+cell eff/e3#passed 52 0 -1
+cell eff/e3#passed 53 0 -1
+cell eff/e3#passed 54 0 -1
+cell eff/e3#passed 55 0 -1
+cell eff/e3#passed 56 0 -1
+cell eff/e3#passed 57 0 -1
+cell eff/e3#passed 58 0 -1
+cell eff/e3#passed 59 0 -1
+cell eff/e3#passed 60 0 -1
+cell eff/e3#passed 61 0 -1
+cell eff/e3#passed 62 0 -1
+cell eff/e3#passed 63 0 -1
+cell eff/e3#total 0 0 -1
+cell eff/e3#total 1 0 -1
+cell eff/e3#total 2 0 -1
+cell eff/e3#total 3 0 -1
+cell eff/e3#total 4 0 -1
+cell eff/e3#total 5 0 -1
+cell eff/e3#total 6 0 -1
+cell eff/e3#total 7 0 -1
+cell eff/e3#total 8 0 -1
+cell eff/e3#total 9 0 -1
+cell eff/e3#total 10 0 -1
+cell eff/e3#total 11 0 -1
+cell eff/e3#total 12 0 -1
+cell eff/e3#total 13 0 -1
+cell eff/e3#total 14 0 -1
+cell eff/e3#total 15 0 -1
+cell eff/e3#total 16 0 -1
+cell eff/e3#total 17 0 -1
+cell eff/e3#total 18 0 -1
+cell eff/e3#total 19 0 -1
+cell eff/e3#total 20 0 -1
+cell eff/e3#total 21 2 -1
+cell eff/e3#total 22 4 -1
+cell eff/e3#total 23 0 -1
+cell eff/e3#total 24 0 -1
+cell eff/e3#total 25 3 -1
+cell eff/e3#total 26 3 -1
+cell eff/e3#total 27 0 -1
+cell eff/e3#total 28 0 -1
+cell eff/e3#total 29 2 -1
+cell eff/e3#total 30 1 -1
+cell eff/e3#total 31 0 -1
+cell eff/e3#total 32 0 -1
+cell eff/e3#total 33 0 -1
+cell eff/e3#total 34 0 -1
+cell eff/e3#total 35 0 -1
+cell eff/e3#total 36 0 -1
+cell eff/e3#total 37 4 -1
+cell eff/e3#total 38 0 -1
+cell eff/e3#total 39 0 -1
+cell eff/e3#total 40 0 -1
+cell eff/e3#total 41 3 -1
+cell eff/e3#total 42 1 -1
+cell eff/e3#total 43 0 -1
+cell eff/e3#total 44 0 -1
+cell eff/e3#total 45 1 -1
+cell eff/e3#total 46 1 -1
+cell eff/e3#total 47 0 -1
+cell eff/e3#total 48 0 -1
+cell eff/e3#total 49 0 -1
+cell eff/e3#total 50 0 -1
+cell eff/e3#total 51 0 -1
+cell eff/e3#total 52 0 -1
+cell eff/e3#total 53 0 -1
+cell eff/e3#total 54 2 -1
+cell eff/e3#total 55 0 -1
+cell eff/e3#total 56 0 -1
+cell eff/e3#total 57 2 -1
+cell eff/e3#total 58 0 -1
+cell eff/e3#total 59 0 -1
+cell eff/e3#total 60 0 -1
+cell eff/e3#total 61 1 -1
+cell eff/e3#total 62 0 -1
+cell eff/e3#total 63 0 -1
+graph graphs/empty 0 -1111 -1111
+graph graphs/many 2000 -1111 -1111
+graph graphs/errors 5 -1111 -1111
+point graphs/errors 0 1 2.5 0.5 0.5 0.10000000000000001 0.10000000000000001
+point graphs/errors 1 2 -1 0.5 0.5 0.20000000000000001 0.20000000000000001
+point graphs/errors 2 3 0 0.25 0.25 0.29999999999999999 0.29999999999999999
+point graphs/errors 3 4 4.75 0 0 0.40000000000000002 0.40000000000000002
+point graphs/errors 4 5 8 1 1 0.5 0.5
+graph graphs/errors_empty 0 -1111 -1111
+graph graphs/asymm 4 -1111 -1111
+point graphs/asymm 0 1 2.5 0.10000000000000001 0.5 1 1.5
+point graphs/asymm 1 2 -1 0.20000000000000001 0.59999999999999998 2 2.5
+point graphs/asymm 2 3 0 0.29999999999999999 0.69999999999999996 3 3.5
+point graphs/asymm 3 4 4.75 0.40000000000000002 0.80000000000000004 4 4.5
+graph graphs/fitted 5 -3 9.5
+point graphs/fitted 0 1 2.5 -1 -1 -1 -1
+point graphs/fitted 1 2 -1 -1 -1 -1 -1
+point graphs/fitted 2 3 0 -1 -1 -1 -1
+point graphs/fitted 3 4 4.75 -1 -1 -1 -1
+point graphs/fitted 4 5 8 -1 -1 -1 -1
+cell deep/a/b/h2;1 0 0 -1
+cell deep/a/b/h2;1 1 0 -1
+cell deep/a/b/h2;1 2 0 -1
+cell deep/a/b/h2;1 3 0 -1
+cell deep/a/b/h2;1 4 0 -1
+cell deep/a/b/h2;1 5 1 -1
+cell deep/a/b/h2;1 6 0 -1
+cell deep/a/b/h2;1 7 0 -1
+cell deep/a/b/h2;1 8 0 -1
+cell deep/a/b/h2;1 9 0 -1
+cell deep/a/b/h2;1 10 0 -1
+cell deep/a/b/h2;1 11 0 -1
+cell deep/a/b/h2;1 12 0 -1
+cell deep/a/b/h2;1 13 0 -1
+cell deep/a/b/h2;1 14 0 -1
+cell deep/a/b/h2;1 15 0 -1
+cell deep/a/b/h2 0 0 0
+cell deep/a/b/h2 1 0 0
+cell deep/a/b/h2 2 0 0
+cell deep/a/b/h2 3 0 0
+cell deep/a/b/h2 4 0 0
+cell deep/a/b/h2 5 1 1
+cell deep/a/b/h2 6 0 0
+cell deep/a/b/h2 7 0 0
+cell deep/a/b/h2 8 0 0
+cell deep/a/b/h2 9 0 0
+cell deep/a/b/h2 10 3 9
+cell deep/a/b/h2 11 0 0
+cell deep/a/b/h2 12 0 0
+cell deep/a/b/h2 13 0 0
+cell deep/a/b/h2 14 0 0
+cell deep/a/b/h2 15 0 0
+stats deep/a/b/h2 2 4 10 5 7 5 7 7
+profile deep/a/b/p;1 0 0 0 0
+profile deep/a/b/p;1 1 1 0 1
+profile deep/a/b/p;1 2 0 0 0
+profile deep/a/b/p;1 3 0 0 0
+profile deep/a/b/p 0 0 0 0
+profile deep/a/b/p 1 2 0.70710678118654746 2
+profile deep/a/b/p 2 0 0 0
+profile deep/a/b/p 3 0 0 0
+graph deep/a/b/g;1 1 -1111 -1111
+point deep/a/b/g;1 0 1 2.5 -1 -1 -1 -1
+graph deep/a/b/g 2 -1111 -1111
+point deep/a/b/g 0 1 2.5 -1 -1 -1 -1
+point deep/a/b/g 1 7 8 -1 -1 -1 -1
+eff deep/a/b/e 0 0.68268949213700003 1 1 1 0 0 0 0 0 1
+effbin deep/a/b/e 0 1 1
+effbin deep/a/b/e 1 1 1
+effbin deep/a/b/e 2 1 1
+effbin deep/a/b/e 3 1 1
+cell deep/a/b/e#passed 0 0 -1
+cell deep/a/b/e#passed 1 1 -1
+cell deep/a/b/e#passed 2 0 -1
+cell deep/a/b/e#passed 3 0 -1
+cell deep/a/b/e#total 0 0 -1
+cell deep/a/b/e#total 1 1 -1
+cell deep/a/b/e#total 2 1 -1
+cell deep/a/b/e#total 3 0 -1
+cell flushed 0 0 0
+cell flushed 1 1 1
+cell flushed 2 2 4
+cell flushed 3 7 25
+cell flushed 4 5 25
+cell flushed 5 0 0
+stats flushed 5 15 55 20 32.5
+profile flushed_profile 0 0 0 0
+profile flushed_profile 1 0 0.70710678118654746 2
+profile flushed_profile 2 3 0 1
+profile flushed_profile 3 6 0.70710678118654746 2
+profile flushed_profile 4 0 0 0

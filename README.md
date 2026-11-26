@@ -45,3 +45,48 @@ data tiers and EDM objects on top of it. Not read: RNTuples, vectors of strings,
 and vectors of arbitrary objects. Minimum Rust version: 1.87.
 
 Source: <https://gitlab.cern.ch/dgrove/hep-root>. Licensed under the MIT license.
+
+## Histograms, profiles, efficiencies and graphs
+
+Besides trees, hep-root reads the objects an analysis usually saves next to them, at any depth in the file:
+
+- `TH1`, `TH2` and `TH3` of every content kind (`C`, `S`, `I`, `L`, `F`, `D`): every cell with underflow and overflow
+  in ROOT's global-bin order (`ix + (nx + 2) * (iy + (ny + 2) * iz)`), integer contents widened to `f64`, `fSumw2`,
+  the stored statistics (`fTsumw`, `fTsumw2`, `fTsumwx`, ...), the bin error option, and each axis with its title,
+  bin labels, variable edges and drawing attributes (`histogram_at`, `histogram2d_at`, `histogram3d_at`, or
+  `any_histogram_at` for whichever it is);
+- `TProfile` and `TProfile2D`, with the bin content and error ROOT gives in each error mode (`profile_at`,
+  `profile2d_at`);
+- `TEfficiency`: its passed and total histograms, statistic option, confidence level, Beta priors (global and per
+  bin), weight and flags; no interval is computed (`efficiency_at`);
+- `TGraph`, `TGraphErrors` and `TGraphAsymmErrors` (`graph_at`).
+
+`classify` tells an explorer what a key holds from its class name alone: a tree, an RNTuple, a histogram of some
+dimension, a profile, an efficiency, a graph, a directory, a class recognised but not read (a canvas, a function,
+`THnSparse`, `TH2Poly`, RooFit objects, ...) or an unknown one. The layouts read are those ROOT 5.22 to 6.38 write
+(the class versions of each release are listed in the `histogram` module); any other class version is refused with
+`Error::Unsupported` naming it, and so is a histogram whose fills are still in its buffer (`fBuffer[0]` positive).
+
+```rust,no_run
+use hep_root::{classify, LocalFile, ObjectKind, RootFile};
+
+fn main() -> Result<(), hep_root::Error> {
+    let file = RootFile::open(LocalFile::open("plots.root")?)?;
+    for key in hep_root::file::latest_cycles(&file.directory_keys_at("control")?) {
+        match classify(&key.class_name) {
+            ObjectKind::Histogram { dimension: 2 } => {
+                let h = file.histogram2d(key)?;
+                println!("{}: {} x {} bins, {} entries", h.name, h.x_axis.bins, h.y_axis.bins, h.entries);
+            }
+            ObjectKind::Profile { dimension: 1 } => println!("{}: means {:?}", key.name, file.profile(key)?.values()),
+            ObjectKind::Efficiency => println!("{}: {:?}", key.name, file.efficiency(key)?.statistic),
+            ObjectKind::Graph => println!("{}: {} points", key.name, file.graph(key)?.x.len()),
+            other => println!("{}: {other:?}", key.name),
+        }
+    }
+    Ok(())
+}
+```
+
+`examples/objects_json.rs` prints every such object of a file as one JSON line, and
+`tests/vectors/compare_with_uproot.py` checks those lines against uproot.

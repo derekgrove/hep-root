@@ -63,7 +63,7 @@ fn missing_paths_and_other_classes_are_errors() {
     let file = open();
     assert!(file.histogram_at("binA/nothing").unwrap_err().to_string().contains("binA/nothing"));
     assert!(file.histogram_at("nodir/sig").unwrap_err().to_string().contains("no directory nodir"));
-    assert!(file.histogram_at("binA").unwrap_err().to_string().contains("not a TH1F or TH1D"));
+    assert!(file.histogram_at("binA").unwrap_err().to_string().contains("TDirectory is not a one-dimensional histogram"));
     assert!(file.tree_at("top").unwrap_err().to_string().contains("not a TTree"));
     assert_eq!(file.directory_keys_at("").unwrap().len(), file.keys().len());
 }

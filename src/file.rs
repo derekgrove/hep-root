@@ -336,7 +336,7 @@ impl<S: ByteSource> RootFile<S> {
         Ok(keys)
     }
 
-    /// The one-dimensional histogram (`TH1F`, `TH1D`) behind `key`.
+    /// The one-dimensional histogram (`TH1C`, `TH1S`, `TH1I`, `TH1L`, `TH1F`, `TH1D`) behind `key`.
     pub fn histogram(&self, key: &Key) -> Result<Histogram1D> {
         let (object, origin) = self.read_object(key)?;
         parse_histogram1d(&key.class_name, &object, origin).map_err(|e| match e {
@@ -345,7 +345,7 @@ impl<S: ByteSource> RootFile<S> {
         })
     }
 
-    /// The one-dimensional histogram (`TH1F`, `TH1D`) at `path`, found as `key_at` finds it.
+    /// The one-dimensional histogram (`TH1C` ... `TH1D`) at `path`, found as `key_at` finds it.
     pub fn histogram_at(&self, path: &str) -> Result<Histogram1D> {
         let key = self.key_at(path)?;
         self.histogram(&key)

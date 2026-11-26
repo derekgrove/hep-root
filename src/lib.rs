@@ -2,7 +2,7 @@
 //!
 //! TFile headers and keys, directory trees, TTree/TBranch metadata, compressed TBaskets,
 //! flat and jagged numeric columns, split members, unsplit numeric `std::vector` values and scalar strings;
-//! one-dimensional histograms (TH1F, TH1D) anywhere in the directory tree.
+//! histograms (TH1, TH2, TH3 of every kind), profiles, efficiencies and graphs anywhere in the directory tree.
 //! Positioned local or remote reads are counted. No experiment formats or EDM classes are assumed.
 #![forbid(unsafe_code)]
 
@@ -28,3 +28,15 @@ pub use tree::{Branch, Tree};
 #[cfg(doctest)]
 #[doc = include_str!("../README.md")]
 pub struct ReadmeDoctests;
+
+pub mod efficiency;
+pub mod graph;
+pub mod objects;
+pub mod profile;
+mod streamed;
+
+pub use efficiency::{Efficiency, EfficiencyStatistic};
+pub use graph::Graph;
+pub use histogram::{AnyHistogram, Axis, AxisAttributes, BinErrorOption, Histogram2D, Histogram3D};
+pub use objects::{classify, ObjectKind};
+pub use profile::{Profile, Profile2D, ProfileBins, ProfileErrorMode};
