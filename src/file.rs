@@ -474,7 +474,7 @@ impl<S: ByteSource> RootFile<S> {
 }
 
 /// The object behind `key` from the key's on-disk bytes (`nbytes` from `seek_key`).
-fn object_from_raw(key: &Key, raw: &[u8]) -> Result<(Vec<u8>, u64)> {
+pub(crate) fn object_from_raw(key: &Key, raw: &[u8]) -> Result<(Vec<u8>, u64)> {
     let mut c = Cursor::new(raw, 0);
     let on_disk = parse_key(&mut c).map_err(|e| Error::format(key.seek_key, format!("re-reading key {}: {e}", key.name)))?;
     // ROOT writes the class of a directory's own key header as `TDirectory` whatever the directory's class ("so that

@@ -24,6 +24,7 @@ pub mod rntuple;
 pub mod source;
 pub mod special;
 mod streamed;
+pub mod streamer_info;
 pub mod strings;
 pub mod tree;
 pub mod write;
@@ -38,6 +39,7 @@ pub use objects::{classify, ObjectKind};
 pub use profile::{Profile, Profile2D, ProfileBins, ProfileErrorMode};
 pub use rntuple::{FieldData, RNTuple};
 pub use source::{ByteSource, LocalFile, ReadRange, ReadStats};
+pub use streamer_info::{StreamerElement, StreamerInfo};
 pub use tree::{Branch, Tree};
 
 /// The README's examples, compiled and run as tests.
