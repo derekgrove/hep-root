@@ -93,6 +93,37 @@ impl Buf {
     }
 }
 
+/// The classes of the objects one record holds behind pointers (`TBufferFile::WriteObjectAny`): an object's byte
+/// count, then its class, as `0xFFFFFFFF` and the name the first time and as `0x80000000 |` the place of that first
+/// tag after, counted from the start of the key (`origin`, the key's length) plus `kMapOffset` (2).
+pub(crate) struct Classes {
+    origin: usize,
+    seen: Vec<(&'static str, u32)>,
+}
+
+impl Classes {
+    pub(crate) fn new(origin: usize) -> Self {
+        Classes { origin, seen: Vec::new() }
+    }
+
+    /// An object of `class` behind a pointer: its byte count, its class tag, then what `body` writes.
+    pub(crate) fn object(&mut self, b: &mut Buf, class: &'static str, body: impl FnOnce(&mut Buf, &mut Classes)) {
+        let at = b.len();
+        b.u32(0);
+        match self.seen.iter().find(|c| c.0 == class) {
+            Some(&(_, tag)) => {
+                b.u32(CLASS_MASK | tag);
+            }
+            None => {
+                self.seen.push((class, (self.origin + b.len() + 2) as u32));
+                b.u32(NEW_CLASS).bytes(class.as_bytes()).u8(0);
+            }
+        }
+        body(b, self);
+        b.close_count(at);
+    }
+}
+
 /// The bytes a `TString` takes.
 pub(crate) fn string_len(s: &str) -> usize {
     s.len() + if s.len() < 255 { 1 } else { 5 }

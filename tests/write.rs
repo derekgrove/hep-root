@@ -7,11 +7,11 @@ use std::collections::BTreeMap;
 use hep_root::file::Key;
 use hep_root::source::MemorySource;
 use hep_root::write::{Axis, Column, Compression, Directory, Histogram, HistogramClass, Options, Tree, WriteError};
-use hep_root::{ByteSource, Histogram1D, LocalFile, RootFile};
+use hep_root::{classify, AnyHistogram, ByteSource, LocalFile, ObjectKind, RootFile};
 
 #[path = "common/content.rs"]
 mod content;
-use content::{copied_histograms, every_type, reference_content};
+use content::{copied_objects, every_type, reference_content};
 
 const REFERENCE: &str = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/write_reference.root");
 
@@ -47,6 +47,40 @@ fn same(expected: &[u8], got: &[u8], what: &str) {
     assert_eq!(expected.len(), got.len(), "{what}: lengths");
 }
 
+/// The statistics of a histogram as ROOT stores them, in the runs that lie together in its record: `fEntries`,
+/// `fTsumw`, `fTsumw2`, `fTsumwx`, `fTsumwx2`, then those of `TH2` or `TH3`.
+fn stored_sums(h: &AnyHistogram) -> Vec<Vec<f64>> {
+    match h {
+        AnyHistogram::One(h) => vec![vec![h.entries, h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2]],
+        AnyHistogram::Two(h) => vec![vec![h.entries, h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2], vec![h.tsumwy, h.tsumwy2, h.tsumwxy]],
+        AnyHistogram::Three(h) => vec![
+            vec![h.entries, h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2],
+            vec![h.tsumwy, h.tsumwy2, h.tsumwxy, h.tsumwz, h.tsumwz2, h.tsumwxz, h.tsumwyz],
+        ],
+    }
+}
+
+/// ROOT 6.38.04 wrote the reference on arm64, where its compiler fuses a multiplication into the addition that
+/// follows (`stats[1] += err * err` of `TH1::GetStats` rounds once); this crate rounds each operation, as ROOT does on
+/// x86-64. Where the sums computed from the bins differ for that reason, each by at most 2 units in the last place,
+/// put ours into ROOT's record; returns whether any differed.
+fn fused_sums_patched(expected: &mut [u8], got: &[u8], runs: Vec<Vec<f64>>, path: &str) -> bool {
+    let mut patched = false;
+    for run in runs {
+        let bytes: Vec<u8> = run.iter().flat_map(|x| x.to_be_bytes()).collect();
+        let at: Vec<usize> = expected.windows(bytes.len()).enumerate().filter(|(_, w)| *w == bytes).map(|(i, _)| i).collect();
+        assert_eq!(at.len(), 1, "{path}: the sums {run:?} found once in ROOT's record");
+        let ours = &got[at[0]..at[0] + bytes.len()];
+        for (k, (theirs, mine)) in run.iter().zip(ours.chunks(8).map(|c| f64::from_be_bytes(c.try_into().unwrap()))).enumerate() {
+            let ulps = (theirs.to_bits() as i64 - mine.to_bits() as i64).abs();
+            assert!(ulps <= 2 && theirs.signum() == mine.signum(), "{path}: sum {k} of {run:?}: ROOT {theirs:e}, this crate {mine:e}");
+            patched |= ulps > 0;
+        }
+        expected[at[0]..at[0] + bytes.len()].copy_from_slice(ours);
+    }
+    patched
+}
+
 #[test]
 fn every_object_is_byte_for_byte_what_root_writes() {
     let root = RootFile::open(LocalFile::open(REFERENCE).unwrap()).unwrap();
@@ -56,7 +90,7 @@ fn every_object_is_byte_for_byte_what_root_writes() {
     walk(&mine, "", &mut ours);
     let listing = |m: &BTreeMap<String, Key>| m.iter().map(|(p, k)| (p.clone(), k.class_name.clone(), k.title.clone(), k.cycle)).collect::<Vec<_>>();
     assert_eq!(listing(&theirs), listing(&ours));
-    let mut compared = 0;
+    let (mut compared, mut fused) = (BTreeMap::new(), Vec::new());
     for (path, key) in &theirs {
         let other = &ours[path];
         if key.class_name == "TDirectory" {
@@ -80,15 +114,28 @@ fn every_object_is_byte_for_byte_what_root_writes() {
                     same(&x[..10], &y[..10], &what);
                     same(&x[14..18], &y[14..18], &what);
                     same(&x[34..], &y[34..], &what);
-                    compared += 1;
+                    *compared.entry("TBasket".to_string()).or_insert(0) += 1;
                 }
             }
         }
+        if matches!(classify(&key.class_name), ObjectKind::Histogram { .. }) && expected.len() == got.len() {
+            if fused_sums_patched(&mut expected, &got, stored_sums(&root.any_histogram(key).unwrap()), path) {
+                fused.push(path.as_str());
+            }
+        }
         same(&expected, &got, &format!("{path} ({})", key.class_name));
-        compared += 1;
+        *compared.entry(key.class_name.clone()).or_insert(0) += 1;
     }
-    // 10 + 11 baskets, 3 trees, 5 histograms
-    assert_eq!(compared, 21 + 3 + 5);
+    let count = |classes: &[&str]| classes.iter().map(|c| compared.get(*c).copied().unwrap_or(0)).sum::<usize>();
+    // 10 + 11 baskets and 3 trees; 24 histograms: 11 of one dimension, 7 of two, 6 of three; 4 graphs, 3 profiles
+    assert_eq!(count(&["TBasket", "TTree"]), 21 + 3);
+    assert_eq!((count(&["TH1C", "TH1S", "TH1I", "TH1L", "TH1F", "TH1D"]), count(&["TH2C", "TH2S", "TH2I", "TH2L", "TH2F", "TH2D"])), (11, 7));
+    assert_eq!(count(&["TH3C", "TH3S", "TH3I", "TH3L", "TH3F", "TH3D"]), 6);
+    assert_eq!(count(&["TGraph", "TGraphErrors", "TGraphAsymmErrors"]), 4);
+    assert_eq!(count(&["TProfile", "TProfile2D"]), 3);
+    // the square roots of 32767 and 32768 (the TH1S and TH3S counts) and of 0.75 (a cell of th3d_var), squared
+    // again and summed: one rounding fewer on arm64. Every other record is byte for byte ROOT's.
+    assert_eq!(fused, ["kinds/th1s", "kinds/th3s", "th3d_var"]);
     let x = root.read(root.header().seek_info, root.header().nbytes_info as usize).unwrap();
     let y = mine.read(mine.header().seek_info, mine.header().nbytes_info as usize).unwrap();
     same(&x[..10], &y[..10], "StreamerInfo key");
@@ -147,42 +194,61 @@ fn histograms_read_with_hep_root_are_written_back_unchanged() {
     }
 }
 
-/// What `Histogram::from` carries from a histogram read to the one written, as text (NaN is not equal to itself).
-fn carried(h: &Histogram1D) -> String {
-    let stats = [h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2];
-    let axis = (h.bins, h.x_min, h.x_max, &h.edges, &h.x_axis.title, &h.y_axis.title);
-    format!("{:?}", (&h.name, &h.title, axis, h.entries, &h.contents, &h.sumw2, stats, h.bin_error_option))
-}
-
-/// Every one-dimensional histogram of objects.root, of all six content kinds, copied through the reader and the
-/// writer: the copy reads back with the same numbers, statistics, axis titles and bin error option. An integer kind
-/// becomes a `TH1D`, and bin labels are not written.
+/// Every histogram, profile and graph of objects.root (each kind of each dimension) copied through the reader and
+/// the writer reads back as the reader read the original, every field the reader returns equal (compared as text:
+/// NaN is not equal to itself). The drawing attributes, which the conversions do not carry, are ROOT's defaults in
+/// objects.root, so they are equal too.
 #[test]
-fn every_kind_of_histogram_read_is_written_back_with_what_the_writer_carries() {
+fn every_histogram_profile_and_graph_read_is_written_back_unchanged() {
     let fixture = RootFile::open(LocalFile::open(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/objects.root")).unwrap()).unwrap();
-    let (paths, copies) = copied_histograms();
-    assert_eq!(paths, ["h1/c", "h1/s", "h1/i", "h1/l", "h1/f", "h1/d", "flushed"]);
+    let (paths, copies) = copied_objects();
     let copy = open(copies.to_bytes("copied.root", &fixed()).unwrap());
-    let mut seen = Vec::new();
+    let mut kinds = BTreeMap::new();
     for path in &paths {
-        let (original, copied) = (fixture.histogram_at(path).unwrap(), copy.histogram_at(path).unwrap());
-        assert_eq!(carried(&copied), carried(&original), "{path}");
-        assert_eq!(copied.class_name, if original.class_name == "TH1F" { "TH1F" } else { "TH1D" }, "{path}");
-        assert!(copied.x_axis.labels.is_empty(), "{path}");
-        seen.push((original.class_name.clone(), original.bin_error_option, !original.x_axis.labels.is_empty(), !original.sumw2.is_empty(), !original.edges.is_empty()));
+        let key = fixture.key_at(path).unwrap();
+        let (original, copied) = match classify(&key.class_name) {
+            ObjectKind::Histogram { .. } => (format!("{:?}", fixture.any_histogram_at(path).unwrap()), format!("{:?}", copy.any_histogram_at(path).unwrap())),
+            ObjectKind::Profile { dimension: 1 } => (format!("{:?}", fixture.profile_at(path).unwrap()), format!("{:?}", copy.profile_at(path).unwrap())),
+            ObjectKind::Profile { .. } => (format!("{:?}", fixture.profile2d_at(path).unwrap()), format!("{:?}", copy.profile2d_at(path).unwrap())),
+            _ => (format!("{:?}", fixture.graph_at(path).unwrap()), format!("{:?}", copy.graph_at(path).unwrap())),
+        };
+        assert_eq!(copied, original, "{path}");
+        assert_eq!(copy.key_at(path).unwrap().class_name, key.class_name, "{path}");
+        *kinds.entry(key.class_name.clone()).or_insert(0) += 1;
     }
-    // what the seven cover: every kind, the three bin error options, labels (dropped), fSumw2, variable bins
-    use hep_root::BinErrorOption::{Normal, Poisson, Poisson2};
+    // the seven 1D histograms (labels on h1/c and h1/d, the three bin error options), 6 + 1 2D (labels on h2/f's
+    // y axis), 6 3D (a label on h3/d's z axis), 8 + 1 + 1 profiles, 8 2D profiles, 6 + 1 graphs (one fitted, one with
+    // its fHistogram: neither the function nor the histogram is read or written)
     let expected = [
-        ("TH1C", Normal, true, false, false),
-        ("TH1S", Normal, false, true, true),
-        ("TH1I", Poisson, false, false, false),
-        ("TH1L", Poisson2, false, false, false),
-        ("TH1F", Normal, false, true, false),
-        ("TH1D", Normal, true, false, false),
-        ("TH1D", Normal, false, true, false),
+        ("TGraph", 4),
+        ("TGraphAsymmErrors", 1),
+        ("TGraphErrors", 2),
+        ("TH1C", 1),
+        ("TH1D", 2),
+        ("TH1F", 1),
+        ("TH1I", 1),
+        ("TH1L", 1),
+        ("TH1S", 1),
+        ("TH2C", 1),
+        ("TH2D", 2),
+        ("TH2F", 1),
+        ("TH2I", 1),
+        ("TH2L", 1),
+        ("TH2S", 1),
+        ("TH3C", 1),
+        ("TH3D", 1),
+        ("TH3F", 1),
+        ("TH3I", 1),
+        ("TH3L", 1),
+        ("TH3S", 1),
+        ("TProfile", 10),
+        ("TProfile2D", 8),
     ];
-    assert_eq!(seen, expected.map(|(class, option, labels, sumw2, edges)| (class.to_string(), option, labels, sumw2, edges)));
+    assert_eq!(kinds, expected.iter().map(|(c, n)| (c.to_string(), *n)).collect::<BTreeMap<_, _>>());
+    let labelled = |path: &str| copy.any_histogram_at(path).unwrap().axes().map(|a| a.labels.clone());
+    assert_eq!(labelled("h1/d")[0], [(2, "second".to_string()), (5, "fifth".into()), (4, "fourth".into())]);
+    assert_eq!(labelled("h2/f")[1], [(2, "middle".to_string())]);
+    assert_eq!(labelled("h3/d")[2], [(1, "low".to_string())]);
     // the TH1L count of 2^53 + 1 was rounded to a double when read, and that double is written
     assert_eq!(copy.histogram_at("h1/l").unwrap().contents, fixture.histogram_at("h1/l").unwrap().contents);
 }
@@ -193,22 +259,22 @@ fn given_statistics_are_stored_and_dropped_with_the_bins_they_described() {
     let fixture = RootFile::open(LocalFile::open(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/objects.root")).unwrap()).unwrap();
     let read = fixture.histogram_at("h1/f").unwrap();
     let h = Histogram::from(&read);
-    assert_eq!(h.stats, Some([46.0, 209.0, 116.25, 362.0625]));
-    assert_eq!(h.statistics(), (15.0, [46.0, 209.0, 116.25, 362.0625]));
+    assert_eq!(h.stats, Some(vec![46.0, 209.0, 116.25, 362.0625]));
+    assert_eq!(h.statistics(), (15.0, vec![46.0, 209.0, 116.25, 362.0625]));
     // the same bins without the given sums: TH1::ResetStats' sums, which are not those of the fills
     let mut reset = h.clone();
     reset.stats = None;
     assert_ne!(reset.statistics().1, h.statistics().1);
     let doubled: Vec<f64> = read.values().iter().map(|v| 2.0 * v).collect();
     let scaled = h.clone().with_values(&doubled);
-    assert_eq!((scaled.stats, scaled.entries), (None, Some(15.0)));
+    assert_eq!((&scaled.stats, scaled.entries), (&None, Some(15.0)));
     assert_eq!(scaled.statistics().1[0], doubled.iter().sum::<f64>());
     assert_eq!(h.clone().with_variances(&[1.0; 4]).stats, None);
     // given sums and no fEntries: the effective entries of those sums
     let mut given = Histogram::new(HistogramClass::TH1D, "g", "", Axis::Fixed { bins: 1, min: 0.0, max: 1.0 });
     given.sumw2 = vec![0.0, 4.0, 0.0];
-    given.stats = Some([6.0, 4.0, 3.0, 1.5]);
-    assert_eq!(given.statistics(), (9.0, [6.0, 4.0, 3.0, 1.5]));
+    given.stats = Some(vec![6.0, 4.0, 3.0, 1.5]);
+    assert_eq!(given.statistics(), (9.0, vec![6.0, 4.0, 3.0, 1.5]));
     let file = open({
         let mut top = Directory::new();
         top.add_histogram(given).unwrap();
@@ -273,9 +339,9 @@ fn output_is_a_function_of_content_and_options() {
     other.uuid = Some([0x11; 16]);
     let b = content.to_bytes("d.root", &other).unwrap();
     assert_eq!(a.len(), b.len());
-    // the header's UUID and one per directory record (the top one and two subdirectories)
+    // the header's UUID and one per directory record (the top one and six subdirectories)
     let differing = a.iter().zip(&b).filter(|(x, y)| x != y).count();
-    assert_eq!(differing, 16 * 4);
+    assert_eq!(differing, 16 * 8);
     assert_eq!(open(b).header().uuid, [0x11; 16]);
     // two files written without a fixed UUID get different ones
     let (x, y) = (content.to_bytes("d.root", &Options::default()).unwrap(), content.to_bytes("d.root", &Options::default()).unwrap());
@@ -297,15 +363,20 @@ fn compression_keeps_every_object_and_shrinks_the_file() {
     walk(&plain, "", &mut a);
     walk(&packed, "", &mut b);
     assert_eq!(a.keys().collect::<Vec<_>>(), b.keys().collect::<Vec<_>>());
-    let mut squeezed = 0;
+    let (mut squeezed, mut kept) = (0, Vec::new());
     for (path, key) in &a {
         if key.class_name == "TDirectory" || key.class_name == "TTree" {
             continue;
         }
         assert_eq!(plain.read_object(key).unwrap().0, packed.read_object(&b[path]).unwrap().0, "{path}");
-        squeezed += b[path].compressed() as usize;
+        if b[path].compressed() {
+            squeezed += 1;
+        } else {
+            kept.push(path.as_str());
+        }
     }
-    assert_eq!(squeezed, 5, "every histogram is above 256 bytes and compresses");
+    // every histogram and profile is above 256 bytes and compresses; of the graphs, only gae's record is that large
+    assert_eq!((squeezed, kept), (24 + 3 + 1, vec!["graphs/g", "graphs/ge", "graphs/none"]));
     let tree = packed.tree("big").unwrap();
     assert!(tree.branches[0].zip_bytes < tree.branches[0].tot_bytes / 10);
     let x = packed.read_range(tree.branch("x").unwrap(), 0, 20_000).unwrap();
@@ -390,7 +461,7 @@ fn a_file_on_disk_names_itself_after_its_path() {
     let path = std::env::temp_dir().join(format!("hep-root-write-{}.root", std::process::id()));
     reference_content().write_file(&path, &fixed()).unwrap();
     let file = RootFile::open(LocalFile::open(&path).unwrap()).unwrap();
-    assert_eq!(file.keys().len(), 7);
+    assert_eq!(file.keys().len(), 15);
     let name = path.file_name().unwrap().to_str().unwrap();
     assert_eq!(file.read(100 + 26 + 6 + 1, name.len()).unwrap(), name.as_bytes());
     std::fs::remove_file(&path).unwrap();

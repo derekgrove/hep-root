@@ -36,7 +36,9 @@
 //! ```
 
 mod buf;
+mod graph;
 mod histogram;
+mod profile;
 mod tree;
 
 use std::collections::HashSet;
@@ -44,7 +46,9 @@ use std::io::Write as _;
 use std::path::Path;
 
 use buf::{string_len, Buf};
+pub use graph::{Graph, GraphClass};
 pub use histogram::{Axis, Histogram, HistogramClass};
+pub use profile::Profile;
 pub use tree::{Column, Tree};
 
 /// Where the 32-bit file layout ends: ROOT's `kStartBigFile`, where ROOT itself switches to 64-bit positions, and
@@ -107,6 +111,8 @@ pub struct Options {
 enum Item {
     Directory(String, Directory),
     Histogram(Histogram),
+    Graph(Graph),
+    Profile(Profile),
     Tree(Tree),
 }
 
@@ -146,6 +152,26 @@ impl Directory {
         histogram.check()?;
         self.claim(&histogram.name, "histogram")?;
         self.items.push(Item::Histogram(histogram));
+        Ok(())
+    }
+
+    /// Add a graph, after checking it: a name not empty, without `/` and new to this directory; as many y values as
+    /// x values, and as many of each error as the class has (none for a `TGraph`), equal low and high errors for a
+    /// `TGraphErrors`; a record of at most [`MAX_OBJECT_SIZE`].
+    pub fn add_graph(&mut self, graph: Graph) -> Result<(), WriteError> {
+        graph.check()?;
+        self.claim(&graph.name, "graph")?;
+        self.items.push(Item::Graph(graph));
+        Ok(())
+    }
+
+    /// Add a profile, after checking it as a histogram (see `add_histogram`), with a base of class `TH1D` or `TH2D`,
+    /// one sum of weight times y squared (the base's `sumw2`) and one bin entry per cell, and none or one sum of
+    /// squared weights per cell.
+    pub fn add_profile(&mut self, profile: Profile) -> Result<(), WriteError> {
+        profile.check()?;
+        self.claim(&profile.histogram.name, "profile")?;
+        self.items.push(Item::Profile(profile));
         Ok(())
     }
 
@@ -361,10 +387,20 @@ impl Writer {
             match item {
                 Item::Histogram(h) => {
                     // refused before the record is built: at least the contents and sums of squared weights
-                    let width = if h.class == HistogramClass::TH1F { 4 } else { 8 };
-                    self.room(h.contents.len() * width + h.sumw2.len() * 8)?;
-                    let record = h.record();
+                    self.room(h.contents.len() * h.class.width() + h.sumw2.len() * 8)?;
+                    let record = h.record(key_len(h.class.name(), &h.name, &h.title));
                     keys.push(self.object(h.class.name(), &h.name, &h.title, pdir, &record)?);
+                }
+                Item::Graph(g) => {
+                    self.room(g.x.len() * 8 * 2)?;
+                    let record = g.record(key_len(g.class.name(), &g.name, &g.title));
+                    keys.push(self.object(g.class.name(), &g.name, &g.title, pdir, &record)?);
+                }
+                Item::Profile(p) => {
+                    let h = &p.histogram;
+                    self.room(h.contents.len() * 8 * 3)?;
+                    let record = p.record(key_len(p.class_name(), &h.name, &h.title));
+                    keys.push(self.object(p.class_name(), &h.name, &h.title, pdir, &record)?);
                 }
                 Item::Tree(t) => {
                     let mut baskets = Vec::with_capacity(t.columns.len());

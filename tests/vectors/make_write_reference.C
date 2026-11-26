@@ -10,6 +10,21 @@
 //                         overflow, fEntries set to 42 after ResetStats
 //   shapes_fit_b/A/total  TH1F as cardfit writes Combine's shapes: name = title, bins on [0, n], fSumw2
 //   shapes_fit_b/A/th1d   TH1D, 2 bins on [0, 1], fSumw2, underflow and overflow cells, a negative bin
+//   labels/all            TH1D, every bin labelled (the axis turns alphanumeric and extendable), fSumw2
+//   labels/some           TH1F, two of four bins labelled, in the order 3, 1
+//   labels/both           TH2D, x fully labelled, y labelled on two of three bins (two lists of labels in one record)
+//   th2f                  TH2F, 3 x 2 bins, fSumw2, flow cells, titles on all three axes
+//   th2d_var              TH2D, variable x edges, no fSumw2, a negative cell, fEntries set to 17
+//   th3f                  TH3F, 2 x 2 x 2 bins, fSumw2, flow cells, titles on all three axes
+//   th3d_var              TH3D, variable edges on every axis, no fSumw2, a label on z
+//   kinds/th{1,2,3}{c,s,i,l}  every integer kind in every dimension, at the extremes of its type
+//   graphs/g              TGraph of 3 points
+//   graphs/none           TGraph of no points
+//   graphs/ge             TGraphErrors of 3 points
+//   graphs/gae            TGraphAsymmErrors of 3 points, with a minimum and a maximum set
+//   profiles/p            TProfile, 3 bins, unweighted fills in every cell, statistics from TH1::ResetStats
+//   profiles/p_s          TProfile, error option "s", weighted fills (fBinSumw2), variable bins, ResetStats
+//   profiles/p2           TProfile2D, 2 x 2 bins, weighted fills, ResetStats
 //
 // Uncompressed (compression setting 0), as hep_root::write writes by default. With any ROOT 6 (6.38.04 wrote the
 // committed file):
@@ -21,8 +36,13 @@
 
 #include "TDirectory.h"
 #include "TFile.h"
-#include "TH1D.h"
-#include "TH1F.h"
+#include "TGraphAsymmErrors.h"
+#include "TGraphErrors.h"
+#include "TH1.h"
+#include "TH2.h"
+#include "TH3.h"
+#include "TProfile.h"
+#include "TProfile2D.h"
 #include "TTree.h"
 
 void make_write_reference() {
@@ -132,6 +152,124 @@ void make_write_reference() {
   d->SetBinError(2, 0.75);
   d->SetBinError(3, 1.0);
   d->ResetStats();
+
+  TDirectory *labels = f.mkdir("labels");
+  labels->cd();
+  TH1D *all = new TH1D("all", "every bin labelled", 3, 0, 3);
+  all->Sumw2();
+  const char *names[3] = {"ee", "emu", "mumu"};
+  for (int k = 1; k <= 3; ++k) {
+    all->GetXaxis()->SetBinLabel(k, names[k - 1]);
+    all->SetBinContent(k, 2.0 * k);
+    all->SetBinError(k, 0.5 * k);
+  }
+  all->ResetStats();
+  TH1F *some = new TH1F("some", "two bins labelled", 4, 0, 2);
+  some->GetXaxis()->SetBinLabel(3, "third");
+  some->GetXaxis()->SetBinLabel(1, "first");
+  some->SetBinContent(1, 1.0);
+  some->SetBinContent(3, 4.0);
+  some->ResetStats();
+  TH2D *both = new TH2D("both", "labels on x and y;channel;region", 2, 0, 2, 3, 0, 3);
+  both->GetXaxis()->SetBinLabel(1, "a");
+  both->GetXaxis()->SetBinLabel(2, "b");
+  both->GetYaxis()->SetBinLabel(1, "SR");
+  both->GetYaxis()->SetBinLabel(3, "CR");
+  for (int ix = 1; ix <= 2; ++ix)
+    for (int iy = 1; iy <= 3; ++iy) both->SetBinContent(ix, iy, ix + 10 * iy);
+  both->ResetStats();
+
+  f.cd();
+  TH2F *th2f = new TH2F("th2f", "a TH2F;x [cm];y [cm];entries", 3, 0, 3, 2, -1, 1);
+  th2f->Sumw2();
+  for (int ix = 0; ix <= 4; ++ix)
+    for (int iy = 0; iy <= 3; ++iy) {
+      th2f->SetBinContent(ix, iy, 0.5 * ix + iy);
+      th2f->SetBinError(ix, iy, 0.25 * (ix + 1));
+    }
+  th2f->ResetStats();
+  double xe[4] = {0, 1, 3, 6};
+  TH2D *th2d_var = new TH2D("th2d_var", "variable x", 3, xe, 2, 0, 1);
+  th2d_var->SetBinContent(1, 1, 3.0);
+  th2d_var->SetBinContent(2, 1, -1.5);
+  th2d_var->SetBinContent(3, 2, 7.0);
+  th2d_var->SetBinContent(0, 2, 2.0);
+  th2d_var->ResetStats();
+  th2d_var->SetEntries(17);
+  TH3F *th3f = new TH3F("th3f", "a TH3F;x;y;z", 2, 0, 2, 2, -2, 2, 2, 10, 20);
+  th3f->Sumw2();
+  for (int ix = 0; ix <= 3; ++ix)
+    for (int iy = 0; iy <= 3; ++iy)
+      for (int iz = 0; iz <= 3; ++iz) {
+        th3f->SetBinContent(ix, iy, iz, ix + 2 * iy - iz);
+        th3f->SetBinError(ix, iy, iz, 0.5 * (iz + 1));
+      }
+  th3f->ResetStats();
+  double ye[3] = {-1, 0, 2}, ze[3] = {0, 0.25, 1};
+  TH3D *th3d_var = new TH3D("th3d_var", "variable edges", 3, xe, 2, ye, 2, ze);
+  th3d_var->GetZaxis()->SetBinLabel(1, "low");
+  th3d_var->SetBinContent(1, 1, 1, 5.0);
+  th3d_var->SetBinContent(3, 2, 2, -2.0);
+  th3d_var->SetBinContent(2, 1, 2, 0.75);
+  th3d_var->ResetStats();
+
+  // integer kinds: each at the bottom and the top of its type, and a count in an overflow cell
+  TDirectory *kinds = f.mkdir("kinds");
+  kinds->cd();
+  double lo[4] = {-128, -32768, -2147483648.0, -4611686018427387904.0};
+  double hi[4] = {127, 32767, 2147483647, 4611686018427387904.0};
+  TH1 *ints[12] = {new TH1C("th1c", "TH1C", 2, 0, 2), new TH1S("th1s", "TH1S", 2, 0, 2), new TH1I("th1i", "TH1I", 2, 0, 2),
+                   new TH1L("th1l", "TH1L", 2, 0, 2), new TH2C("th2c", "TH2C", 2, 0, 2, 1, 0, 1), new TH2S("th2s", "TH2S", 2, 0, 2, 1, 0, 1),
+                   new TH2I("th2i", "TH2I", 2, 0, 2, 1, 0, 1), new TH2L("th2l", "TH2L", 2, 0, 2, 1, 0, 1),
+                   new TH3C("th3c", "TH3C", 2, 0, 2, 1, 0, 1, 1, 0, 1), new TH3S("th3s", "TH3S", 2, 0, 2, 1, 0, 1, 1, 0, 1),
+                   new TH3I("th3i", "TH3I", 2, 0, 2, 1, 0, 1, 1, 0, 1), new TH3L("th3l", "TH3L", 2, 0, 2, 1, 0, 1, 1, 0, 1)};
+  for (int k = 0; k < 12; ++k) {
+    TH1 *h = ints[k];
+    int last = h->GetNcells() - 1;
+    h->SetBinContent(h->GetBin(1, 1, 1), lo[k % 4]);
+    h->SetBinContent(h->GetBin(2, 1, 1), hi[k % 4]);
+    h->SetBinContent(last, 3);
+    if (k % 2) h->Sumw2();
+    h->ResetStats();
+  }
+
+  TDirectory *graphs = f.mkdir("graphs");
+  graphs->cd();
+  double gx[3] = {1, 2.5, 4}, gy[3] = {-1, 0.5, 8}, gex[3] = {0.5, 0.25, 0}, gey[3] = {0.1, 0.2, 0.3};
+  double gexh[3] = {0.75, 0, 1}, geyh[3] = {1, 2, 3};
+  TGraph *g = new TGraph(3, gx, gy);
+  g->SetName("g");
+  g->SetTitle("a TGraph");
+  graphs->Append(g);
+  TGraph *none = new TGraph();
+  none->SetName("none");
+  none->SetTitle("no points");
+  graphs->Append(none);
+  TGraphErrors *ge = new TGraphErrors(3, gx, gy, gex, gey);
+  ge->SetName("ge");
+  ge->SetTitle("a TGraphErrors");
+  graphs->Append(ge);
+  TGraphAsymmErrors *gae = new TGraphAsymmErrors(3, gx, gy, gex, gexh, gey, geyh);
+  gae->SetName("gae");
+  gae->SetTitle("a TGraphAsymmErrors");
+  gae->SetMinimum(-2);
+  gae->SetMaximum(10);
+  gae->SetHistogram(nullptr);  // SetMinimum and SetMaximum make the graph's histogram: not written here
+  graphs->Append(gae);
+
+  TDirectory *profiles = f.mkdir("profiles");
+  profiles->cd();
+  TProfile *p = new TProfile("p", "a TProfile;x;mean y", 3, 0, 3);
+  double px[6] = {-0.5, 0.5, 0.5, 1.5, 2.5, 3.5}, py[6] = {1, 2, 4, -3, 0.5, 6};
+  for (int k = 0; k < 6; ++k) p->Fill(px[k], py[k]);
+  p->ResetStats();
+  double pe[4] = {0, 1, 1.5, 4};
+  TProfile *p_s = new TProfile("p_s", "spread", 3, pe, "s");
+  for (int k = 0; k < 6; ++k) p_s->Fill(0.75 * k, py[k], 0.5 + k);
+  p_s->ResetStats();
+  TProfile2D *p2 = new TProfile2D("p2", "a TProfile2D", 2, 0, 2, 2, 0, 2);
+  for (int k = 0; k < 8; ++k) p2->Fill(0.375 * k, 0.25 * k, k - 2.5, 1 + 0.5 * (k % 3));
+  p2->ResetStats();
 
   f.Write();
   f.Close();
