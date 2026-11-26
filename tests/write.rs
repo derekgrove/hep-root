@@ -454,11 +454,49 @@ fn inconsistent_histograms_of_more_dimensions_labels_and_kinds_are_refused() {
     assert!(add(f.with_values(&[0.0, 0.0, 0.0, 0.0, 1e39, 0.0])).contains("of cell 13 does not fit a TH2F (32-bit floats)"));
     // the extremes are accepted (for a TH1L the largest double below 2^63)
     for (class, lo, hi) in [(HistogramClass::TH3C, -128.0, 127.0), (HistogramClass::TH1L, -9223372036854775808.0, 9223372036854774784.0)] {
-        let h = Histogram::new(class, "h", "", two()).with_values(&[lo, hi]);
+        let mut h = Histogram::new(class, "h", "", two()).with_values(&[lo, hi]);
         let dimension = class.dimension();
-        let h = if dimension == 1 { h } else { Histogram { axes: vec![two(); dimension], contents: vec![lo; 64], ..h } };
+        if dimension > 1 {
+            h.axes = vec![two(); dimension];
+            h.contents = vec![lo; 64];
+        }
         Directory::new().add_histogram(h).unwrap();
     }
+}
+
+/// The statistics of a histogram whose cells are not there are zeros, without an allocation for them: a histogram
+/// too large for a TH1 is made without contents, and one with contents of another length is not summed over what is
+/// missing. A hundred thousand labels are checked in the time it takes to look at each once.
+#[test]
+fn statistics_of_histograms_not_yet_checked_and_many_labels() {
+    let huge = Axis::Fixed { bins: 1 << 40, min: 0.0, max: 1.0 };
+    let h = Histogram::new(HistogramClass::TH1D, "huge", "", huge.clone());
+    assert!(h.contents.is_empty());
+    assert_eq!(h.statistics(), (0.0, vec![0.0; 4]));
+    assert!(invalid(Directory::new().add_histogram(h).unwrap_err()).contains("bins do not fit a TH1"));
+    let h = Histogram::new_3d(HistogramClass::TH3F, "huge3", "", huge.clone(), huge.clone(), huge.clone());
+    assert_eq!(h.statistics(), (0.0, vec![0.0; 11]));
+    let p = Profile::new_2d("hugep", "", huge.clone(), huge);
+    assert_eq!(p.statistics(), (0.0, vec![0.0; 9]));
+    let mut short = Histogram::new(HistogramClass::TH1D, "short", "", Axis::Fixed { bins: 4, min: 0.0, max: 4.0 });
+    short.contents = vec![1.0, 2.0];
+    assert_eq!(short.statistics(), (0.0, vec![0.0; 4]));
+    let mut uneven = Histogram::new(HistogramClass::TH1D, "uneven", "", Axis::Fixed { bins: 2, min: 0.0, max: 2.0 }).with_values(&[1.0, 2.0]);
+    uneven.sumw2 = vec![1.0];
+    assert_eq!(uneven.statistics(), (0.0, vec![0.0; 4]));
+
+    let bins = 100_000;
+    let mut h = Histogram::new(HistogramClass::TH1I, "labelled", "", Axis::Fixed { bins, min: 0.0, max: bins as f64 });
+    h.labels[0] = (1..=bins).map(|b| (b, format!("bin {b}"))).collect();
+    let mut twice = h.clone();
+    twice.labels[0][bins - 1].0 = 1;
+    let mut d = Directory::new();
+    d.add_histogram(h).unwrap();
+    assert!(invalid(d.add_histogram(twice).unwrap_err()).contains("two labels for bin 1 of the x axis"));
+    let file = open(d.to_bytes("labelled.root", &fixed()).unwrap());
+    let back = file.histogram_at("labelled").unwrap();
+    assert_eq!(back.x_axis.labels.len(), bins);
+    assert_eq!(back.x_axis.labels[bins - 1], (bins, format!("bin {bins}")));
 }
 
 #[test]

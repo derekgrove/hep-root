@@ -214,7 +214,11 @@ const AXES: [&str; 3] = ["x", "y", "z"];
 /// The computed sums are accumulated in ROOT's order, one rounding per operation. A ROOT compiled to fuse
 /// multiplications into additions (as on arm64) rounds less often, so its own sums can differ from these in the last
 /// digits.
+///
+/// Made with [`Histogram::new`], [`Histogram::new_2d`] or [`Histogram::new_3d`] (or from a histogram read), then
+/// changed field by field: the type may gain fields.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct Histogram {
     pub class: HistogramClass,
     /// The key and object name: not empty, without `/`.
@@ -359,7 +363,15 @@ impl Histogram {
         }
     }
 
-    /// `fEntries` and the sums `TH1::GetStats` returns (4, 7 or 11), as documented on the type.
+    /// The number of cells the axes make (underflow and overflow included), when a `TH1` holds that many.
+    pub(crate) fn cells(&self) -> Option<usize> {
+        let [nx, ny, nz] = self.shape();
+        nx.checked_mul(ny)?.checked_mul(nz).filter(|&n| n <= i32::MAX as usize)
+    }
+
+    /// `fEntries` and the sums `TH1::GetStats` returns (4, 7 or 11), as documented on the type. Sums that are not
+    /// given are all 0 for a histogram whose `contents` or `sumw2` are not one per cell (which `add_histogram`
+    /// refuses).
     pub fn statistics(&self) -> (f64, Vec<f64>) {
         let s = self.stats.clone().unwrap_or_else(|| self.sums());
         let (s0, s1) = (s.first().copied().unwrap_or(0.0), s.get(1).copied().unwrap_or(0.0));
@@ -369,11 +381,13 @@ impl Histogram {
 
     /// The sums from the bins, as `TH1::ResetStats` computes them (see the type).
     fn sums(&self) -> Vec<f64> {
-        let mut w = self.stored();
-        let [nx, ny, nz] = self.shape();
-        // a histogram not checked yet may have too few cells: the missing ones count as 0
-        w.resize(w.len().max(nx.saturating_mul(ny).saturating_mul(nz)), 0.0);
-        let sumw2 = |cell: usize| self.sumw2.get(cell).copied().unwrap_or(0.0);
+        // a histogram not checked yet may not have its cells: nothing is summed (and nothing allocated for them)
+        let consistent = self.cells() == Some(self.contents.len()) && (self.sumw2.is_empty() || self.sumw2.len() == self.contents.len());
+        if !consistent {
+            return vec![0.0; [4, 7, 11][self.class.dimension() - 1]];
+        }
+        let w = self.stored();
+        let sumw2 = |cell: usize| self.sumw2[cell];
         let [nx, ny, nz] = self.shape();
         let center = |i: usize, bin: usize| if self.extendable(i) { 0.0 } else { self.axis(i).center(bin) };
         // TH1::GetBinError squared again by TH1::GetStats and TH3::GetStats, so the sum is rounded as ROOT's is
@@ -483,11 +497,12 @@ impl Histogram {
                 return Err(WriteError::Invalid(format!("{what}: labels on the {} axis, which a {} does not bin", AXES[i], self.class.name())));
             }
             let n = self.axis(i).bins();
-            for (k, (bin, _)) in labels.iter().enumerate() {
+            let mut labelled = std::collections::HashSet::with_capacity(labels.len());
+            for (bin, _) in labels {
                 if !(1..=n).contains(bin) {
                     return Err(WriteError::Invalid(format!("{what}: a label for bin {bin} of the {} axis, whose bins are 1 to {n}", AXES[i])));
                 }
-                if labels[..k].iter().any(|(b, _)| b == bin) {
+                if !labelled.insert(*bin) {
                     return Err(WriteError::Invalid(format!("{what}: two labels for bin {bin} of the {} axis", AXES[i])));
                 }
             }

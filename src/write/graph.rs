@@ -39,7 +39,11 @@ const CLIP_FRAME: u32 = 1 << 10;
 /// Written as ROOT writes a graph it has not drawn and its directory holds: ROOT's default attributes, the `TObject`
 /// bits `kMustCleanup` and `kClipFrame`, an empty list of functions, no histogram (`fHistogram`, which holds the axis
 /// titles of a drawn graph) and no drawing option.
+///
+/// Made with [`Graph::new`], [`Graph::with_errors`] or [`Graph::with_asymmetric_errors`] (or from a graph read),
+/// then changed field by field: the type may gain fields.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct Graph {
     pub class: GraphClass,
     /// The key and object name: not empty, without `/`.

@@ -21,7 +21,11 @@ use crate::profile::ProfileErrorMode;
 /// the sum of weights times the bin centres, their squares and (in two dimensions) their product, of `contents` and
 /// of `sumw2`; on an axis that is alphanumeric and extendable the centre counts as 0. `fEntries` is the base's
 /// `entries`, or as `TH1::ResetStats` sets it: `fTsumw² / fTsumw2` when both are positive, `|fTsumw|` otherwise.
+///
+/// Made with [`Profile::new`] or [`Profile::new_2d`] (or from a profile read), then changed field by field: the
+/// type may gain fields.
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct Profile {
     /// The base: class `TH1D` (a `TProfile`) or `TH2D` (a `TProfile2D`); its name, title, axes, titles, labels,
     /// `fEntries`, statistics and bin error option are the profile's.
@@ -65,7 +69,8 @@ impl Profile {
     }
 
     /// `fEntries` and the 6 or 9 sums `TProfile::GetStats` or `TProfile2D::GetStats` returns, as documented on the
-    /// type.
+    /// type. Sums that are not given are all 0 for a profile whose base does not have one content per cell (which
+    /// `add_profile` refuses).
     pub fn statistics(&self) -> (f64, Vec<f64>) {
         let h = &self.histogram;
         let s = h.stats.clone().unwrap_or_else(|| self.sums());
@@ -79,6 +84,9 @@ impl Profile {
         let at = |v: &[f64], cell: usize| v.get(cell).copied().unwrap_or(0.0);
         let center = |i: usize, bin: usize| if h.extendable(i) { 0.0 } else { h.axis(i).center(bin) };
         let mut s = vec![0.0; if h.class.dimension() == 2 { 9 } else { 6 }];
+        if h.cells() != Some(h.contents.len()) {
+            return s; // not checked yet, and without its cells: nothing is summed
+        }
         let rows = if h.class.dimension() == 2 { 1..ny - 1 } else { 0..1 };
         for iy in rows {
             let y = if h.class.dimension() == 2 { center(1, iy) } else { 0.0 };
