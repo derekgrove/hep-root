@@ -208,7 +208,7 @@ fn shape(nt: &RNTuple, f: &Field) -> Result<Shape> {
         Structure::Plain if width == 0 && children == 1 => Ok(Shape::Wrapper),
         Structure::Plain if width == 1 && children == 0 => match kind_of(&f.type_name) {
             Some((kind, byte)) if types(0).all(|t| compatible(kind, byte, t)) => Ok(Shape::Leaf(kind)),
-            Some(_) => refuse(format!("a number stored in a {:?} column", types(0).find(|&t| !compatible(kind_of(&f.type_name).unwrap().0, kind_of(&f.type_name).unwrap().1, t)).unwrap())),
+            Some((kind, byte)) => refuse(format!("a number stored in a {:?} column", types(0).find(|&t| !compatible(kind, byte, t)).unwrap())),
             None => refuse("a type this reader does not interpret".into()),
         },
         _ => refuse(format!("a {:?} field with {width} columns and {children} subfields", f.structure)),
@@ -287,7 +287,9 @@ impl<B: ByteSource + ?Sized> Reader<'_, B> {
         }
         if to > range.elements() {
             let c = &nt.clusters[cluster];
-            return Err(Error::format(at, format!("{}: column {id} holds {} elements in cluster {cluster} (entries {} to {}), elements {from} to {to} are asked for", self.name(field), range.elements(), c.first_entry, c.first_entry + c.entries)));
+            let (held, name) = (range.elements(), self.name(field));
+            let entries = format!("entries {} to {}", c.first_entry, c.first_entry + c.entries);
+            return Err(Error::format(at, format!("{name}: column {id} holds {held} elements in cluster {cluster} ({entries}), elements {from} to {to} are asked for")));
         }
         let mut out: Option<Elements> = None;
         if from < range.zeros {
@@ -420,7 +422,10 @@ impl<B: ByteSource + ?Sized> Reader<'_, B> {
                     let size = end - last;
                     last = end;
                     match kind {
-                        Kind::U32 => bytes.extend(u32::try_from(size).map_err(|_| Error::format(at, format!("{}: a collection of {size} items is not a 32-bit size", self.name(field))))?.to_le_bytes()),
+                        Kind::U32 => {
+                            let wrong = || Error::format(at, format!("{}: a collection of {size} items is not a 32-bit size", self.name(field)));
+                            bytes.extend(u32::try_from(size).map_err(|_| wrong())?.to_le_bytes())
+                        }
                         _ => bytes.extend(size.to_le_bytes()),
                     }
                 }

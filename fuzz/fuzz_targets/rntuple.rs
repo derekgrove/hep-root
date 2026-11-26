@@ -50,7 +50,7 @@ fuzz_target!(|input: &[u8]| {
             // The footer and the page list each repeat the header's checksum after their first 16 and 8 bytes.
             for (offset, len, at) in [(anchor.seek_footer, anchor.len_footer, 16), (word(7), word(8), 8)] {
                 if let Some(start) = usize::try_from(offset).ok().and_then(|o| o.checked_add(at)) {
-                    if start + 8 <= data.len() && len >= at as u64 + 16 {
+                    if start.checked_add(8).is_some_and(|end| end <= data.len()) && len >= at as u64 + 16 {
                         data[start..start + 8].copy_from_slice(&header.to_le_bytes());
                     }
                 }

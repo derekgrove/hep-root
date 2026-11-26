@@ -264,7 +264,8 @@ fn structure(code: u16) -> Structure {
 /// and physical column IDs continue from those before.
 fn add_schema(fields: &mut Vec<Field>, columns: &mut Vec<Column>, aliases: &mut Vec<(usize, usize)>, schema: Schema, extension: bool) -> Result<()> {
     let base = fields.len();
-    for (i, FieldRecord { field_version, type_version, parent, structure: code, name, type_name, type_alias, description, repetitions, source, checksum }) in schema.fields.into_iter().enumerate() {
+    for (i, record) in schema.fields.into_iter().enumerate() {
+        let FieldRecord { field_version, type_version, parent, structure: code, name, type_name, type_alias, description, repetitions, source, checksum } = record;
         let id = base + i;
         let parent = parent as usize;
         let parent = if parent == id { None } else if parent < id { Some(parent) } else {
@@ -348,7 +349,8 @@ fn assemble_clusters(groups: &[format::GroupRecord], lists: Vec<Vec<format::Clus
         }
         let span: u64 = list.iter().try_fold(0u64, |s, c| s.checked_add(c.entries)).ok_or_else(|| Error::format(group.page_list.offset, "RNTuple cluster entries overflow"))?;
         if span != group.entry_span || list.first().is_some_and(|c| c.first_entry != group.min_entry) {
-            return Err(Error::format(group.page_list.offset, format!("RNTuple cluster group {g}: entries {} + {} in the footer, the page list's clusters say otherwise", group.min_entry, group.entry_span)));
+            let footer = format!("entries {} + {} in the footer", group.min_entry, group.entry_span);
+            return Err(Error::format(group.page_list.offset, format!("RNTuple cluster group {g}: {footer}, the page list's clusters say otherwise")));
         }
         for record in list {
             if record.first_entry != next {

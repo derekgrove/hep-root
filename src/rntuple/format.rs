@@ -473,10 +473,6 @@ pub(crate) mod tests {
     pub(crate) struct Writer(pub Vec<u8>);
 
     impl Writer {
-        pub(crate) fn u16(&mut self, v: u16) -> &mut Self {
-            self.0.extend(v.to_le_bytes());
-            self
-        }
         pub(crate) fn u32(&mut self, v: u32) -> &mut Self {
             self.0.extend(v.to_le_bytes());
             self
@@ -545,7 +541,7 @@ pub(crate) mod tests {
     fn locators_standard_and_large_others_refused() {
         let mut w = Writer::default();
         w.u32(300).u64(1234);
-        w.u32((-(4i32 + 16 | 0x01 << 24)) as u32).u64(5_000_000_000).u64(77);
+        w.u32((-((4i32 + 16) | (0x01 << 24))) as u32).u64(5_000_000_000).u64(77);
         assert_eq!(Le::new(&w.0, "t", 0).locator().unwrap(), Locator { size: 300, offset: 1234 });
         let mut le = Le::new(&w.0, "t", 0);
         le.locator().unwrap();
@@ -555,9 +551,9 @@ pub(crate) mod tests {
             bytes.extend(vec![0; payload]);
             Le::new(&bytes, "t", 0).locator()
         };
-        assert!(matches!(refused(-(4 + 12 | 0x02 << 24), 12), Err(Error::Unsupported(m)) if m.contains("DAOS")));
-        assert!(matches!(refused(-(4 + 12 | 0x7e << 24), 12), Err(Error::Unsupported(m)) if m.contains("0x7e")));
-        assert!(matches!(refused(-(4 + 8 | 0x01 << 24), 8), Err(Error::Format { .. })));
+        assert!(matches!(refused(-((4 + 12) | (0x02 << 24)), 12), Err(Error::Unsupported(m)) if m.contains("DAOS")));
+        assert!(matches!(refused(-((4 + 12) | (0x7e << 24)), 12), Err(Error::Unsupported(m)) if m.contains("0x7e")));
+        assert!(matches!(refused(-((4 + 8) | (0x01 << 24)), 8), Err(Error::Format { .. })));
         assert!(matches!(refused(-2, 0), Err(Error::Format { .. })));
         assert!(matches!(refused(i32::MIN, 0), Err(Error::Format { .. })));
     }
