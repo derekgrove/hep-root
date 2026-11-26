@@ -1,0 +1,298 @@
+fit.status 0
+fit.covQual 3
+fit.numInvalidNLL 0
+fit.minNll -279.97998318564743
+fit.edm 0.00022472997204712604
+fit.history MINIMIZE 0
+fit.history HESSE 0
+fit.history MINOS 0
+fit.const.ywidth.title y width
+fit.const.ywidth.value 1.5
+fit.const.ywidth.error 0
+fit.const.ywidth.error_low 0
+fit.const.ywidth.error_high 0
+fit.const.ywidth.min -inf
+fit.const.ywidth.max inf
+fit.const.ywidth.flags 0 0 1
+fit.init.mean.title Gaussian mean
+fit.init.mean.value 5
+fit.init.mean.error 0
+fit.init.mean.error_low 0
+fit.init.mean.error_high 0
+fit.init.mean.min 0
+fit.init.mean.max 10
+fit.init.mean.flags 0 0 0
+fit.init.nbkg.title background yield
+fit.init.nbkg.value 190
+fit.init.nbkg.error 0
+fit.init.nbkg.error_low 0
+fit.init.nbkg.error_high 0
+fit.init.nbkg.min 0
+fit.init.nbkg.max 1000
+fit.init.nbkg.flags 0 0 0
+fit.init.nsig.title signal yield
+fit.init.nsig.value 60
+fit.init.nsig.error 0
+fit.init.nsig.error_low 0
+fit.init.nsig.error_high 0
+fit.init.nsig.min 0
+fit.init.nsig.max 1000
+fit.init.nsig.flags 0 0 0
+fit.init.sigma.title Gaussian width
+fit.init.sigma.value 1.2
+fit.init.sigma.error 0
+fit.init.sigma.error_low 0
+fit.init.sigma.error_high 0
+fit.init.sigma.min 0.10000000000000001
+fit.init.sigma.max 5
+fit.init.sigma.flags 0 0 0
+fit.init.tau.title slope
+fit.init.tau.value -0.29999999999999999
+fit.init.tau.error 0
+fit.init.tau.error_low 0
+fit.init.tau.error_high 0
+fit.init.tau.min -2
+fit.init.tau.max 0
+fit.init.tau.flags 0 0 0
+fit.init.ymean.title y mean
+fit.init.ymean.value 0
+fit.init.ymean.error 0
+fit.init.ymean.error_low 0
+fit.init.ymean.error_high 0
+fit.init.ymean.min -1
+fit.init.ymean.max 1
+fit.init.ymean.flags 0 0 0
+fit.final.mean.title Gaussian mean
+fit.final.mean.value 4.4518591361718238
+fit.final.mean.error 0.46292959576900894
+fit.final.mean.error_low -0.51430434440677464
+fit.final.mean.error_high 0.46475740554648809
+fit.final.mean.min 0
+fit.final.mean.max 10
+fit.final.mean.flags 1 1 0
+fit.final.nbkg.title background yield
+fit.final.nbkg.value 8.7313243372282301
+fit.final.nbkg.error 3.0306036808123444
+fit.final.nbkg.error_low 0
+fit.final.nbkg.error_high 3.0306036808123444
+fit.final.nbkg.min 0
+fit.final.nbkg.max 1000
+fit.final.nbkg.flags 1 0 0
+fit.final.nsig.title signal yield
+fit.final.nsig.value 16.278338911722035
+fit.final.nsig.error 3.1547128538876317
+fit.final.nsig.error_low 0
+fit.final.nsig.error_high 3.1547128538876317
+fit.final.nsig.min 0
+fit.final.nsig.max 1000
+fit.final.nsig.flags 1 0 0
+fit.final.sigma.title Gaussian width
+fit.final.sigma.value 2.0397035789734388
+fit.final.sigma.error 0.28416014654534161
+fit.final.sigma.error_low 0
+fit.final.sigma.error_high 0.28416014654534161
+fit.final.sigma.min 0.10000000000000001
+fit.final.sigma.max 5
+fit.final.sigma.flags 1 0 0
+fit.final.tau.title slope
+fit.final.tau.value -0.84858315390223926
+fit.final.tau.error 0.35659281906856277
+fit.final.tau.error_low 0
+fit.final.tau.error_high 0.35659281906856277
+fit.final.tau.min -2
+fit.final.tau.max 0
+fit.final.tau.flags 1 0 0
+fit.final.ymean.title y mean
+fit.final.ymean.value 0
+fit.final.ymean.error 0.095215817550575899
+fit.final.ymean.error_low 0
+fit.final.ymean.error_high 0.095215817550575899
+fit.final.ymean.min -1
+fit.final.ymean.max 1
+fit.final.ymean.flags 1 0 0
+fit.correlation mean mean 1
+fit.covariance 0 0 0.21492649204466416
+fit.correlation mean nbkg 0.85867457142341397
+fit.covariance 0 1 1.2066451282895159
+fit.correlation mean nsig -0.82550046558342727
+fit.covariance 0 2 -1.2074443636766317
+fit.correlation mean sigma -0.80380537972295629
+fit.covariance 0 3 -0.10614076242884646
+fit.correlation mean tau 0.76886824021127409
+fit.covariance 0 4 0.1300391986907421
+fit.correlation mean ymean 6.6406112071408209e-09
+fit.covariance 0 5 2.9357599740596336e-10
+fit.global mean 0.90226036706798984
+fit.correlation nbkg mean 0.85867457142341397
+fit.covariance 1 0 1.2066451282895159
+fit.correlation nbkg nbkg 1
+fit.covariance 1 1 9.1878093164658008
+fit.correlation nbkg nsig -0.87001604642447783
+fit.covariance 1 2 -8.3202826537437389
+fit.correlation nbkg sigma -0.73654181301341504
+fit.covariance 1 3 -0.6359012993302765
+fit.correlation nbkg tau 0.87839398465491014
+fit.covariance 1 4 0.97134325186030701
+fit.correlation nbkg ymean 5.4215608287710625e-09
+fit.covariance 1 5 1.5671040656158526e-09
+fit.global nbkg 0.93262202571230002
+fit.correlation nsig mean -0.82550046558342727
+fit.covariance 2 0 -1.2074443636766317
+fit.correlation nsig nbkg -0.87001604642447783
+fit.covariance 2 1 -8.3202826537437389
+fit.correlation nsig nsig 1
+fit.covariance 2 2 9.9542756230258487
+fit.correlation nsig sigma 0.70809418086714948
+fit.covariance 2 3 0.63632967291522424
+fit.correlation nsig tau -0.84443729423020886
+fit.covariance 2 4 -0.97196275662329024
+fit.correlation nsig ymean -5.7496886429001345e-09
+fit.covariance 2 5 -1.7298827743605283e-09
+fit.global nsig 0.89923496111667689
+fit.correlation sigma mean -0.80380537972295629
+fit.covariance 3 0 -0.10614076242884646
+fit.correlation sigma nbkg -0.73654181301341504
+fit.covariance 3 1 -0.6359012993302765
+fit.correlation sigma nsig 0.70809418086714948
+fit.covariance 3 2 0.63632967291522424
+fit.correlation sigma sigma 1
+fit.covariance 3 3 0.081128349091817084
+fit.correlation sigma tau -0.60973807253838008
+fit.covariance 3 4 -0.063358811276214719
+fit.correlation sigma ymean -6.3112607263247564e-09
+fit.covariance 3 5 -1.7142334169174232e-10
+fit.global sigma 0.8179601988080567
+fit.correlation tau mean 0.76886824021127409
+fit.covariance 4 0 0.1300391986907421
+fit.correlation tau nbkg 0.87839398465491014
+fit.covariance 4 1 0.97134325186030701
+fit.correlation tau nsig -0.84443729423020886
+fit.covariance 4 2 -0.97196275662329024
+fit.correlation tau sigma -0.60973807253838008
+fit.covariance 4 3 -0.063358811276214719
+fit.correlation tau tau 1
+fit.covariance 4 4 0.1330928654664163
+fit.correlation tau ymean 5.8467703329828705e-09
+fit.covariance 4 5 2.0340467866004938e-10
+fit.global tau 0.89807372256208351
+fit.correlation ymean mean 6.6406112071408209e-09
+fit.covariance 5 0 2.9357599740596336e-10
+fit.correlation ymean nbkg 5.4215608287710625e-09
+fit.covariance 5 1 1.5671040656158526e-09
+fit.correlation ymean nsig -5.7496886429001345e-09
+fit.covariance 5 2 -1.7298827743605283e-09
+fit.correlation ymean sigma -6.3112607263247564e-09
+fit.covariance 5 3 -1.7142334169174232e-10
+fit.correlation ymean tau 5.8467703329828705e-09
+fit.covariance 5 4 2.0340467866004938e-10
+fit.correlation ymean ymean 1
+fit.covariance 5 5 0.0090935829291124409
+fit.global ymean 0
+w.x.title observable x
+w.x.value 5
+w.x.error 0
+w.x.error_low 0
+w.x.error_high 0
+w.x.min 0
+w.x.max 10
+w.x.flags 0 0 0
+w.mean.title Gaussian mean
+w.mean.value 4.4518591361718238
+w.mean.error 0.46292959576900894
+w.mean.error_low -0.51430434440677464
+w.mean.error_high 0.46475740554648809
+w.mean.min 0
+w.mean.max 10
+w.mean.flags 1 1 0
+w.sigma.title Gaussian width
+w.sigma.value 2.0397035789734388
+w.sigma.error 0.28416014654534161
+w.sigma.error_low 0
+w.sigma.error_high 0.28416014654534161
+w.sigma.min 0.10000000000000001
+w.sigma.max 5
+w.sigma.flags 1 0 0
+w.nsig.title signal yield
+w.nsig.value 16.278338911722035
+w.nsig.error 3.1547128538876317
+w.nsig.error_low 0
+w.nsig.error_high 3.1547128538876317
+w.nsig.min 0
+w.nsig.max 1000
+w.nsig.flags 1 0 0
+w.tau.title slope
+w.tau.value -0.84858315390223926
+w.tau.error 0.35659281906856277
+w.tau.error_low 0
+w.tau.error_high 0.35659281906856277
+w.tau.min -2
+w.tau.max 0
+w.tau.flags 1 0 0
+w.nbkg.title background yield
+w.nbkg.value 8.7313243372282301
+w.nbkg.error 3.0306036808123444
+w.nbkg.error_low 0
+w.nbkg.error_high 3.0306036808123444
+w.nbkg.min 0
+w.nbkg.max 1000
+w.nbkg.flags 1 0 0
+w.y.title observable y
+w.y.value 0
+w.y.error 0
+w.y.error_low 0
+w.y.error_high 0
+w.y.min -5
+w.y.max 5
+w.y.flags 0 0 0
+w.ymean.title y mean
+w.ymean.value 0
+w.ymean.error 0.095215817550575899
+w.ymean.error_low 0
+w.ymean.error_high 0.095215817550575899
+w.ymean.min -1
+w.ymean.max 1
+w.ymean.flags 1 0 0
+w.ywidth.title y width
+w.ywidth.value 1.5
+w.ywidth.error 0
+w.ywidth.error_low 0
+w.ywidth.error_high 0
+w.ywidth.min -inf
+w.ywidth.max inf
+w.ywidth.flags 0 0 1
+w.unbounded.title no range
+w.unbounded.value 2.5
+w.unbounded.error 0.25
+w.unbounded.error_low -0.125
+w.unbounded.error_high 0.5
+w.unbounded.min -inf
+w.unbounded.max inf
+w.unbounded.flags 1 1 0
+fitted.mean.title Gaussian mean
+fitted.mean.value 4.4518591361718238
+fitted.mean.error 0.46292959576900894
+fitted.mean.error_low -0.51430434440677464
+fitted.mean.error_high 0.46475740554648809
+fitted.mean.min 0
+fitted.mean.max 10
+fitted.mean.flags 1 1 0
+fitted.sigma.title Gaussian width
+fitted.sigma.value 2.0397035789734388
+fitted.sigma.error 0.28416014654534161
+fitted.sigma.error_low 0
+fitted.sigma.error_high 0.28416014654534161
+fitted.sigma.min 0.10000000000000001
+fitted.sigma.max 5
+fitted.sigma.flags 1 0 0
+fitted.tau.title slope
+fitted.tau.value -0.84858315390223926
+fitted.tau.error 0.35659281906856277
+fitted.tau.error_low 0
+fitted.tau.error_high 0.35659281906856277
+fitted.tau.min -2
+fitted.tau.max 0
+fitted.tau.flags 1 0 0
+w.data RooDataSet data 250
+w.data RooDataHist hist 20
+w.data RooDataSet tdata 5
+w.embedded RooDataHist embedded 20

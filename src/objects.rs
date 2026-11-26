@@ -28,6 +28,12 @@ pub enum ObjectKind {
     Graph,
     /// A `TDirectory` or `TDirectoryFile` (`RootFile::directory_keys_at`).
     Directory,
+    /// A `RooFitResult` (`RootFile::fit_result_at`).
+    FitResult,
+    /// A `RooArgSet` or `RooArgList`, read as variables when it holds `RooRealVar`s (`RootFile::variables_at`).
+    Variables,
+    /// A `RooWorkspace` (`RootFile::workspace_at`).
+    Workspace,
     /// A class ROOT users commonly store that this crate recognises but does not read (a canvas, a function, a
     /// sparse or polygon histogram, a RooFit object, ...).
     NotRead,
@@ -35,7 +41,7 @@ pub enum ObjectKind {
     Unknown,
 }
 
-/// Classes recognised but not read; every class whose name starts with `Roo` (RooFit) is too.
+/// Classes recognised but not read; every other class whose name starts with `Roo` (RooFit) is too.
 const NOT_READ: &[&str] = &[
     "TCanvas", "TPad", "TF1", "TF2", "TF3", "TF12", "TFormula", "TH2Poly", "TProfile2Poly", "TH1K", "TProfile3D",
     "THnSparseD", "THnSparseF", "THnSparseL", "THnSparseI", "THnSparseS", "THnSparseC", "THnD", "THnF", "THnL",
@@ -66,6 +72,12 @@ pub fn classify(class: &str) -> ObjectKind {
         ObjectKind::Graph
     } else if class.starts_with("TDirectory") {
         ObjectKind::Directory
+    } else if class == "RooFitResult" {
+        ObjectKind::FitResult
+    } else if class == "RooArgSet" || class == "RooArgList" {
+        ObjectKind::Variables
+    } else if class == "RooWorkspace" {
+        ObjectKind::Workspace
     } else if class.starts_with("Roo") || NOT_READ.contains(&class) {
         ObjectKind::NotRead
     } else {
@@ -172,7 +184,11 @@ mod tests {
         assert_eq!(classify("TEfficiency"), ObjectKind::Efficiency);
         assert_eq!(classify("TGraphAsymmErrors"), ObjectKind::Graph);
         assert_eq!(classify("TDirectoryFile"), ObjectKind::Directory);
-        for class in ["RooWorkspace", "RooFitResult", "TCanvas", "THnSparseD", "TF1", "TH2Poly", "TProfile3D", "TH1K"] {
+        assert_eq!(classify("RooFitResult"), ObjectKind::FitResult);
+        assert_eq!(classify("RooArgSet"), ObjectKind::Variables);
+        assert_eq!(classify("RooArgList"), ObjectKind::Variables);
+        assert_eq!(classify("RooWorkspace"), ObjectKind::Workspace);
+        for class in ["RooRealVar", "RooDataSet", "TCanvas", "THnSparseD", "TF1", "TH2Poly", "TProfile3D", "TH1K"] {
             assert_eq!(classify(class), ObjectKind::NotRead, "{class}");
         }
         for class in ["TH1", "TH4D", "TH1X", "TH12D", "", "MyClass", "TGraph2", "TProfile1D"] {
