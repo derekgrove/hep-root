@@ -24,6 +24,8 @@ pub enum Error {
     Remote(String),
     #[error("source changed during reading: {0}")]
     SourceChanged(String),
+    #[error("efficiency interval not computed: {0}")]
+    Interval(String),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;

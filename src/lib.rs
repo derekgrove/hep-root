@@ -20,13 +20,14 @@ pub mod histogram;
 pub mod objects;
 pub mod profile;
 pub mod source;
+pub mod special;
 mod streamed;
 pub mod strings;
 pub mod tree;
 pub mod write;
 
 pub use bulk::Values;
-pub use efficiency::{Efficiency, EfficiencyStatistic};
+pub use efficiency::{Efficiency, EfficiencyInterval, EfficiencyStatistic};
 pub use error::{Error, Result};
 pub use file::RootFile;
 pub use graph::Graph;

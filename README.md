@@ -58,7 +58,9 @@ Besides trees, hep-root reads the objects an analysis usually saves next to them
 - `TProfile` and `TProfile2D`, with the bin content and error ROOT gives in each error mode (`profile_at`,
   `profile2d_at`);
 - `TEfficiency`: its passed and total histograms, statistic option, confidence level, Beta priors (global and per
-  bin), weight and flags; no interval is computed (`efficiency_at`);
+  bin), weight and flags, and per bin the efficiency and its lower and upper errors as `TEfficiency::GetEfficiency`,
+  `GetEfficiencyErrorLow` and `GetEfficiencyErrorUp` give them, for every statistic option (`efficiency_at`,
+  `Efficiency::interval`);
 - `TGraph`, `TGraphErrors` and `TGraphAsymmErrors` (`graph_at`).
 
 `classify` tells an explorer what a key holds from its class name alone: a tree, an RNTuple, a histogram of some
