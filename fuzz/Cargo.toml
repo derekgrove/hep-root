@@ -58,3 +58,10 @@ path = "fuzz_targets/rntuple.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "roofit"
+path = "fuzz_targets/roofit.rs"
+test = false
+doc = false
+bench = false

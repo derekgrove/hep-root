@@ -1,4 +1,5 @@
-"""Seed the fuzz corpora with the object bytes of every histogram, profile, efficiency and graph in the fixtures.
+"""Seed the fuzz corpora with the object bytes of every histogram, profile, efficiency, graph and RooFit object in the
+fixtures.
 
     python fuzz/make_corpus.py [<corpus directory>]   (from the repository root; default fuzz/corpus; writes <target>/)
 
@@ -21,6 +22,7 @@ import uproot
 HISTOGRAMS = ["TH1C", "TH1S", "TH1I", "TH1L", "TH1F", "TH1D", "TH2C", "TH2S", "TH2I", "TH2L", "TH2F", "TH2D", "TH3C", "TH3S", "TH3I", "TH3L", "TH3F", "TH3D"]
 GRAPHS = ["TGraph", "TGraphErrors", "TGraphAsymmErrors"]
 PROFILES = ["TProfile", "TProfile2D"]
+ROOFIT = ["RooFitResult", "RooArgSet", "RooArgList", "RooWorkspace"]
 
 
 def target(classname):
@@ -30,6 +32,8 @@ def target(classname):
         return "profile", bytes([PROFILES.index(classname)])
     if classname in GRAPHS:
         return "graph", bytes([GRAPHS.index(classname)])
+    if classname in ROOFIT:
+        return "roofit", bytes([ROOFIT.index(classname)])
     if classname == "TEfficiency":
         return "efficiency", b""
     return None, None

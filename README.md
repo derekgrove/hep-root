@@ -4,7 +4,8 @@ ROOT files in pure Rust: no ROOT installation, no C++. hep-root opens a TFile, f
 trees (also inside directories), and reads branches of numbers, flat or jagged (counted arrays,
 split members, `std::vector`), plus scalar `std::string` and `TString` values. It reads the histograms, profiles,
 efficiencies and graphs saved anywhere in the file's directories
-([below](#histograms-profiles-efficiencies-and-graphs)), and it writes files of histograms and flat trees that ROOT,
+([below](#histograms-profiles-efficiencies-and-graphs)), RooFit fit results, sets of variables and the contents of
+workspaces ([below](#roofit-fit-results-and-workspaces)), and it writes files of histograms and flat trees that ROOT,
 uproot, `hadd` and CMS Combine read ([below](#writing-files)). Compressed baskets
 are read in every codec ROOT writes (zlib, LZ4, zstd, LZMA), and so is the last basket of a branch when ROOT kept it,
 uncompressed, inside the tree record instead of the file. It reads RNTuples too ([below](#rntuples)). Use it to get
@@ -65,8 +66,9 @@ Besides trees, hep-root reads the objects an analysis usually saves next to them
 - `TGraph`, `TGraphErrors` and `TGraphAsymmErrors` (`graph_at`).
 
 `classify` tells an explorer what a key holds from its class name alone: a tree, an RNTuple, a histogram of some
-dimension, a profile, an efficiency, a graph, a directory, a class recognised but not read (a canvas, a function,
-`THnSparse`, `TH2Poly`, RooFit objects, ...) or an unknown one. The layouts read are those ROOT 5.22 to 6.38 write
+dimension, a profile, an efficiency, a graph, a directory, a fit result, a set of variables, a workspace, a class
+recognised but not read (a canvas, a function, `THnSparse`, `TH2Poly`, other RooFit objects, ...) or an unknown one.
+The layouts read are those ROOT 5.22 to 6.38 write
 (the class versions of each release are listed in the `histogram` module), and the histograms and profiles Geant4
 writes with its own ROOT writer (`tools::wroot`); any other class version is refused with
 `Error::Unsupported` naming it, and so is a histogram whose fills are still in its buffer (`fBuffer[0]` positive).
@@ -132,6 +134,47 @@ blobs split over several keys (longer than the anchor's maximum key size, 1 GiB 
 fields stored by the ROOT streamer or of types this reader does not interpret; the other fields of the RNTuple read
 as usual. `examples/rntuple_json.rs` prints every RNTuple of a file as JSON lines, and
 `tests/vectors/compare_rntuple.py` compares them with uproot and with ROOT's own `RNTupleReader`.
+
+## RooFit fit results and workspaces
+
+hep-root reads what CMS Combine and RooFit save, without evaluating anything:
+
+- `RooFitResult` (`fit_result_at`; the `fit_s` and `fit_b` of a `FitDiagnostics` file): status, covariance quality,
+  minimum NLL, EDM, invalid NLL evaluations, the status of each step, the constant, initial and final parameters, and
+  the correlation and covariance matrices and global correlations;
+- `RooArgSet` and `RooArgList` of `RooRealVar`s (`variables_at`; `nuisances_prefit`, `norm_fit_s`, ...): each
+  variable's name, title, value, error, asymmetric errors, range and constant flag, as `getVal()`, `getError()`,
+  `getAsymErrorLo()`, ... give them;
+- `RooWorkspace` (`workspace_at`; what `text2workspace.py` writes): every node it owns (class, name, title), its
+  variables, its categories and their states, its datasets and embedded datasets with their entries, its snapshots and
+  named sets with their members, and its generic objects (a `ModelConfig`, ...).
+
+These objects are read member by member as the file's own streamer infos describe them (`streamer_infos`), with the
+RooFit classes whose `Streamer` is written by hand read as ROOT reads them, and each object must end exactly at its
+byte count. A class, version or layout not read is `Error::Unsupported` naming it: a workspace is listed whole or
+refused, never in part.
+
+```rust,no_run
+use hep_root::{LocalFile, RootFile};
+
+fn main() -> Result<(), hep_root::Error> {
+    let file = RootFile::open(LocalFile::open("fitDiagnostics.root")?)?;
+    let fit = file.fit_result_at("fit_s")?;
+    println!("status {}, covariance quality {}, NLL {}", fit.status, fit.covariance_quality, fit.min_nll);
+    if let Some(r) = fit.parameter("r") {
+        println!("r = {} {:+} {:+}", r.value, r.error_low, r.error_high);
+    }
+    for v in file.variables_at("nuisances_prefit")? {
+        println!("{}: {} ± {}", v.name, v.value, v.error);
+    }
+    let w = RootFile::open(LocalFile::open("workspace.root")?)?.workspace_at("w")?;
+    println!("{} nodes, {} datasets, sets {:?}", w.nodes.len(), w.datasets.len(), w.named_sets.iter().map(|s| &s.name).collect::<Vec<_>>());
+    Ok(())
+}
+```
+
+`examples/roofit_json.rs` prints every fit result, set of variables and workspace of a file as one JSON line, and
+`tests/vectors/compare_roofit_with_root.py` checks those lines against PyROOT.
 
 ## Writing files
 
