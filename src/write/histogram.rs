@@ -252,6 +252,8 @@ impl Histogram {
     /// An empty histogram of the axes given (every cell 0, no `fSumw2`, no axis titles or labels).
     fn with_axes(class: HistogramClass, name: String, title: String, axes: Vec<Axis>) -> Self {
         let cells = axes.iter().fold(1usize, |n, a| n.saturating_mul(a.bins().saturating_add(2)));
+        // more cells than a TH1 holds are refused when the histogram is added: none are made
+        let cells = if cells <= i32::MAX as usize { cells } else { 0 };
         Histogram {
             class,
             name,
@@ -380,13 +382,13 @@ impl Histogram {
         match self.class.dimension() {
             1 => {
                 let mut s = vec![0.0; 4];
-                for bin in 1..nx - 1 {
-                    s[0] += w[bin];
+                for (bin, &c) in w.iter().enumerate().take(nx - 1).skip(1) {
+                    s[0] += c;
                     s[1] += err2(bin);
                     if !self.extendable(0) {
                         let x = self.axis(0).center(bin);
-                        s[2] += w[bin] * x;
-                        s[3] += w[bin] * x * x;
+                        s[2] += c * x;
+                        s[3] += c * x * x;
                     }
                 }
                 s
@@ -502,11 +504,10 @@ impl Histogram {
             return Err(WriteError::Invalid(format!("{what}: its record would take about {size} bytes; an object holds at most {MAX_OBJECT_SIZE}")));
         }
         let (min, max) = match self.class.kind() {
-            b'C' => (i8::MIN as f64, i8::MAX as f64),
-            b'S' => (i16::MIN as f64, i16::MAX as f64),
-            b'I' => (i32::MIN as f64, i32::MAX as f64),
-            // 2^63 is the first double past i64::MAX
-            b'L' => (i64::MIN as f64, -(i64::MIN as f64)),
+            b'C' => (i8::MIN as i64, i8::MAX as i64),
+            b'S' => (i16::MIN as i64, i16::MAX as i64),
+            b'I' => (i32::MIN as i64, i32::MAX as i64),
+            b'L' => (i64::MIN, i64::MAX),
             b'F' => {
                 if let Some(k) = self.contents.iter().position(|c| c.is_finite() && (*c as f32).is_infinite()) {
                     return Err(WriteError::Invalid(format!("{what}: content {} of cell {k} does not fit a {} (32-bit floats)", self.contents[k], self.class.name())));
@@ -515,7 +516,8 @@ impl Histogram {
             }
             _ => return Ok(()),
         };
-        let fits = |c: f64| c.fract() == 0.0 && c >= min && if self.class.kind() == b'L' { c < max } else { c <= max };
+        // i64::MAX as f64 is 2^63, the first double past it
+        let fits = |c: f64| c.fract() == 0.0 && c >= min as f64 && if max == i64::MAX { c < max as f64 } else { c <= max as f64 };
         if let Some(k) = self.contents.iter().position(|&c| !fits(c)) {
             return Err(WriteError::Invalid(format!(
                 "{what}: content {} of cell {k} is not an integer from {min} to {max}, which a {} holds",

@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 
 use hep_root::file::Key;
 use hep_root::source::MemorySource;
-use hep_root::write::{Axis, Column, Compression, Directory, Histogram, HistogramClass, Options, Tree, WriteError};
+use hep_root::write::{Axis, Column, Compression, Directory, Graph, Histogram, HistogramClass, Options, Profile, Tree, WriteError};
 use hep_root::{classify, AnyHistogram, ByteSource, LocalFile, ObjectKind, RootFile};
 
 #[path = "common/content.rs"]
@@ -118,10 +118,9 @@ fn every_object_is_byte_for_byte_what_root_writes() {
                 }
             }
         }
-        if matches!(classify(&key.class_name), ObjectKind::Histogram { .. }) && expected.len() == got.len() {
-            if fused_sums_patched(&mut expected, &got, stored_sums(&root.any_histogram(key).unwrap()), path) {
-                fused.push(path.as_str());
-            }
+        let histogram = matches!(classify(&key.class_name), ObjectKind::Histogram { .. }) && expected.len() == got.len();
+        if histogram && fused_sums_patched(&mut expected, &got, stored_sums(&root.any_histogram(key).unwrap()), path) {
+            fused.push(path.as_str());
         }
         same(&expected, &got, &format!("{path} ({})", key.class_name));
         *compared.entry(key.class_name.clone()).or_insert(0) += 1;
@@ -417,6 +416,122 @@ fn inconsistent_histograms_are_refused() {
     let mut long = h(axis.clone());
     long.title = "t".repeat(40_000);
     assert!(add(long).contains("a key holds at most"));
+}
+
+#[test]
+fn inconsistent_histograms_of_more_dimensions_labels_and_kinds_are_refused() {
+    let two = || Axis::Fixed { bins: 2, min: 0.0, max: 2.0 };
+    let add = |h: Histogram| Directory::new().add_histogram(h).map_err(invalid).unwrap_err();
+    assert!(add(Histogram::new(HistogramClass::TH2F, "h", "", two())).contains("a TH2F takes 2 axes, not 1"));
+    let h2 = || Histogram::new_2d(HistogramClass::TH2D, "h", "", two(), Axis::Fixed { bins: 3, min: 0.0, max: 3.0 });
+    assert!(add(h2().with_values(&[1.0; 5])).contains("5 contents for 2 x 3 bins; contents hold 20 cells"));
+    assert!(add(h2().with_variances(&[1.0; 7])).contains("7 sums of squared weights for 2 x 3 bins; there are none or 20"));
+    let mut h = h2();
+    h.labels[1] = vec![(4, "four".into())];
+    assert!(add(h).contains("a label for bin 4 of the y axis, whose bins are 1 to 3"));
+    let mut h = h2();
+    h.labels[0] = vec![(0, "underflow".into())];
+    assert!(add(h).contains("a label for bin 0 of the x axis, whose bins are 1 to 2"));
+    let mut h = h2();
+    h.labels[0] = vec![(1, "a".into()), (2, "b".into()), (1, "c".into())];
+    assert!(add(h).contains("two labels for bin 1 of the x axis"));
+    let mut h = h2();
+    h.labels[2] = vec![(1, "z".into())];
+    assert!(add(h).contains("labels on the z axis, which a TH2D does not bin"));
+    let mut h = h2();
+    h.stats = Some(vec![1.0, 1.0, 0.5, 0.25]);
+    assert!(add(h).contains("4 statistics given; a TH2D stores 7"));
+    let big = || Axis::Fixed { bins: 2000, min: 0.0, max: 1.0 };
+    assert!(add(Histogram::new_3d(HistogramClass::TH3C, "h", "", big(), big(), big())).contains("2000 x 2000 x 2000 bins make more cells than a TH1 holds"));
+    let kind = |class: HistogramClass, v: f64| add(Histogram::new(class, "h", "", two()).with_values(&[v, 0.0]));
+    assert!(kind(HistogramClass::TH1C, 128.0).contains("content 128 of cell 1 is not an integer from -128 to 127, which a TH1C holds"));
+    assert!(kind(HistogramClass::TH1S, 0.5).contains("is not an integer from -32768 to 32767"));
+    assert!(kind(HistogramClass::TH1I, f64::NAN).contains("content NaN of cell 1 is not an integer"));
+    assert!(kind(HistogramClass::TH1L, 9223372036854775808.0).contains("content 9223372036854776000 of cell 1 is not an integer from -9223372036854775808 to 9223372036854775807"));
+    assert!(kind(HistogramClass::TH2F, 0.0).contains("a TH2F takes 2 axes"));
+    let mut f = h2();
+    f.class = HistogramClass::TH2F;
+    assert!(add(f.with_values(&[0.0, 0.0, 0.0, 0.0, 1e39, 0.0])).contains("of cell 13 does not fit a TH2F (32-bit floats)"));
+    // the extremes are accepted (for a TH1L the largest double below 2^63)
+    for (class, lo, hi) in [(HistogramClass::TH3C, -128.0, 127.0), (HistogramClass::TH1L, -9223372036854775808.0, 9223372036854774784.0)] {
+        let h = Histogram::new(class, "h", "", two()).with_values(&[lo, hi]);
+        let dimension = class.dimension();
+        let h = if dimension == 1 { h } else { Histogram { axes: vec![two(); dimension], contents: vec![lo; 64], ..h } };
+        Directory::new().add_histogram(h).unwrap();
+    }
+}
+
+#[test]
+fn inconsistent_graphs_and_profiles_are_refused() {
+    let add = |g: Graph| Directory::new().add_graph(g).map_err(invalid).unwrap_err();
+    assert!(add(Graph::new("g", "", vec![1.0, 2.0], vec![1.0])).contains("2 x values and 1 y values"));
+    assert!(add(Graph::new("", "", vec![], vec![])).contains("graph with an empty name"));
+    let mut g = Graph::new("g", "", vec![1.0], vec![1.0]);
+    g.ey_low = vec![0.5];
+    assert!(add(g).contains("1 values in ey_low; a TGraph with 1 points has 0"));
+    assert!(add(Graph::with_errors("g", "", vec![1.0, 2.0], vec![1.0, 2.0], vec![0.5], vec![0.5, 0.5])).contains("1 values in ex_low; a TGraphErrors with 2 points has 2"));
+    let mut g = Graph::with_errors("g", "", vec![1.0], vec![1.0], vec![0.5], vec![0.5]);
+    g.ex_high = vec![0.25];
+    assert!(add(g).contains("ex_low and ex_high (or ey_low and ey_high) differ"));
+    let g = Graph::with_asymmetric_errors("g", "", vec![1.0], vec![1.0], vec![0.5], vec![0.25], vec![], vec![1.0]);
+    assert!(add(g).contains("0 values in ey_low; a TGraphAsymmErrors with 1 points has 1"));
+    let mut dir = Directory::new();
+    dir.add_graph(Graph::new("x", "", vec![f64::NAN], vec![f64::INFINITY])).unwrap();
+    assert!(invalid(dir.add_graph(Graph::new("x", "", vec![], vec![])).unwrap_err()).contains("already holds"));
+
+    let add = |p: Profile| Directory::new().add_profile(p).map_err(invalid).unwrap_err();
+    let p = || Profile::new("p", "", Axis::Fixed { bins: 2, min: 0.0, max: 2.0 });
+    let mut wrong = p();
+    wrong.histogram.class = HistogramClass::TH1F;
+    assert!(add(wrong).contains("the base of a profile is a TH1D or a TH2D, not a TH1F"));
+    let mut wrong = p();
+    wrong.histogram.sumw2.clear();
+    assert!(add(wrong).contains("0 sums of weight times y squared (the base's sumw2) for 4 cells"));
+    let mut wrong = p();
+    wrong.bin_entries.pop();
+    assert!(add(wrong).contains("3 bin entries for 4 cells"));
+    let mut wrong = p();
+    wrong.bin_sumw2 = vec![1.0];
+    assert!(add(wrong).contains("1 sums of squared weights for 4 cells"));
+    let mut wrong = p();
+    wrong.histogram.stats = Some(vec![0.0; 4]);
+    assert!(add(wrong).contains("4 statistics given; a TProfile stores 6"));
+}
+
+/// The sums ROOT would compute from the bins, by hand: TH2::GetStats takes the content itself for the squared error
+/// without fSumw2 (so a negative cell lowers fTsumw2), TH3::GetStats the square of TH1::GetBinError, and a fully
+/// labelled axis counts its centres as 0.
+#[test]
+fn statistics_of_two_and_three_dimensions_are_those_root_computes() {
+    let two = || Axis::Fixed { bins: 2, min: 0.0, max: 2.0 };
+    let mut h = Histogram::new_2d(HistogramClass::TH2D, "h", "", two(), two()).with_values(&[1.0, 2.0, 3.0, -4.0]);
+    // centres 0.5 and 1.5: x weights 1 + 3, 2 - 4; y weights 1 + 2, 3 - 4
+    let expected = vec![2.0, 2.0, 0.5 * 4.0 + 1.5 * -2.0, 0.25 * 4.0 + 2.25 * -2.0, 0.5 * 3.0 - 1.5, 0.25 * 3.0 - 2.25, 0.25 + 1.5 + 2.25 - 9.0];
+    assert_eq!(h.statistics(), (2.0, expected.clone()));
+    h.labels[1] = vec![(1, "low".into()), (2, "high".into())];
+    assert_eq!(h.statistics().1, [&expected[..4], &[0.0; 3]].concat());
+    let mut top = Directory::new();
+    top.add_histogram(h).unwrap();
+    let mut h3 = Histogram::new_3d(HistogramClass::TH3F, "h3", "", two(), two(), Axis::Variable(vec![0.0, 4.0]));
+    h3 = h3.with_values(&[1.0, 0.0, 0.0, 4.0]).with_variances(&[1.0, 0.0, 0.0, 4.0]);
+    // (0.5, 0.5, 2) weight 1, (1.5, 1.5, 2) weight 4; effective entries 25 / 5
+    let s = vec![5.0, 5.0, 6.5, 9.25, 6.5, 9.25, 9.25, 10.0, 20.0, 13.0, 13.0];
+    assert_eq!(h3.statistics(), (5.0, s.clone()));
+    // the error is the root of fSumw2, squared again: sqrt(2)^2 is not 2
+    assert_eq!(h3.clone().with_variances(&[2.0, 0.0, 0.0, 0.0]).statistics().1[1], 2.0f64.sqrt() * 2.0f64.sqrt());
+    top.add_histogram(h3).unwrap();
+    let file = open(top.to_bytes("s.root", &fixed()).unwrap());
+    let h = file.histogram2d_at("h").unwrap();
+    assert_eq!([h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2, h.tsumwy, h.tsumwy2, h.tsumwxy], [&expected[..4], &[0.0; 3]].concat()[..]);
+    assert_eq!((h.y_axis.label(2), h.entries), (Some("high"), 2.0));
+    let h = file.histogram3d_at("h3").unwrap();
+    assert_eq!([h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2, h.tsumwy, h.tsumwy2, h.tsumwxy, h.tsumwz, h.tsumwz2, h.tsumwxz, h.tsumwyz], s[..]);
+    assert_eq!((h.cell(1, 1, 1), h.contents[h.cell(2, 2, 1).unwrap()], h.sumw2[h.cell(2, 2, 1).unwrap()]), (Some(21), 4.0, 4.0));
+
+    // a profile: the sums of its bin entries, weighted by the centres, and of its contents and sums of y squared
+    let mut p = Profile::new("p", "", two());
+    (p.histogram.contents, p.histogram.sumw2, p.bin_entries) = (vec![9.0, 2.0, 6.0, 0.0], vec![81.0, 4.0, 18.0, 0.0], vec![1.0, 1.0, 2.0, 0.0]);
+    assert_eq!(p.statistics(), (3.0, vec![3.0, 3.0, 0.5 + 3.0, 0.25 + 4.5, 8.0, 22.0]));
 }
 
 #[test]
