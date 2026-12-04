@@ -586,7 +586,7 @@ impl<'i> Reader<'i> {
                 return Err(Error::Unsupported(format!("class name of {} characters", name.len())));
             }
             let name = Name::from(normalise(&name));
-            self.classes.insert(tag_position + MAP_OFFSET, name.clone());
+            self.classes.insert(tag_position.saturating_add(MAP_OFFSET), name.clone());
             name
         } else if tag & CLASS_MASK != 0 {
             let at = (tag & !CLASS_MASK) as u64;
@@ -600,7 +600,7 @@ impl<'i> Reader<'i> {
         self.charge(c, OBJECT + 32)?;
         let index = self.objects.len();
         self.objects.push(None);
-        self.tags.insert(beginning + MAP_OFFSET, index);
+        self.tags.insert(beginning.saturating_add(MAP_OFFSET), index);
         let object = self.class(c, &class)?;
         if c.pos() != end {
             return Err(c.error(format!("{class} object ends {} bytes from its byte count", c.pos() as i64 - end as i64)));
@@ -1131,15 +1131,20 @@ impl<'i> Reader<'i> {
         let (Some(rows), Some(cols)) = (rows, cols) else {
             return Err(c.error("TMatrixTSym<double> without a size"));
         };
-        if rows != cols || int("fNelems") != rows.checked_mul(cols) {
+        let Some(nelems) = rows.checked_mul(cols) else {
+            return Err(c.error(format!("TMatrixTSym<double> of {rows} x {cols} overflows element count")));
+        };
+        if rows != cols || int("fNelems") != Some(nelems) {
             return Err(c.error(format!("TMatrixTSym<double> of {rows} x {cols} with {:?} elements", int("fNelems"))));
         }
-        let triangle = rows * (rows + 1) / 2;
+        let Some(triangle) = rows.checked_add(1).and_then(|r| rows.checked_mul(r)).map(|p| p / 2) else {
+            return Err(c.error(format!("TMatrixTSym<double> of {rows} rows overflows triangle count")));
+        };
         if triangle > c.remaining() / 8 {
             return Err(c.error(format!("TMatrixTSym<double> of {rows} rows, {} bytes remain", c.remaining())));
         }
-        self.charge_n(c, rows * cols, 8)?;
-        let mut elements = vec![0.0; rows * cols];
+        self.charge_n(c, nelems, 8)?;
+        let mut elements = vec![0.0; nelems];
         for i in 0..rows {
             for j in i..cols {
                 let v = c.f64()?;

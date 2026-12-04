@@ -240,7 +240,7 @@ pub fn vector_values(kind: Kind, bytes: &[u8]) -> Result<Vec<f64>> {
     let _version = c.u16()?;
     let n = c.i32()?;
     let items = usize::try_from(n).ok().and_then(|n| n.checked_mul(kind.size()));
-    if items.map(|items| items + 6) != Some(count) || bytes.len() != 4 + count {
+    if items.and_then(|items| items.checked_add(6)) != Some(count) || 4usize.checked_add(count) != Some(bytes.len()) {
         return Err(c.error(format!("std::vector entry of {} bytes: byte count {count} does not hold {n} {} values", bytes.len(), kind.name())));
     }
     values(kind, c.bytes(count - 6)?)

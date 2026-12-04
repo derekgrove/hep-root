@@ -1,1 +1,4 @@
 target/
+
+# Local GitLab project avatar source & renders
+.avatar/

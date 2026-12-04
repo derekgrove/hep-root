@@ -27,20 +27,19 @@ const BLOCK_LIMIT: usize = 0xff_ffff;
 /// header says (less than 16 MiB), plus for XZ the dictionary its stream declares (at most [`XZ_DICTIONARY_LIMIT`]).
 pub fn decompress(body: &[u8], object_len: usize) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(object_len.min(BLOCK_LIMIT));
-    let mut pos = 0;
+    let mut pos: usize = 0;
     while out.len() < object_len {
-        if body.len() < pos + HEADER {
+        let Some(header_end) = pos.checked_add(HEADER).filter(|&end| end <= body.len()) else {
             return Err(failure("?", format!("block header truncated at {pos} ({} of {object_len} bytes produced)", out.len())));
-        }
-        let header = &body[pos..pos + HEADER];
+        };
+        let header = &body[pos..header_end];
         let algorithm = &header[0..2];
         let compressed = u24(&header[3..6]);
         let uncompressed = u24(&header[6..9]);
-        let start = pos + HEADER;
-        let end = start + compressed;
-        if end > body.len() {
+        let start = header_end;
+        let Some(end) = start.checked_add(compressed).filter(|&end| end <= body.len()) else {
             return Err(failure(&String::from_utf8_lossy(algorithm), format!("block claims {compressed} bytes, {} available", body.len() - start)));
-        }
+        };
         let block = &body[start..end];
         let produced = match algorithm {
             b"ZL" => zlib(block, uncompressed)?,

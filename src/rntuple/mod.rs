@@ -423,7 +423,11 @@ fn column_range(fields: &[Field], column: &Column, entries: u64, found: Option<C
         // A deferred column: its elements in this cluster are those of the cluster's entries, the pages holding the
         // last of them and zero bytes the others.
         let (per_entry, nested) = per_entry(fields, column.field);
-        let held: u64 = range.pages.iter().map(|p| p.elements as u64).sum();
+        let held: u64 = range
+            .pages
+            .iter()
+            .try_fold(0u64, |acc, p| acc.checked_add(p.elements as u64))
+            .ok_or_else(|| Error::format(at, format!("RNTuple deferred column {} element count overflows", column.id)))?;
         match per_entry.and_then(|p| p.checked_mul(entries)) {
             _ if nested => range.unknown_zeros = true,
             Some(all) if all >= held => range.zeros = all - held,
@@ -435,7 +439,9 @@ fn column_range(fields: &[Field], column: &Column, entries: u64, found: Option<C
         range.starts.reserve_exact(range.pages.len() + 1);
         range.starts.push(start);
         for page in &range.pages {
-            start += page.elements as u64;
+            start = start
+                .checked_add(page.elements as u64)
+                .ok_or_else(|| Error::format(at, format!("RNTuple column {} page element count overflows", column.id)))?;
             range.starts.push(start);
         }
     }
@@ -449,22 +455,32 @@ pub(crate) fn read_spans<B: ByteSource + ?Sized>(source: &B, spans: &[(u64, u64)
     let size = source.len();
     let mut asked = Vec::with_capacity(spans.len());
     for &(offset, len) in spans {
-        match offset.checked_add(len) {
-            Some(end) if end <= size => asked.push((offset, len as usize)),
-            _ => return Err(Error::format(offset, format!("{what} of {len} bytes at byte {offset} runs past the end of the file ({size} bytes)"))),
+        match usize::try_from(len).ok().filter(|_| offset.checked_add(len).is_some_and(|end| end <= size)) {
+            Some(len_usize) => asked.push((offset, len_usize)),
+            None => return Err(Error::format(offset, format!("{what} of {len} bytes at byte {offset} runs past the end of the file ({size} bytes)"))),
         }
     }
     let ranges = crate::source::joined(&asked, GAP);
     let raws = source.read_ranges(&ranges)?;
+    if raws.len() != ranges.len() {
+        return Err(Error::SourceChanged(format!("source returned {} ranges for {} requested", raws.len(), ranges.len())));
+    }
     // Each span lies whole in the last range that begins at or before it.
-    Ok(asked
+    asked
         .iter()
         .map(|&(offset, len)| {
-            let at = ranges.partition_point(|(first, _)| *first <= offset) - 1;
-            let from = (offset - ranges[at].0) as usize;
-            raws[at][from..from + len].to_vec()
+            let at = ranges
+                .partition_point(|(first, _)| *first <= offset)
+                .checked_sub(1)
+                .ok_or_else(|| Error::format(offset, "span missing from joined ranges"))?;
+            let from = usize::try_from(offset - ranges[at].0).map_err(|_| Error::format(offset, "span offset overflow"))?;
+            let end = from.checked_add(len).ok_or_else(|| Error::format(offset, "span length overflow"))?;
+            raws[at]
+                .get(from..end)
+                .map(<[u8]>::to_vec)
+                .ok_or_else(|| Error::SourceChanged(format!("source returned {} bytes for range of {} bytes at byte {}", raws[at].len(), ranges[at].1, ranges[at].0)))
         })
-        .collect())
+        .collect()
 }
 
 /// The RNTuple `name` whose anchor is `anchor`, its envelopes read from `source`: what `RootFile::rntuple` does once

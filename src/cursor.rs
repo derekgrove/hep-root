@@ -47,7 +47,7 @@ impl<'a> Cursor<'a> {
 
     /// Position in ROOT buffer coordinates.
     pub fn displacement(&self) -> u64 {
-        self.origin + self.pos as u64
+        self.origin.saturating_add(self.pos as u64)
     }
 
     pub fn seek(&mut self, pos: usize) -> Result<()> {
@@ -59,7 +59,8 @@ impl<'a> Cursor<'a> {
     }
 
     pub fn skip(&mut self, n: usize) -> Result<()> {
-        self.seek(self.pos + n)
+        let pos = self.pos.checked_add(n).ok_or_else(|| self.error(format!("skip of {n} bytes overflows position {}", self.pos)))?;
+        self.seek(pos)
     }
 
     pub fn error(&self, message: impl std::fmt::Display) -> Error {
@@ -143,10 +144,9 @@ impl<'a> Cursor<'a> {
         if first & BYTE_COUNT_MASK != 0 && first != NEW_CLASS_TAG {
             self.skip(4)?;
             let count = (first & !BYTE_COUNT_MASK) as usize;
-            let end = self.pos + count;
-            if end > self.data.len() {
-                return Err(self.error(format!("byte count {count} runs past buffer end")));
-            }
+            let end = self.pos.checked_add(count).filter(|&end| end <= self.data.len()).ok_or_else(|| {
+                self.error(format!("byte count {count} runs past buffer end"))
+            })?;
             let version = self.u16()?;
             Ok(Version { version, end: Some(end) })
         } else {
@@ -193,10 +193,24 @@ impl<'a> Cursor<'a> {
     }
 
     pub fn i32_array(&mut self, n: usize) -> Result<Vec<i32>> {
-        (0..n).map(|_| self.i32()).collect()
+        if n.checked_mul(4).is_none_or(|need| need > self.remaining()) {
+            return Err(self.error(format!("need {n} i32 values, {} bytes remain", self.remaining())));
+        }
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            out.push(self.i32()?);
+        }
+        Ok(out)
     }
 
     pub fn i64_array(&mut self, n: usize) -> Result<Vec<i64>> {
-        (0..n).map(|_| self.i64()).collect()
+        if n.checked_mul(8).is_none_or(|need| need > self.remaining()) {
+            return Err(self.error(format!("need {n} i64 values, {} bytes remain", self.remaining())));
+        }
+        let mut out = Vec::with_capacity(n);
+        for _ in 0..n {
+            out.push(self.i64()?);
+        }
+        Ok(out)
     }
 }

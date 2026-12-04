@@ -65,3 +65,10 @@ path = "fuzz_targets/roofit.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "file_tree"
+path = "fuzz_targets/file_tree.rs"
+test = false
+doc = false
+bench = false

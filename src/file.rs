@@ -29,12 +29,17 @@ pub struct FileHeader {
 }
 
 impl FileHeader {
+    /// Whether the file uses 64-bit offsets (`fVersion >= 1_000_000`, compared as ROOT's signed `Int_t`).
     pub fn large(&self) -> bool {
-        self.version >= 1_000_000
+        (self.version as i32) >= 1_000_000
     }
 
     pub fn root_version(&self) -> u32 {
-        self.version % 1_000_000
+        if self.large() {
+            self.version - 1_000_000
+        } else {
+            self.version % 1_000_000
+        }
     }
 
     pub fn uuid_string(&self) -> String {
@@ -75,7 +80,7 @@ pub fn parse_key(c: &mut Cursor) -> Result<Key> {
     let datime = c.u32()?;
     let key_len = c.u16()?;
     let cycle = c.u16()?;
-    let (seek_key, seek_pdir) = if version > 1000 { (c.u64()?, c.u64()?) } else { (c.u32()? as u64, c.u32()? as u64) };
+    let (seek_key, seek_pdir) = if (version as i16) > 1000 { (c.u64()?, c.u64()?) } else { (c.u32()? as u64, c.u32()? as u64) };
     let class_name = c.string()?;
     let name = c.string()?;
     let title = c.string()?;
@@ -197,9 +202,13 @@ impl<S: ByteSource> RootFile<S> {
         }
 
         // The directory record follows the key + name of the top directory.
-        let dir_start = header.begin + header.nbytes_name as u64;
+        let dir_start = header
+            .begin
+            .checked_add(header.nbytes_name as u64)
+            .filter(|&start| start < size)
+            .ok_or_else(|| Error::format(header.begin, format!("top directory starts past end of file ({size} bytes)")))?;
         let dir_len = 64u64;
-        let dir_bytes = if dir_start + dir_len <= head.len() as u64 {
+        let dir_bytes = if dir_start.checked_add(dir_len).is_some_and(|end| end <= head.len() as u64) {
             head[dir_start as usize..(dir_start + dir_len) as usize].to_vec()
         } else {
             let mut buf = vec![0u8; dir_len.min(size - dir_start) as usize];
@@ -208,7 +217,16 @@ impl<S: ByteSource> RootFile<S> {
         };
         let directory = parse_directory(&dir_bytes, dir_start)?;
 
-        let mut list = vec![0u8; directory.nbytes_keys as usize];
+        let nbytes_keys = usize::try_from(directory.nbytes_keys)
+            .ok()
+            .filter(|&len| directory.seek_keys.checked_add(len as u64).is_some_and(|end| end <= size))
+            .ok_or_else(|| {
+                Error::format(
+                    directory.seek_keys,
+                    format!("top directory key list of {} bytes at byte {} runs past the end of the file ({size} bytes)", directory.nbytes_keys, directory.seek_keys),
+                )
+            })?;
+        let mut list = vec![0u8; nbytes_keys];
         source.read_at(directory.seek_keys, &mut list)?;
         let keys = parse_key_list(&list, directory.seek_keys)?;
         Ok(RootFile { source, header, directory, keys, baskets: BasketCache::new(DEFAULT_BASKET_CACHE), names: OnceLock::new() })
@@ -235,6 +253,13 @@ impl<S: ByteSource> RootFile<S> {
     }
 
     pub fn read(&self, offset: u64, len: usize) -> Result<Vec<u8>> {
+        let size = self.source.len();
+        if offset.checked_add(len as u64).is_none_or(|end| end > size) {
+            return Err(Error::format(
+                offset,
+                format!("read of {len} bytes at byte {offset} runs past the end of the file ({size} bytes)"),
+            ));
+        }
         let mut buf = vec![0u8; len];
         self.source.read_at(offset, &mut buf)?;
         Ok(buf)
@@ -458,18 +483,38 @@ impl<S: ByteSource> RootFile<S> {
     /// each span's bytes in the order given.
     pub fn read_spans(&self, spans: &[(u64, u64)]) -> Result<Vec<Vec<u8>>> {
         const GAP: u64 = 8 * 1024;
-        let asked: Vec<(u64, usize)> = spans.iter().map(|&(offset, len)| (offset, len as usize)).collect();
+        let size = self.source.len();
+        let mut asked = Vec::with_capacity(spans.len());
+        for &(offset, len) in spans {
+            let len_usize = usize::try_from(len)
+                .ok()
+                .filter(|_| offset.checked_add(len).is_some_and(|end| end <= size))
+                .ok_or_else(|| {
+                    Error::format(offset, format!("read of {len} bytes at byte {offset} runs past the end of the file ({size} bytes)"))
+                })?;
+            asked.push((offset, len_usize));
+        }
         let ranges = crate::source::joined(&asked, GAP);
         let raws = self.source.read_ranges(&ranges)?;
+        if raws.len() != ranges.len() {
+            return Err(Error::SourceChanged(format!("source returned {} ranges for {} requested", raws.len(), ranges.len())));
+        }
         // Each span lies whole in the last range that begins at or before it.
-        Ok(asked
+        asked
             .iter()
             .map(|&(offset, len)| {
-                let at = ranges.partition_point(|(first, _)| *first <= offset) - 1;
-                let from = (offset - ranges[at].0) as usize;
-                raws[at][from..from + len].to_vec()
+                let at = ranges
+                    .partition_point(|(first, _)| *first <= offset)
+                    .checked_sub(1)
+                    .ok_or_else(|| Error::format(offset, "span missing from joined ranges"))?;
+                let from = usize::try_from(offset - ranges[at].0).map_err(|_| Error::format(offset, "span offset overflow"))?;
+                let end = from.checked_add(len).ok_or_else(|| Error::format(offset, "span length overflow"))?;
+                raws[at]
+                    .get(from..end)
+                    .map(<[u8]>::to_vec)
+                    .ok_or_else(|| Error::SourceChanged(format!("source returned {} bytes for range of {} bytes at byte {}", raws[at].len(), ranges[at].1, ranges[at].0)))
             })
-            .collect())
+            .collect()
     }
 }
 
@@ -498,7 +543,7 @@ pub fn parse_header(head: &[u8]) -> Result<FileHeader> {
     c.skip(4)?;
     let version = c.u32()?;
     let begin = c.u32()? as u64;
-    let large = version >= 1_000_000;
+    let large = (version as i32) >= 1_000_000;
     let (end, seek_free) = if large { (c.u64()?, c.u64()?) } else { (c.u32()? as u64, c.u32()? as u64) };
     let nbytes_free = c.u32()?;
     let nfree = c.u32()?;
@@ -521,16 +566,25 @@ pub fn parse_directory(bytes: &[u8], origin: u64) -> Result<Directory> {
     let nbytes_keys = c.u32()?;
     let nbytes_name = c.u32()?;
     let (seek_dir, seek_parent, seek_keys) =
-        if version > 1000 { (c.u64()?, c.u64()?, c.u64()?) } else { (c.u32()? as u64, c.u32()? as u64, c.u32()? as u64) };
+        if (version as i16) > 1000 { (c.u64()?, c.u64()?, c.u64()?) } else { (c.u32()? as u64, c.u32()? as u64, c.u32()? as u64) };
     Ok(Directory { version, nbytes_keys, nbytes_name, seek_dir, seek_parent, seek_keys })
 }
 
 pub fn parse_key_list(bytes: &[u8], origin: u64) -> Result<Vec<Key>> {
+    // Shortest serialized TKey (32-bit seeks, three empty strings): 26 + 3 = 29 bytes.
+    const MIN_KEY_BYTES: usize = 29;
     let mut c = Cursor::new(bytes, origin);
     let list_key = parse_key(&mut c)?;
     c.seek(list_key.key_len as usize)?;
-    let n = c.u32()?;
-    (0..n).map(|_| parse_key(&mut c)).collect()
+    let n = c.u32()? as usize;
+    if n > c.remaining() / MIN_KEY_BYTES {
+        return Err(c.error(format!("key list claims {n} keys in {} remaining bytes", c.remaining())));
+    }
+    let mut out = Vec::with_capacity(n);
+    for _ in 0..n {
+        out.push(parse_key(&mut c)?);
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

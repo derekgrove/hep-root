@@ -185,13 +185,19 @@ impl Branch {
         let entries = &self.basket_entry;
         // basket_entry[i] is the first entry of basket i, and basket_entry[n] the first after the baskets in the file.
         if n > 0 && entries.len() > n && entries[0] <= entry && entry < entries[n] {
-            let i = entries[..n].partition_point(|first| *first <= entry) - 1;
+            let i = entries[..n]
+                .partition_point(|first| *first <= entry)
+                .checked_sub(1)
+                .ok_or_else(|| Error::format(0, format!("branch {} has unsorted fBasketEntry", self.name)))?;
             if self.basket_seek.get(i).is_none_or(|seek| *seek <= 0) {
                 return Err(Error::Unsupported(format!("basket {i} of branch {} has no place in the file", self.name)));
             }
             return Ok(i);
         }
-        let embedded = self.embedded_baskets.iter().find(|b| b.first_entry <= entry && entry < b.first_entry + i64::from(b.nev_buf));
+        let embedded = self
+            .embedded_baskets
+            .iter()
+            .find(|b| b.nev_buf > 0 && b.first_entry <= entry && entry < b.first_entry.saturating_add(i64::from(b.nev_buf)));
         match (embedded, &self.kept_unread) {
             (Some(basket), _) => Ok(basket.index),
             (None, Some(why)) => Err(Error::Unsupported(format!("entry {entry} of branch {}: {why}", self.name))),
@@ -234,13 +240,16 @@ impl std::fmt::Debug for Basket {
 impl Basket {
     /// Byte range of a local entry index inside `data`.
     pub fn entry_bounds(&self, branch: &Branch, entry: i64) -> Result<(usize, usize)> {
-        let local = entry - self.first_entry;
-        if local < 0 || local >= self.nev_buf as i64 {
-            return Err(Error::NoBasket { branch: branch.name.clone(), entry });
-        }
-        let local = local as usize;
+        let local = entry
+            .checked_sub(self.first_entry)
+            .filter(|&local| local >= 0 && local < self.nev_buf as i64)
+            .ok_or_else(|| Error::NoBasket { branch: branch.name.clone(), entry })?;
+        let local = usize::try_from(local).map_err(|_| Error::NoBasket { branch: branch.name.clone(), entry })?;
         let key_len = self.key.key_len as usize;
-        let border = (self.last as usize).checked_sub(key_len).ok_or_else(|| Error::format(self.key.seek_key, "basket fLast precedes its key"))?;
+        let border = usize::try_from(self.last)
+            .ok()
+            .and_then(|last| last.checked_sub(key_len))
+            .ok_or_else(|| Error::format(self.key.seek_key, "basket fLast precedes its key"))?;
         if border > self.data.len() {
             return Err(Error::format(self.key.seek_key, format!("basket fLast {} beyond {} data bytes", self.last, self.data.len())));
         }
@@ -253,7 +262,8 @@ impl Basket {
             if n < 0 || (n as usize) < self.nev_buf as usize {
                 return Err(c.error(format!("entry offset table has {n} entries, basket holds {}", self.nev_buf)));
             }
-            c.skip(local * 4)?;
+            let skip = local.checked_mul(4).ok_or_else(|| c.error("entry offset index overflow"))?;
+            c.skip(skip)?;
             let start = c.i32()? as i64 - key_len as i64;
             let end = if local + 1 < self.nev_buf as usize { c.i32()? as i64 - key_len as i64 } else { border as i64 };
             if start < 0 || start > end || end > border as i64 {
@@ -281,7 +291,7 @@ impl<S: ByteSource> RootFile<S> {
             return Ok((**basket).clone());
         }
         let seek = *branch.basket_seek.get(index).ok_or_else(|| Error::NoBasket { branch: branch.name.clone(), entry: -1 })?;
-        let nbytes = branch.basket_bytes[index];
+        let nbytes = *branch.basket_bytes.get(index).ok_or_else(|| Error::NoBasket { branch: branch.name.clone(), entry: -1 })?;
         if seek <= 0 || nbytes <= 0 {
             return Err(Error::Unsupported(format!("basket {index} of {} has no on-disk location", branch.name)));
         }
@@ -291,9 +301,10 @@ impl<S: ByteSource> RootFile<S> {
 
     /// A basket from its on-disk bytes (`basket_bytes[index]` from `basket_seek[index]`).
     fn parse_basket(&self, branch: &Branch, index: usize, raw: &[u8]) -> Result<Basket> {
-        let seek = branch.basket_seek[index];
-        let nbytes = branch.basket_bytes[index];
-        let mut c = Cursor::new(raw, seek as u64);
+        let seek = *branch.basket_seek.get(index).ok_or_else(|| Error::NoBasket { branch: branch.name.clone(), entry: -1 })?;
+        let nbytes = *branch.basket_bytes.get(index).ok_or_else(|| Error::NoBasket { branch: branch.name.clone(), entry: -1 })?;
+        let first_entry = *branch.basket_entry.get(index).ok_or_else(|| Error::NoBasket { branch: branch.name.clone(), entry: -1 })?;
+        let mut c = Cursor::new(raw, seek.max(0) as u64);
         let key = parse_key(&mut c)?;
         if key.seek_key != seek as u64 || key.nbytes != nbytes as u32 {
             return Err(Error::SourceChanged(format!("basket {index} of {} at {seek}: key header does not match the branch bookkeeping", branch.name)));
@@ -305,28 +316,33 @@ impl<S: ByteSource> RootFile<S> {
         let _buffer_size = c.i32()?;
         let _nev_buf_size = c.i32()?;
         let nev_buf = c.i32()?;
+        if nev_buf < 0 {
+            return Err(c.error(format!("basket {index} of {} has negative fNevBuf {nev_buf}", branch.name)));
+        }
         let last = c.i32()?;
         let _flag = c.u8()?;
         let key_len = key.key_len as usize;
         if c.pos() > key_len {
             return Err(c.error("basket header longer than its key length"));
         }
-        let body = &raw[key_len..];
+        let body = raw
+            .get(key_len..)
+            .ok_or_else(|| c.error(format!("basket shorter than its key length ({key_len} > {})", raw.len())))?;
         let data = if key.compressed() {
             decompress(body, key.obj_len as usize).map_err(|e| match e {
                 Error::Compression { algorithm, message } => {
-                    let entries = branch.basket_entry.get(index + 1).map_or(String::new(), |end| format!("entries {} to {}, ", branch.basket_entry[index], end - 1));
+                    let entries = branch.basket_entry.get(index + 1).map_or(String::new(), |end| format!("entries {first_entry} to {}, ", end.saturating_sub(1)));
                     Error::Compression { algorithm, message: format!("{message}, in basket {index} of branch {} ({entries}{nbytes} bytes at byte {seek})", branch.name) }
                 }
                 e => e,
             })?
         } else {
-            if body.len() < key.obj_len as usize {
-                return Err(Error::format(seek as u64, "uncompressed basket shorter than its object length"));
-            }
-            body[..key.obj_len as usize].to_vec()
+            let obj_len = key.obj_len as usize;
+            body.get(..obj_len)
+                .ok_or_else(|| Error::format(seek.max(0) as u64, "uncompressed basket shorter than its object length"))?
+                .to_vec()
         };
-        Ok(Basket { index, key, nev_buf, last, first_entry: branch.basket_entry[index], data })
+        Ok(Basket { index, key, nev_buf, last, first_entry, data })
     }
 
     /// `read_basket` through the per-file cache: a basket already inflated
@@ -353,7 +369,7 @@ impl<S: ByteSource> RootFile<S> {
         for branch in branches {
             let Ok(index) = branch.basket_for(entry) else { continue };
             let position = branch.basket_position(index);
-            if position > 0 && branch.basket_bytes[index] > 0 && !self.baskets.contains(position) && !wanted.iter().any(|(b, i)| b.basket_position(*i) == position) {
+            if position > 0 && branch.basket_bytes.get(index).copied().unwrap_or(0) > 0 && !self.baskets.contains(position) && !wanted.iter().any(|(b, i)| b.basket_position(*i) == position) {
                 wanted.push((branch, index));
             }
         }
@@ -575,6 +591,9 @@ enum Element {
     Object { class: String, end: usize, at: u64 },
 }
 
+/// Maximum nesting depth of sub-branches or counter-leaf chains in a `TTree` record.
+const MAX_TREE_DEPTH: usize = 128;
+
 /// `TBufferFile::ReadObjectAny` header: byte count, class tag or reference.
 /// For `Object` the cursor is left at the start of the object body and
 /// `end` is the byte-count limit the caller must seek to afterwards.
@@ -582,7 +601,12 @@ fn read_object_any(c: &mut Cursor, refs: &mut Refs) -> Result<Element> {
     let beginning = c.displacement();
     let first = c.u32()?;
     let (count_end, tag) = if first & BYTE_COUNT_MASK != 0 && first != NEW_CLASS_TAG {
-        let end = c.pos() + (first & !BYTE_COUNT_MASK) as usize;
+        let count = (first & !BYTE_COUNT_MASK) as usize;
+        let end = c
+            .pos()
+            .checked_add(count)
+            .filter(|&end| end <= c.pos() + c.remaining())
+            .ok_or_else(|| c.error("object byte count runs past buffer"))?;
         let tag_position = c.displacement();
         (Some((end, tag_position)), c.u32()?)
     } else {
@@ -599,22 +623,25 @@ fn read_object_any(c: &mut Cursor, refs: &mut Refs) -> Result<Element> {
     };
     let class = if tag == NEW_CLASS_TAG {
         let name = c.cstring()?;
-        refs.classes.insert(tag_position + MAP_OFFSET, name.clone());
+        refs.classes.insert(tag_position.saturating_add(MAP_OFFSET), name.clone());
         name
     } else {
         let key = (tag & !CLASS_MASK) as u64;
         refs.classes.get(&key).cloned().unwrap_or_else(|| format!("<unregistered class ref {key}>"))
     };
-    let at = beginning + MAP_OFFSET;
+    let at = beginning.saturating_add(MAP_OFFSET);
     refs.classes.insert(at, class.clone());
-    if end > c.pos() + c.remaining() {
-        return Err(c.error("object byte count runs past buffer"));
+    if c.pos() > end {
+        return Err(c.error("object class name runs past its byte count"));
     }
     Ok(Element::Object { class, end, at })
 }
 
 /// Parse a `TObjArray` of branches; other element classes are skipped.
-fn parse_branch_array(c: &mut Cursor, refs: &mut Refs) -> Result<Vec<Branch>> {
+fn parse_branch_array(c: &mut Cursor, refs: &mut Refs, depth: usize) -> Result<Vec<Branch>> {
+    if depth > MAX_TREE_DEPTH {
+        return Err(c.error(format!("branches nested deeper than {MAX_TREE_DEPTH} levels")));
+    }
     let header = c.version()?;
     if header.version != 3 {
         return Err(Error::Unsupported(format!("TObjArray version {}", header.version)));
@@ -629,7 +656,7 @@ fn parse_branch_array(c: &mut Cursor, refs: &mut Refs) -> Result<Vec<Branch>> {
             Element::Null | Element::Reference(_) => {}
             Element::Object { class, end, .. } => {
                 if class == "TBranch" || class == "TBranchElement" {
-                    out.push(parse_branch(c, refs, &class, end)?);
+                    out.push(parse_branch(c, refs, &class, end, depth + 1)?);
                 }
                 c.seek(end)?;
             }
@@ -641,7 +668,7 @@ fn parse_branch_array(c: &mut Cursor, refs: &mut Refs) -> Result<Vec<Branch>> {
     Ok(out)
 }
 
-fn parse_branch(c: &mut Cursor, refs: &mut Refs, class: &str, end: usize) -> Result<Branch> {
+fn parse_branch(c: &mut Cursor, refs: &mut Refs, class: &str, end: usize, depth: usize) -> Result<Branch> {
     let element = class == "TBranchElement";
     let outer = c.version()?;
     let (kind_version, branch_version) = if element {
@@ -672,7 +699,7 @@ fn parse_branch(c: &mut Cursor, refs: &mut Refs, class: &str, end: usize) -> Res
     let first_entry = c.i64()?;
     let tot_bytes = c.i64()?;
     let zip_bytes = c.i64()?;
-    let branches = parse_branch_array(c, refs)?;
+    let branches = parse_branch_array(c, refs, depth)?;
     let leaves = parse_leaf_array(c, refs)?;
     let (mut embedded, kept_unread) = parse_basket_array(c, refs, write_basket.max(0) as usize, &name)?;
     if max_baskets < 0 {
@@ -686,11 +713,11 @@ fn parse_branch(c: &mut Cursor, refs: &mut Refs, class: &str, end: usize) -> Res
     c.skip(1)?;
     let basket_seek = c.i64_array(max_baskets)?;
     // The kept baskets follow the last one in the file, and end the branch.
-    let kept: i64 = embedded.iter().map(|b| i64::from(b.nev_buf)).sum();
-    let mut next = basket_entry.get(write_basket.max(0) as usize).copied().unwrap_or(entries - kept);
+    let kept: i64 = embedded.iter().fold(0i64, |acc, b| acc.saturating_add(i64::from(b.nev_buf)));
+    let mut next = basket_entry.get(write_basket.max(0) as usize).copied().unwrap_or_else(|| entries.saturating_sub(kept));
     for basket in &mut embedded {
         basket.first_entry = next;
-        next += i64::from(basket.nev_buf);
+        next = next.saturating_add(i64::from(basket.nev_buf));
     }
     let embedded_baskets = embedded.into_iter().map(Arc::new).collect();
     let _file_name = c.string()?;
@@ -709,7 +736,7 @@ fn parse_branch(c: &mut Cursor, refs: &mut Refs, class: &str, end: usize) -> Res
         (String::new(), 0, -1)
     };
     c.seek(end)?;
-    if (write_basket as usize) > max_baskets {
+    if write_basket < 0 || (write_basket as usize) > max_baskets {
         return Err(c.error(format!("branch {name}: fWriteBasket {write_basket} exceeds fMaxBaskets {max_baskets}")));
     }
     Ok(Branch {
@@ -751,7 +778,7 @@ fn parse_leaf_array(c: &mut Cursor, refs: &mut Refs) -> Result<Vec<Leaf>> {
     let _lower_bound = c.i32()?;
     let mut out = Vec::new();
     for _ in 0..n.max(0) {
-        if let Some(leaf) = read_leaf(c, refs)? {
+        if let Some(leaf) = read_leaf(c, refs, 0)? {
             out.push(leaf);
         }
     }
@@ -763,7 +790,10 @@ fn parse_leaf_array(c: &mut Cursor, refs: &mut Refs) -> Result<Vec<Leaf>> {
 
 /// One leaf object (or a reference to one already read) at the cursor; `None`
 /// for a null, an unknown reference or an object that is not a `TLeaf*`.
-fn read_leaf(c: &mut Cursor, refs: &mut Refs) -> Result<Option<Leaf>> {
+fn read_leaf(c: &mut Cursor, refs: &mut Refs, depth: usize) -> Result<Option<Leaf>> {
+    if depth > MAX_TREE_DEPTH {
+        return Err(c.error(format!("leaf counter chain nested deeper than {MAX_TREE_DEPTH} levels")));
+    }
     let (class, end, at) = match read_object_any(c, refs)? {
         Element::Null => return Ok(None),
         Element::Reference(at) => return Ok(refs.leaves.get(&at).cloned()),
@@ -782,7 +812,7 @@ fn read_leaf(c: &mut Cursor, refs: &mut Refs) -> Result<Option<Leaf>> {
     let _is_range = c.u8()?;
     let unsigned = c.u8()? != 0;
     // fLeafCount: the counter leaf, written in full the first time and as a reference after that.
-    let count = read_leaf(c, refs)?.map(|counter| counter.name);
+    let count = read_leaf(c, refs, depth + 1)?.map(|counter| counter.name);
     let mut element_type = -1;
     if class == "TLeafElement" {
         if let Some(base_end) = base.end {
@@ -928,7 +958,7 @@ pub fn parse_tree(object: &[u8], origin: u64) -> Result<Tree> {
     if version >= 20 {
         c.skip_versioned("TIOFeatures")?;
     }
-    let branches = parse_branch_array(&mut c, &mut refs)?;
+    let branches = parse_branch_array(&mut c, &mut refs, 0)?;
     Ok(Tree { name, title, version, entries, branches, aliases: None })
 }
 

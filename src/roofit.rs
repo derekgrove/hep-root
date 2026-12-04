@@ -371,7 +371,8 @@ fn read_fit_result(infos: &[StreamerInfo], object: &[u8], origin: u64) -> Result
         global_correlations: elements(&r, o, "_GC")?,
     };
     let n = fit.final_parameters.len();
-    for (what, values, len) in [("correlation", &fit.correlation, n * n), ("covariance", &fit.covariance, n * n), ("global correlations", &fit.global_correlations, n)] {
+    let nn = n.checked_mul(n).ok_or_else(|| Error::Unsupported(format!("RooFitResult {}: {n} parameters overflow matrix size", fit.name)))?;
+    for (what, values, len) in [("correlation", &fit.correlation, nn), ("covariance", &fit.covariance, nn), ("global correlations", &fit.global_correlations, n)] {
         if !values.is_empty() && values.len() != len {
             return Err(Error::Unsupported(format!("RooFitResult {}: {} {what} values for {n} parameters", fit.name, values.len())));
         }
@@ -496,7 +497,7 @@ fn store_entries(r: &Reader, store: &Object, depth: usize) -> Result<Option<u64>
                 let component = p.get("second").map(|v| r.pointee(v, "RooCompositeDataStore::_dataMap")).transpose()?.flatten();
                 let Some(component) = component else { return Err(Error::Unsupported("RooCompositeDataStore with a null component".into())) };
                 match store_entries(r, component, depth + 1)? {
-                    Some(n) => total += n,
+                    Some(n) => total = total.checked_add(n).ok_or_else(|| Error::Unsupported("RooCompositeDataStore entry count overflows".into()))?,
                     None => return Ok(None),
                 }
             }

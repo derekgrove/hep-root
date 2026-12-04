@@ -462,7 +462,7 @@ fn axis(c: &mut Cursor, layout: Layout) -> Result<Axis> {
     let min = c.f64()?;
     let max = c.f64()?;
     let edges = array_f64(c, "TAxis::fXbins")?;
-    if !edges.is_empty() && edges.len() != bins + 1 {
+    if !edges.is_empty() && bins.checked_add(1) != Some(edges.len()) {
         return Err(c.error(format!("axis {name}: {} edges for {bins} bins", edges.len())));
     }
     let mut labels = Vec::new();
@@ -609,8 +609,7 @@ pub(crate) fn outer(c: &mut Cursor, class: &str, dimension: usize, layout: Layou
 }
 
 fn check_cells(c: &Cursor, th1: &Th1, dimension: usize) -> Result<()> {
-    let bins: Vec<usize> = th1.axes.iter().take(dimension).map(|a| a.bins + 2).collect();
-    let expected = bins.iter().try_fold(1usize, |n, b| n.checked_mul(*b));
+    let expected = th1.axes.iter().take(dimension).try_fold(1usize, |n, a| n.checked_mul(a.bins.checked_add(2)?));
     if expected != Some(th1.cells) {
         return Err(c.error(format!("{} cells for axes of {:?} bins: not a {dimension}-dimensional histogram", th1.cells, th1.axes.iter().map(|a| a.bins).collect::<Vec<_>>())));
     }

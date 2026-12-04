@@ -19,9 +19,17 @@ pub trait ByteSource {
     /// Several `(offset, length)` ranges; a remote source serves them in one round trip where it can. `RootFile`
     /// joins ranges only across gaps of 8 kB or less, so a source that pays per request may join them further.
     fn read_ranges(&self, ranges: &[(u64, usize)]) -> Result<Vec<Vec<u8>>> {
+        let size = self.len();
         ranges
             .iter()
             .map(|&(offset, len)| {
+                let end = offset.checked_add(len as u64).filter(|&end| end <= size);
+                if end.is_none() {
+                    return Err(Error::format(
+                        offset,
+                        format!("read of {len} bytes at byte {offset} runs past the end of the file ({size} bytes)"),
+                    ));
+                }
                 let mut buf = vec![0; len];
                 self.read_at(offset, &mut buf)?;
                 Ok(buf)
@@ -174,9 +182,11 @@ pub fn joined(ranges: &[(u64, usize)], gap: u64) -> Vec<(u64, usize)> {
     sorted.sort_unstable();
     let mut out: Vec<(u64, u64)> = Vec::new();
     for (at, len) in sorted {
-        let end = at + len as u64;
+        let end = at.saturating_add(len as u64);
         match out.last_mut() {
-            Some((first, last)) if at <= *last + gap && end.max(*last) - *first <= MOST_JOINED => *last = end.max(*last),
+            Some((first, last)) if at <= last.saturating_add(gap) && end.max(*last).saturating_sub(*first) <= MOST_JOINED => {
+                *last = end.max(*last);
+            }
             _ => out.push((at, end)),
         }
     }

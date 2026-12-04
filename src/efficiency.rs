@@ -272,6 +272,9 @@ fn acceptance(rho: f64, n: i32, alpha: f64) -> (i32, i32) {
 /// (the edge is the last midpoint). `total` is truncated to an integer, as ROOT does. An error above
 /// `MOST_FELDMAN_COUSINS` total events.
 pub fn feldman_cousins(total: f64, passed: f64, level: f64) -> Result<(f64, f64)> {
+    if !total.is_finite() || total < 0.0 {
+        return Err(Error::Interval(format!("Feldman-Cousins interval of {total} total events (must be finite and non-negative)")));
+    }
     if total > MOST_FELDMAN_COUSINS {
         return Err(Error::Interval(format!("Feldman-Cousins interval of {total} total events (at most {MOST_FELDMAN_COUSINS})")));
     }
