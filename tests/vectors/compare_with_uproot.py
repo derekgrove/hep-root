@@ -45,14 +45,24 @@ import uproot.deserialization
 
 HISTOGRAM = re.compile(r"^TH[123][CSILFD]$")
 GRAPHS = {"TGraph", "TGraphErrors", "TGraphAsymmErrors"}
-PROFILES = {"TProfile", "TProfile2D"}
+GRAPHS2D = {"TGraph2D", "TGraph2DErrors", "TGraph2DAsymmErrors"}
+PROFILES = {"TProfile", "TProfile2D", "TProfile3D"}
+PARAMETER = re.compile(r"^TParameter<.+>$")
 BIN_ERROR_OPTIONS = {0: "Normal", 1: "Poisson", 2: "Poisson2"}
 ERROR_MODES = {0: "Mean", 1: "Spread", 2: "SpreadI", 3: "SpreadG"}
 STATISTICS = ["ClopperPearson", "Normal", "Wilson", "AgrestiCoull", "FeldmanCousins", "BayesianJeffrey", "BayesianUniform", "Bayesian", "MidP"]
 
 
 def wanted(classname):
-    return bool(HISTOGRAM.match(classname)) or classname in GRAPHS or classname in PROFILES or classname == "TEfficiency"
+    return (
+        bool(HISTOGRAM.match(classname))
+        or classname in GRAPHS
+        or classname in GRAPHS2D
+        or classname in PROFILES
+        or classname == "TEfficiency"
+        or bool(PARAMETER.match(classname))
+        or classname in ("TObjString", "TNamed")
+    )
 
 
 def number(v):
@@ -117,7 +127,7 @@ def compare_axis(out, path, ours, axis):
 
 
 def compare_histogram(out, path, ours, h):
-    dimension = int(h.classname[2]) if HISTOGRAM.match(h.classname) else (2 if h.classname == "TProfile2D" else 1)
+    dimension = int(h.classname[2]) if HISTOGRAM.match(h.classname) else (3 if h.classname == "TProfile3D" else (2 if h.classname == "TProfile2D" else 1))
     compare_value(out, path, "name", ours["name"], h.member("fName"))
     compare_value(out, path, "title", ours["title"], h.member("fTitle"))
     compare_value(out, path, "dimension", ours["dimension"], dimension)
@@ -144,7 +154,7 @@ def compare_profile(out, path, ours, p):
     compare_numbers(out, path, "bin_sumw2", ours["bin_sumw2"], sumw2)
     mode = p.member("fErrorMode")
     compare_value(out, path, "error_mode", ours["error_mode"], ERROR_MODES.get(mode))
-    z = "Z" if p.classname == "TProfile2D" else "Y"
+    z = "T" if p.classname == "TProfile3D" else ("Z" if p.classname == "TProfile2D" else "Y")
     compare_numbers(out, path, "range", ours["range"], [p.member(f"f{z}min"), p.member(f"f{z}max")])
     compare_numbers(out, path, "profile_stats", ours["profile_stats"], [p.member(f"fTsumw{z.lower()}"), p.member(f"fTsumw{z.lower()}2")])
     # uproot's own vectorised TProfile formulas, applied to the flat cells (global-bin order for TProfile2D too).
@@ -171,6 +181,45 @@ def compare_graph(out, path, ours, g):
     for field, theirs in zip(["ex_low", "ex_high", "ey_low", "ey_high"], errors):
         compare_numbers(out, path, field, ours[field], numpy.asarray(theirs)[:n])
     compare_numbers(out, path, "minimum/maximum", [ours["minimum"], ours["maximum"]], [g.member("fMinimum"), g.member("fMaximum")])
+
+
+def compare_graph2d(out, path, ours, g):
+    compare_value(out, path, "name", ours["name"], g.member("fName"))
+    compare_value(out, path, "title", ours["title"], g.member("fTitle"))
+    n = g.member("fNpoints")
+    arr = lambda v: numpy.asarray(v)[:n] if (v is not None and n > 0) else []
+    compare_numbers(out, path, "x", ours["x"], arr(g.member("fX")))
+    compare_numbers(out, path, "y", ours["y"], arr(g.member("fY")))
+    compare_numbers(out, path, "z", ours["z"], arr(g.member("fZ")))
+    if g.classname == "TGraph2DErrors":
+        errors = [g.member("fEX"), g.member("fEX"), g.member("fEY"), g.member("fEY"), g.member("fEZ"), g.member("fEZ")]
+    elif g.classname == "TGraph2DAsymmErrors":
+        errors = [g.member(m) for m in ["fEXlow", "fEXhigh", "fEYlow", "fEYhigh", "fEZlow", "fEZhigh"]]
+    else:
+        errors = [[], [], [], [], [], []]
+    for field, theirs in zip(["ex_low", "ex_high", "ey_low", "ey_high", "ez_low", "ez_high"], errors):
+        compare_numbers(out, path, field, ours[field], arr(theirs))
+    compare_numbers(out, path, "minimum/maximum", [ours["minimum"], ours["maximum"]], [g.member("fMinimum"), g.member("fMaximum")])
+
+
+def compare_parameter(out, path, ours, p):
+    compare_value(out, path, "name", ours["name"], p.member("fName"))
+    theirs = p.member("fVal")
+    if isinstance(theirs, bool):
+        compare_value(out, path, "value", ours["value"], theirs)
+    elif isinstance(theirs, (int, numpy.integer)):
+        compare_value(out, path, "value", ours["value"], int(theirs))
+    else:
+        compare_numbers(out, path, "value", [ours["value"]], [float(theirs)])
+
+
+def compare_obj_string(out, path, ours, s):
+    compare_value(out, path, "value", ours["value"], str(s))
+
+
+def compare_named(out, path, ours, n):
+    compare_value(out, path, "name", ours["name"], n.member("fName"))
+    compare_value(out, path, "title", ours["title"], n.member("fTitle"))
 
 
 DOUBLE = struct.Struct(">d")
@@ -226,12 +275,15 @@ def compare_efficiency(out, path, ours, key):
     compare_histogram(out, f"{path} total", ours["total"], theirs["total"])
 
 
-def hep_root_lines(root_file):
-    repository = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
-    run = subprocess.run(
-        ["cargo", "run", "--quiet", "--release", "--example", "objects_json", "--", os.path.abspath(root_file)],
-        cwd=repository, capture_output=True, text=True,
-    )
+def hep_root_lines(root_file, binary=None):
+    if binary:
+        run = subprocess.run([binary, os.path.abspath(root_file)], capture_output=True, text=True)
+    else:
+        repository = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+        run = subprocess.run(
+            ["cargo", "run", "--quiet", "--release", "--example", "objects_json", "--", os.path.abspath(root_file)],
+            cwd=repository, capture_output=True, text=True,
+        )
     if run.returncode != 0:
         sys.exit(f"objects_json failed: {run.stderr}")
     return run.stdout.splitlines()
@@ -241,10 +293,13 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("root_file")
     parser.add_argument("objects", nargs="?", help="objects_json output for the file (run here when not given)")
+    parser.add_argument("--binary", default=None, help="path to a prebuilt objects_json binary (skips cargo)")
+    parser.add_argument("--allow-refused", action="append", default=[], help="object path allowed to be refused by hep-root (repeatable)")
     parser.add_argument("--limit", type=int, default=None, help="compare at most this many objects")
     args = parser.parse_args()
     root_file = args.root_file
-    lines = open(args.objects).read().splitlines() if args.objects else hep_root_lines(root_file)
+    allowed_refused = set(args.allow_refused)
+    lines = open(args.objects).read().splitlines() if args.objects else hep_root_lines(root_file, args.binary)
     ours = {}
     for line in lines:
         record = json.loads(line)
@@ -284,7 +339,10 @@ def main():
                 print(f"{path}: neither reads this {classname} (hep-root: {mine['error']}; uproot: {e})")
                 continue
             refused += 1
-            out.add(path, "object", f"hep-root refused it, uproot read it: {mine['error']}")
+            if path in allowed_refused:
+                print(f"{path}: expected refusal by hep-root: {mine['error']}")
+            else:
+                out.add(path, "object", f"hep-root refused it, uproot read it: {mine['error']}")
             continue
         compared += 1
         try:
@@ -294,6 +352,14 @@ def main():
                 compare_profile(out, path, mine, theirs)
             elif classname in GRAPHS:
                 compare_graph(out, path, mine, theirs)
+            elif classname in GRAPHS2D:
+                compare_graph2d(out, path, mine, theirs)
+            elif PARAMETER.match(classname):
+                compare_parameter(out, path, mine, theirs)
+            elif classname == "TObjString":
+                compare_obj_string(out, path, mine, theirs)
+            elif classname == "TNamed":
+                compare_named(out, path, mine, theirs)
             else:
                 compare_efficiency(out, path, mine, theirs)
         except Exception as e:

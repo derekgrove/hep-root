@@ -26,6 +26,10 @@ use crate::error::{Error, Result};
 use crate::members::{Object, Reader, Value};
 use crate::streamed::{count, counted_version, exact};
 
+pub(crate) fn is_custom(class: &str) -> bool {
+    matches!(class, "RooRealVar" | "RooLinkedList" | "RooRefArray" | "RooWorkspace::CodeRepo" | "RooAbsBinning" | "TBasket")
+}
+
 pub(crate) fn read(r: &mut Reader, c: &mut Cursor, class: &str) -> Result<Object> {
     match class {
         "RooRealVar" => real_var(r, c),

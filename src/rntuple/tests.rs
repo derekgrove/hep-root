@@ -209,3 +209,208 @@ fn zeros_without_pages_are_bounded_per_call() {
     let FieldData::Array { size: 1024, items } = read::read_field(&source, &nt, "a", 5, 15).unwrap() else { panic!("an array") };
     assert_eq!(items.into_values().unwrap().bytes, vec![0; 10 * 1024 * 4]);
 }
+
+/// Write `blob` into `file` using ROOT's multi-key chunked-blob protocol (`max_key_size`), returning the offset of
+/// the first chunk (which holds the leading bytes and trailing `n` little-endian `u64` extra-chunk offsets).
+fn append_chunked_blob(file: &mut Vec<u8>, blob: &[u8], max_key_size: u64) -> u64 {
+    let m = max_key_size as usize;
+    if max_key_size == 0 || blob.len() <= m {
+        let at = file.len() as u64;
+        file.extend_from_slice(blob);
+        return at;
+    }
+    let n = (blob.len() - m).div_ceil(m - 8);
+    let first_data = m - 8 * n;
+    let mut offsets = Vec::with_capacity(n);
+    let mut pos = first_data;
+    while pos < blob.len() {
+        let end = (pos + m).min(blob.len());
+        offsets.push(file.len() as u64);
+        file.extend_from_slice(&blob[pos..end]);
+        // Put a small gap between chunks so they are non-contiguous, exercising multi-span reads.
+        file.extend_from_slice(&[0xEE; 17]);
+        pos = end;
+    }
+    assert_eq!(offsets.len(), n);
+    let first_at = file.len() as u64;
+    file.extend_from_slice(&blob[..first_data]);
+    for off in offsets {
+        file.extend_from_slice(&off.to_le_bytes());
+    }
+    file.extend_from_slice(&[0xDD; 13]);
+    first_at
+}
+
+#[test]
+fn chunked_blobs_multi_chunk_envelopes_and_pages_reassemble_and_reject_hostile() {
+    // 1. Direct read_blobs tests: 3 chunks, 5 chunks, and exact boundary 8 * n == m (first_data == 0).
+    for (m, len) in [(64u64, 200usize), (64, 300), (64, 512), (40, 125)] {
+        let payload: Vec<u8> = (0..len).map(|i| ((i * 73 + 19) & 0xFF) as u8).collect();
+        let mut backing = vec![0xAA; 32];
+        let at = append_chunked_blob(&mut backing, &payload, m);
+        let src = MemorySource(backing);
+        let got = read_blobs(&src, &[(at, len as u64)], m, "test blob").unwrap();
+        assert_eq!(got[0], payload, "m={m}, len={len}");
+    }
+
+    // 2. Hostile chunked-blob inputs are rejected before allocating.
+    let small_src = MemorySource(vec![0u8; 256]);
+    // max_key_size <= 8
+    assert!(matches!(read_blobs(&small_src, &[(0, 20)], 8, "h"), Err(Error::Format { .. })));
+    // size > source.len() (hostile 1 TiB blob)
+    assert!(matches!(read_blobs(&small_src, &[(0, 1u64 << 40)], 1024, "h"), Err(Error::Format { .. })));
+    // 8 * n > max_key_size (for m=16, max capacity is 16 + 2*(16-8) = 32; 33 requires n=3, 8*3=24 > 16)
+    assert!(matches!(read_blobs(&small_src, &[(0, 33)], 16, "h"), Err(Error::Format { .. })));
+    // Extra chunk offset pointing past EOF
+    let mut bad = vec![0u8; 64];
+    bad[56..64].copy_from_slice(&9999u64.to_le_bytes());
+    assert!(matches!(read_blobs(&MemorySource(bad), &[(0, 80)], 64, "h"), Err(Error::Format { .. })));
+
+    // 3. Full RNTuple with chunked header, chunked footer, chunked page list, AND 4-chunk checksummed page!
+    let max_key_size = 64u64;
+    let mut w = Writer::default();
+    w.u64(0).string("chunked_all").string("chunked header/footer/pagelist/page").string("unit");
+    w.list(1, |w| {
+        w.record(|w| {
+            w.u32(0).u32(0).u32(0).u16(0).u16(0);
+            w.string("vals").string("float").string("").string("");
+        });
+    });
+    w.list(1, |w| {
+        w.record(|w| {
+            w.u16(REAL32).u16(32).u32(0).u16(0).u16(0);
+        });
+    });
+    w.list(0, |_| {}).list(0, |_| {});
+    let header_env = w.envelope(HEADER);
+    assert!(header_env.len() > max_key_size as usize * 2, "header spans 3+ chunks");
+    let header_csum = u64::from_le_bytes(header_env[header_env.len() - 8..].try_into().unwrap());
+
+    let expected: Vec<f32> = (0..60).map(|i| i as f32 * 1.25 - 10.0).collect();
+    let mut page_body: Vec<u8> = expected.iter().flat_map(|v| v.to_le_bytes()).collect();
+    let page_csum = xxh3(&page_body);
+    let body_size = page_body.len() as u64;
+    page_body.extend_from_slice(&page_csum.to_le_bytes());
+    assert!(page_body.len() > max_key_size as usize * 3, "page spans 4+ chunks");
+
+    let mut backing = Vec::new();
+    let seek_header = append_chunked_blob(&mut backing, &header_env, max_key_size);
+    let page_off = append_chunked_blob(&mut backing, &page_body, max_key_size);
+
+    let mut w = Writer::default();
+    w.u64(header_csum);
+    w.list(1, |w| {
+        w.record(|w| {
+            w.u64(0).u64(expected.len() as u64);
+        });
+    });
+    w.list(1, |w| {
+        w.list(1, |w| {
+            w.list(1, |w| {
+                // Negative elements signals page checksum present!
+                w.u32((-(expected.len() as i32)) as u32).u32(body_size as u32).u64(page_off);
+                w.u64(0).u32(0);
+            });
+        });
+    });
+    let pl_env = w.envelope(PAGE_LIST);
+    assert!(pl_env.len() > max_key_size as usize, "page list spans 2+ chunks");
+    let pl_off = append_chunked_blob(&mut backing, &pl_env, max_key_size);
+
+    let mut w = Writer::default();
+    w.u64(0).u64(header_csum).record(|w| {
+        w.list(0, |_| {}).list(0, |_| {}).list(0, |_| {}).list(0, |_| {});
+    });
+    w.list(1, |w| {
+        w.record(|w| {
+            w.u64(0).u64(expected.len() as u64).u32(1).u64(pl_env.len() as u64).u32(pl_env.len() as u32).u64(pl_off);
+        });
+    });
+    let footer_env = w.envelope(FOOTER);
+    assert!(footer_env.len() > max_key_size as usize * 2, "footer spans 3+ chunks");
+    let seek_footer = append_chunked_blob(&mut backing, &footer_env, max_key_size);
+
+    let anchor = Anchor {
+        version: [1, 0, 0, 0],
+        seek_header,
+        nbytes_header: header_env.len() as u64,
+        len_header: header_env.len() as u64,
+        seek_footer,
+        nbytes_footer: footer_env.len() as u64,
+        len_footer: footer_env.len() as u64,
+        max_key_size,
+    };
+    let source = MemorySource(backing.clone());
+    let nt = open_with_anchor(&source, anchor, "chunked_all").unwrap();
+    let FieldData::Values(v) = read::read_field(&source, &nt, "vals", 0, expected.len() as u64).unwrap() else {
+        panic!("values")
+    };
+    let got: Vec<f32> = v.bytes.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+    assert_eq!(got, expected);
+
+    // Corrupting a byte inside one of the extra chunks trips the reassembled page checksum!
+    let mut corrupt = backing;
+    corrupt[page_off as usize - 20] ^= 0x80;
+    let corrupt_src = MemorySource(corrupt);
+    let nt = open_with_anchor(&corrupt_src, anchor, "chunked_all").unwrap();
+    assert!(matches!(
+        read::read_field(&corrupt_src, &nt, "vals", 0, expected.len() as u64),
+        Err(Error::Format { message, .. }) if message.contains("checksum")
+    ));
+}
+
+#[test]
+fn generated_rntuple_streamer_info_matches_root_638_bytes_and_parses() {
+    let generated = write::rntuple_streamer_info(72);
+    let parsed = crate::streamer_info::parse_streamer_infos(&generated, 72).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].class, "ROOT::RNTuple");
+    assert_eq!(parsed[0].version, 2);
+    assert_eq!(parsed[0].checksum, 0x4ba2_1bf5);
+    assert_eq!(parsed[0].elements.len(), 11);
+
+    // Compare byte-for-byte with real ROOT 6.38.04's StreamerInfo in tests/vectors/rntuple_empty.root!
+    let fixture_path = format!("{}/tests/vectors/rntuple_empty.root", env!("CARGO_MANIFEST_DIR"));
+    let file = RootFile::open(crate::source::LocalFile::open(&fixture_path).unwrap()).unwrap();
+    let hdr = file.header();
+    let raw = file.read(hdr.seek_info, hdr.nbytes_info as usize).unwrap();
+    let key = crate::file::parse_key(&mut crate::cursor::Cursor::new(&raw, 0)).unwrap();
+    let (expected_si, origin) = crate::file::object_from_raw(&key, &raw).unwrap();
+    assert_eq!(origin, 72);
+    assert_eq!(generated, expected_si);
+}
+
+#[test]
+fn rntuple_writer_generic_rblob_sink_and_extra_type_info_parsing() {
+    struct MemSink(Vec<u8>);
+    impl crate::write::compress::RBlobSink for MemSink {
+        fn write_rblob(&mut self, payload: &[u8], _uncompressed_len: usize) -> std::result::Result<u64, crate::write::WriteError> {
+            let at = self.0.len() as u64;
+            self.0.extend_from_slice(payload);
+            Ok(at)
+        }
+    }
+
+    let schema = RNTupleSchema::new().field("x", FieldSpec::I32).field("s", FieldSpec::String);
+    let mut w = write::RNTupleWriter::new(MemSink(Vec::new()), "mem", schema, RNTupleWriteOptions::default()).unwrap();
+    w.fill(&[EntryValue::I32(10), EntryValue::from("hi")]).unwrap();
+    w.fill(&[EntryValue::I32(-20), EntryValue::from("world")]).unwrap();
+    assert_eq!(w.entries(), 2);
+    let (anchor_bytes, sink) = w.finish_anchor().unwrap();
+    let anchor = parse_anchor(&anchor_bytes, 0).unwrap();
+    let src = MemorySource(sink.0);
+    let nt = open_with_anchor(&src, anchor, "mem").unwrap();
+    assert_eq!(nt.entries, 2);
+    let FieldData::Values(v) = read::read_field(&src, &nt, "x", 0, 2).unwrap() else { panic!("values") };
+    assert_eq!(v.bytes, [10i32.to_le_bytes(), (-20i32).to_le_bytes()].concat());
+
+    // Bare TList in extra_type_info (content_id == 0) + unknown content_id ignored + empty/null content accepted.
+    assert!(format::parse_extra_streamer_infos(&[], 0).unwrap().is_empty());
+    assert!(format::parse_extra_streamer_infos(&[0, 0, 0, 0], 0).unwrap().is_empty());
+    let bare_tlist = write::rntuple_streamer_info(0);
+    let parsed = format::parse_extra_streamer_infos(&bare_tlist, 0).unwrap();
+    assert_eq!(parsed.len(), 1);
+    assert_eq!(parsed[0].class, "ROOT::RNTuple");
+    // Malformed content rejected with Error::Format.
+    assert!(matches!(format::parse_extra_streamer_infos(&[0x40, 0, 0, 2, 0, 99], 42), Err(Error::Unsupported(_) | Error::Format { .. })));
+}

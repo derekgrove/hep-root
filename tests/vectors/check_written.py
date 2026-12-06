@@ -176,7 +176,7 @@ def check_uproot(directory):
     import uproot
 
     warnings.simplefilter("error")
-    for name in ("written.root", "written_zlib.root"):
+    for name in ("written.root", "written_zlib.root", "written_lz4.root", "written_zstd.root"):
         f = uproot.open(os.path.join(directory, name))
         for path, (cls, title, axis, contents, sumw2, entries, xt, yt) in HISTOGRAMS.items():
             h = f[path]
@@ -264,6 +264,74 @@ def check_uproot(directory):
     same("uproot updated.root:added/h", updated["added/h"].values(), [[1, 0], [0, 0]])
     same("uproot updated.root:th2f;2", updated["th2f;2"].values(flow=True)[1, 1], 0.5 + 1 + 2)
     print(f"uproot: updated.root: the {len(paths)} objects as written, and what ROOT added in update mode")
+
+    check_uproot_v05(directory)
+
+
+def check_uproot_v05(directory):
+    import awkward as ak
+    import uproot
+
+    # rich_v05.root: streaming multi-basket tree (11 rich branches), TParameter, TObjString, RNTuple
+    rich = uproot.open(os.path.join(directory, "rich_v05.root"))
+    ev = rich["events"]
+    if ev.num_entries != 120:
+        sys.exit(f"MISMATCH uproot rich_v05.root:events entries={ev.num_entries}")
+    arrs = ev.arrays(library="ak")
+    for i in range(120):
+        assert int(arrs["run"][i]) == 1000 + i // 20
+        assert int(arrs["nJet"][i]) == i % 5
+        assert [float(x) for x in ak.to_list(arrs["Jet_pt"][i])] == [float(np.float32(10.0 + i + 0.5 * j)) for j in range(i % 5)]
+        assert ak.to_list(arrs["vtx"][i]) == [i * 0.1, i * 0.2, i * 0.3]
+        assert [float(x) for x in ak.to_list(arrs["vec_f32"][i])] == [float(np.float32(i + 0.25 * j)) for j in range(i % 4)]
+        assert ak.to_list(arrs["vec_i32"][i]) == [-i + j for j in range(i % 3)]
+        assert ak.to_list(arrs["vec_bool"][i]) == [(i + j) % 2 == 0 for j in range(i % 4)]
+        assert ak.to_list(arrs["vec_u64"][i]) == [i * 1_000_000_000 + j for j in range(i % 3)]
+        assert str(arrs["s_std"][i]) == ("" if i % 7 == 0 else f"evt_{i}")
+        assert str(arrs["s_tstr"][i]) == ("T" * 300 if i == 5 else f"tag_{i}")
+        assert ak.to_list(arrs["vs_std"][i]) == [f"s{i}_{j}" for j in range(i % 4)]
+    assert float(rich["lumi"].member("fVal")) == 138.25
+    assert int(rich["era"].member("fVal")) == 2024
+    assert bool(rich["is_mc"].member("fVal")) is True
+    assert str(rich["meta_str"]) == "hep-root v0.5.0"
+    nt = rich["nt"].arrays(library="ak")
+    assert len(nt) == 30
+    for i in range(30):
+        assert int(nt["id"][i]) == i - 15
+        assert float(nt["pt"][i]) == float(np.float32(20.0 + i * 0.5))
+        assert str(nt["label"][i]) == ("" if i % 5 == 0 else f"nt_{i}")
+        assert ak.to_list(nt["weights"][i]) == [i + 0.5 * j for j in range(i % 4)]
+        assert ak.to_list(nt["nested"][i]) == [[i * 10 + j * 3 + k for k in range(j + 1)] for j in range(i % 3)]
+        assert ak.to_list(nt["opt"][i]) == (i * 1.25 if i % 2 == 1 else None)
+        assert [float(x) for x in ak.to_list(nt["arr"][i])] == [float(np.float32(i)), float(np.float32(i + 0.25)), float(np.float32(-i))]
+        rec = ak.to_list(nt["rec"][i])
+        assert rec == {"x": i * 0.5, "tag": f"r_{i}"}
+    print("uproot: rich_v05.root: 11-branch multi-basket TTree (120 entries), TParameter, TObjString, and 8-field RNTuple (30 entries) all match")
+
+    # large64.root: 64-bit TFile
+    l64 = uproot.open(os.path.join(directory, "large64.root"))
+    same("uproot large64.root:h64", l64["h64"].values(), [1, 2, 3, 4])
+    same("uproot large64.root:sub64/hs", l64["sub64/hs"].values(), [10, 20, 30, 40])
+    t64 = l64["t64"].arrays(library="ak")
+    assert ak.to_list(t64["i"]) == [i * 1_000_000_000 for i in range(100)]
+    assert ak.to_list(t64["s"]) == [f"row_{i}" for i in range(100)]
+    nt64 = l64["nt64"].arrays(library="ak")
+    assert ak.to_list(nt64["x"]) == [i * 1.5 for i in range(20)]
+    print("uproot: large64.root: 64-bit TFile histograms, subdir, TTree, and RNTuple all match")
+
+    # updated_by_hep_root.root: FileUpdater UPDATE mode
+    hupd = uproot.open(os.path.join(directory, "updated_by_hep_root.root"))
+    reference = uproot.open(REFERENCE)
+    paths = uproot_paths(reference, WRITTEN_KINDS)
+    for p in paths:
+        same_members(f"uproot updated_by_hep_root.root:{p}", hupd[p + ";1"], reference[p], tolerant=p in FUSED)
+    same("uproot updated_by_hep_root.root:hep_added/h_new", hupd["hep_added/h_new"].values(), [7, 9])
+    assert float(hupd["hep_added/scale"].member("fVal")) == 2.5
+    same("uproot updated_by_hep_root.root:th2f;2", hupd["th2f;2"].values(), [[11, 13], [12, 14]])
+    nt_added = hupd["nt_added"].arrays(library="ak")
+    assert ak.to_list(nt_added["k"]) == [i * 10 for i in range(10)]
+    assert ak.to_list(nt_added["s"]) == [f"u_{i}" for i in range(10)]
+    print(f"uproot: updated_by_hep_root.root: all {len(paths)} original objects untouched plus FileUpdater subdir, cycle 2, TParameter, and RNTuple")
 
 
 def root_paths(d, prefix=""):
@@ -355,7 +423,7 @@ def check_pyroot(directory):
     import ROOT
 
     ROOT.gROOT.SetBatch(True)
-    for name in ("written.root", "written_zlib.root"):
+    for name in ("written.root", "written_zlib.root", "written_lz4.root", "written_zstd.root"):
         f = ROOT.TFile.Open(os.path.join(directory, name))
         if not f or f.IsZombie():
             sys.exit(f"ROOT cannot open {name}")
@@ -491,6 +559,111 @@ def check_pyroot(directory):
     same("ROOT updated.root:th2f;2", updated.Get("th2f;2").GetBinContent(1, 1), 0.5 + 1 + 2)
     print(f"ROOT: updated.root: the {len(objects)} objects as written, and what ROOT added in update mode")
 
+    check_pyroot_v05(directory)
+
+
+def check_pyroot_v05(directory):
+    import ROOT
+
+    has_rntuple_v1 = ROOT.gROOT.GetVersionInt() >= 63600
+
+    # rich_v05.root
+    rich_path = os.path.join(directory, "rich_v05.root")
+    rich = ROOT.TFile.Open(rich_path)
+    if not rich or rich.IsZombie():
+        sys.exit("ROOT cannot open rich_v05.root")
+    ev = rich.Get("events")
+    if ev.GetEntries() != 120:
+        sys.exit(f"MISMATCH ROOT rich_v05.root:events entries={ev.GetEntries()}")
+    for i in range(120):
+        ev.GetEntry(i)
+        assert int(ev.run) == 1000 + i // 20
+        assert int(ev.nJet) == i % 5
+        assert [float(ev.Jet_pt[j]) for j in range(i % 5)] == [float(np.float32(10.0 + i + 0.5 * j)) for j in range(i % 5)]
+        assert [float(ev.vtx[j]) for j in range(3)] == [i * 0.1, i * 0.2, i * 0.3]
+        assert [float(x) for x in ev.vec_f32] == [float(np.float32(i + 0.25 * j)) for j in range(i % 4)]
+        assert [int(x) for x in ev.vec_i32] == [-i + j for j in range(i % 3)]
+        assert [bool(x) for x in ev.vec_bool] == [(i + j) % 2 == 0 for j in range(i % 4)]
+        assert [int(x) for x in ev.vec_u64] == [i * 1_000_000_000 + j for j in range(i % 3)]
+        assert str(ev.s_std) == ("" if i % 7 == 0 else f"evt_{i}")
+        assert str(ev.s_tstr) == ("T" * 300 if i == 5 else f"tag_{i}")
+        assert [str(x) for x in ev.vs_std] == [f"s{i}_{j}" for j in range(i % 4)]
+    # TEfficiency round-trip vs objects.root + constructed TEfficiency
+    orig_objs = ROOT.TFile.Open(OBJECTS)
+    orig_eff = orig_objs.Get("eff/e1")
+    copy_eff = rich.Get("eff_copy")
+    for b in range(orig_eff.GetTotalHistogram().GetNbinsX() + 2):
+        same(f"ROOT rich_v05:eff_copy bin {b}", [copy_eff.GetEfficiency(b), copy_eff.GetEfficiencyErrorLow(b), copy_eff.GetEfficiencyErrorUp(b)], [orig_eff.GetEfficiency(b), orig_eff.GetEfficiencyErrorLow(b), orig_eff.GetEfficiencyErrorUp(b)])
+    made_eff = rich.Get("eff_made")
+    same("ROOT rich_v05:eff_made", [made_eff.GetEfficiency(1), made_eff.GetEfficiency(2), made_eff.GetEfficiency(3)], [0.5, 0.8, 0.9])
+    assert rich.Get("lumi").GetVal() == 138.25
+    assert rich.Get("era").GetVal() == 2024
+    assert bool(rich.Get("is_mc").GetVal()) is True
+    assert str(rich.Get("meta_str").GetString()) == "hep-root v0.5.0"
+    if has_rntuple_v1:
+        reader = ROOT.RNTupleReader.Open("nt", rich_path)
+        assert reader.GetNEntries() == 30
+        v_id = reader.GetView["std::int32_t"]("id")
+        v_pt = reader.GetView["float"]("pt")
+        v_label = reader.GetView["std::string"]("label")
+        v_w = reader.GetView["std::vector<double>"]("weights")
+        v_n = reader.GetView["std::vector<std::vector<std::int32_t>>"]("nested")
+        v_opt = reader.GetView["std::optional<double>"]("opt")
+        v_arr = reader.GetView["std::array<float, 3>"]("arr")
+        for i in range(30):
+            assert int(v_id(i)) == i - 15
+            assert float(v_pt(i)) == float(np.float32(20.0 + i * 0.5))
+            assert str(v_label(i)) == ("" if i % 5 == 0 else f"nt_{i}")
+            assert [float(x) for x in v_w(i)] == [i + 0.5 * j for j in range(i % 4)]
+            assert [[int(y) for y in sub] for sub in v_n(i)] == [[i * 10 + j * 3 + k for k in range(j + 1)] for j in range(i % 3)]
+            assert bool(v_opt(i)) == (i % 2 == 1)
+            if i % 2 == 1:
+                assert float(v_opt(i).value()) == i * 1.25
+            assert [float(x) for x in v_arr(i)] == [float(np.float32(i)), float(np.float32(i + 0.25)), float(np.float32(-i))]
+        del v_id, v_pt, v_label, v_w, v_n, v_opt, v_arr
+        del reader
+    print(f"ROOT: rich_v05.root: 11-branch multi-basket TTree (120 entries), TEfficiency (round-tripped + constructed), TParameter, TObjString{', and RNTuple (30 entries)' if has_rntuple_v1 else ''}")
+
+    # large64.root
+    l64_path = os.path.join(directory, "large64.root")
+    l64 = ROOT.TFile.Open(l64_path)
+    if not l64 or l64.IsZombie() or l64.GetVersion() < 1_000_000:
+        sys.exit(f"ROOT large64.root invalid or not 64-bit: version={l64.GetVersion() if l64 else None}")
+    same("ROOT large64:h64", [l64.Get("h64").GetBinContent(i) for i in range(1, 5)], [1, 2, 3, 4])
+    same("ROOT large64:sub64/hs", [l64.Get("sub64/hs").GetBinContent(i) for i in range(1, 5)], [10, 20, 30, 40])
+    t64 = l64.Get("t64")
+    assert t64.GetEntries() == 100
+    for i in (0, 50, 99):
+        t64.GetEntry(i)
+        assert int(t64.i) == i * 1_000_000_000 and str(t64.s) == f"row_{i}"
+    if has_rntuple_v1:
+        r64 = ROOT.RNTupleReader.Open("nt64", l64_path)
+        assert r64.GetNEntries() == 20
+        vx = r64.GetView["double"]("x")
+        assert [float(vx(i)) for i in range(20)] == [i * 1.5 for i in range(20)]
+        del vx, r64
+    print(f"ROOT: large64.root: 64-bit TFile (version {l64.GetVersion()}) histograms, subdir, TTree{', and RNTuple' if has_rntuple_v1 else ''} all match")
+
+    # updated_by_hep_root.root
+    hupd_path = os.path.join(directory, "updated_by_hep_root.root")
+    hupd = ROOT.TFile.Open(hupd_path)
+    reference = ROOT.TFile.Open(REFERENCE)
+    objects = [(p, c) for p, c in root_paths(reference) if c.startswith(WRITTEN_KINDS)]
+    for path, _ in objects:
+        same_facts(f"ROOT updated_by_hep_root.root:{path}", hupd.Get(path + ";1"), reference.Get(path), tolerant=path in FUSED)
+    same("ROOT updated_by_hep_root:hep_added/h_new", [hupd.Get("hep_added/h_new").GetBinContent(1), hupd.Get("hep_added/h_new").GetBinContent(2)], [7, 9])
+    assert hupd.Get("hep_added/scale").GetVal() == 2.5
+    same("ROOT updated_by_hep_root:th2f;2", [hupd.Get("th2f;2").GetBinContent(1, 1), hupd.Get("th2f;2").GetBinContent(2, 2)], [11, 14])
+    same("ROOT updated_by_hep_root:eff_added", [hupd.Get("eff_added").GetEfficiency(1), hupd.Get("eff_added").GetEfficiency(2)], [0.6, 0.5])
+    if has_rntuple_v1:
+        rupd = ROOT.RNTupleReader.Open("nt_added", hupd_path)
+        assert rupd.GetNEntries() == 10
+        vk, vs = rupd.GetView["std::int32_t"]("k"), rupd.GetView["std::string"]("s")
+        for i in range(10):
+            assert int(vk(i)) == i * 10 and str(vs(i)) == f"u_{i}"
+        del vk, vs, rupd
+    print(f"ROOT: updated_by_hep_root.root: all {len(objects)} original objects untouched plus FileUpdater subdir, cycle 2, TEfficiency, TParameter{', and RNTuple' if has_rntuple_v1 else ''}")
+
 
 UPDATE_MACRO = r"""
 void update(const char *path) {
@@ -588,7 +761,24 @@ def main():
     with open(update, "w") as out:
         out.write(UPDATE_MACRO)
     run("update mode", ["root", "-l", "-b", "-q", f'{update}("{updated}")'])
-    check_map(directory, ["written.root", "written_zlib.root", "blocks_zlib.root", "part1.root", "part2.root", "many.root", "copied.root", "merged.root"], updated=["updated.root"])
+    check_map(
+        directory,
+        [
+            "written.root",
+            "written_zlib.root",
+            "written_lz4.root",
+            "written_zstd.root",
+            "blocks_zlib.root",
+            "part1.root",
+            "part2.root",
+            "many.root",
+            "copied.root",
+            "merged.root",
+            "rich_v05.root",
+            "large64.root",
+        ],
+        updated=["updated.root", "updated_by_hep_root.root"],
+    )
     macro = os.path.join(directory, "scan.C")
     with open(macro, "w") as out:
         out.write(SCAN_MACRO)

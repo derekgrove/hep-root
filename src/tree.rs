@@ -3,7 +3,7 @@
 //! Only the members needed to locate entries are interpreted; everything
 //! else is skipped through ROOT's byte counts so unrelated members cannot
 //! break the parse. Supported class versions are checked explicitly: TTree
-//! 19/20, TBranch 12/13, TBranchElement 10 (ROOT 6.10 through 6.3x).
+//! 16..=20, TBranch 11..=13, TBranchElement 8..=10 (ROOT 5.20 through 6.3x).
 
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, Mutex};
@@ -62,12 +62,20 @@ pub struct Branch {
     pub element_type: i32,
     /// TBranchElement `fStreamerType` (TStreamerInfo type code), -1 otherwise.
     pub streamer_type: i32,
+    /// TBranchElement `fCheckSum`, 0 for a TBranch.
+    pub checksum: u32,
+    /// TBranchElement `fClassVersion`, 0 for a TBranch.
+    pub class_version: i32,
+    /// TBranchElement `fID` (element serial number in its class's `StreamerInfo`), -1 otherwise.
+    pub element_id: i32,
 }
 
 /// One `TLeaf*` of a branch: enough to interpret its values.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Leaf {
     pub name: String,
+    /// The leaf's title (`fTitle`), which carries range/bit comments on `TLeafF16`/`TLeafD32`.
+    pub title: String,
     /// `TLeafF`, `TLeafI`, `TLeafO`, `TLeafElement`, ...
     pub class: String,
     /// Fixed array length per value (`fLen`), 1 for a scalar.
@@ -111,6 +119,9 @@ impl Tree {
                 leaves: Vec::new(),
                 element_type: 0,
                 streamer_type: -1,
+                checksum: 0,
+                class_version: 0,
+                element_id: -1,
             }
         };
         Tree { name: name.into(), title: String::new(), version: 20, entries: 1, branches: names.iter().map(|n| branch(n)).collect(), aliases: None }
@@ -672,14 +683,14 @@ fn parse_branch(c: &mut Cursor, refs: &mut Refs, class: &str, end: usize, depth:
     let element = class == "TBranchElement";
     let outer = c.version()?;
     let (kind_version, branch_version) = if element {
-        if outer.version != 10 {
+        if !(8..=10).contains(&outer.version) {
             return Err(Error::Unsupported(format!("TBranchElement version {}", outer.version)));
         }
         (outer.version, c.version()?)
     } else {
         (outer.version, outer)
     };
-    if !(12..=13).contains(&branch_version.version) {
+    if !(11..=13).contains(&branch_version.version) {
         return Err(Error::Unsupported(format!("TBranch version {}", branch_version.version)));
     }
     let (name, title) = c.tnamed()?;
@@ -706,12 +717,13 @@ fn parse_branch(c: &mut Cursor, refs: &mut Refs, class: &str, end: usize, depth:
         return Err(c.error(format!("negative fMaxBaskets {max_baskets}")));
     }
     let max_baskets = max_baskets as usize;
-    c.skip(1)?;
-    let basket_bytes = c.i32_array(max_baskets)?;
-    c.skip(1)?;
-    let basket_entry = c.i64_array(max_baskets)?;
-    c.skip(1)?;
-    let basket_seek = c.i64_array(max_baskets)?;
+    let basket_bytes = if c.u8()? == 0 { Vec::new() } else { c.i32_array(max_baskets)? };
+    let basket_entry = if c.u8()? == 0 { Vec::new() } else { c.i64_array(max_baskets)? };
+    let basket_seek = match c.u8()? {
+        0 => Vec::new(),
+        1 | 2 => c.i64_array(max_baskets)?,
+        flag => return Err(c.error(format!("branch {name}: unexpected fBasketSeek array flag {flag}"))),
+    };
     // The kept baskets follow the last one in the file, and end the branch.
     let kept: i64 = embedded.iter().fold(0i64, |acc, b| acc.saturating_add(i64::from(b.nev_buf)));
     let mut next = basket_entry.get(write_basket.max(0) as usize).copied().unwrap_or_else(|| entries.saturating_sub(kept));
@@ -724,16 +736,17 @@ fn parse_branch(c: &mut Cursor, refs: &mut Refs, class: &str, end: usize, depth:
     if let Some(branch_end) = branch_version.end {
         c.seek(branch_end)?;
     }
-    let (class_name, element_type, streamer_type) = if element {
+    let (class_name, checksum, class_version, element_id, element_type, streamer_type) = if element {
         let class_name = c.string()?;
         let _parent = c.string()?;
         let _clones = c.string()?;
-        let _checksum = c.u32()?;
-        let _class_version = c.i16()?;
-        let _id = c.i32()?;
-        (class_name, c.i32()?, c.i32()?)
+        let checksum = c.u32()?;
+        // TBranchElement v8 and v9 store fClassVersion as Int_t (i32); v10 narrowed it to Version_t (i16).
+        let class_version = if kind_version >= 10 { c.i16()? as i32 } else { c.i32()? };
+        let element_id = c.i32()?;
+        (class_name, checksum, class_version, element_id, c.i32()?, c.i32()?)
     } else {
-        (String::new(), 0, -1)
+        (String::new(), 0, 0, -1, 0, -1)
     };
     c.seek(end)?;
     if write_basket < 0 || (write_basket as usize) > max_baskets {
@@ -764,6 +777,9 @@ fn parse_branch(c: &mut Cursor, refs: &mut Refs, class: &str, end: usize, depth:
         leaves,
         element_type,
         streamer_type,
+        checksum,
+        class_version,
+        element_id,
     })
 }
 
@@ -805,7 +821,7 @@ fn read_leaf(c: &mut Cursor, refs: &mut Refs, depth: usize) -> Result<Option<Lea
     }
     let _leaf_version = c.version()?;
     let base = c.version()?;
-    let (name, _title) = c.tnamed()?;
+    let (name, title) = c.tnamed()?;
     let len = c.i32()?;
     let _len_type = c.i32()?;
     let _offset = c.i32()?;
@@ -822,7 +838,7 @@ fn read_leaf(c: &mut Cursor, refs: &mut Refs, depth: usize) -> Result<Option<Lea
         element_type = c.i32()?;
     }
     c.seek(end)?;
-    let leaf = Leaf { name, class, len, unsigned, element_type, count };
+    let leaf = Leaf { name, title, class, len, unsigned, element_type, count };
     refs.leaves.insert(at, leaf.clone());
     Ok(Some(leaf))
 }
@@ -909,7 +925,7 @@ fn embedded_basket(c: &mut Cursor, index: usize, branch: &str) -> Result<Basket>
 pub fn entries_from_start(start: &[u8]) -> Option<i64> {
     let mut c = Cursor::new(start, 0);
     let first = c.u32().ok()?;
-    if first & crate::cursor::BYTE_COUNT_MASK == 0 || !(19..=20).contains(&c.u16().ok()?) {
+    if first & crate::cursor::BYTE_COUNT_MASK == 0 || !(16..=20).contains(&c.u16().ok()?) {
         return None;
     }
     c.tnamed().ok()?;
@@ -924,7 +940,7 @@ pub fn parse_tree(object: &[u8], origin: u64) -> Result<Tree> {
     let mut refs = Refs::default();
     let header = c.version()?;
     let version = header.version;
-    if !(19..=20).contains(&version) {
+    if !(16..=20).contains(&version) {
         return Err(Error::Unsupported(format!("TTree version {version}")));
     }
     let (name, title) = c.tnamed()?;
@@ -935,26 +951,34 @@ pub fn parse_tree(object: &[u8], origin: u64) -> Result<Tree> {
     let _tot_bytes = c.i64()?;
     let _zip_bytes = c.i64()?;
     let _saved_bytes = c.i64()?;
-    let _flushed_bytes = c.i64()?;
+    if version >= 18 {
+        let _flushed_bytes = c.i64()?;
+    }
     let _weight = c.f64()?;
     let _timer_interval = c.i32()?;
     let _scan_field = c.i32()?;
     let _update = c.i32()?;
-    let _default_entry_offset_len = c.i32()?;
-    let n_cluster_range = c.i32()?;
+    if version >= 17 {
+        let _default_entry_offset_len = c.i32()?;
+    }
+    let n_cluster_range = if version >= 19 { c.i32()? } else { 0 };
     let _max_entries = c.i64()?;
     let _max_entry_loop = c.i64()?;
     let _max_virtual_size = c.i64()?;
     let _auto_save = c.i64()?;
-    let _auto_flush = c.i64()?;
-    let _estimate = c.i64()?;
-    if n_cluster_range < 0 {
-        return Err(c.error(format!("negative fNClusterRange {n_cluster_range}")));
+    if version >= 18 {
+        let _auto_flush = c.i64()?;
     }
-    c.skip(1)?;
-    let _cluster_range_end = c.i64_array(n_cluster_range as usize)?;
-    c.skip(1)?;
-    let _cluster_size = c.i64_array(n_cluster_range as usize)?;
+    let _estimate = c.i64()?;
+    if version >= 19 {
+        if n_cluster_range < 0 {
+            return Err(c.error(format!("negative fNClusterRange {n_cluster_range}")));
+        }
+        let has_end = c.u8()?;
+        let _cluster_range_end = if has_end != 0 { c.i64_array(n_cluster_range as usize)? } else { Vec::new() };
+        let has_size = c.u8()?;
+        let _cluster_size = if has_size != 0 { c.i64_array(n_cluster_range as usize)? } else { Vec::new() };
+    }
     if version >= 20 {
         c.skip_versioned("TIOFeatures")?;
     }

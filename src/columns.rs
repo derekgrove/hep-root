@@ -17,11 +17,16 @@ use std::collections::HashMap;
 
 use sha2::{Digest, Sha256};
 
-use crate::cursor::{Cursor, BYTE_COUNT_MASK};
+use crate::bulk::NestedValues;
+use crate::cursor::{Cursor, BYTE_COUNT_MASK, STREAMED_MEMBER_WISE};
 use crate::error::{Error, Result};
 use crate::file::RootFile;
+use crate::float_pack::FloatPack;
 use crate::source::ByteSource;
 use crate::tree::{Branch, Tree};
+
+/// Maximum nesting depth supported for nested numeric `std::vector<...<T>...>` branches.
+pub const MAX_VECTOR_DEPTH: usize = 32;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
@@ -75,20 +80,59 @@ impl Kind {
 
 /// How the values of one entry of a branch are stored.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Layout {
     /// Back to back, big-endian, no header: scalars, fixed and counted arrays, members of split collections.
     Plain,
-    /// An unsplit `std::vector<T>`: `vector_values`.
+    /// An unsplit `std::vector<T>` of a basic numeric type: `vector_values`.
     Vector,
+    /// An unsplit nested numeric `std::vector<...<T>...>` of depth `>= 2`.
+    NestedVector { depth: usize },
+    /// A scalar `std::string` or `TString` (top-level or split member).
+    String,
+    /// An unsplit `std::vector<std::string>` or `std::vector<TString>`.
+    VectorString,
+    /// A `TLeafC` C-string branch.
+    CString,
+    /// An unsplit object branch (`TBranchElement` holding a non-string, non-vector class).
+    Object,
+    /// An unsplit `std::vector<Class>` branch of objects.
+    VectorObject,
 }
 
-/// How a branch's entries are laid out (whether or not its type is readable).
+/// How a branch's entries are laid out (whether or not its type is readable as a flat numeric column).
 pub fn layout(branch: &Branch) -> Layout {
-    if unsplit_object(branch) && vector_element(&branch.class_name).is_some() {
-        Layout::Vector
-    } else {
-        Layout::Plain
+    if crate::strings::is_tleafc(branch) {
+        return Layout::CString;
     }
+    if crate::strings::is_scalar_string_object(branch) {
+        return Layout::String;
+    }
+    if crate::strings::is_string_vector(branch) {
+        return Layout::VectorString;
+    }
+    if let Some((_, depth)) = nested_vector_info(branch) {
+        return Layout::NestedVector { depth };
+    }
+    if unsplit_object(branch) && branch.branches.is_empty() {
+        let class = branch.class_name.trim();
+        if let Some(element) = vector_element(class) {
+            if basic(element).is_some() {
+                return Layout::Vector;
+            }
+            if is_string_type_name(element) {
+                return Layout::VectorString;
+            }
+            return Layout::VectorObject;
+        }
+        if is_string_type_name(class) {
+            return Layout::String;
+        }
+        if !class.is_empty() {
+            return Layout::Object;
+        }
+    }
+    Layout::Plain
 }
 
 /// Why `branch` cannot be read, as an error naming it.
@@ -101,10 +145,88 @@ fn unsplit_object(branch: &Branch) -> bool {
     branch.kind == "TBranchElement" && matches!(branch.element_type, 0 | -1) && branch.streamer_type == -1
 }
 
+fn is_string_type_name(name: &str) -> bool {
+    matches!(name.trim().strip_prefix("std::").unwrap_or(name.trim()), "string" | "TString")
+}
+
 /// The `T` of a `vector<T>` class name (`vector<float>`, `std::vector<unsigned int>`).
-fn vector_element(class: &str) -> Option<&str> {
-    let bare = class.trim().strip_prefix("std::").unwrap_or(class.trim());
-    Some(bare.strip_prefix("vector<")?.strip_suffix('>')?.trim())
+pub(crate) fn vector_element(class: &str) -> Option<&str> {
+    let trimmed = class.trim();
+    let bare = trimmed.strip_prefix("std::").unwrap_or(trimmed);
+    let inner = bare.strip_prefix("vector<")?.strip_suffix('>')?;
+    let mut depth = 0i32;
+    let mut comma_at = None;
+    for (i, ch) in inner.char_indices() {
+        match ch {
+            '<' => depth += 1,
+            '>' => {
+                depth -= 1;
+                if depth < 0 {
+                    return None;
+                }
+            }
+            ',' if depth == 0 && comma_at.is_none() => comma_at = Some(i),
+            _ => {}
+        }
+    }
+    if depth != 0 {
+        return None;
+    }
+    let element = if let Some(comma) = comma_at {
+        let alloc = inner[comma + 1..].trim();
+        let alloc_bare = alloc.strip_prefix("std::").unwrap_or(alloc);
+        if !alloc_bare.starts_with("allocator<") {
+            return None;
+        }
+        inner[..comma].trim()
+    } else {
+        inner.trim()
+    };
+    (!element.is_empty()).then_some(element)
+}
+
+/// Parse a nested numeric vector class name `std::vector<...<T>...>` of depth `2..=MAX_VECTOR_DEPTH`.
+fn parse_nested_vector_class(class: &str) -> Option<(Kind, usize)> {
+    let mut cur = class.trim();
+    let mut depth = 0usize;
+    while let Some(inner) = vector_element(cur) {
+        depth += 1;
+        if depth > MAX_VECTOR_DEPTH {
+            return None;
+        }
+        cur = inner;
+    }
+    if depth >= 2 {
+        basic(cur).map(|kind| (kind, depth))
+    } else {
+        None
+    }
+}
+
+/// If `branch` is an unsplit nested numeric `std::vector<...<T>...>` (`2 <= depth <= MAX_VECTOR_DEPTH`),
+/// returns its leaf [`Kind`] and nesting depth.
+pub fn nested_vector_info(branch: &Branch) -> Option<(Kind, usize)> {
+    if !unsplit_object(branch) || !branch.branches.is_empty() {
+        return None;
+    }
+    parse_nested_vector_class(&branch.class_name)
+}
+
+/// Whether `branch` is an unsplit numeric `std::vector<...>` nested deeper than [`MAX_VECTOR_DEPTH`].
+pub(crate) fn nested_vector_too_deep(branch: &Branch) -> bool {
+    if !unsplit_object(branch) || !branch.branches.is_empty() {
+        return false;
+    }
+    let mut cur = branch.class_name.trim();
+    let mut depth = 0usize;
+    while let Some(inner) = vector_element(cur) {
+        depth += 1;
+        cur = inner;
+        if depth > MAX_VECTOR_DEPTH {
+            return true;
+        }
+    }
+    false
 }
 
 /// A basic C++ type by any of ROOT's spellings (the class names ROOT writes normalise `Int_t` to `int` but keep
@@ -161,7 +283,9 @@ fn column(branch: &Branch) -> std::result::Result<(Kind, Layout), String> {
         "TLeafI" => if u { Kind::U32 } else { Kind::I32 },
         "TLeafL" => if u { Kind::U64 } else { Kind::I64 },
         "TLeafF" => Kind::F32,
+        "TLeafF16" => Kind::F32,
         "TLeafD" => Kind::F64,
+        "TLeafD32" => Kind::F64,
         "TLeafC" => return Err("TLeafC: C strings are not read".into()),
         "TLeafElement" => {
             // TStreamerInfo codes; +20 marks a fixed-size array member.
@@ -171,10 +295,8 @@ fn column(branch: &Branch) -> std::result::Result<(Kind, Layout), String> {
                 2 => Kind::I16,
                 3 | 6 => Kind::I32,
                 4 | 16 => Kind::I64,
-                5 => Kind::F32,
-                8 => Kind::F64,
-                // Double32_t without a range is written as a float.
-                9 => Kind::F32,
+                5 | 19 => Kind::F32,
+                8 | 9 => Kind::F64,
                 11 => Kind::U8,
                 12 => Kind::U16,
                 13 | 15 => Kind::U32,
@@ -246,6 +368,156 @@ pub fn vector_values(kind: Kind, bytes: &[u8]) -> Result<Vec<f64>> {
     values(kind, c.bytes(count - 6)?)
 }
 
+/// Decode one entry of an unsplit nested numeric `std::vector<...<T>...>` (`depth` in `2..=MAX_VECTOR_DEPTH`).
+///
+/// The wire layout has a 10-byte outer STL header (`u32` byte count with `BYTE_COUNT_MASK`, `u16` version,
+/// `i32` outer length) followed recursively by `i32` inner counts and big-endian leaf values at the innermost
+/// level. Leaf values are stored little-endian in the returned [`NestedValues`].
+pub fn nested_vector_values(kind: Kind, depth: usize, bytes: &[u8]) -> Result<NestedValues> {
+    if !(2..=MAX_VECTOR_DEPTH).contains(&depth) {
+        return Err(Error::Unsupported(format!("nested std::vector depth {depth} outside 2..={MAX_VECTOR_DEPTH}")));
+    }
+    let mut out = NestedValues::empty(kind, depth);
+    append_nested_vector_entry(kind, depth, bytes, &mut out)?;
+    Ok(out)
+}
+
+/// Append one serialized entry of a nested numeric `std::vector<...<T>...>` into `out`.
+pub(crate) fn append_nested_vector_entry(kind: Kind, depth: usize, bytes: &[u8], out: &mut NestedValues) -> Result<()> {
+    if !(2..=MAX_VECTOR_DEPTH).contains(&depth) {
+        return Err(Error::Unsupported(format!("nested std::vector depth {depth} outside 2..={MAX_VECTOR_DEPTH}")));
+    }
+    let mut c = Cursor::new(bytes, 0);
+    let count = c.u32()?;
+    if count & BYTE_COUNT_MASK == 0 {
+        return Err(c.error("nested std::vector entry without a byte count"));
+    }
+    let byte_count = (count & !BYTE_COUNT_MASK) as usize;
+    if 4usize.checked_add(byte_count) != Some(bytes.len()) {
+        return Err(c.error(format!("nested std::vector entry of {} bytes disagrees with byte count {byte_count}", bytes.len())));
+    }
+    let version = c.u16()?;
+    if version & STREAMED_MEMBER_WISE != 0 {
+        return Err(Error::Unsupported(format!("member-wise nested std::vector (version {version:#x}) is not supported")));
+    }
+    decode_nested_level(&mut c, kind, 0, depth, out)?;
+    if !c.at_end() {
+        return Err(c.error(format!("nested std::vector entry has {} trailing bytes", c.remaining())));
+    }
+    Ok(())
+}
+
+fn decode_nested_level(c: &mut Cursor, kind: Kind, level: usize, depth: usize, out: &mut NestedValues) -> Result<()> {
+    let n = c.i32()?;
+    let n = usize::try_from(n).map_err(|_| c.error(format!("negative nested std::vector length {n} at level {level}")))?;
+    let width = kind.size();
+    if level + 1 == depth {
+        let need = n.checked_mul(width).ok_or_else(|| c.error("nested std::vector byte length overflow"))?;
+        if need > c.remaining() {
+            return Err(c.error(format!("nested std::vector claims {n} {} values ({need} bytes) in {} remaining bytes", kind.name(), c.remaining())));
+        }
+        let raw = c.bytes(need)?;
+        let at = out.bytes.len();
+        out.bytes.extend_from_slice(raw);
+        if width > 1 {
+            out.bytes[at..].chunks_exact_mut(width).for_each(<[u8]>::reverse);
+        }
+        let prev = *out.offsets[level].last().unwrap_or(&0);
+        let next = prev.checked_add(n).ok_or_else(|| c.error("nested std::vector offset overflow"))?;
+        out.offsets[level].push(next);
+    } else {
+        // Every child vector begins with at least a 4-byte i32 count.
+        let min_bytes = n.checked_mul(4).ok_or_else(|| c.error("nested std::vector child count overflow"))?;
+        if min_bytes > c.remaining() {
+            return Err(c.error(format!("nested std::vector claims {n} sub-vectors at level {level} in {} remaining bytes", c.remaining())));
+        }
+        let prev = *out.offsets[level].last().unwrap_or(&0);
+        let next = prev.checked_add(n).ok_or_else(|| c.error("nested std::vector offset overflow"))?;
+        out.offsets[level].push(next);
+        for _ in 0..n {
+            decode_nested_level(c, kind, level + 1, depth, out)?;
+        }
+    }
+    Ok(())
+}
+
+/// If `branch` is a ROOT compressed float leaf (`Float16_t` or `Double32_t`), returns
+/// `Some(true)` for `Float16_t` and `Some(false)` for `Double32_t`.
+pub(crate) fn packed_float_kind(branch: &Branch) -> Option<bool> {
+    if branch.kind == "TBranchElement" && (matches!(branch.element_type, 3 | 4) || unsplit_object(branch)) {
+        return None;
+    }
+    let [leaf] = branch.leaves.as_slice() else { return None };
+    match leaf.class.as_str() {
+        "TLeafF16" => Some(true),
+        "TLeafD32" => Some(false),
+        "TLeafElement" => {
+            let code = if (21..40).contains(&leaf.element_type) { leaf.element_type - 20 } else { leaf.element_type };
+            match code {
+                19 => Some(true),
+                9 => Some(false),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+fn strip_array_dims(name: &str) -> &str {
+    name.split('[').next().unwrap_or(name)
+}
+
+fn leaf_range_title(title: &str, is_float16: bool) -> Option<&str> {
+    let tag = if is_float16 { 'f' } else { 'd' };
+    if let Some((_, rest)) = title.split_once('/') {
+        if let Some(after) = rest.strip_prefix(tag) {
+            let after = after.trim_start();
+            if after.starts_with('[') {
+                return Some(after);
+            }
+        }
+    }
+    let trimmed = title.trim_start();
+    trimmed.starts_with('[').then_some(trimmed)
+}
+
+/// Resolve the [`FloatPack`] wire encoding for a `Float16_t` or `Double32_t` branch, consulting
+/// the leaf/branch title (for `TLeafF16`/`TLeafD32`) or the file's `TStreamerInfo` table (for
+/// split `TLeafElement` members). Returns `Ok(None)` for ordinary non-packed branches.
+pub(crate) fn resolve_float_pack<S: ByteSource>(file: &RootFile<S>, branch: &Branch) -> Result<Option<FloatPack>> {
+    let Some(is_float16) = packed_float_kind(branch) else {
+        return Ok(None);
+    };
+    let leaf = &branch.leaves[0];
+    if leaf.class == "TLeafF16" || leaf.class == "TLeafD32" {
+        let title = leaf_range_title(&leaf.title, is_float16)
+            .or_else(|| leaf_range_title(&branch.title, is_float16))
+            .unwrap_or("");
+        return Ok(Some(FloatPack::from_title(title, is_float16)?));
+    }
+    let mut found: Option<String> = None;
+    if !branch.class_name.is_empty() {
+        let table = file.streamer_table()?;
+        let ver = Some(branch.class_version);
+        let sum = (branch.checksum != 0).then_some(branch.checksum);
+        let bname = strip_array_dims(&branch.name);
+        let lname = strip_array_dims(&leaf.name);
+        if let Some(t) = table
+            .member_title(&branch.class_name, ver, sum, bname)
+            .or_else(|| table.member_title(&branch.class_name, ver, sum, lname))
+        {
+            found = Some(t.to_string());
+        }
+    }
+    let title = match found.as_deref() {
+        Some(t) => t,
+        None if branch.title.trim_start().starts_with('[') => branch.title.as_str(),
+        None if leaf.title.trim_start().starts_with('[') => leaf.title.as_str(),
+        None => "",
+    };
+    Ok(Some(FloatPack::from_title(title, is_float16)?))
+}
+
 /// One integer scalar entry of a branch of type `kind`: any integer width and signedness, or an integral float or
 /// double (an event number stored as a double is read as that number, never as its bit pattern). A fraction, a
 /// negative value, or an entry that is not exactly one value is an error, saying why.
@@ -285,6 +557,9 @@ pub fn integer(branch: &Branch, bytes: &[u8]) -> Result<u64> {
     if layout(branch) == Layout::Vector {
         return Err(refused(branch, "a vector, not one number per entry".into()));
     }
+    if packed_float_kind(branch).is_some() {
+        return Err(refused(branch, "compressed float leaf cannot be decoded as an integer".into()));
+    }
     integer_value(Kind::of(branch)?, bytes).map_err(|why| refused(branch, why))
 }
 
@@ -292,7 +567,7 @@ pub fn integer(branch: &Branch, bytes: &[u8]) -> Result<u64> {
 /// 2^31 in a signed 32-bit column) is its unsigned 32-bit value. Other types keep `integer`'s refusal of a negative
 /// value: a 64-bit column does not wrap, so -1 there is a placeholder, not an event number.
 pub fn event_number(branch: &Branch, bytes: &[u8]) -> Result<u64> {
-    if layout(branch) == Layout::Vector || Kind::of(branch)? != Kind::I32 {
+    if layout(branch) == Layout::Vector || packed_float_kind(branch).is_some() || Kind::of(branch)? != Kind::I32 {
         return integer(branch, bytes);
     }
     integer_value(Kind::U32, bytes).map_err(|why| refused(branch, why))
@@ -312,6 +587,7 @@ pub struct BranchInfo {
 
 /// The shape of a branch's values per entry.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum Shape {
     /// One value.
     Scalar,
@@ -325,6 +601,16 @@ pub enum Shape {
     Fixed(usize),
     /// An unsplit `std::vector` of this type (as many values as the vector holds).
     Vector(Kind),
+    /// An unsplit nested `std::vector<...<T>...>` of depth `>= 2`.
+    NestedVector { kind: Kind, depth: usize },
+    /// A scalar string (`std::string`, `TString`, scalar split string member, or `TLeafC`).
+    String,
+    /// An unsplit `std::vector<std::string>` or `std::vector<TString>`.
+    VectorString,
+    /// An unsplit object of class `class`.
+    Object { class: String },
+    /// An unsplit `std::vector<class>` of objects.
+    VectorObject { class: String },
     /// Not read, and why (naming the type).
     Unreadable { reason: String },
 }
@@ -374,15 +660,44 @@ pub fn inventory(tree: &Tree) -> Vec<BranchInfo> {
         let split_member = branch.kind == "TBranchElement" && matches!(branch.element_type, 31 | 41);
         let (type_name, shape) = match column(branch) {
             Err(reason) => {
-                // A member of a split object or collection (a basic or streamed member, not a whole object).
-                let type_name = if split_member || (branch.kind == "TBranchElement" && branch.streamer_type != -1) {
-                    format!("{} member", branch.class_name)
-                } else if !branch.class_name.is_empty() {
-                    branch.class_name.clone()
+                if let Some((kind, depth)) = nested_vector_info(branch) {
+                    let type_name = format!("{}{}{}", "vector<".repeat(depth), kind.name(), ">".repeat(depth));
+                    (type_name, Shape::NestedVector { kind, depth })
+                } else if crate::strings::is_tleafc(branch) {
+                    ("TLeafC".to_string(), Shape::String)
+                } else if crate::strings::is_scalar_string_object(branch) {
+                    let type_name = if branch.streamer_type == -1 {
+                        branch.class_name.clone()
+                    } else if branch.streamer_type == 65 {
+                        "TString".to_string()
+                    } else {
+                        "string".to_string()
+                    };
+                    (type_name, Shape::String)
+                } else if crate::strings::is_string_vector(branch) {
+                    (branch.class_name.clone(), Shape::VectorString)
+                } else if unsplit_object(branch) && branch.branches.is_empty() && !branch.class_name.trim().is_empty() {
+                    let class = branch.class_name.trim();
+                    if let Some(element) = vector_element(class) {
+                        if vector_element(element).is_none() {
+                            (branch.class_name.clone(), Shape::VectorObject { class: element.to_string() })
+                        } else {
+                            (branch.class_name.clone(), Shape::Unreadable { reason })
+                        }
+                    } else {
+                        (branch.class_name.clone(), Shape::Object { class: class.to_string() })
+                    }
                 } else {
-                    branch.leaves.iter().map(|l| l.class.as_str()).collect::<Vec<_>>().join(", ")
-                };
-                (type_name, Shape::Unreadable { reason })
+                    // A member of a split object or collection (a basic or streamed member, not a whole object).
+                    let type_name = if split_member || (branch.kind == "TBranchElement" && branch.streamer_type != -1) {
+                        format!("{} member", branch.class_name)
+                    } else if !branch.class_name.is_empty() {
+                        branch.class_name.clone()
+                    } else {
+                        branch.leaves.iter().map(|l| l.class.as_str()).collect::<Vec<_>>().join(", ")
+                    };
+                    (type_name, Shape::Unreadable { reason })
+                }
             }
             Ok((kind, Layout::Vector)) => (format!("vector<{}>", kind.name()), Shape::Vector(kind)),
             Ok((kind, Layout::Plain)) => {
@@ -399,6 +714,7 @@ pub fn inventory(tree: &Tree) -> Vec<BranchInfo> {
                     (None, len) => (format!("{}[{len}]", kind.name()), Shape::Fixed(len)),
                 }
             }
+            Ok((_, _)) => (branch.class_name.clone(), Shape::Unreadable { reason: "unexpected column layout".into() }),
         };
         let shape = if unique { shape } else { Shape::Unreadable { reason: format!("another branch comes first with the path {path}") } };
         out.push(BranchInfo { path, type_name, shape });
@@ -455,15 +771,26 @@ pub fn u32_items(item: &[u8]) -> Vec<u32> {
 }
 
 impl<S: ByteSource> RootFile<S> {
-    /// Every value of one entry of a basic-type branch or `std::vector` of
-    /// one, as `f64` (exact for every type but 64-bit integers above 2^53; use
-    /// `read_u64` for those).
+    /// Every value of one entry of a basic-type branch, compressed float (`Float16_t` / `Double32_t`),
+    /// or `std::vector` of a basic type, as `f64` (exact for every type but 64-bit integers above 2^53;
+    /// use `read_u64` for those).
     pub fn read_values(&self, branch: &Branch, entry: i64) -> Result<Vec<f64>> {
         let (kind, layout) = column(branch).map_err(|why| refused(branch, why))?;
         let bytes = self.read_entry(branch, entry)?;
+        if let Some(pack) = resolve_float_pack(self, branch)? {
+            let width = pack.wire_size();
+            if !bytes.len().is_multiple_of(width) {
+                return Err(Error::format(0, format!("{} bytes are not a whole number of {width}-byte packed floats", bytes.len())));
+            }
+            return bytes
+                .chunks_exact(width)
+                .map(|chunk| if kind == Kind::F32 { pack.decode_f32(chunk).map(f64::from) } else { pack.decode_f64(chunk) })
+                .collect();
+        }
         match layout {
             Layout::Plain => values(kind, &bytes),
             Layout::Vector => vector_values(kind, &bytes),
+            _ => Err(refused(branch, "not a flat or 1D vector numeric column".into())),
         }
     }
 
@@ -616,7 +943,7 @@ mod tests {
         b.class_name = class.into();
         b.element_type = element_type;
         b.streamer_type = streamer_type;
-        b.leaves = vec![crate::tree::Leaf { name: "b".into(), class: leaf.0.into(), len: 1, unsigned: false, element_type: leaf.1, count: None }];
+        b.leaves = vec![crate::tree::Leaf { name: "b".into(), title: String::new(), class: leaf.0.into(), len: 1, unsigned: false, element_type: leaf.1, count: None }];
         b
     }
 
@@ -671,6 +998,34 @@ mod tests {
         assert_eq!((Kind::of(&member).unwrap(), layout(&member)), (Kind::F64, Layout::Plain));
         let object_member = branch("TBranchElement", "TLorentzVector", 31, 61, ("TLeafElement", 61));
         assert_eq!(Kind::of(&object_member).unwrap_err().to_string(), "unsupported ROOT layout: branch b: streamer type 61 (an object) is not a basic type");
+        // Layout & Shape classification for non-flat branches
+        assert_eq!(layout(&vector("vector<vector<float> >")), Layout::NestedVector { depth: 2 });
+        assert_eq!(layout(&vector("vector<string>")), Layout::VectorString);
+        assert_eq!(layout(&vector("vector<TString>")), Layout::VectorString);
+        assert_eq!(layout(&vector("vector<TLorentzVector>")), Layout::VectorObject);
+        assert_eq!(layout(&vector("TLorentzVector")), Layout::Object);
+        assert_eq!(layout(&string), Layout::String);
+        assert_eq!(layout(&branch("TBranch", "", 0, -1, ("TLeafC", -1))), Layout::CString);
+        // Float16_t and Double32_t leaves
+        assert_eq!(Kind::of(&branch("TBranch", "", 0, -1, ("TLeafF16", -1))).unwrap(), Kind::F32);
+        assert_eq!(Kind::of(&branch("TBranch", "", 0, -1, ("TLeafD32", -1))).unwrap(), Kind::F64);
+        assert_eq!(Kind::of(&branch("TBranchElement", "S", 0, 19, ("TLeafElement", 19))).unwrap(), Kind::F32);
+        assert_eq!(Kind::of(&branch("TBranchElement", "S", 0, 39, ("TLeafElement", 39))).unwrap(), Kind::F32);
+        assert_eq!(Kind::of(&branch("TBranchElement", "S", 0, 9, ("TLeafElement", 9))).unwrap(), Kind::F64);
+        assert_eq!(Kind::of(&branch("TBranchElement", "S", 0, 29, ("TLeafElement", 29))).unwrap(), Kind::F64);
+        // Inventory Shape variants for objects, strings, and nested vectors
+        let mut tree = crate::tree::Tree::with_branches("t", &[]);
+        let mut obj = vector("TLorentzVector");
+        obj.name = "p4".into();
+        let mut vobj = vector("vector<TLorentzVector>");
+        vobj.name = "jets".into();
+        let mut vv = vector("vector<vector<double> >");
+        vv.name = "mat".into();
+        tree.branches = vec![obj, vobj, vv];
+        let inv = inventory(&tree);
+        assert_eq!(inv[0].shape, Shape::Object { class: "TLorentzVector".into() });
+        assert_eq!(inv[1].shape, Shape::VectorObject { class: "TLorentzVector".into() });
+        assert_eq!(inv[2].shape, Shape::NestedVector { kind: Kind::F64, depth: 2 });
     }
 
     #[test]

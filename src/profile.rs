@@ -19,8 +19,8 @@
 
 use crate::cursor::Cursor;
 use crate::error::{Error, Result};
-use crate::histogram::{close, outer, read_histogram1d, read_histogram2d, record, whole, Histogram1D, Histogram2D, Layout};
-use crate::streamed::array_f64;
+use crate::histogram::{close, outer, read_histogram, read_histogram1d, read_histogram2d, record, whole, AnyHistogram, Histogram1D, Histogram2D, Histogram3D, Layout};
+use crate::streamed::{array_f64, counted_version, exact};
 
 /// `TProfile::fErrorMode`, set by the option of `TProfile::BuildOptions` / `SetErrorOption`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -138,6 +138,21 @@ pub struct Profile2D {
     pub tsumwz2: f64,
 }
 
+/// A `TProfile3D`, as written.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Profile3D {
+    /// The `TH3D` base, with `class_name` `TProfile3D`: its contents are sums of weight times t.
+    pub histogram: Histogram3D,
+    /// Per cell, in the base's global-bin order (`Histogram3D::cell`); `sum_wy` and `sum_wy2` hold t.
+    pub bins: ProfileBins,
+    /// `fTmin`, `fTmax`.
+    pub t_min: f64,
+    pub t_max: f64,
+    /// `fTsumwt`, `fTsumwt2`.
+    pub tsumwt: f64,
+    pub tsumwt2: f64,
+}
+
 fn error_mode(c: &Cursor, mode: i32) -> Result<ProfileErrorMode> {
     Ok(match mode {
         0 => ProfileErrorMode::Mean,
@@ -208,4 +223,26 @@ pub fn parse_profile2d(class: &str, object: &[u8], origin: u64) -> Result<Profil
     close(&mut c, end, "TProfile2D", version)?;
     whole(&c, layout, class)?;
     Ok(Profile2D { histogram, bins, z_min, z_max, tsumwz, tsumwz2 })
+}
+
+/// The `TProfile3D` in a key's object bytes (`RootFile::read_object`); `class` is the key's class name.
+pub fn parse_profile3d(class: &str, object: &[u8], origin: u64) -> Result<Profile3D> {
+    let mut c = Cursor::new(object, origin);
+    if class != "TProfile3D" {
+        return Err(c.error(format!("{class} is not a TProfile3D")));
+    }
+    let (version, end) = counted_version(&mut c, "TProfile3D")?;
+    if !(7..=8).contains(&version) {
+        return Err(Error::Unsupported(format!("TProfile3D class version {version}")));
+    }
+    let (AnyHistogram::Three(mut histogram), base_layout) = read_histogram(&mut c, "TH3D")? else {
+        return Err(c.error("TProfile3D base TH3D did not read as three dimensions"));
+    };
+    if base_layout != Layout::Root {
+        return Err(Error::Unsupported("TProfile3D with non-ROOT base layout".into()));
+    }
+    histogram.class_name = class.to_string();
+    let (bins, t_min, t_max, tsumwt, tsumwt2) = profile_members(&mut c, &histogram.contents, &histogram.sumw2, Layout::Root)?;
+    exact(&mut c, end, "TProfile3D", version)?;
+    Ok(Profile3D { histogram, bins, t_min, t_max, tsumwt, tsumwt2 })
 }

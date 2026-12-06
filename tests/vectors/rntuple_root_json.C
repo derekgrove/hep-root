@@ -14,6 +14,8 @@
 #include <ROOT/RNTuple.hxx>
 #include <ROOT/RNTupleReader.hxx>
 #include <ROOT/RNTupleTypes.hxx>
+#include <TBufferJSON.h>
+#include <TClass.h>
 #include <TFile.h>
 #include <TInterpreter.h>
 #include <TKey.h>
@@ -145,6 +147,11 @@ void Value(std::ostream &os, const ROOT::RFieldBase::RValue &value)
          Value(os, parts[k]);
       }
       os << ']';
+   } else if (structure == ROOT::ENTupleStructure::kStreamer) {
+      TClass *cl = TClass::GetClass(type.c_str());
+      if (!cl)
+         throw std::runtime_error("no TClass for streamer type " + type);
+      os << TBufferJSON::ConvertToJSON(value.GetPtr<void>().get(), cl, TBufferJSON::kNoSpaces);
    } else if (parts.size() == 1) {
       // An enum or std::atomic: its one subfield.
       Value(os, parts[0]);

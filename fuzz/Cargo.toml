@@ -72,3 +72,17 @@ path = "fuzz_targets/file_tree.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "analysis"
+path = "fuzz_targets/analysis.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "update"
+path = "fuzz_targets/update.rs"
+test = false
+doc = false
+bench = false

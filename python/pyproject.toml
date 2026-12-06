@@ -1,0 +1,38 @@
+[build-system]
+requires = ["maturin>=1.15,<2"]
+build-backend = "maturin"
+
+[project]
+name = "hep-root"
+dynamic = ["version"]
+description = "Pure-Rust ROOT file I/O for Python complementing uproot: RooFit workspaces/fit results without ROOT, TEfficiency, Format 1.0 RNTuple reading & writing, safe UPDATE mode, and GIL-free bulk reads into NumPy, PyArrow, Awkward Array, and Polars."
+readme = "README.md"
+license = "MIT"
+# PEP 639 auto-discovers `LICENSE` for wheels without colliding with the parent crate's `LICENSE` in `maturin sdist`.
+authors = [{ name = "Derek Grove", email = "derek.william.grove@cern.ch" }]
+keywords = ["root", "cern", "hep", "ttree", "rntuple", "roofit", "physics", "numpy", "pyarrow"]
+classifiers = [
+    "Intended Audience :: Science/Research",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Python :: 3.14",
+    "Programming Language :: Rust",
+    "Topic :: Scientific/Engineering :: Physics",
+    "Typing :: Typed",
+]
+requires-python = ">=3.11"
+dependencies = ["numpy"]
+
+[project.urls]
+Repository = "https://gitlab.cern.ch/dgrove/hep-root"
+Documentation = "https://gitlab.cern.ch/dgrove/hep-root/-/blob/main/python/README.md"
+
+[project.optional-dependencies]
+all = ["awkward", "pyarrow", "polars"]
+
+[tool.maturin]
+python-source = "python"
+module-name = "hep_root._hep_root"
+features = ["pyo3/extension-module"]

@@ -19,9 +19,6 @@ import subprocess
 import sys
 import tempfile
 
-import awkward as ak
-import uproot
-
 
 def plain(value):
     """An uproot value as rntuple_json writes it: lists, dicts, numbers, strings, None."""
@@ -47,6 +44,8 @@ def members(record):
     place, as uproot lists them."""
     out = []
     for name, value in record.items():
+        if name == "_typename":
+            continue
         if name.startswith(":_") and isinstance(value, dict):
             out.extend(members(value))
         else:
@@ -145,17 +144,24 @@ def main():
     parser.add_argument("--first", type=int, default=0)
     parser.add_argument("--last", type=int, default=None, help="entries read stop here (default: all)")
     parser.add_argument("--root", help="the root executable, to compare with ROOT's RNTupleReader too")
+    parser.add_argument("--no-uproot", action="store_true", help="skip uproot and compare only against --root")
+    parser.add_argument("--strict", action="store_true", help="also fail on any refused field or reader failure")
     parser.add_argument("--library", action="append", default=[], help="a library ROOT loads first (dictionaries)")
     args = parser.parse_args()
+    if args.no_uproot and not args.root:
+        parser.error("--no-uproot requires --root")
     last = args.last if args.last is not None else 2**63
-    references = ["uproot"] + (["ROOT"] if args.root else [])
+    references = ([] if args.no_uproot else ["uproot"]) + (["ROOT"] if args.root else [])
+    if "uproot" in references:
+        import awkward as ak
+        import uproot
     totals = {r: {"fields": 0, "values": 0, "differences": 0, "failures": 0} for r in references}
     counts = {"files": 0, "rntuples": 0, "fields read": 0, "refused": 0}
     for path in args.files:
         lines = subprocess.run([args.binary, path, str(args.first), str(last)], capture_output=True, text=True, check=True).stdout.splitlines()
         ours = [json.loads(line) for line in lines]
         counts["files"] += 1
-        file = uproot.open(path)
+        file = uproot.open(path) if "uproot" in references else None
         theirs_root = root_values(args.root, args.library, path, args.first, last, [n["name"] for n in ours]) if args.root else {}
         report = []
         for ntuple in ours:
@@ -203,7 +209,10 @@ def main():
     print("hep-root: " + " ".join(f"{k}={v}" for k, v in counts.items()))
     for reference, t in totals.items():
         print(f"against {reference}: " + " ".join(f"{k}={v}" for k, v in t.items()))
-    return 1 if any(t["differences"] for t in totals.values()) else 0
+    failed = any(t["differences"] for t in totals.values())
+    if args.strict:
+        failed = failed or counts["refused"] > 0 or any(t["failures"] for t in totals.values())
+    return 1 if failed else 0
 
 
 if __name__ == "__main__":

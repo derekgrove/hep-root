@@ -1,26 +1,27 @@
 //! RNTuples (`ROOT::RNTuple`, format version 1, which ROOT writes since 6.34): the schema (`RootFile::rntuple`,
-//! `rntuple_at`) and the values of any field over a range of entries (`RootFile::read_field`), from a local file or
-//! by byte range.
+//! `rntuple_at`), the values of any field over a range of entries (`RootFile::read_field`), from a local file or
+//! by byte range, and a pure-Rust Format 1.0 writer ([`RNTupleFileWriter`]).
 //!
 //! Opening an RNTuple reads its anchor, its header and footer envelopes and the page lists of its cluster groups
-//! (three coalesced reads); every checksum the format carries is verified (the anchor's, each envelope's, and each
-//! page's when the page list says it has one). Reading a field fetches only the pages its columns need for the
-//! entries asked, all of them in one coalesced read per level of nested collections, and returns them as
-//! `FieldData`: numbers as `Values`, strings, collections as offsets and items, records as their members,
-//! optionals with their validity, variants with their tags. The values of fields whose types this reader does not
-//! interpret (fields stored by the ROOT streamer, unknown column types or field structures) are refused with
-//! `Error::Unsupported` naming the field and its type; the rest of the RNTuple reads as usual.
+//! (three coalesced reads, plus a second coalesced read for any multi-key chunked blobs); every checksum the format
+//! carries is verified (the anchor's, each envelope's, and each page's when the page list says it has one). Reading
+//! a field fetches only the pages its columns need for the entries asked, all of them in one coalesced read per level
+//! of nested collections (two when pages span multiple keys), and returns them as `FieldData`: numbers as `Values`,
+//! strings, collections as offsets and items, records as their members, optionals with their validity, variants with
+//! their tags, and ROOT-streamer-encoded objects as `Streamed`. The values of fields whose types this reader does not
+//! interpret (unknown column types or field structures) are refused with `Error::Unsupported` naming the field and
+//! its type; the rest of the RNTuple reads as usual.
 //!
 //! Refused when the RNTuple is opened: the pre-release format (`ROOT::Experimental::RNTuple`, format 0.x), a format
 //! epoch above 1, any feature flag (format 1.0 defines none), sharded clusters, DAOS and other locators that are not
-//! file ranges, blobs longer than the anchor's maximum key size (split over several keys), and field trees deeper
-//! than [`MAX_FIELD_DEPTH`].
+//! file ranges, and field trees deeper than [`MAX_FIELD_DEPTH`].
 
 mod column;
 mod format;
 mod read;
 #[cfg(test)]
 mod tests;
+pub(crate) mod write;
 
 use std::borrow::Cow;
 use std::collections::BTreeMap;
@@ -30,12 +31,14 @@ pub use format::{parse_anchor, Anchor, Locator, Page};
 #[doc(hidden)]
 pub use format::xxh3;
 pub use read::FieldData;
+pub use write::{ColumnEncoding, EntryValue, FieldSpec, RNTupleFileWriter, RNTupleSchema, RNTupleWriteOptions, DEFAULT_PAGE_SIZE};
 
 use crate::decompress::decompress;
 use crate::error::{Error, Result};
 use crate::file::{Key, RootFile};
 use crate::source::ByteSource;
-use format::{ColumnPages, ColumnRecord, FieldRecord, Schema};
+use crate::streamer_info::StreamerInfo;
+use format::{parse_extra_streamer_infos, ColumnPages, ColumnRecord, FieldRecord, Schema, EXTRA_STREAMER_INFO_LIST};
 
 /// The deepest field tree read: a top-level field is at depth 1, its subfields at 2, and so on. Deeper schemas are
 /// refused when the RNTuple is opened, as reading a field takes stack in proportion to its depth. Real schemas nest
@@ -64,7 +67,7 @@ pub enum Structure {
     Record,
     /// A `std::variant`.
     Variant,
-    /// An object stored by the ROOT streamer (not read).
+    /// An object stored by the ROOT streamer (`FieldData::Streamed`).
     Streamer,
     /// A structural role this format version does not define.
     Unknown(u16),
@@ -197,6 +200,9 @@ pub struct RNTuple {
     pub columns: Vec<Column>,
     /// Every cluster, in entry order.
     pub clusters: Vec<Cluster>,
+    /// `TStreamerInfo` records carried in header and footer extension `extra_type_info` records (for
+    /// `Structure::Streamer` fields).
+    pub streamer_infos: Vec<StreamerInfo>,
 }
 
 impl RNTuple {
@@ -290,7 +296,15 @@ fn structure(code: u16) -> Structure {
 
 /// Adds a schema description (the header's, or the footer's extension) to the fields and columns so far: field IDs
 /// and physical column IDs continue from those before.
-fn add_schema(fields: &mut Vec<Field>, columns: &mut Vec<Column>, aliases: &mut Vec<(usize, usize)>, schema: Schema, extension: bool) -> Result<()> {
+fn add_schema(
+    fields: &mut Vec<Field>,
+    columns: &mut Vec<Column>,
+    aliases: &mut Vec<(usize, usize)>,
+    streamer_infos: &mut Vec<StreamerInfo>,
+    schema: Schema,
+    extension: bool,
+    at: u64,
+) -> Result<()> {
     let base = fields.len();
     for (i, record) in schema.fields.into_iter().enumerate() {
         let FieldRecord { field_version, type_version, parent, structure: code, name, type_name, type_alias, description, repetitions, source, checksum } = record;
@@ -315,6 +329,11 @@ fn add_schema(fields: &mut Vec<Field>, columns: &mut Vec<Column>, aliases: &mut 
         });
     }
     aliases.extend(schema.aliases.into_iter().map(|(physical, field)| (physical as usize, field as usize)));
+    for extra in schema.extra_type_info {
+        if extra.content_id == EXTRA_STREAMER_INFO_LIST {
+            streamer_infos.extend(parse_extra_streamer_infos(&extra.content, at)?);
+        }
+    }
     Ok(())
 }
 
@@ -483,37 +502,111 @@ pub(crate) fn read_spans<B: ByteSource + ?Sized>(source: &B, spans: &[(u64, u64)
         .collect()
 }
 
+/// Blobs `(offset, size)` of `source`, reassembling any blob longer than `max_key_size` across its continuation
+/// keys (`RMiniFileReader::ReadBuffer` / `RNTupleFileWriter::WriteBlob`): when `max_key_size > 0` and
+/// `size > max_key_size`, the first key at `offset` holds `max_key_size` bytes whose tail carries `n` little-endian
+/// `u64` offsets to the extra chunks (`n = ceil((size - m) / (m - 8))`, `8 * n <= m`), and the first `m - 8 * n`
+/// bytes followed by the `n` extra chunks (each `min(m, remaining)` bytes) form the blob. All first chunks are read
+/// in one coalesced `read_spans` call, and all extra chunks (when any blob is chunked) in a second coalesced call.
+pub(crate) fn read_blobs<B: ByteSource + ?Sized>(source: &B, blobs: &[(u64, u64)], max_key_size: u64, what: &str) -> Result<Vec<Vec<u8>>> {
+    enum Plan {
+        Single,
+        Chunked { offset: u64, size: usize, first_data: usize, extra_chunks: usize },
+    }
+    let file_size = source.len();
+    let mut plans = Vec::with_capacity(blobs.len());
+    let mut first_spans = Vec::with_capacity(blobs.len());
+    let mut any_chunked = false;
+    for &(offset, size) in blobs {
+        if max_key_size == 0 || size <= max_key_size {
+            plans.push(Plan::Single);
+            first_spans.push((offset, size));
+            continue;
+        }
+        let m = max_key_size;
+        if m <= 8 {
+            return Err(Error::format(offset, format!("{what}: chunked blob of {size} bytes with maximum key size {m} (must exceed 8)")));
+        }
+        if size > file_size {
+            return Err(Error::format(offset, format!("{what} of {size} bytes at byte {offset} runs past the end of the file ({file_size} bytes)")));
+        }
+        let size_usize = usize::try_from(size).map_err(|_| Error::format(offset, format!("{what} of {size} bytes overflows addressable memory")))?;
+        let _ = usize::try_from(m).map_err(|_| Error::format(offset, format!("{what}: maximum key size {m} overflows addressable memory")))?;
+        let n = (size - m).div_ceil(m - 8);
+        let offsets_bytes = n
+            .checked_mul(8)
+            .filter(|&t| t <= m)
+            .ok_or_else(|| Error::format(offset, format!("{what} of {size} bytes requires {n} extra chunks, whose offsets do not fit in maximum key size {m}")))?;
+        let first_data = (m - offsets_bytes) as usize;
+        let extra_chunks = usize::try_from(n).map_err(|_| Error::format(offset, format!("{what}: {n} extra chunks overflow")))?;
+        plans.push(Plan::Chunked { offset, size: size_usize, first_data, extra_chunks });
+        first_spans.push((offset, m));
+        any_chunked = true;
+    }
+    let first_raws = read_spans(source, &first_spans, what)?;
+    if !any_chunked {
+        return Ok(first_raws);
+    }
+    let mut extra_spans = Vec::new();
+    for (plan, first) in plans.iter().zip(&first_raws) {
+        if let &Plan::Chunked { offset, size, first_data, extra_chunks } = plan {
+            let tail = first
+                .get(first_data..)
+                .filter(|t| t.len() == extra_chunks * 8)
+                .ok_or_else(|| Error::format(offset, format!("{what}: first chunk shorter than expected")))?;
+            let mut remaining = (size - first_data) as u64;
+            for raw_off in tail.chunks_exact(8) {
+                let chunk_off = u64::from_le_bytes(raw_off.try_into().unwrap());
+                let chunk_len = remaining.min(max_key_size);
+                remaining -= chunk_len;
+                extra_spans.push((chunk_off, chunk_len));
+            }
+            if remaining != 0 {
+                return Err(Error::format(offset, format!("{what}: chunked blob of {size} bytes left {remaining} bytes unaccounted for")));
+            }
+        }
+    }
+    let extra_raws = read_spans(source, &extra_spans, what)?;
+    let mut extras = extra_raws.into_iter();
+    let mut out = Vec::with_capacity(plans.len());
+    for (plan, first) in plans.into_iter().zip(first_raws) {
+        match plan {
+            Plan::Single => out.push(first),
+            Plan::Chunked { size, first_data, extra_chunks, .. } => {
+                let mut buf = Vec::with_capacity(size);
+                buf.extend_from_slice(&first[..first_data]);
+                for _ in 0..extra_chunks {
+                    buf.extend_from_slice(&extras.next().expect("extra chunk present"));
+                }
+                debug_assert_eq!(buf.len(), size);
+                out.push(buf);
+            }
+        }
+    }
+    Ok(out)
+}
+
 /// The RNTuple `name` whose anchor is `anchor`, its envelopes read from `source`: what `RootFile::rntuple` does once
 /// it has the anchor. Public for the fuzz targets, which make the bytes of an RNTuple without a ROOT file around it.
 #[doc(hidden)]
 pub fn open_with_anchor<B: ByteSource + ?Sized>(source: &B, anchor: Anchor, name: &str) -> Result<RNTuple> {
     let max = anchor.max_key_size;
-    for (what, nbytes) in [("header", anchor.nbytes_header), ("footer", anchor.nbytes_footer)] {
-        if max > 0 && nbytes > max {
-            return Err(Error::Unsupported(format!("RNTuple {name}: its {what} envelope of {nbytes} bytes spans several keys (maximum key size {max})")));
-        }
-    }
-    let raw = read_spans(source, &[(anchor.seek_header, anchor.nbytes_header), (anchor.seek_footer, anchor.nbytes_footer)], "an RNTuple envelope")?;
+    let raw = read_blobs(source, &[(anchor.seek_header, anchor.nbytes_header), (anchor.seek_footer, anchor.nbytes_footer)], max, "an RNTuple envelope")?;
     let header = format::parse_header(&inflate(&raw[0], anchor.len_header, "RNTuple header envelope", anchor.seek_header)?, anchor.seek_header)?;
     let footer = format::parse_footer(&inflate(&raw[1], anchor.len_footer, "RNTuple footer envelope", anchor.seek_footer)?, anchor.seek_footer, header.checksum)?;
-    let (mut fields, mut columns, mut aliases) = (Vec::new(), Vec::new(), Vec::new());
-    add_schema(&mut fields, &mut columns, &mut aliases, header.schema, false)?;
-    add_schema(&mut fields, &mut columns, &mut aliases, footer.extension, true)?;
+    let (mut fields, mut columns, mut aliases, mut streamer_infos) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+    add_schema(&mut fields, &mut columns, &mut aliases, &mut streamer_infos, header.schema, false, anchor.seek_header)?;
+    add_schema(&mut fields, &mut columns, &mut aliases, &mut streamer_infos, footer.extension, true, anchor.seek_footer)?;
     attach_columns(&mut fields, &mut columns, &aliases, anchor.seek_header)?;
     check_depth(&fields, name)?;
-    for group in &footer.groups {
-        if max > 0 && group.page_list.size > max {
-            return Err(Error::Unsupported(format!("RNTuple {name}: a page list of {} bytes spans several keys (maximum key size {max})", group.page_list.size)));
-        }
-    }
     let spans: Vec<(u64, u64)> = footer.groups.iter().map(|g| (g.page_list.offset, g.page_list.size)).collect();
     let mut lists = Vec::with_capacity(spans.len());
-    for (group, raw) in footer.groups.iter().zip(read_spans(source, &spans, "an RNTuple page list")?) {
+    for (group, raw) in footer.groups.iter().zip(read_blobs(source, &spans, max, "an RNTuple page list")?) {
         let data = inflate(&raw, group.page_list_length, "RNTuple page list envelope", group.page_list.offset)?;
         lists.push(format::parse_page_list(&data, group.page_list.offset, header.checksum)?);
     }
     let (clusters, entries) = assemble_clusters(&footer.groups, lists, &fields, &columns)?;
-    Ok(RNTuple { name: header.name, description: header.description, writer: header.writer, anchor, entries, fields, columns, clusters })
+    Ok(RNTuple { name: header.name, description: header.description, writer: header.writer, anchor, entries, fields, columns, clusters, streamer_infos })
 }
 
 /// `RootFile::read_field` over any source holding the RNTuple's pages. Public for the fuzz targets.
@@ -582,7 +675,7 @@ impl<S: ByteSource> RootFile<S> {
     /// and one call makes at most [`MAX_ZEROS_PER_READ`] of them: past that it is refused with `Error::Unsupported`,
     /// and fewer entries per call read them.
     pub fn read_field(&self, ntuple: &RNTuple, path: &str, first: u64, last: u64) -> Result<FieldData> {
-        read::read_field(self.source(), ntuple, path, first, last)
+        read::read_field_with_fallback(self.source(), ntuple, path, first, last, Some(&|| self.streamer_infos()))
     }
 }
 

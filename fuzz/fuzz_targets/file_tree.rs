@@ -13,12 +13,17 @@ fuzz_target!(|data: &[u8]| {
     let _ = file.trees_listing();
     for key in file.keys().iter().take(16) {
         let _ = file.read_object(key);
+        let _ = file.read_streamed(key);
         if is_tree(&key.class_name) {
             if let Ok(tree) = file.tree(&key.name) {
                 let _ = file.tree_entries(&key.name);
                 for (_, branch) in tree.walk().into_iter().take(16) {
                     let end = branch.entries.clamp(0, 64);
                     let _ = file.read_range(branch, 0, end);
+                    let _ = file.read_nested_range(branch, 0, end);
+                    let _ = file.read_strings(branch, 0, end);
+                    let _ = file.read_string_vectors(branch, 0, end);
+                    let _ = file.read_object_range(branch, 0, end.min(8));
                     if end > 0 {
                         let _ = file.read_entry(branch, 0);
                         let _ = file.read_values(branch, 0);

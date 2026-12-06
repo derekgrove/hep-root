@@ -90,7 +90,7 @@ impl HistogramClass {
     }
 
     /// The class version ROOT 6.38 writes.
-    fn version(self) -> u16 {
+    pub(crate) fn version(self) -> u16 {
         match (self.kind(), self.dimension()) {
             (b'L', _) => 0,
             (_, 1) => 3,

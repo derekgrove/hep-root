@@ -83,12 +83,19 @@ fn object(file: &RootFile<LocalFile>, key: &Key) -> hep_root::Result<Option<Map<
             profile(&mut m, &p.bins, [p.y_min, p.y_max], [p.tsumwy, p.tsumwy2]);
             m
         }
-        ObjectKind::Profile { .. } => {
+        ObjectKind::Profile { dimension: 2 } => {
             let p = file.profile2d(key)?;
             let mut m = histogram(&AnyHistogram::Two(p.histogram));
             profile(&mut m, &p.bins, [p.z_min, p.z_max], [p.tsumwz, p.tsumwz2]);
             m
         }
+        ObjectKind::Profile { dimension: 3 } => {
+            let p = file.profile3d(key)?;
+            let mut m = histogram(&AnyHistogram::Three(p.histogram));
+            profile(&mut m, &p.bins, [p.t_min, p.t_max], [p.tsumwt, p.tsumwt2]);
+            m
+        }
+        ObjectKind::Profile { .. } => return Ok(None),
         ObjectKind::Efficiency => {
             let e = file.efficiency(key)?;
             let mut m = Map::new();
@@ -115,6 +122,50 @@ fn object(file: &RootFile<LocalFile>, key: &Key) -> hep_root::Result<Option<Map<
             }
             m.insert("minimum".into(), num(g.minimum));
             m.insert("maximum".into(), num(g.maximum));
+            m
+        }
+        ObjectKind::Graph2D => {
+            let g = file.graph2d(key)?;
+            let mut m = Map::new();
+            m.insert("name".into(), json!(g.name));
+            m.insert("title".into(), json!(g.title));
+            for (field, v) in [
+                ("x", &g.x), ("y", &g.y), ("z", &g.z),
+                ("ex_low", &g.ex_low), ("ex_high", &g.ex_high),
+                ("ey_low", &g.ey_low), ("ey_high", &g.ey_high),
+                ("ez_low", &g.ez_low), ("ez_high", &g.ez_high),
+            ] {
+                m.insert(field.into(), nums(v));
+            }
+            m.insert("minimum".into(), num(g.minimum));
+            m.insert("maximum".into(), num(g.maximum));
+            m
+        }
+        ObjectKind::Parameter => {
+            let p = file.parameter(key)?;
+            let mut m = Map::new();
+            m.insert("name".into(), json!(p.name));
+            let val = match p.value {
+                hep_root::ParameterValue::Bool(b) => json!(b),
+                hep_root::ParameterValue::Int(i) => json!(i),
+                hep_root::ParameterValue::UInt(u) => json!(u),
+                hep_root::ParameterValue::Float(f) => num(f),
+                _ => Value::Null,
+            };
+            m.insert("value".into(), val);
+            m
+        }
+        ObjectKind::ObjString => {
+            let s = file.obj_string(key)?;
+            let mut m = Map::new();
+            m.insert("value".into(), json!(s.value));
+            m
+        }
+        ObjectKind::Named => {
+            let n = file.named(key)?;
+            let mut m = Map::new();
+            m.insert("name".into(), json!(n.name));
+            m.insert("title".into(), json!(n.title));
             m
         }
         _ => return Ok(None),

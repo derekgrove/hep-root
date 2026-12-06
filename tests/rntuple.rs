@@ -437,20 +437,36 @@ fn an_rntuple_without_entries() {
 }
 
 #[test]
-fn streamer_fields_and_blobs_over_several_keys_are_refused_alone() {
+fn streamer_fields_and_blobs_over_several_keys_read_as_filled() {
     let file = open("rntuple_streamer.root");
     let nt = file.rntuple_at("streamer").unwrap();
     assert_eq!(nt.field("obj").unwrap().structure, Structure::Streamer);
-    let refused = file.read_field(&nt, "obj", 0, 5);
-    assert!(matches!(&refused, Err(Error::Unsupported(m)) if m.contains("obj") && m.contains("Streamed") && m.contains("streamer")), "{refused:?}");
+    assert!(nt.streamer_infos.iter().any(|si| si.class == "Streamed"));
     assert_eq!(int_column(&read(&file, &nt, "n", 0, 5), Kind::I32), (0..5).collect::<Vec<i128>>());
+    let FieldData::Streamed(objs) = read(&file, &nt, "obj", 0, 5) else { panic!("expected Streamed") };
+    assert_eq!(objs.len(), 5);
+    for (i, obj) in objs.iter().enumerate() {
+        let root = obj.root();
+        assert_eq!(root.class.as_str(), "Streamed");
+        assert_eq!(root.get("a"), Some(&hep_root::Value::Int(i as i64)));
+        assert_eq!(root.get("v"), Some(&hep_root::Value::Array(vec![hep_root::Value::Int(i as i64); i])));
+    }
 
     let file = open("rntuple_chunked.root");
     let nt = file.rntuple_at("chunked").unwrap();
     assert_eq!(nt.anchor.max_key_size, 4096);
     assert_eq!(int_column(&read(&file, &nt, "small", 0, 1), Kind::I32), [42]);
-    let refused = file.read_field(&nt, "big", 0, 1);
-    assert!(matches!(&refused, Err(Error::Unsupported(m)) if m.contains("big") && m.contains("several keys")), "{refused:?}");
+    let big = read(&file, &nt, "big", 0, 1);
+    let (sizes, items) = collection(&big);
+    assert_eq!(sizes, [1000]);
+    let mut state = 1u64;
+    let expected: Vec<i128> = (0..1000)
+        .map(|_| {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            state as i128
+        })
+        .collect();
+    assert_eq!(int_column(items, Kind::U64), expected);
 }
 
 #[test]

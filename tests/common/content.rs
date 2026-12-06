@@ -189,7 +189,9 @@ pub enum Copied {
 /// copies. The histogram written with fills still in its buffer is refused by the reader and left out, as are the
 /// efficiencies, which this crate does not write.
 pub fn copied_objects() -> (Vec<String>, Directory) {
-    let file = RootFile::open(LocalFile::open(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/objects.root")).unwrap()).unwrap();
+    let rel = std::path::Path::new("tests/vectors/objects.root");
+    let path = if rel.exists() { rel } else { std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/objects.root")) };
+    let file = RootFile::open(LocalFile::open(path).unwrap()).unwrap();
     let mut found = Vec::new();
     collect(&file, "", &mut found);
     let paths = found.iter().map(|(path, _)| path.clone()).collect();

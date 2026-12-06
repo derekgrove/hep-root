@@ -1,7 +1,7 @@
 [package]
 name = "hep-root"
-version = "0.4.1"
-description = "ROOT files in pure Rust: read trees, RNTuples, histograms, profiles, efficiencies, graphs and RooFit fit results and workspaces, locally or by byte range from anywhere, and write histograms, profiles, graphs and flat trees"
+version = "0.5.0"
+description = "ROOT files in pure Rust: read and write trees, RNTuples, histograms, profiles, efficiencies, graphs, analysis objects and RooFit fit results and workspaces, locally or by byte range from anywhere"
 keywords = ["root", "cern", "hep", "ttree", "physics"]
 categories = ["science", "parser-implementations", "encoding"]
 readme = "README.md"
@@ -11,13 +11,13 @@ edition = "2021"
 # ruzstd 0.8.3 needs 1.87 (checked with cargo +1.87 test on 2026-10-19).
 rust-version = "1.87"
 license = "MIT"
-# The fuzz crate (cargo-fuzz, nightly) and local avatar assets are not part of the published package.
-exclude = ["fuzz", ".avatar"]
+# The fuzz crate (cargo-fuzz, nightly), Python bindings (maturin), GitHub workflows, and local avatar assets are not part of the crates.io package.
+exclude = ["fuzz", ".avatar", "python", ".github"]
 
 [dependencies]
 thiserror = "2"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
-lz4_flex = { version = "0.11", default-features = false, features = ["safe-decode", "std"] }
+lz4_flex = { version = "0.11", default-features = false, features = ["safe-decode", "safe-encode", "std"] }
 ruzstd = "0.8.3"
 xxhash-rust = { version = "0.8", features = ["xxh64", "xxh3"] }
 # XZ streams are decoded into a buffer of the size the block gives and with a capped dictionary (src/decompress.rs).

@@ -2,8 +2,10 @@
 //! the big-endian anchor a `ROOT::RNTuple` key holds, and the little-endian header, footer and page list envelopes
 //! with their frames and locators. Every envelope's XxHash-3 is verified, and so is the anchor's.
 
-use crate::cursor::{Cursor, BYTE_COUNT_MASK};
+use crate::cursor::{Cursor, BYTE_COUNT_MASK, NEW_CLASS_TAG};
 use crate::error::{Error, Result};
+use crate::streamed::{pointer, Pointer};
+use crate::streamer_info::{parse_streamer_infos, StreamerInfo};
 
 /// The XxHash-3 (64 bits, seed 0) the format uses for every checksum.
 pub fn xxh3(data: &[u8]) -> u64 {
@@ -129,6 +131,12 @@ impl<'a> Le<'a> {
         let at = self.pos;
         let bytes = self.bytes(n)?;
         String::from_utf8(bytes.to_vec()).map_err(|_| Le { pos: at, ..self.clone() }.error(format!("a string of {n} bytes is not UTF-8")))
+    }
+
+    /// Raw length-prefixed bytes: a 32-bit length and that many bytes (not required to be UTF-8).
+    pub(crate) fn bytes_prefixed(&mut self) -> Result<Vec<u8>> {
+        let n = self.u32()? as usize;
+        Ok(self.bytes(n)?.to_vec())
     }
 
     /// A frame at the reader: its body as a reader of its own and, for a list frame, its number of items (1 for a
@@ -278,6 +286,55 @@ pub(crate) struct ColumnRecord {
     pub range: Option<(f64, f64)>,
 }
 
+/// One extra type information record of a schema description.
+#[derive(Debug, Clone)]
+pub(crate) struct ExtraTypeInfo {
+    /// Content identifier (`0` = `kStreamerInfoList`, serialized `TList` of `TStreamerInfo`).
+    pub content_id: u32,
+    #[allow(dead_code)]
+    pub type_version: u32,
+    #[allow(dead_code)]
+    pub type_name: String,
+    pub content: Vec<u8>,
+}
+
+/// Content ID of a ROOT `TStreamerInfo` list inside an `extra_type_info` record.
+pub(crate) const EXTRA_STREAMER_INFO_LIST: u32 = 0;
+
+/// Parse a `kStreamerInfoList` extra-type-info payload into [`StreamerInfo`] records.
+///
+/// ROOT serializes the list with `TBufferFile::WriteObjectAny(list, TList::Class())` (a byte-counted object
+/// pointer header around the `TList`), whose internal class back-references count from byte 0 of `content`.
+/// Bare `TList` payloads are also accepted.
+pub(crate) fn parse_extra_streamer_infos(content: &[u8], at: u64) -> Result<Vec<StreamerInfo>> {
+    if content.is_empty() || content == [0, 0, 0, 0] {
+        return Ok(Vec::new());
+    }
+    let map_err = |e: Error| match e {
+        Error::Format { message, .. } => Error::format(at, format!("RNTuple extra type info streamer list: {message}")),
+        other => other,
+    };
+    let wrapped = content.len() >= 8
+        && u32::from_be_bytes(content[..4].try_into().unwrap()) & BYTE_COUNT_MASK != 0
+        && u32::from_be_bytes(content[4..8].try_into().unwrap()) == NEW_CLASS_TAG;
+    if wrapped {
+        let mut c = Cursor::new(content, 0);
+        match pointer(&mut c).map_err(map_err)? {
+            Pointer::Null => Ok(Vec::new()),
+            Pointer::Reference => Err(Error::format(at, "RNTuple extra type info streamer list is a back-reference")),
+            Pointer::Object { class, end } => {
+                if class != "TList" {
+                    return Err(Error::format(at, format!("RNTuple extra type info streamer list holds a {class}, expected TList")));
+                }
+                let start = c.pos();
+                parse_streamer_infos(&content[start..end], start as u64).map_err(map_err)
+            }
+        }
+    } else {
+        parse_streamer_infos(content, 0).map_err(map_err)
+    }
+}
+
 /// The four lists of a schema description (in the header, or the footer's schema extension).
 #[derive(Debug, Clone, Default)]
 pub(crate) struct Schema {
@@ -285,6 +342,7 @@ pub(crate) struct Schema {
     pub columns: Vec<ColumnRecord>,
     /// (physical column ID, field ID) of each alias column.
     pub aliases: Vec<(u32, u32)>,
+    pub extra_type_info: Vec<ExtraTypeInfo>,
 }
 
 const REPETITIVE: u16 = 0x01;
@@ -293,8 +351,7 @@ const TYPE_CHECKSUM: u16 = 0x04;
 const DEFERRED: u16 = 0x01;
 const RANGE: u16 = 0x02;
 
-/// A schema description: list frames of field, column, alias column and extra type information records (the last
-/// are ROOT's streamer infos, not needed here).
+/// A schema description: list frames of field, column, alias column and extra type information records.
 pub(crate) fn schema(le: &mut Le) -> Result<Schema> {
     let mut schema = Schema::default();
     let (mut list, n) = le.list()?;
@@ -328,7 +385,12 @@ pub(crate) fn schema(le: &mut Le) -> Result<Schema> {
     }
     let (mut list, n) = le.list()?;
     for _ in 0..n {
-        list.record()?;
+        let mut r = list.record()?;
+        let content_id = r.u32()?;
+        let type_version = r.u32()?;
+        let type_name = r.string()?;
+        let content = r.bytes_prefixed()?;
+        schema.extra_type_info.push(ExtraTypeInfo { content_id, type_version, type_name, content });
     }
     Ok(schema)
 }

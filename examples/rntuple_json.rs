@@ -82,8 +82,40 @@ fn items(data: &FieldData, from: usize, to: usize) -> Vec<Value> {
                 })
                 .collect()
         }
+        FieldData::Streamed(objs) => objs[from..to].iter().map(|s| streamed_object(s.root(), s.objects(), 0)).collect(),
         // `FieldData` can gain kinds in a later version of the crate.
         _ => vec![json!("a kind of field this example does not print"); to - from],
+    }
+}
+
+fn streamed_object(obj: &hep_root::members::Object, pool: &[Option<hep_root::members::Object>], depth: usize) -> Value {
+    if depth > 64 {
+        return Value::Null;
+    }
+    let mut m = Map::new();
+    for (i, base) in obj.bases.iter().enumerate() {
+        m.insert(format!(":_{i}"), streamed_object(base, pool, depth + 1));
+    }
+    for (k, v) in &obj.members {
+        m.insert(k.as_str().to_owned(), streamed_value(v, pool, depth + 1));
+    }
+    Value::Object(m)
+}
+
+fn streamed_value(val: &hep_root::members::Value, pool: &[Option<hep_root::members::Object>], depth: usize) -> Value {
+    use hep_root::members::Value as MV;
+    match val {
+        MV::Null => Value::Null,
+        MV::Bool(b) => json!(b),
+        MV::Int(i) => json!(i),
+        MV::UInt(u) => json!(u),
+        MV::Float(f) => num(*f),
+        MV::Str(s) => json!(s),
+        MV::Doubles(v) => Value::Array(v.iter().map(|&x| num(x)).collect()),
+        MV::Array(v) => Value::Array(v.iter().map(|x| streamed_value(x, pool, depth + 1)).collect()),
+        MV::Object(o) => streamed_object(o, pool, depth + 1),
+        MV::Pointer(idx) => pool.get(*idx).and_then(Option::as_ref).map_or(Value::Null, |o| streamed_object(o, pool, depth + 1)),
+        _ => Value::Null,
     }
 }
 

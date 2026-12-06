@@ -1,23 +1,30 @@
 # hep-root
 
-ROOT files in pure Rust: no ROOT installation, no C++. hep-root opens a TFile and reads
+ROOT files in pure Rust (`#![forbid(unsafe_code)]`, zero C/C++ build dependencies): no ROOT installation, no C++.
+hep-root opens 32-bit and 64-bit `TFile`s and reads:
 
-- trees, also inside directories: branches of numbers, flat or jagged (counted arrays, split members,
-  `std::vector`), and scalar `std::string` and `TString` values;
-- RNTuples ([below](#rntuples));
-- the histograms, profiles, efficiencies and graphs saved anywhere in the file's directories
-  ([below](#histograms-profiles-efficiencies-and-graphs));
-- RooFit fit results, sets of variables and the contents of workspaces
-  ([below](#roofit-fit-results-and-workspaces)).
+- **trees** (ROOT 5.22 to 6.38, also inside directories): flat and fixed-size numeric branches, counted jagged arrays,
+  split members, `Float16_t` and range/bit-quantized `Double32_t`, unsplit `std::vector<T>`, nested numeric vectors
+  (`std::vector<std::vector<T>>` and deeper), full strings (`std::string`, `TString`, `TLeafC`,
+  `std::vector<std::string>`, `std::vector<TString>`), and unsplit object / `std::vector<Object>` branches as pure
+  data records;
+- **RNTuples** (Format 1.0, including multi-key chunked blobs and `Structure::Streamer` fields; [below](#rntuples));
+- **histograms, profiles, efficiencies, graphs, analysis objects, and generic streamed objects** saved anywhere in
+  the file's directories ([below](#histograms-analysis-objects-and-streamer-engine));
+- **RooFit** fit results, sets of variables, and workspaces ([below](#roofit-fit-results-and-workspaces));
+- **multi-file datasets** across ordered files via `TreeChain` and `RNTupleChain` ([below](#multi-file-datasets)).
 
-It writes files of histograms, profiles, graphs and flat trees that ROOT, uproot, `hadd` and CMS Combine read
-([below](#writing-files)).
+It writes 32-bit and 64-bit (>2 GiB) ROOT files, updates existing files safely in place (`UPDATE` mode), and writes
+multi-basket `TTree`s, Format 1.0 `ROOT::RNTuple`s, histograms, profiles, graphs, `TEfficiency`, `TParameter<T>`,
+and `TObjString` with pure-Rust uncompressed, zlib, LZ4, or zstd compression that ROOT (6.34 and 6.38), uproot,
+`hadd`, and CMS Combine read ([writing](#writing-and-updating-files), [verification](#verification-and-reproducibility)).
 
 Compressed records are read in every codec ROOT writes (zlib, LZ4, zstd, LZMA), and so is the last basket of a
 branch when ROOT kept it, uncompressed, inside the tree record instead of the file. An LZMA stream is decoded with a
-dictionary of at most 64 MiB, the most ROOT asks for; one that declares more is refused. Use it to get event columns
-out of NanoAOD files or analysis ntuples from Rust, quickly: a whole run of entries of a branch comes back in one
-call, with its baskets fetched in as few reads as possible.
+dictionary of at most 64 MiB, the most ROOT asks for; one that declares more is refused. A whole run of entries of a
+branch comes back in one call, with its baskets fetched in as few coalesced reads as possible, and `Values` exposes
+typed unpackers (`to_f32_vec`, `to_f64_vec`, `to_i32_vec`, `jagged_f32`, `iter_entries`, ...) so callers do not
+duplicate little-endian byte unpacking.
 
 ```rust,no_run
 use hep_root::{LocalFile, RootFile};
@@ -26,93 +33,110 @@ fn main() -> Result<(), hep_root::Error> {
     let file = RootFile::open(LocalFile::open("nano.root")?)?;
     let events = file.tree("Events")?;
     let pt = events.branch("Muon_pt").expect("a NanoAOD file has Muon_pt");
-    // Every entry's values as little-endian bytes, and how many each entry holds.
+    // Every entry's values as little-endian bytes, with typed helpers and jagged iterators.
     let values = file.read_range(pt, 0, events.entries)?;
-    println!("{} muons in {} events", values.counts.map_or(0, |c| c.iter().sum()), events.entries);
-    Ok(())
-}
-```
-
-A histogram is found by its path, as a tree is:
-
-```rust,no_run
-use hep_root::{LocalFile, RootFile};
-
-fn main() -> Result<(), hep_root::Error> {
-    let file = RootFile::open(LocalFile::open("shapes.root")?)?;
-    let h = file.histogram_at("bin1/ttbar")?;
-    println!("{} bins: {:?} ± {:?}", h.bins, h.values(), h.errors());
-    Ok(())
-}
-```
-
-Files can also be read from anywhere that serves byte ranges (an HTTPS door, an XRootD client):
-implement `ByteSource` for it, and `RootFile::stats` says how many reads and bytes a job cost.
-`source::joined` joins byte ranges across short gaps as the reader does, for a source that fetches ahead.
-
-It knows nothing of any experiment; [`cms-edm`](https://crates.io/crates/cms-edm) adds CMS's
-data tiers and EDM objects on top of it. Not read in trees: vectors of strings, nested vectors
-and vectors of arbitrary objects. Minimum Rust version: 1.87.
-
-## Histograms, profiles, efficiencies and graphs
-
-Besides trees, hep-root reads the objects an analysis usually saves next to them, at any depth in the file:
-
-- `TH1`, `TH2` and `TH3` of every content kind (`C`, `S`, `I`, `L`, `F`, `D`): every cell with underflow and overflow
-  in ROOT's global-bin order (`ix + (nx + 2) * (iy + (ny + 2) * iz)`), integer contents widened to `f64`, `fSumw2`,
-  the stored statistics (`fTsumw`, `fTsumw2`, `fTsumwx`, ...), the bin error option, and each axis with its title,
-  bin labels, variable edges and drawing attributes (`histogram_at`, `histogram2d_at`, `histogram3d_at`, or
-  `any_histogram_at` for whichever it is);
-- `TProfile` and `TProfile2D`, with the bin content and error ROOT gives in each error mode (`profile_at`,
-  `profile2d_at`);
-- `TEfficiency`: its passed and total histograms, statistic option, confidence level, Beta priors (global and per
-  bin), weight and flags, and per bin the efficiency and its lower and upper errors as `TEfficiency::GetEfficiency`,
-  `GetEfficiencyErrorLow` and `GetEfficiencyErrorUp` give them, for every statistic option (`efficiency_at`,
-  `Efficiency::interval`);
-- `TGraph`, `TGraphErrors` and `TGraphAsymmErrors` (`graph_at`).
-
-`classify` tells an explorer what a key holds from its class name alone: a tree, an RNTuple, a histogram of some
-dimension, a profile, an efficiency, a graph, a directory, a fit result, a set of variables, a workspace, a class
-recognised but not read (a canvas, a function, `THnSparse`, `TH2Poly`, other RooFit objects, ...) or an unknown one.
-The layouts read are those ROOT 5.22 to 6.38 write
-(the class versions of each release are listed in the `histogram` module), and the histograms and profiles Geant4
-writes with its own ROOT writer (`tools::wroot`); any other class version is refused with
-`Error::Unsupported` naming it, and so is a histogram whose fills are still in its buffer (`fBuffer[0]` positive).
-
-```rust,no_run
-use hep_root::{classify, LocalFile, ObjectKind, RootFile};
-
-fn main() -> Result<(), hep_root::Error> {
-    let file = RootFile::open(LocalFile::open("plots.root")?)?;
-    for key in hep_root::file::latest_cycles(&file.directory_keys_at("control")?) {
-        match classify(&key.class_name) {
-            ObjectKind::Histogram { dimension: 2 } => {
-                let h = file.histogram2d(key)?;
-                println!("{}: {} x {} bins, {} entries", h.name, h.x_axis.bins, h.y_axis.bins, h.entries);
-            }
-            ObjectKind::Profile { dimension: 1 } => println!("{}: means {:?}", key.name, file.profile(key)?.values()),
-            ObjectKind::Efficiency => println!("{}: {:?}", key.name, file.efficiency(key)?.statistic),
-            ObjectKind::Graph => println!("{}: {} points", key.name, file.graph(key)?.x.len()),
-            other => println!("{}: {other:?}", key.name),
-        }
+    let pts = values.to_f32_vec()?;
+    println!("{} muons in {} events", pts.len(), events.entries);
+    for (event, muons) in values.jagged_f32()?.into_iter().enumerate().take(3) {
+        println!("event {event}: {muons:?}");
     }
     Ok(())
 }
 ```
 
-`examples/objects_json.rs` prints every such object of a file as one JSON line, and
-`tests/vectors/compare_with_uproot.py` checks those lines against uproot.
+Nested numeric vectors, string branches (including `TLeafC`, `std::vector<std::string>`, and `std::vector<TString>`),
+and unsplit object branches read over ranges likewise:
+
+```rust
+use hep_root::{LocalFile, RootFile};
+
+fn main() -> Result<(), hep_root::Error> {
+    let file = RootFile::open(LocalFile::open("tests/vectors/tree_v05.root")?)?;
+    let events = file.tree("Events")?;
+    let vvf = events.branch("vvf").unwrap();
+    let nested = file.read_nested_range(vvf, 0, 3)?;
+    assert_eq!(nested.depth(), 2);
+    let strings = file.read_strings(events.branch("s_cstr").unwrap(), 0, 3)?;
+    assert_eq!(strings.len(), 3);
+    let vstrings = file.read_string_vectors(events.branch("vs_std").unwrap(), 0, 3)?;
+    assert_eq!(vstrings.len(), 3);
+    Ok(())
+}
+```
+
+Files can also be read from anywhere that serves byte ranges (an HTTPS door, an XRootD client): implement
+`ByteSource` for it, and `RootFile::stats` says how many reads and bytes a job cost. `source::joined` joins byte
+ranges across short gaps as the reader does, for a source that fetches ahead.
+
+It knows nothing of any experiment and carries no runtime physics or kinematics math;
+[`cms-edm`](https://crates.io/crates/cms-edm) adds CMS's data tiers and EDM objects on top of it. Minimum Rust
+version: 1.87.
+
+## Histograms, analysis objects, and streamer engine
+
+Besides trees, hep-root reads the objects an analysis usually saves next to them, at any depth in the file:
+
+- `TH1`, `TH2`, and `TH3` of every content kind (`C`, `S`, `I`, `L`, `F`, `D`): every cell with underflow and overflow
+  in ROOT's global-bin order (`ix + (nx + 2) * (iy + (ny + 2) * iz)`), integer contents widened to `f64`, `fSumw2`,
+  the stored statistics (`fTsumw`, `fTsumw2`, `fTsumwx`, ...), the bin error option, and each axis with its title,
+  bin labels, variable edges, and drawing attributes (`histogram_at`, `histogram2d_at`, `histogram3d_at`, or
+  `any_histogram_at`);
+- `TProfile`, `TProfile2D`, and `TProfile3D`, with the bin content, error, and effective entries ROOT gives in each
+  error mode (`profile_at`, `profile2d_at`, `profile3d_at`);
+- `TEfficiency`: its passed and total histograms, statistic option, confidence level, Beta priors (global and per
+  bin), weight, and flags, and per bin the efficiency and its lower and upper errors matching
+  `TEfficiency::GetEfficiency`, `GetEfficiencyErrorLow`, and `GetEfficiencyErrorUp` for every statistic option
+  (`efficiency_at`, `Efficiency::interval`);
+- `TGraph`, `TGraphErrors`, `TGraphAsymmErrors` (`graph_at`), and `TGraph2D`, `TGraph2DErrors`,
+  `TGraph2DAsymmErrors` (`graph2d_at`);
+- metadata, linear algebra, containers, and N-dimensional histograms: `TParameter<T>` (all numeric and `bool`
+  instantiations; `parameter_at`), `TObjString` (`obj_string_at`), `TNamed` (`named_at`), `TVectorT<float/double>`
+  (`vector_at`), `TMatrixT<float/double>` and `TMatrixTSym<float/double>` (`matrix_at`), `TList`/`THashList`/
+  `TObjArray` (`collection_at`), `TMap` (`map_at`), `THnSparse*` (`sparse_histogram_at`), and `THn*`
+  (`nd_histogram_at`);
+- **generic streamer engine** (`members::StreamerTable`, `RootFile::streamer_table`, `read_streamed`,
+  `read_streamed_at`, and `read_object_range` for unsplit `TTree` object and `std::vector<Object>` branches): parses
+  any `TStreamerInfo`-described object into bounded structured `Object`/`Value` trees using a cached per-file
+  `StreamerTable`.
+
+`classify` tells an explorer what a key holds from its class name alone. The histogram/profile/graph layouts read
+are those ROOT 5.22 to 6.38 write (plus Geant4's `tools::wroot`); any other class version is refused with
+`Error::Unsupported` naming it, and so is a histogram whose fills are still in its buffer (`fBuffer[0]` positive).
+
+```rust
+use hep_root::{classify, LocalFile, ObjectKind, RootFile};
+
+fn main() -> Result<(), hep_root::Error> {
+    let file = RootFile::open(LocalFile::open("tests/vectors/analysis_objects.root")?)?;
+    for key in hep_root::file::latest_cycles(&file.directory_keys_at("params")?) {
+        if classify(&key.class_name) == ObjectKind::Parameter {
+            let p = file.parameter(key)?;
+            assert!(!p.name.is_empty());
+        }
+    }
+    let prof = file.profile3d_at("profiles3d/mean")?;
+    assert_eq!(prof.histogram.x_axis.bins, 2);
+    let g2d = file.graph2d_at("graphs2d/asymm")?;
+    assert_eq!(g2d.z.len(), g2d.x.len());
+    let tracked = file.read_streamed_at("track_bundle")?;
+    assert_eq!(tracked.root().class.as_str(), "TrackBundle");
+    Ok(())
+}
+```
+
+`examples/objects_json.rs` prints every supported histogram, profile, efficiency, graph, parameter, `TObjString`, and
+`TNamed` of a file as one JSON line, and `tests/vectors/compare_with_uproot.py` checks those lines against uproot.
 
 ## RNTuples
 
-`rntuple_at` opens an RNTuple (`ROOT::RNTuple`, the format ROOT 6.34 and later write): its name, description,
-entries, clusters and the tree of its fields, each with its C++ type. `read_field` reads one field (or a subfield, by
-its dotted name) over a range of entries, fetching only the pages those entries need, in one coalesced read per level
-of nesting. The values come back as `FieldData`: numbers as `Values` (as the tree reader returns them), strings,
-collections as offsets and items, records as their members, optionals with their validity, fixed-size arrays and
-variants with their tags. Every checksum is verified, every column encoding is decoded (split, zigzag, delta,
-half-precision, truncated and quantized reals, bits), and fields added while writing, projected fields and fields
-with several column representations read as ROOT reads them.
+`rntuple_at` opens a Format 1.0 RNTuple (`ROOT::RNTuple`, ROOT 6.34+): its name, description, entries, clusters,
+embedded streamer infos, and field tree. `read_field` reads any field (or subfield by dotted name) over an entry
+range, fetching only needed pages in one coalesced read per level of nesting. Values return as `FieldData`: numbers
+as `Values`, strings, collections, records, optionals, fixed-size arrays, variants, and `FieldData::Streamed` for
+`Structure::Streamer` fields (decoded through `members::StreamerTable`). Every checksum is verified, every column
+encoding is decoded (split, zigzag, delta, half-precision, truncated and quantized reals, bits), multi-key chunked
+blobs exceeding `max_key_size` are reassembled transparently, and schema extensions, projected fields, and multiple
+column representations read as ROOT reads them.
 
 ```rust
 use hep_root::{FieldData, LocalFile, RootFile};
@@ -120,13 +144,8 @@ use hep_root::{FieldData, LocalFile, RootFile};
 fn main() -> Result<(), hep_root::Error> {
     let file = RootFile::open(LocalFile::open("tests/vectors/rntuple_projected.root")?)?;
     let ntuple = file.rntuple_at("projected")?;
-    for (path, field) in ntuple.walk() {
-        println!("{path}: {}", field.type_name);
-    }
-    // A collection of numbers, as the tree reader returns a jagged branch: items and their counts.
     let jet_pt = file.read_field(&ntuple, "jet_pt", 0, ntuple.entries)?.into_values().expect("numbers");
     assert_eq!(jet_pt.counts.as_deref(), Some(&[0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3][..]));
-    // A collection of records: offsets, then each member over all the items.
     let FieldData::Collection { offsets, items } = file.read_field(&ntuple, "jets", 4, 8)? else { unreachable!() };
     assert_eq!(offsets, [0, 0, 1, 3, 6]);
     assert!(matches!(*items, FieldData::Record { len: 6, .. }));
@@ -134,12 +153,38 @@ fn main() -> Result<(), hep_root::Error> {
 }
 ```
 
+Pure-Rust Format 1.0 **writing** is provided by `rntuple::RNTupleFileWriter` (standalone files) and
+`FileWriter::create_rntuple` / `FileUpdater::create_rntuple` (alongside `TTree`s and histograms in the same
+`TFile`), supporting scalars, strings, `std::vector` / `ROOT::RVec` (including nested collections), records/structs,
+`std::pair`/`std::tuple`, fixed arrays, optionals, multi-cluster and multi-cluster-group streaming writes, standard
+column encodings (plain, split, zigzag, delta, index32/64), XXH3-64 checksums, and `None`/`Zlib`/`Lz4`/`Zstd`
+compression.
+
 Refused with `Error::Unsupported`, naming what: the pre-release format (`ROOT::Experimental::RNTuple`), a format
-epoch above 1, feature flags (format 1.0 defines none), sharded clusters, locators that are not file ranges (DAOS),
-blobs split over several keys (longer than the anchor's maximum key size, 1 GiB by default), and the values of
-fields stored by the ROOT streamer or of types this reader does not interpret; the other fields of the RNTuple read
-as usual. `examples/rntuple_json.rs` prints every RNTuple of a file as JSON lines, and
-`tests/vectors/compare_rntuple.py` compares them with uproot and with ROOT's own `RNTupleReader`.
+epoch above 1, unknown feature flags, sharded clusters, and non-file-range locators (DAOS).
+`examples/rntuple_json.rs` prints every RNTuple of a file as JSON lines, and `tests/vectors/compare_rntuple.py`
+compares them with uproot and ROOT's `RNTupleReader`.
+
+## Multi-file datasets
+
+`TreeChain<S>` and `RNTupleChain<S>` iterate or read contiguous global entry ranges across an ordered sequence of
+files over any `ByteSource`, coalescing reads per file and aggregating `ReadStats` across all opened files:
+
+```rust
+use hep_root::{LocalFile, TreeChain};
+
+fn main() -> Result<(), hep_root::Error> {
+    let sources = vec![
+        LocalFile::open("tests/vectors/tree_v05.root")?,
+        LocalFile::open("tests/vectors/tree_v05.root")?,
+    ];
+    let chain = TreeChain::open(sources, "Events")?;
+    let total = chain.entries();
+    let idx = chain.read_range("idx", 0, total)?;
+    assert_eq!(idx.to_i32_vec()?.len() as i64, total);
+    Ok(())
+}
+```
 
 ## RooFit fit results and workspaces
 
@@ -149,80 +194,135 @@ hep-root reads what CMS Combine and RooFit save, without evaluating anything:
   minimum NLL, EDM, invalid NLL evaluations, the status of each step, the constant, initial and final parameters, and
   the correlation and covariance matrices and global correlations;
 - `RooArgSet` and `RooArgList` of `RooRealVar`s (`variables_at`; `nuisances_prefit`, `norm_fit_s`, ...): each
-  variable's name, title, value, error, asymmetric errors, range and constant flag, as `getVal()`, `getError()`,
-  `getAsymErrorLo()`, ... give them;
-- `RooWorkspace` (`workspace_at`; what `text2workspace.py` writes): every node it owns (class, name, title), its
-  variables, its categories and their states, its datasets and embedded datasets with their entries, its snapshots and
-  named sets with their members, and its generic objects (a `ModelConfig`, ...).
+  variable's name, title, value, error, asymmetric errors, range, and constant flag;
+- `RooWorkspace` (`workspace_at`; what `text2workspace.py` writes): every node it owns, variables, categories and
+  states, datasets and embedded datasets with entries and `sum_entries`, snapshots, named sets, and generic objects
+  (`ModelConfig`, ...).
 
-These objects are read member by member as the file's own streamer infos describe them (`streamer_infos`), with the
-RooFit classes whose `Streamer` is written by hand read as ROOT reads them, and each object must end exactly at its
-byte count. A class, version or layout not read is `Error::Unsupported` naming it: a workspace is listed whole or
-refused, never in part. What one object can make the reader allocate is bounded by its size (about 64 bytes per
-byte of the object, plus 1 MiB), whatever the file's streamer infos say. A dataset's `sum_entries` is ROOT's
-`sumEntries()` where it can be read with the same bits (a `RooDataHist`'s bin weights, a `RooDataSet`'s saved sum or,
-without weights, its entries), and `None` elsewhere. Workspaces that ROOT 5.22 to 5.28 wrote are read too, but ROOT 6
-itself fails to read their sets of variables, so what is read from them was not compared with ROOT
-(`tests/vectors/README.md`).
+Each object is read member by member from the file's cached streamer infos (`streamer_table`) with strict byte-count
+and memory-budget checks (~64 bytes per input byte plus 1 MiB). `fit_result`, `variables`, and `workspace` run on a
+dedicated thread with a 161 MiB reserved stack to handle deep cyclic Combine workspaces (3,247+ levels).
+`examples/roofit_json.rs` and `tests/vectors/compare_roofit_with_root.py` verify them against PyROOT.
 
-Each of `fit_result`, `variables` and `workspace` (and their `_at` forms) reads the file's streamer-info record
-again; for many objects of one file, read `streamer_infos` once and call `roofit::parse_fit_result`,
-`parse_variables` or `parse_workspace` on each key's `read_object`. These three run on a thread of their own with a
-161 MiB stack reserved (address space, of which only what is used is committed): a workspace's objects point to one
-another and are read where they are first met, so the reader recurses as deep as the graph, 3,247 levels in a public
-Combine workspace, at up to 12 KiB a level in an unoptimised build. Where no such thread can be started, they return
-`Error::Unsupported` saying so.
+## Writing and updating files
 
-```rust,no_run
-use hep_root::{LocalFile, RootFile};
+`hep_root::write` writes and updates ROOT files in pure Rust with `Compression::None`, `Zlib(1..=9)`, `Lz4(1..=9)`,
+or `Zstd(1..=22)`:
 
-fn main() -> Result<(), hep_root::Error> {
-    let file = RootFile::open(LocalFile::open("fitDiagnostics.root")?)?;
-    let fit = file.fit_result_at("fit_s")?;
-    println!("status {}, covariance quality {}, NLL {}", fit.status, fit.covariance_quality, fit.min_nll);
-    if let Some(r) = fit.parameter("r") {
-        println!("r = {} {:+} {:+}", r.value, r.error_low, r.error_high);
-    }
-    for v in file.variables_at("nuisances_prefit")? {
-        println!("{}: {} ± {}", v.name, v.value, v.error);
-    }
-    let w = RootFile::open(LocalFile::open("workspace.root")?)?.workspace_at("w")?;
-    println!("{} nodes, {} datasets, sets {:?}", w.nodes.len(), w.datasets.len(), w.named_sets.iter().map(|s| &s.name).collect::<Vec<_>>());
-    Ok(())
-}
-```
-
-`examples/roofit_json.rs` prints every fit result, set of variables and workspace of a file as one JSON line, and
-`tests/vectors/compare_roofit_with_root.py` checks those lines against PyROOT.
-
-## Writing files
-
-`hep_root::write` writes ROOT files without ROOT: nested directories; histograms of one, two and three dimensions
-and every content kind (`TH1C` to `TH3D`: fixed or variable bins, with or without sums of squared weights, titles
-and bin labels on any axis they bin); profiles (`TProfile`, `TProfile2D`); graphs (`TGraph`, `TGraphErrors`,
-`TGraphAsymmErrors`); and flat trees of numbers (one value per entry, `bool`, 8- to 64-bit integers, `f32`, `f64`),
-uncompressed or zlib-compressed. ROOT (6.34 and 6.38), uproot, `hadd` and CMS Combine read them, and ROOT can open
-them in update mode; the records are laid out as ROOT 6.38 writes them, and `tests/write.rs` compares them byte for
-byte with a file ROOT wrote for the same content. Statistics not given are those `TH1::ResetStats` computes from the
-bins. A histogram's `contents` hold the underflow and overflow cells, in ROOT's global-bin order, as the readers'
-do, so one read is written back with `Histogram::from(&h)` (likewise `Profile::from`, `Graph::from`): its class,
-numbers, the statistics ROOT stored with it, its axis titles and bin labels, its bin error option (and a profile's
-bin entries and error mode, a graph's points and errors); drawing attributes, attached functions and a graph's
-histogram are not written. Files are built in memory and written in one go, with 32-bit positions: up to
-2,000,000,000 bytes in all, and 1 GiB for one object or one column of a tree.
+- **In-memory builder (`Directory`)**: build directories, histograms (`TH1C`–`TH3D`), profiles (`TProfile`,
+  `TProfile2D`), graphs (`TGraph`, `TGraphErrors`, `TGraphAsymmErrors`), `TEfficiency`, `TParameter<T>`, `TObjString`,
+  and `TTree`s and emit via `Directory::write_file` or `Directory::to_bytes` (preserving byte-for-byte parity with
+  ROOT 6.38 in `tests/write.rs`).
+- **Streaming `Write + Seek` & 64-bit large files (`FileWriter<W>`, `TreeWriter`, `RNTupleStream`)**: stream objects,
+  multi-basket `TTree`s (automatic basket flushing by `Options::basket_size`), and Format 1.0 `ROOT::RNTuple`s
+  directly to disk or any `Write + Seek` target without buffering the full file in memory, automatically upgrading
+  to ROOT's 64-bit `TFile`/`TKey`/`TDirectory`/`TFree` layout past 2 GiB (`Options::large_file_threshold`).
+- **Rich `TTree` columns**: scalar numeric/boolean columns, fixed-size arrays (`x[N]/T`), NanoAOD-style counted
+  jagged arrays (`Jet_pt[nJet]/F`), unsplit `std::vector<T>` (all 11 numeric/boolean kinds), `std::string`,
+  `TString`, and `std::vector<std::string>`.
+- **Safe `UPDATE` mode (`FileUpdater<W>`)**: validates an existing 32-bit or 64-bit `.root` file before modifying
+  any byte, leaves untouched object records verbatim, appends new directories/keys/cycles/`TTree`s/`RNTuple`s,
+  records replaced metadata slots in `TFree`, and merges missing `TStreamerInfo`s cleanly.
 
 ```rust,no_run
-use hep_root::write::{Axis, Column, Directory, Histogram, HistogramClass, Options, Tree};
+use hep_root::columns::Kind;
+use hep_root::rntuple::{EntryValue, FieldSpec, RNTupleSchema, RNTupleWriteOptions};
+use hep_root::write::{
+    Axis, BranchKind, BranchSpec, Column, Compression, FileUpdater, FileWriter, Histogram, HistogramClass, Options,
+    Parameter,
+};
 
 fn main() -> Result<(), hep_root::write::WriteError> {
-    let mut file = Directory::new();
-    let bin1 = file.add_directory("bin1", Directory::new())?;
-    let ttbar = Histogram::new(HistogramClass::TH1D, "ttbar", "ttbar", Axis::Variable(vec![0.0, 50.0, 200.0]));
-    bin1.add_histogram(ttbar.with_values(&[120.0, 31.5]).with_variances(&[14.0, 3.2]))?;
-    file.add_tree(Tree::new("limit", vec![("limit".into(), Column::F64(vec![1.25])), ("iToy".into(), Column::I32(vec![0]))]))?;
-    file.write_file("shapes.root", &Options::default())?;
+    let mut opts = Options::default();
+    opts.compression = Compression::Lz4(1);
+
+    let mut fw = FileWriter::create("analysis.root", &opts)?;
+    let mut tw = fw.create_tree(
+        "",
+        "Events",
+        "multi-basket events",
+        vec![
+            BranchSpec::new("nJet", BranchKind::Scalar(Kind::I32)),
+            BranchSpec::new("Jet_pt", BranchKind::CountedArray { kind: Kind::F32, counter: "nJet".into() }),
+            BranchSpec::new("label", BranchKind::StdString),
+        ],
+    )?;
+    tw.fill_batch(&[
+        Column::I32(vec![2, 0]),
+        Column::counted_f32("nJet", vec![vec![55.0, 32.5], vec![]]),
+        Column::StdString(vec!["sig".into(), "bkg".into()]),
+    ])?;
+    tw.finish()?;
+
+    let schema = RNTupleSchema::new().field("pt", FieldSpec::vector(FieldSpec::F32));
+    let mut nt = fw.create_rntuple("", "nt", schema, RNTupleWriteOptions::default())?;
+    nt.fill(&[EntryValue::from(vec![55.0f32, 32.5])])?;
+    nt.finish()?;
+    fw.finish()?;
+
+    // Safely append a new directory and objects in UPDATE mode.
+    let mut upd = FileUpdater::open("analysis.root", &opts)?;
+    upd.mkdir("meta")?;
+    upd.add_parameter("meta", &Parameter::f64("lumi", 138.25))?;
+    let h = Histogram::new(HistogramClass::TH1D, "yield", "yield", Axis::Fixed { bins: 2, min: 0.0, max: 2.0 });
+    upd.add_histogram("meta", &h.with_values(&[10.0, 20.0]))?;
+    upd.finish()?;
     Ok(())
 }
 ```
+
+## Python bindings
+
+Python `abi3` wheels (`pip install hep-root`) live in [`python/`](python/README.md), built with PyO3 and maturin
+without adding any dependencies to the Rust crate. They are intended to **complement, not replace**, `uproot` and
+`awkward` — targeting RooFit reading without ROOT, `TEfficiency`, Format 1.0 `ROOT::RNTuple` writing, safe `UPDATE`
+mode, and GIL-free bulk reads into NumPy, PyArrow, Awkward Array, and Polars.
+
+## Verification and reproducibility
+
+Every test vector, fixture-generator ROOT macro, ROOT-dumped ground-truth file, hostile-input test, cross-tool oracle
+script, and fuzz target is checked into this repository so any claim can be reproduced directly:
+
+- **Pure-Rust test suite (no ROOT or Python required)** — runs all unit, integration, byte-for-byte
+  `write_reference.root` parity, memory-bounded hostile-input (`file_hostile`, `roofit_hostile`, `decompress_memory`,
+  `v05_hostile`), sparse >2 GiB 64-bit, and README doc tests:
+
+  ```sh
+  cargo test --all-targets --locked
+  cargo test --doc --locked
+  ```
+
+- **Live cross-tool oracle suite against your own ROOT and/or `uproot` installation** — builds the release examples,
+  writes fresh `.root` files (uncompressed, zlib, LZ4, zstd, multi-basket rich `TTree`, `TEfficiency`, `TParameter`,
+  `TObjString`, Format 1.0 `ROOT::RNTuple`, 64-bit `TFile`, and in-place `FileUpdater` output), and cross-checks
+  everything with `TFile::Map`, `hadd`, `TTree::Scan`/`Draw`, PyROOT/`RDataFrame`, `ROOT::RNTupleReader`, `uproot`,
+  and RooFit:
+
+  ```sh
+  ./tests/vectors/verify_all.sh
+  ```
+
+  CI runs the pure-Rust suite, `clippy -D warnings`, the Rust 1.87 MSRV check, and `verify_all.sh` inside an official
+  ROOT 6.38 container with `uproot` on every push (`.gitlab-ci.yml`).
+
+- **Test `hep-root` against your own `.root` files**:
+
+  ```sh
+  python3 tests/vectors/compare_with_uproot.py /path/to/your_histograms.root
+  cargo build --release --example rntuple_json
+  python3 tests/vectors/compare_rntuple.py target/release/examples/rntuple_json --root "$(which root)" /path/to/your_rntuple.root
+  cargo build --release --example roofit_json
+  python3 tests/vectors/compare_roofit_with_root.py target/release/examples/roofit_json /path/to/your_workspace.root
+  ```
+
+- **Fuzzing (`cargo-fuzz`, nightly Rust)** — 10 fuzz targets under `fuzz/fuzz_targets/` (`file_tree`, `analysis`,
+  `update`, `rntuple`, `roofit`, `histogram`, `profile`, `efficiency`, `graph`, `decompress`):
+
+  ```sh
+  cargo +nightly fuzz run file_tree -- -max_total_time=60 -rss_limit_mb=1024
+  ```
+
+See [`tests/vectors/README.md`](tests/vectors/README.md) for the provenance of every fixture and how to regenerate
+them with ROOT.
 
 Source: <https://gitlab.cern.ch/dgrove/hep-root>. Licensed under the MIT license.

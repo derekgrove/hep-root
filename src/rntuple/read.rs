@@ -7,11 +7,13 @@ use std::collections::{BTreeSet, HashMap};
 
 use super::column::{append, compatible, decode, packed_len, ColumnType, Elements};
 use super::format::xxh3;
-use super::{inflate, read_spans, representations, Field, RNTuple, Structure, MAX_ZEROS_PER_READ};
+use super::{inflate, read_blobs, representations, Field, RNTuple, Structure, MAX_ZEROS_PER_READ};
 use crate::bulk::Values;
 use crate::columns::Kind;
 use crate::error::{Error, Result};
+use crate::members::{parse_object, StreamedObject, StreamerTable};
 use crate::source::ByteSource;
+use crate::streamer_info::StreamerInfo;
 
 /// The values of a field over a range of entries (`RootFile::read_field`). Offsets start at 0 and hold one more
 /// element than there are values: value `i` holds items `offsets[i]..offsets[i + 1]`.
@@ -38,6 +40,9 @@ pub enum FieldData {
     /// `std::variant`: `tags[i]` is 0 when value `i` holds nothing, else 1 plus the alternative it holds;
     /// `alternatives[k]` holds the values of alternative `k`, in order.
     Variant { tags: Vec<u8>, alternatives: Vec<FieldData> },
+    /// An object stored by the ROOT streamer (`Structure::Streamer`), parsed via the RNTuple's (and file's)
+    /// `TStreamerInfo` records into one [`StreamedObject`] per value.
+    Streamed(Vec<StreamedObject>),
 }
 
 impl FieldData {
@@ -50,6 +55,7 @@ impl FieldData {
             FieldData::Array { size, items } => items.len() / (*size).max(1),
             FieldData::Record { len, .. } => *len,
             FieldData::Variant { tags, .. } => tags.len(),
+            FieldData::Streamed(objects) => objects.len(),
         }
     }
 
@@ -70,37 +76,75 @@ impl FieldData {
         }
     }
 
-    /// Append the values of `other`, read from the same field.
-    fn extend(&mut self, other: FieldData) {
+    /// Append the values of `other`, read from the same field, validating matching shapes across files.
+    pub(crate) fn extend_checked(&mut self, other: FieldData) -> Result<()> {
         fn offsets(a: &mut Vec<u64>, b: Vec<u64>) {
             let base = *a.last().unwrap_or(&0);
             a.extend(b.into_iter().skip(1).map(|o| o + base));
         }
         match (self, other) {
-            (FieldData::Values(a), FieldData::Values(b)) => a.bytes.extend(b.bytes),
+            (FieldData::Values(a), FieldData::Values(b)) => {
+                if a.kind != b.kind {
+                    return Err(Error::Unsupported(format!(
+                        "RNTuple field type mismatch across files: {:?} vs {:?}",
+                        a.kind, b.kind
+                    )));
+                }
+                a.bytes.extend(b.bytes);
+                Ok(())
+            }
             (FieldData::Strings { offsets: ao, bytes: ab }, FieldData::Strings { offsets: bo, bytes: bb }) => {
                 offsets(ao, bo);
                 ab.extend(bb);
+                Ok(())
             }
             (FieldData::Collection { offsets: ao, items: ai }, FieldData::Collection { offsets: bo, items: bi }) => {
                 offsets(ao, bo);
-                ai.extend(*bi);
+                ai.extend_checked(*bi)
             }
             (FieldData::Optional { valid: av, items: ai }, FieldData::Optional { valid: bv, items: bi }) => {
                 av.extend(bv);
-                ai.extend(*bi);
+                ai.extend_checked(*bi)
             }
-            (FieldData::Array { items: ai, .. }, FieldData::Array { items: bi, .. }) => ai.extend(*bi),
+            (FieldData::Array { size: asz, items: ai }, FieldData::Array { size: bsz, items: bi }) => {
+                if *asz != bsz {
+                    return Err(Error::Unsupported(format!(
+                        "RNTuple fixed-array size mismatch across files: {asz} vs {bsz}"
+                    )));
+                }
+                ai.extend_checked(*bi)
+            }
             (FieldData::Record { len: al, fields: af }, FieldData::Record { len: bl, fields: bf }) => {
+                if af.len() != bf.len() || af.iter().zip(&bf).any(|((an, _), (bn, _))| an != bn) {
+                    return Err(Error::Unsupported("RNTuple record fields differ across files".into()));
+                }
                 *al += bl;
-                af.iter_mut().zip(bf).for_each(|((_, a), (_, b))| a.extend(b));
+                for ((_, a), (_, b)) in af.iter_mut().zip(bf) {
+                    a.extend_checked(b)?;
+                }
+                Ok(())
             }
             (FieldData::Variant { tags: at, alternatives: aa }, FieldData::Variant { tags: bt, alternatives: ba }) => {
+                if aa.len() != ba.len() {
+                    return Err(Error::Unsupported("RNTuple variant alternatives differ across files".into()));
+                }
                 at.extend(bt);
-                aa.iter_mut().zip(ba).for_each(|(a, b)| a.extend(b));
+                for (a, b) in aa.iter_mut().zip(ba) {
+                    a.extend_checked(b)?;
+                }
+                Ok(())
             }
-            _ => unreachable!("one field reads to one shape"),
+            (FieldData::Streamed(a), FieldData::Streamed(b)) => {
+                a.extend(b);
+                Ok(())
+            }
+            _ => Err(Error::Unsupported("RNTuple field structure differs across files".into())),
         }
+    }
+
+    /// Append the values of `other`, read from the same field.
+    fn extend(&mut self, other: FieldData) {
+        self.extend_checked(other).expect("one field reads to one shape");
     }
 }
 
@@ -125,6 +169,8 @@ enum Shape {
     Variant,
     /// No columns and one subfield (an enum, `std::atomic`): the subfield's values.
     Wrapper,
+    /// An object stored by the ROOT streamer: an index column and a `Byte` column.
+    Streamer,
 }
 
 /// A number type by its normalized C++ name.
@@ -176,7 +222,16 @@ fn shape(nt: &RNTuple, f: &Field) -> Result<Shape> {
     let index = || width == 1 && types(0).all(ColumnType::is_index);
     let children = f.children.len();
     match f.structure {
-        Structure::Streamer => refuse("an object stored by the ROOT streamer, which this reader does not interpret".into()),
+        Structure::Streamer => {
+            if width == 2 && children == 0 && types(0).all(ColumnType::is_index) && types(1).all(|t| t == ColumnType::Byte) {
+                Ok(Shape::Streamer)
+            } else {
+                refuse(format!(
+                    "a streamer field with {children} subfields and columns {:?}",
+                    f.columns.iter().map(|&c| nt.columns[c].column_type).collect::<Vec<_>>()
+                ))
+            }
+        }
         Structure::Unknown(code) => refuse(format!("structural role {code:#x}, which this format version does not define")),
         Structure::Collection if index() && children == 1 => {
             let optional = f.type_name.starts_with("std::optional<") || f.type_name.starts_with("std::unique_ptr<");
@@ -226,6 +281,8 @@ struct Got {
 /// (cluster, physical column, page).
 type PageKey = (usize, usize, usize);
 
+type FallbackInfos<'a> = &'a dyn Fn() -> Result<Vec<StreamerInfo>>;
+
 struct Reader<'a, B: ByteSource + ?Sized> {
     source: &'a B,
     nt: &'a RNTuple,
@@ -238,6 +295,11 @@ struct Reader<'a, B: ByteSource + ?Sized> {
     shapes: HashMap<usize, Shape>,
     /// Elements made up of zeros on this pass (deferred columns), at most `MAX_ZEROS_PER_READ`.
     zeros: u64,
+    /// Streamer table built lazily from `nt.streamer_infos` (augmented with file-level infos on fallback).
+    streamer_table: Option<StreamerTable>,
+    /// Optional provider of file-level `TStreamerInfo` records, called only if `nt.streamer_infos` lacks a class.
+    file_infos: Option<FallbackInfos<'a>>,
+    file_infos_loaded: bool,
 }
 
 impl<B: ByteSource + ?Sized> Reader<'_, B> {
@@ -368,13 +430,14 @@ impl<B: ByteSource + ?Sized> Reader<'_, B> {
         let mut spans = Vec::with_capacity(keys.len());
         for &(cluster, column, page) in &keys {
             let page = &nt.clusters[cluster].columns[column].pages[page];
-            let size = page.locator.size.saturating_add(if page.checksum { 8 } else { 0 });
-            if nt.anchor.max_key_size > 0 && size > nt.anchor.max_key_size {
-                return Err(Error::Unsupported(format!("{}: a page of {size} bytes spans several keys (maximum key size {})", self.name(nt.columns[column].field), nt.anchor.max_key_size)));
-            }
+            let size = page
+                .locator
+                .size
+                .checked_add(if page.checksum { 8 } else { 0 })
+                .ok_or_else(|| Error::format(page.locator.offset, format!("{}: page size overflows", self.name(nt.columns[column].field))))?;
             spans.push((page.locator.offset, size));
         }
-        let raws = read_spans(self.source, &spans, "an RNTuple page")?;
+        let raws = read_blobs(self.source, &spans, nt.anchor.max_key_size, "an RNTuple page")?;
         for ((cluster, id, index), raw) in keys.into_iter().zip(raws) {
             let page = nt.clusters[cluster].columns[id].pages[index];
             let column = &nt.columns[id];
@@ -516,6 +579,51 @@ impl<B: ByteSource + ?Sized> Reader<'_, B> {
                 }
                 (!pending && self.building).then_some(FieldData::Variant { tags, alternatives })
             }
+            Shape::Streamer => {
+                let Some((start, ends, _)) = self.offsets(field, cluster, from, to)? else { return Ok(None) };
+                let end = *ends.last().unwrap_or(&start);
+                let Some(got) = self.column(field, cluster, 1, start, end, self.building)? else { return Ok(None) };
+                if !self.building {
+                    return Ok(None);
+                }
+                let Elements::Unsigned(raw_bytes) = got.elements else { unreachable!("Byte columns decode to unsigned integers") };
+                let bytes: Vec<u8> = raw_bytes.into_iter().map(|b| b as u8).collect();
+                let offsets = rebase(start, &ends);
+                let mut objects = Vec::with_capacity(n);
+                for w in offsets.windows(2) {
+                    let slice = &bytes[w[0] as usize..w[1] as usize];
+                    objects.push(self.parse_streamed(field, &f.type_name, slice, got.at)?);
+                }
+                Some(FieldData::Streamed(objects))
+            }
+        })
+    }
+
+    /// Decode one streamed object of `class` from `slice`, lazily building the [`StreamerTable`] from
+    /// `nt.streamer_infos` and falling back to the file's `StreamerInfo` list if a referenced class is missing.
+    fn parse_streamed(&mut self, field: usize, class: &str, slice: &[u8], at: u64) -> Result<StreamedObject> {
+        if self.streamer_table.is_none() {
+            self.streamer_table = Some(StreamerTable::new(&self.nt.streamer_infos));
+        }
+        let attempt = parse_object(self.streamer_table.as_ref().unwrap(), class, slice, 0);
+        let result = match attempt {
+            Ok(obj) => Ok(obj),
+            Err(Error::Unsupported(ref msg)) if !self.file_infos_loaded && msg.contains("no streamer info") => {
+                if let Some(loader) = self.file_infos {
+                    self.file_infos_loaded = true;
+                    let mut merged = self.nt.streamer_infos.clone();
+                    merged.extend(loader()?);
+                    self.streamer_table = Some(StreamerTable::new(&merged));
+                    parse_object(self.streamer_table.as_ref().unwrap(), class, slice, 0)
+                } else {
+                    attempt
+                }
+            }
+            other => other,
+        };
+        result.map_err(|e| match e {
+            Error::Format { message, .. } => Error::format(at, format!("{}: {message}", self.name(field))),
+            other => other,
         })
     }
 
@@ -533,6 +641,17 @@ fn rebase(start: u64, ends: &[u64]) -> Vec<u64> {
 }
 
 pub(crate) fn read_field<B: ByteSource + ?Sized>(source: &B, nt: &RNTuple, path: &str, first: u64, last: u64) -> Result<FieldData> {
+    read_field_with_fallback(source, nt, path, first, last, None)
+}
+
+pub(crate) fn read_field_with_fallback<B: ByteSource + ?Sized>(
+    source: &B,
+    nt: &RNTuple,
+    path: &str,
+    first: u64,
+    last: u64,
+    file_infos: Option<FallbackInfos<'_>>,
+) -> Result<FieldData> {
     let chain = nt.chain(path).ok_or_else(|| Error::KeyNotFound(format!("RNTuple {} has no field {path}", nt.name)))?;
     if first > last || last > nt.entries {
         let entry = if first > last { first } else { last };
@@ -546,7 +665,18 @@ pub(crate) fn read_field<B: ByteSource + ?Sized>(source: &B, nt: &RNTuple, path:
         .filter(|(_, c)| c.entries > 0)
         .map(|(i, c)| (at + i, first.max(c.first_entry) - c.first_entry, last.min(c.first_entry + c.entries) - c.first_entry))
         .collect();
-    let mut reader = Reader { source, nt, pages: HashMap::new(), wanted: BTreeSet::new(), building: false, shapes: HashMap::new(), zeros: 0 };
+    let mut reader = Reader {
+        source,
+        nt,
+        pages: HashMap::new(),
+        wanted: BTreeSet::new(),
+        building: false,
+        shapes: HashMap::new(),
+        zeros: 0,
+        streamer_table: None,
+        file_infos,
+        file_infos_loaded: false,
+    };
     let (top, below) = (chain[0], &chain[1..]);
     loop {
         reader.zeros = 0;

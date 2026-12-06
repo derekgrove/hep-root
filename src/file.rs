@@ -3,7 +3,7 @@
 //! its path (`key_at`) and one-dimensional histograms (`histogram_at`).
 
 use std::collections::HashMap;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 
 use crate::cursor::Cursor;
 use crate::decompress::{decompress, decompress_prefix};
@@ -108,6 +108,8 @@ pub struct RootFile<S: ByteSource> {
     /// The index in `keys` of the highest cycle of each top-level name, built on first lookup (a flat shapes file
     /// holds hundreds of thousands of keys).
     names: OnceLock<HashMap<String, usize>>,
+    /// Cached parsed streamer-info table, populated lazily on first use.
+    streamer_table: OnceLock<Arc<crate::members::StreamerTable>>,
 }
 
 /// A tree (a `TTree`, `TNtuple` or `TNtupleD`) found by `RootFile::trees_listing`.
@@ -229,7 +231,7 @@ impl<S: ByteSource> RootFile<S> {
         let mut list = vec![0u8; nbytes_keys];
         source.read_at(directory.seek_keys, &mut list)?;
         let keys = parse_key_list(&list, directory.seek_keys)?;
-        Ok(RootFile { source, header, directory, keys, baskets: BasketCache::new(DEFAULT_BASKET_CACHE), names: OnceLock::new() })
+        Ok(RootFile { source, header, directory, keys, baskets: BasketCache::new(DEFAULT_BASKET_CACHE), names: OnceLock::new(), streamer_table: OnceLock::new() })
     }
 
     pub fn header(&self) -> &FileHeader {
@@ -250,6 +252,30 @@ impl<S: ByteSource> RootFile<S> {
 
     pub fn stats(&self) -> ReadStats {
         self.source.stats()
+    }
+
+    /// Cached reusable [`crate::members::StreamerTable`] built from the file's `TStreamerInfo` list
+    /// on first call.
+    pub fn streamer_table(&self) -> Result<Arc<crate::members::StreamerTable>> {
+        if let Some(table) = self.streamer_table.get() {
+            return Ok(Arc::clone(table));
+        }
+        let infos = self.streamer_infos()?;
+        let table = Arc::new(crate::members::StreamerTable::new(&infos));
+        let _ = self.streamer_table.set(Arc::clone(&table));
+        Ok(self.streamer_table.get().map(Arc::clone).unwrap_or(table))
+    }
+
+    /// Read any `TKey` object generically through the file's `TStreamerInfo`-driven object engine.
+    pub fn read_streamed(&self, key: &Key) -> Result<crate::members::StreamedObject> {
+        let table = self.streamer_table()?;
+        let (object, origin) = self.read_object(key)?;
+        crate::members::parse_object_deep(&table, &key.class_name, &object, origin)
+    }
+
+    /// Read the object at `path` generically through the file's `TStreamerInfo`-driven object engine.
+    pub fn read_streamed_at(&self, path: &str) -> Result<crate::members::StreamedObject> {
+        self.read_streamed(&self.key_at(path)?)
     }
 
     pub fn read(&self, offset: u64, len: usize) -> Result<Vec<u8>> {

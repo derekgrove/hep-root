@@ -124,6 +124,37 @@ impl Classes {
     }
 }
 
+/// Dynamic-class-name counterpart to [`Classes`], used when re-encoding `StreamerInfo` `TList`s with arbitrary
+/// class names and key lengths.
+pub(crate) struct DynClasses {
+    origin: usize,
+    seen: std::collections::HashMap<String, u32>,
+}
+
+impl DynClasses {
+    pub(crate) fn new(origin: usize) -> Self {
+        DynClasses { origin, seen: std::collections::HashMap::new() }
+    }
+
+    /// An object of dynamic `class` behind a pointer: its byte count, its class tag, then what `body` writes.
+    pub(crate) fn object(&mut self, b: &mut Buf, class: &str, body: impl FnOnce(&mut Buf, &mut DynClasses)) {
+        let at = b.len();
+        b.u32(0);
+        match self.seen.get(class).copied() {
+            Some(tag) => {
+                b.u32(CLASS_MASK | tag);
+            }
+            None => {
+                let tag = (self.origin + b.len() + 2) as u32;
+                self.seen.insert(class.to_string(), tag);
+                b.u32(NEW_CLASS).bytes(class.as_bytes()).u8(0);
+            }
+        }
+        body(b, self);
+        b.close_count(at);
+    }
+}
+
 /// The bytes a `TString` takes.
 pub(crate) fn string_len(s: &str) -> usize {
     s.len() + if s.len() < 255 { 1 } else { 5 }

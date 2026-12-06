@@ -1,0 +1,460 @@
+param params/p_double p_double -123.625
+param params/p_float p_float 4.75
+param params/p_int p_int -42
+param params/p_long p_long 1234567890
+param params/p_long64 p_long64 -9007199254740001
+param params/p_bool_true p_bool_true 1
+param params/p_bool_false p_bool_false 0
+param params/p_uint p_uint 3000000001
+param params/p_short p_short -32000
+param params/p_ushort p_ushort 65000
+param params/p_uchar p_uchar 200
+param params/p_ulong64 p_ulong64 18000000000000000001
+vector linalg/vec_d 2 4 1.5 -2.25 0 8.125
+vector linalg/vec_f 0 3 -0.5 3.25 7.5
+matrix linalg/mat_d 2 3 1 -1 2.2204460492503131e-16 1 2.5 -3.25 4 5.5 6.75
+matrix linalg/mat_f 3 2 0 0 1.1920928955078125e-07 1.25 -2.5 3.75 0 -4.5 8
+matrix linalg/sym_d 3 3 1 1 2.2204460492503131e-16 1 -0.5 2.25 -0.5 4 1.5 2.25 1.5 9
+matrix linalg/sym_f 3 3 0 0 1.1920928955078125e-07 2 0.25 -1.5 0.25 3.5 0.75 -1.5 0.75 5
+sparse_meta sparse/s2d_f 2 4 5 11.75 35.3125
+sparse_bin sparse/s2d_f 0 4 8.5 1 1
+sparse_bin sparse/s2d_f 1 4 16 2 4
+sparse_bin sparse/s2d_f 2 0.5 0.25 0 3
+sparse_bin sparse/s2d_f 3 3.25 10.5625 4 5
+sparse_meta sparse/s3d_i 3 6 6 0 -1
+sparse_bin sparse/s3d_i 0 3 -1 0 0 0
+sparse_bin sparse/s3d_i 1 6 -1 1 2 3
+sparse_bin sparse/s3d_i 2 9 -1 2 6 14
+sparse_bin sparse/s3d_i 3 12 -1 3 7 15
+sparse_bin sparse/s3d_i 4 15 -1 1 5 10
+sparse_bin sparse/s3d_i 5 18 -1 2 1 13
+sparse_meta sparse/s4d_d 4 11 12 36.75 154.0625
+sparse_bin sparse/s4d_d 0 4 8.5 2 251 65541 8
+sparse_bin sparse/s4d_d 1 1.25 1.5625 0 301 1 10
+sparse_bin sparse/s4d_d 2 0.5 0.25 1 11 101 1
+sparse_bin sparse/s4d_d 3 1.25 1.5625 2 42 7601 2
+sparse_bin sparse/s4d_d 4 2 4 3 73 15101 3
+sparse_bin sparse/s4d_d 5 2.75 7.5625 4 104 22601 4
+sparse_bin sparse/s4d_d 6 3.5 12.25 5 135 30101 5
+sparse_bin sparse/s4d_d 7 4.25 18.0625 1 166 37601 6
+sparse_bin sparse/s4d_d 8 5 25 2 197 45101 7
+sparse_bin sparse/s4d_d 9 5.75 33.0625 3 228 52601 8
+sparse_bin sparse/s4d_d 10 6.5 42.25 4 259 60101 9
+sparse_meta sparse/s5d_d 5 4 4 0 0
+sparse_bin sparse/s5d_d 0 1.25 0.5 0 1 2 3 4
+sparse_bin sparse/s5d_d 1 2.5 1 255 256 4 1001 16
+sparse_bin sparse/s5d_d 2 3.75 1.5 127 254 1 512 8
+sparse_bin sparse/s5d_d 3 5 2 254 0 3 999 15
+sparse_meta sparse/s2d_empty 2 0 0 0 -1
+nd_meta nd/h2_d 2 20 4 10.75 33.8125
+nd_bin nd/h2_d 3 4 16
+nd_bin nd/h2_d 5 5.5 16.25
+nd_bin nd/h2_d 10 1.25 1.5625
+nd_meta nd/h3_f 3 80 4 0 -1
+nd_bin nd/h3_f 19 4.5 -1
+nd_bin nd/h3_f 25 1.5 -1
+nd_bin nd/h3_f 30 3.5 -1
+nd_bin nd/h3_f 54 2.5 -1
+nd_meta nd/h2_i 2 20 2 0 -1
+nd_bin nd/h2_i 5 7 -1
+nd_meta nd/h2_empty 2 20 0 0 -1
+profile3d_meta profiles3d/mean 0 0
+profile3d profiles3d/mean 0 0 0 0
+profile3d profiles3d/mean 1 1.5 0 1
+profile3d profiles3d/mean 2 2.5 0.35355339059327373 2
+profile3d profiles3d/mean 3 0 0 0
+profile3d profiles3d/mean 4 0.75 0 1
+profile3d profiles3d/mean 5 1.75 0.35355339059327373 2
+profile3d profiles3d/mean 6 0 0 0
+profile3d profiles3d/mean 7 2.25 0 1
+profile3d profiles3d/mean 8 1 0.35355339059327373 2
+profile3d profiles3d/mean 9 0 0 0
+profile3d profiles3d/mean 10 1.5 0 1
+profile3d profiles3d/mean 11 2.5 0.35355339059327373 2
+profile3d profiles3d/mean 12 0 0 0
+profile3d profiles3d/mean 13 0.75 0 1
+profile3d profiles3d/mean 14 1.75 0.35355339059327373 2
+profile3d profiles3d/mean 15 0 0 0
+profile3d profiles3d/mean 16 2 0 1
+profile3d profiles3d/mean 17 3 0.35355339059327373 2
+profile3d profiles3d/mean 18 0 0 0
+profile3d profiles3d/mean 19 3.5 0 1
+profile3d profiles3d/mean 20 2.25 0.35355339059327373 2
+profile3d profiles3d/mean 21 0 0 0
+profile3d profiles3d/mean 22 2.75 0 1
+profile3d profiles3d/mean 23 3.75 0.35355339059327373 2
+profile3d profiles3d/mean 24 0 0 0
+profile3d profiles3d/mean 25 2 0 1
+profile3d profiles3d/mean 26 3 0.35355339059327373 2
+profile3d profiles3d/mean 27 0 0 0
+profile3d profiles3d/mean 28 1.25 0 1
+profile3d profiles3d/mean 29 2.25 0.35355339059327373 2
+profile3d profiles3d/mean 30 0 0 0
+profile3d profiles3d/mean 31 2.75 0 1
+profile3d profiles3d/mean 32 3.5 0.35355339059327373 2
+profile3d profiles3d/mean 33 0 0 0
+profile3d profiles3d/mean 34 4 0 1
+profile3d profiles3d/mean 35 5 0.35355339059327373 2
+profile3d profiles3d/mean 36 0 0 0
+profile3d profiles3d/mean 37 3.25 0 1
+profile3d profiles3d/mean 38 4.25 0.35355339059327373 2
+profile3d profiles3d/mean 39 0 0 0
+profile3d profiles3d/mean 40 2.5 0 1
+profile3d profiles3d/mean 41 3.5 0.35355339059327373 2
+profile3d profiles3d/mean 42 0 0 0
+profile3d profiles3d/mean 43 4 0 1
+profile3d profiles3d/mean 44 2.75 0.35355339059327373 2
+profile3d profiles3d/mean 45 0 0 0
+profile3d profiles3d/mean 46 3.25 0 1
+profile3d profiles3d/mean 47 4.25 0.35355339059327373 2
+profile3d profiles3d/mean 48 0 0 0
+profile3d profiles3d/mean 49 4.5 0 1
+profile3d profiles3d/mean 50 5.5 0.35355339059327373 2
+profile3d profiles3d/mean 51 0 0 0
+profile3d profiles3d/mean 52 3.75 0 1
+profile3d profiles3d/mean 53 4.75 0.35355339059327373 2
+profile3d profiles3d/mean 54 0 0 0
+profile3d profiles3d/mean 55 5.25 0 1
+profile3d profiles3d/mean 56 4 0.35355339059327373 2
+profile3d profiles3d/mean 57 0 0 0
+profile3d profiles3d/mean 58 4.5 0 1
+profile3d profiles3d/mean 59 5.5 0.35355339059327373 2
+profile3d profiles3d/mean 60 0 0 0
+profile3d profiles3d/mean 61 3.75 0 1
+profile3d profiles3d/mean 62 4.75 0.35355339059327373 2
+profile3d profiles3d/mean 63 0 0 0
+profile3d_meta profiles3d/s_w -5 25
+profile3d profiles3d/s_w 0 0 0 0
+profile3d profiles3d/s_w 1 1.5 0 1
+profile3d profiles3d/s_w 2 2.6000000000000001 0.48989794855663515 1.9230769230769231
+profile3d profiles3d/s_w 3 0 0 0
+profile3d profiles3d/s_w 4 0.75 0 1
+profile3d profiles3d/s_w 5 1.875 0.48412291827592713 1.8823529411764706
+profile3d profiles3d/s_w 6 0 0 0
+profile3d profiles3d/s_w 7 2.25 0 1
+profile3d profiles3d/s_w 8 1.1666666666666667 0.47140452079103146 1.8
+profile3d profiles3d/s_w 9 0 0 0
+profile3d profiles3d/s_w 10 1.5 0 1
+profile3d profiles3d/s_w 11 2.5833333333333335 0.49300664859163418 1.9459459459459461
+profile3d profiles3d/s_w 12 0 0 0
+profile3d profiles3d/s_w 13 0.75 0 1
+profile3d profiles3d/s_w 14 1.8500000000000001 0.48989794855663538 1.9230769230769231
+profile3d profiles3d/s_w 15 0 0 0
+profile3d profiles3d/s_w 16 2 0 1
+profile3d profiles3d/s_w 17 3.125 0.48412291827592713 1.8823529411764706
+profile3d profiles3d/s_w 18 0 0 0
+profile3d profiles3d/s_w 19 3.5 0 1
+profile3d profiles3d/s_w 20 2.4166666666666665 0.47140452079103246 1.8
+profile3d profiles3d/s_w 21 0 0 0
+profile3d profiles3d/s_w 22 2.75 0 1
+profile3d profiles3d/s_w 23 3.8333333333333335 0.49300664859163351 1.9459459459459461
+profile3d profiles3d/s_w 24 0 0 0
+profile3d profiles3d/s_w 25 2 0 1
+profile3d profiles3d/s_w 26 3.1000000000000001 0.48989794855663471 1.9230769230769231
+profile3d profiles3d/s_w 27 0 0 0
+profile3d profiles3d/s_w 28 1.25 0 1
+profile3d profiles3d/s_w 29 2.375 0.48412291827592713 1.8823529411764706
+profile3d profiles3d/s_w 30 0 0 0
+profile3d profiles3d/s_w 31 2.75 0 1
+profile3d profiles3d/s_w 32 3.6666666666666665 0.47140452079103218 1.8
+profile3d profiles3d/s_w 33 0 0 0
+profile3d profiles3d/s_w 34 4 0 1
+profile3d profiles3d/s_w 35 5.083333333333333 0.49300664859163651 1.9459459459459461
+profile3d profiles3d/s_w 36 0 0 0
+profile3d profiles3d/s_w 37 3.25 0 1
+profile3d profiles3d/s_w 38 4.3499999999999996 0.48989794855664021 1.9230769230769231
+profile3d profiles3d/s_w 39 0 0 0
+profile3d profiles3d/s_w 40 2.5 0 1
+profile3d profiles3d/s_w 41 3.625 0.48412291827592713 1.8823529411764706
+profile3d profiles3d/s_w 42 0 0 0
+profile3d profiles3d/s_w 43 4 0 1
+profile3d profiles3d/s_w 44 2.9166666666666665 0.47140452079103196 1.8
+profile3d profiles3d/s_w 45 0 0 0
+profile3d profiles3d/s_w 46 3.25 0 1
+profile3d profiles3d/s_w 47 4.333333333333333 0.49300664859163607 1.9459459459459461
+profile3d profiles3d/s_w 48 0 0 0
+profile3d profiles3d/s_w 49 4.5 0 1
+profile3d profiles3d/s_w 50 5.5999999999999996 0.48989794855664115 1.9230769230769231
+profile3d profiles3d/s_w 51 0 0 0
+profile3d profiles3d/s_w 52 3.75 0 1
+profile3d profiles3d/s_w 53 4.875 0.48412291827592713 1.8823529411764706
+profile3d profiles3d/s_w 54 0 0 0
+profile3d profiles3d/s_w 55 5.25 0 1
+profile3d profiles3d/s_w 56 4.166666666666667 0.47140452079102779 1.8
+profile3d profiles3d/s_w 57 0 0 0
+profile3d profiles3d/s_w 58 4.5 0 1
+profile3d profiles3d/s_w 59 5.583333333333333 0.49300664859163923 1.9459459459459461
+profile3d profiles3d/s_w 60 0 0 0
+profile3d profiles3d/s_w 61 3.75 0 1
+profile3d profiles3d/s_w 62 4.8499999999999996 0.48989794855663843 1.9230769230769231
+profile3d profiles3d/s_w 63 0 0 0
+profile3d_meta profiles3d/i 0 0
+profile3d profiles3d/i 0 0 0 0
+profile3d profiles3d/i 1 1.5 0.28867513459481292 1
+profile3d profiles3d/i 2 2.5 0.35355339059327373 2
+profile3d profiles3d/i 3 0 0 0
+profile3d profiles3d/i 4 0.75 0.28867513459481292 1
+profile3d profiles3d/i 5 1.75 0.35355339059327373 2
+profile3d profiles3d/i 6 0 0 0
+profile3d profiles3d/i 7 2.25 0.28867513459481292 1
+profile3d profiles3d/i 8 1 0.35355339059327373 2
+profile3d profiles3d/i 9 0 0 0
+profile3d profiles3d/i 10 1.5 0.28867513459481292 1
+profile3d profiles3d/i 11 2.5 0.35355339059327373 2
+profile3d profiles3d/i 12 0 0 0
+profile3d profiles3d/i 13 0.75 0.28867513459481292 1
+profile3d profiles3d/i 14 1.75 0.35355339059327373 2
+profile3d profiles3d/i 15 0 0 0
+profile3d profiles3d/i 16 2 0.28867513459481292 1
+profile3d profiles3d/i 17 3 0.35355339059327373 2
+profile3d profiles3d/i 18 0 0 0
+profile3d profiles3d/i 19 3.5 0.28867513459481292 1
+profile3d profiles3d/i 20 2.25 0.35355339059327373 2
+profile3d profiles3d/i 21 0 0 0
+profile3d profiles3d/i 22 2.75 0.28867513459481292 1
+profile3d profiles3d/i 23 3.75 0.35355339059327373 2
+profile3d profiles3d/i 24 0 0 0
+profile3d profiles3d/i 25 2 0.28867513459481292 1
+profile3d profiles3d/i 26 3 0.35355339059327373 2
+profile3d profiles3d/i 27 0 0 0
+profile3d profiles3d/i 28 1.25 0.28867513459481292 1
+profile3d profiles3d/i 29 2.25 0.35355339059327373 2
+profile3d profiles3d/i 30 0 0 0
+profile3d profiles3d/i 31 2.75 0.28867513459481292 1
+profile3d profiles3d/i 32 3.5 0.35355339059327373 2
+profile3d profiles3d/i 33 0 0 0
+profile3d profiles3d/i 34 4 0.28867513459481292 1
+profile3d profiles3d/i 35 5 0.35355339059327373 2
+profile3d profiles3d/i 36 0 0 0
+profile3d profiles3d/i 37 3.25 0.28867513459481292 1
+profile3d profiles3d/i 38 4.25 0.35355339059327373 2
+profile3d profiles3d/i 39 0 0 0
+profile3d profiles3d/i 40 2.5 0.28867513459481292 1
+profile3d profiles3d/i 41 3.5 0.35355339059327373 2
+profile3d profiles3d/i 42 0 0 0
+profile3d profiles3d/i 43 4 0.28867513459481292 1
+profile3d profiles3d/i 44 2.75 0.35355339059327373 2
+profile3d profiles3d/i 45 0 0 0
+profile3d profiles3d/i 46 3.25 0.28867513459481292 1
+profile3d profiles3d/i 47 4.25 0.35355339059327373 2
+profile3d profiles3d/i 48 0 0 0
+profile3d profiles3d/i 49 4.5 0.28867513459481292 1
+profile3d profiles3d/i 50 5.5 0.35355339059327373 2
+profile3d profiles3d/i 51 0 0 0
+profile3d profiles3d/i 52 3.75 0.28867513459481292 1
+profile3d profiles3d/i 53 4.75 0.35355339059327373 2
+profile3d profiles3d/i 54 0 0 0
+profile3d profiles3d/i 55 5.25 0.28867513459481292 1
+profile3d profiles3d/i 56 4 0.35355339059327373 2
+profile3d profiles3d/i 57 0 0 0
+profile3d profiles3d/i 58 4.5 0.28867513459481292 1
+profile3d profiles3d/i 59 5.5 0.35355339059327373 2
+profile3d profiles3d/i 60 0 0 0
+profile3d profiles3d/i 61 3.75 0.28867513459481292 1
+profile3d profiles3d/i 62 4.75 0.35355339059327373 2
+profile3d profiles3d/i 63 0 0 0
+profile3d_meta profiles3d/g_w 0 0
+profile3d profiles3d/g_w 0 0 0 0
+profile3d profiles3d/g_w 1 1.5 1.1547005383792517 1
+profile3d profiles3d/g_w 2 2.6000000000000001 0.63245553203367588 1.9230769230769231
+profile3d profiles3d/g_w 3 0 0 0
+profile3d profiles3d/g_w 4 0.75 1.4142135623730949 1
+profile3d profiles3d/g_w 5 1.875 0.70710678118654746 1.8823529411764706
+profile3d profiles3d/g_w 6 0 0 0
+profile3d profiles3d/g_w 7 2.25 0.89442719099991586 1
+profile3d profiles3d/g_w 8 1.1666666666666667 0.81649658092772615 1.8
+profile3d profiles3d/g_w 9 0 0 0
+profile3d profiles3d/g_w 10 1.5 1 1
+profile3d profiles3d/g_w 11 2.5833333333333335 0.57735026918962584 1.9459459459459461
+profile3d profiles3d/g_w 12 0 0 0
+profile3d profiles3d/g_w 13 0.75 1.1547005383792517 1
+profile3d profiles3d/g_w 14 1.8500000000000001 0.63245553203367588 1.9230769230769231
+profile3d profiles3d/g_w 15 0 0 0
+profile3d profiles3d/g_w 16 2 1.4142135623730949 1
+profile3d profiles3d/g_w 17 3.125 0.70710678118654746 1.8823529411764706
+profile3d profiles3d/g_w 18 0 0 0
+profile3d profiles3d/g_w 19 3.5 0.89442719099991586 1
+profile3d profiles3d/g_w 20 2.4166666666666665 0.81649658092772615 1.8
+profile3d profiles3d/g_w 21 0 0 0
+profile3d profiles3d/g_w 22 2.75 1 1
+profile3d profiles3d/g_w 23 3.8333333333333335 0.57735026918962584 1.9459459459459461
+profile3d profiles3d/g_w 24 0 0 0
+profile3d profiles3d/g_w 25 2 1.1547005383792517 1
+profile3d profiles3d/g_w 26 3.1000000000000001 0.63245553203367588 1.9230769230769231
+profile3d profiles3d/g_w 27 0 0 0
+profile3d profiles3d/g_w 28 1.25 1.4142135623730949 1
+profile3d profiles3d/g_w 29 2.375 0.70710678118654746 1.8823529411764706
+profile3d profiles3d/g_w 30 0 0 0
+profile3d profiles3d/g_w 31 2.75 0.89442719099991586 1
+profile3d profiles3d/g_w 32 3.6666666666666665 0.81649658092772615 1.8
+profile3d profiles3d/g_w 33 0 0 0
+profile3d profiles3d/g_w 34 4 1 1
+profile3d profiles3d/g_w 35 5.083333333333333 0.57735026918962584 1.9459459459459461
+profile3d profiles3d/g_w 36 0 0 0
+profile3d profiles3d/g_w 37 3.25 1.1547005383792517 1
+profile3d profiles3d/g_w 38 4.3499999999999996 0.63245553203367588 1.9230769230769231
+profile3d profiles3d/g_w 39 0 0 0
+profile3d profiles3d/g_w 40 2.5 1.4142135623730949 1
+profile3d profiles3d/g_w 41 3.625 0.70710678118654746 1.8823529411764706
+profile3d profiles3d/g_w 42 0 0 0
+profile3d profiles3d/g_w 43 4 0.89442719099991586 1
+profile3d profiles3d/g_w 44 2.9166666666666665 0.81649658092772615 1.8
+profile3d profiles3d/g_w 45 0 0 0
+profile3d profiles3d/g_w 46 3.25 1 1
+profile3d profiles3d/g_w 47 4.333333333333333 0.57735026918962584 1.9459459459459461
+profile3d profiles3d/g_w 48 0 0 0
+profile3d profiles3d/g_w 49 4.5 1.1547005383792517 1
+profile3d profiles3d/g_w 50 5.5999999999999996 0.63245553203367588 1.9230769230769231
+profile3d profiles3d/g_w 51 0 0 0
+profile3d profiles3d/g_w 52 3.75 1.4142135623730949 1
+profile3d profiles3d/g_w 53 4.875 0.70710678118654746 1.8823529411764706
+profile3d profiles3d/g_w 54 0 0 0
+profile3d profiles3d/g_w 55 5.25 0.89442719099991586 1
+profile3d profiles3d/g_w 56 4.166666666666667 0.81649658092772615 1.8
+profile3d profiles3d/g_w 57 0 0 0
+profile3d profiles3d/g_w 58 4.5 1 1
+profile3d profiles3d/g_w 59 5.583333333333333 0.57735026918962584 1.9459459459459461
+profile3d profiles3d/g_w 60 0 0 0
+profile3d profiles3d/g_w 61 3.75 1.1547005383792517 1
+profile3d profiles3d/g_w 62 4.8499999999999996 0.63245553203367588 1.9230769230769231
+profile3d profiles3d/g_w 63 0 0 0
+graph2d graphs2d/plain 5 -2.5 12
+point2d graphs2d/plain 0 -1 2 -1 -1 -1 -1 -1 -1 -1
+point2d graphs2d/plain 1 -0.25 1.5 -0.75 -1 -1 -1 -1 -1 -1
+point2d graphs2d/plain 2 0.5 1 0 -1 -1 -1 -1 -1 -1
+point2d graphs2d/plain 3 1.25 0.5 1.25 -1 -1 -1 -1 -1 -1
+point2d graphs2d/plain 4 2 0 3 -1 -1 -1 -1 -1 -1
+graph2d graphs2d/empty 0 -1111 -1111
+graph2d graphs2d/errors 4 -1111 -1111
+point2d graphs2d/errors 0 1 -2 3 0.10000000000000001 0.10000000000000001 0.20000000000000001 0.20000000000000001 0.29999999999999999 0.29999999999999999
+point2d graphs2d/errors 1 2 -0.5 3.5 0.20000000000000001 0.20000000000000001 0.40000000000000002 0.40000000000000002 0.59999999999999998 0.59999999999999998
+point2d graphs2d/errors 2 3 1 4 0.30000000000000004 0.30000000000000004 0.60000000000000009 0.60000000000000009 0.89999999999999991 0.89999999999999991
+point2d graphs2d/errors 3 4 2.5 4.5 0.40000000000000002 0.40000000000000002 0.80000000000000004 0.80000000000000004 1.2 1.2
+graph2d graphs2d/asymm 4 -1111 -1111
+point2d graphs2d/asymm 0 0 1 -1 0.10000000000000001 0.20000000000000001 0.29999999999999999 0.40000000000000002 0.5 0.59999999999999998
+point2d graphs2d/asymm 1 0.5 2 1 0.15000000000000002 0.25 0.34999999999999998 0.45000000000000001 0.55000000000000004 0.65000000000000002
+point2d graphs2d/asymm 2 1 3 3 0.20000000000000001 0.30000000000000004 0.40000000000000002 0.5 0.59999999999999998 0.69999999999999996
+point2d graphs2d/asymm 3 1.5 4 5 0.25 0.35000000000000003 0.45000000000000001 0.55000000000000004 0.65000000000000002 0.75
+bundle_track 0 100 1.25 1 3.125 -4.501953125 -3.75 -0.9000244140625 -1.5000414848327637 -3.000030517578125 -0.89996337890625 1.199951171875 bundle_0
+bundle_track 1 101 2.5 -1 4.125 -1.4990234375 -1.75 0.149993896484375 -0.29998910427093506 -1.999969482421875 -0.399932861328125 1.699981689453125 bundle_1
+bundle_track 2 102 3.75 1 5.125 1.4990234375 0.25 1.199951171875 0.89996737241744995 -1.00006103515625 0.099945068359375 2.20001220703125 bundle_2
+tree_lv 0 1 -2 3 15
+tree_v3 0 -0.5 1.5 2
+tree_p4 0 25 -1.2000000476837158 -2.5 0.10565800219774246
+tree_p4d 0 30 0.80000001192092896 1.5 0.51099997758865356
+tree_track 0 1000 0.5 1 -5.5 -7.998046875 -3.75 -2.5 -2.7999942302703857 -3.99993896484375 0 3.99993896484375 ev_0
+tree_vlv 0 0
+tree_vv3 0 0
+tree_vtrack 0 0
+tree_vobj 0 0
+tree_ptrs 0 p1_0 p2_0
+tree_lv 1 1.5 -1.75 4 16
+tree_v3 1 -0.25 1 2.75
+tree_p4 1 27 -1 -2.0999999046325684 0.10565800219774246
+tree_p4d 1 31.5 0.64999997615814209 1.25 0.51099997758865356
+tree_track 1 1001 0.75 -1 -4.25 -6.6015625 -2.900390625 -2.0498046875 -2.3199541568756104 -3.39996337890625 0.099945068359375 3.50006103515625 ev_1
+tree_vlv 1 1 2 -0 0 9
+tree_vv3 1 1 0.25 -0.5 0
+tree_vtrack 1 1 1101 -1 -5.80078125 tr_1_0
+tree_vobj 1 1 -1.5 211
+tree_ptrs 1 p1_1 p2_1
+tree_lv 2 2 -1.5 5 17
+tree_v3 2 0 0.5 3.5
+tree_p4 2 29 -0.80000001192092896 -1.7000000476837158 0.10565800219774246
+tree_p4d 2 33 0.5 1 0.51099997758865356
+tree_track 2 1002 1 1 -3 -5.2001953125 -2.05078125 -1.60009765625 -1.8400099277496338 -2.79998779296875 0.200042724609375 3.000030517578125 ev_2
+tree_vlv 2 2 3 -0 0 10 4 -0.5 2 11
+tree_vv3 2 2 0.5 -0.5 0 0.75 -1 1.5
+tree_vtrack 2 2 1102 -1 -5.6005859375 tr_2_0 1202 1 -3.5986328125 tr_2_1
+tree_vobj 2 2 -1 211 -0.75 -211
+tree_ptrs 2 p1_2 p2_2
+tree_lv 3 2.5 -1.25 6 18
+tree_v3 3 0.25 0 4.25
+tree_p4 3 31 -0.60000002384185791 -1.2999999523162842 0.10565800219774246
+tree_p4d 3 34.5 0.34999999403953552 0.75 0.51099997758865356
+tree_track 3 1003 1.25 -1 -1.75 -3.798828125 -1.2001953125 -1.14990234375 -1.3599698543548584 -2.20001220703125 0.29998779296875 2.5 ev_3
+tree_vlv 3 3 4 -0 0 11 5 -0.5 2 12 6 -1 4 13
+tree_vv3 3 3 0.75 -0.5 0 1 -1 1.5 1.25 -1.5 3
+tree_vtrack 3 3 1103 -1 -5.400390625 tr_3_0 1203 1 -3.3984375 tr_3_1 1303 -1 -1.4013671875 tr_3_2
+tree_vobj 3 3 -0.5 211 -0.25 -211 0 211
+tree_ptrs 3 p1_3 p2_3
+tree_lv 4 3 -1 7 19
+tree_v3 4 0.5 -0.5 5
+tree_p4 4 33 -0.40000000596046448 -0.89999997615814209 0.10565800219774246
+tree_p4d 4 36 0.20000000298023224 0.5 0.51099997758865356
+tree_track 4 1004 1.5 1 -0.5 -2.40234375 -0.35009765625 -0.699951171875 -0.88002562522888184 -1.60003662109375 0.399932861328125 1.999969482421875 ev_4
+tree_vlv 4 0
+tree_vv3 4 0
+tree_vtrack 4 0
+tree_vobj 4 0
+tree_ptrs 4 p1_4 p2_4
+tree_lv 5 3.5 -0.75 8 20
+tree_v3 5 0.75 -1 5.75
+tree_p4 5 35 -0.20000000298023224 -0.5 0.10565800219774246
+tree_p4d 5 37.5 0.05000000074505806 0.25 0.51099997758865356
+tree_track 5 1005 1.75 -1 0.75 -1.0009765625 0.5 -0.25 -0.39998549222946167 -1.00006103515625 0.500030517578125 1.49993896484375 ev_5
+tree_vlv 5 1 6 -0 0 13
+tree_vv3 5 1 1.25 -0.5 0
+tree_vtrack 5 1 1105 -1 -5 tr_5_0
+tree_vobj 5 1 0.5 211
+tree_ptrs 5 p1_5 p2_5
+tree_lv 6 4 -0.5 9 21
+tree_v3 6 1 -1.5 6.5
+tree_p4 6 37 1.1102230246251565e-16 -0.10000000149011612 0.10565800219774246
+tree_p4d 6 39 -0.10000000149011612 0 0.51099997758865356
+tree_track 6 1006 2 1 2 0.400390625 1.349609375 0.20001220703125 0.079958751797676086 -0.399932861328125 0.5999755859375 1.00006103515625 ev_6
+tree_vlv 6 2 7 -0 0 14 8 -0.5 2 15
+tree_vv3 6 2 1.5 -0.5 0 1.75 -1 1.5
+tree_vtrack 6 2 1106 -1 -4.7998046875 tr_6_0 1206 1 -2.7978515625 tr_6_1
+tree_vobj 6 2 1 211 1.25 -211
+tree_ptrs 6 p1_6 p2_6
+tree_lv 7 4.5 -0.25 10 22
+tree_v3 7 1.25 -2 7.25
+tree_p4 7 39 0.20000000298023224 0.30000001192092896 0.10565800219774246
+tree_p4d 7 40.5 -0.25 -0.25 0.51099997758865356
+tree_track 7 1007 2.25 -1 3.25 1.8017578125 2.19921875 0.6500244140625 0.55999886989593506 0.200042724609375 0.7000732421875 0.500030517578125 ev_7
+tree_vlv 7 3 8 -0 0 15 9 -0.5 2 16 10 -1 4 17
+tree_vv3 7 3 1.75 -0.5 0 2 -1 1.5 2.25 -1.5 3
+tree_vtrack 7 3 1107 -1 -4.599609375 tr_7_0 1207 1 -2.59765625 tr_7_1 1307 -1 -0.6005859375 tr_7_2
+tree_vobj 7 3 1.5 211 1.75 -211 2 211
+tree_ptrs 7 p1_7 p2_7
+tree_lv 8 5 0 11 23
+tree_v3 8 1.5 -2.5 8
+tree_p4 8 41 0.40000000596046448 0.69999998807907104 0.10565800219774246
+tree_p4d 8 42 -0.40000000596046448 -0.5 0.51099997758865356
+tree_track 8 1008 2.5 1 4.5 3.1982421875 3.05078125 1.10009765625 1.0400389432907104 0.800018310546875 0.800018310546875 0 ev_8
+tree_vlv 8 0
+tree_vv3 8 0
+tree_vtrack 8 0
+tree_vobj 8 0
+tree_ptrs 8 p1_8 p2_8
+tree_lv 9 5.5 0.25 12 24
+tree_v3 9 1.75 -3 8.75
+tree_p4 9 43 0.60000002384185791 1.1000000238418579 0.10565800219774246
+tree_p4d 9 43.5 -0.55000001192092896 -0.75 0.51099997758865356
+tree_track 9 1009 2.75 -1 5.75 4.599609375 3.900390625 1.550048828125 1.519983172416687 1.399993896484375 0.89996337890625 -0.500030517578125 ev_9
+tree_vlv 9 1 10 -0 0 17
+tree_vv3 9 1 2.25 -0.5 0
+tree_vtrack 9 1 1109 -1 -4.19921875 tr_9_0
+tree_vobj 9 1 2.5 211
+tree_ptrs 9 p1_9 p2_9
+tree_lv 10 6 0.5 13 25
+tree_v3 10 2 -3.5 9.5
+tree_p4 10 45 0.80000001192092896 1.5 0.10565800219774246
+tree_p4d 10 45 -0.69999998807907104 -1 0.51099997758865356
+tree_track 10 1010 3 1 7 6.0009765625 4.75 1.999755859375 2.000023365020752 1.999969482421875 1.00006103515625 -1.00006103515625 ev_10
+tree_vlv 10 2 11 -0 0 18 12 -0.5 2 19
+tree_vv3 10 2 2.5 -0.5 0 2.75 -1 1.5
+tree_vtrack 10 2 1110 -1 -3.9990234375 tr_10_0 1210 1 -2.001953125 tr_10_1
+tree_vobj 10 2 3 211 3.25 -211
+tree_ptrs 10 p1_10 p2_10
+tree_lv 11 6.5 0.75 14 26
+tree_v3 11 2.25 -4 10.25
+tree_p4 11 47 1 1.8999999761581421 0.10565800219774246
+tree_p4d 11 46.5 -0.85000002384185791 -1.25 0.51099997758865356
+tree_track 11 1011 3.25 -1 8.25 7.40234375 5.6015625 2.4501953125 2.4799675941467285 2.599945068359375 1.100006103515625 -1.49993896484375 ev_11
+tree_vlv 11 3 12 -0 0 19 13 -0.5 2 20 14 -1 4 21
+tree_vv3 11 3 2.75 -0.5 0 3 -1 1.5 3.25 -1.5 3
+tree_vtrack 11 3 1111 -1 -3.798828125 tr_11_0 1211 1 -1.8017578125 tr_11_1 1311 -1 0.2001953125 tr_11_2
+tree_vobj 11 3 3.5 211 3.75 -211 4 211
+tree_ptrs 11 p1_11 p2_11

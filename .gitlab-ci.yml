@@ -1,6 +1,55 @@
-# Build and test on every push, with the Rust image from CERN's mirror of Docker Hub.
+# Build, test, lint, MSRV-check, and verify against official CERN ROOT + uproot on every push.
+stages:
+  - test
+  - oracle
+
 test:
-  image: registry.cern.ch/docker.io/library/rust:1.91
+  stage: test
+  image: registry.cern.ch/docker.io/library/rust:1.91-bookworm
   script:
+    - rustup component add clippy
     - cargo test --all-targets --locked
     - cargo test --doc --locked
+    - cargo clippy --all-targets --locked -- -D warnings
+    - cargo build --release --examples --locked
+  artifacts:
+    expire_in: 1 day
+    paths:
+      - target/release/examples/write_vectors
+      - target/release/examples/objects_json
+      - target/release/examples/rntuple_json
+      - target/release/examples/roofit_json
+
+msrv:
+  stage: test
+  image: registry.cern.ch/docker.io/library/rust:1.87-bookworm
+  script:
+    - cargo check --all-targets --locked
+    - cargo test --lib --locked
+
+python:
+  stage: test
+  image: registry.cern.ch/docker.io/library/rust:1.91-bookworm
+  script:
+    - apt-get update -qq && apt-get install -y -qq --no-install-recommends python3-pip > /dev/null
+    - export PIP_BREAK_SYSTEM_PACKAGES=1 PIP_ROOT_USER_ACTION=ignore
+    - pip install --quiet maturin==1.15.0 numpy awkward pyarrow
+    - maturin build --release --locked --out python/dist -m python/Cargo.toml
+    - pip install --quiet python/dist/*.whl
+    - python3 -m unittest discover -v python/tests
+
+oracle-root:
+  stage: oracle
+  image: registry.cern.ch/docker.io/rootproject/root:6.38.04-ubuntu24.04
+  needs:
+    - job: test
+      artifacts: true
+  script:
+    - |
+      if ! python3 -c "import uproot, awkward, lz4, zstandard" 2>/dev/null; then
+        if ! python3 -m pip --version >/dev/null 2>&1; then
+          apt-get update -qq && apt-get install -y -qq --no-install-recommends python3-pip
+        fi
+        python3 -m pip install --break-system-packages --quiet uproot awkward lz4 zstandard
+      fi
+    - ./tests/vectors/verify_all.sh --skip-cargo --prebuilt target/release/examples --require-oracles
