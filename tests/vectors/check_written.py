@@ -519,9 +519,10 @@ def check_pyroot(directory):
         if c.GetSumw2N() != o.GetSumw2N() or int(c.GetBinErrorOption()) != int(o.GetBinErrorOption()):
             sys.exit(f"MISMATCH {what}: fSumw2 of {c.GetSumw2N()}, bin error option {int(c.GetBinErrorOption())}")
         # GetBinError and the Poisson intervals depend on fSumw2, the bin error option and the statistics (ROOT warns
-        # about an interval for a negative content, and switches the histogram to normal errors: not asked for)
+        # about an interval for a negative content, and switches the histogram to normal errors: not asked for; on
+        # x86-64 TH1::GetBinErrorLow also casts content to 32-bit Int_t, turning h1/l's 2^53 bin into INT_MIN < 0)
         same(what + " errors", [c.GetBinError(i) for i in cells], [o.GetBinError(i) for i in cells])
-        counts = [i for i in cells if o.GetBinContent(i) >= 0]
+        counts = [i for i in cells if 0 <= o.GetBinContent(i) < 2**31]
         same(what + " error intervals", [(c.GetBinErrorLow(i), c.GetBinErrorUp(i)) for i in counts], [(o.GetBinErrorLow(i), o.GetBinErrorUp(i)) for i in counts])
         same(what + " edges", [c.GetXaxis().GetBinLowEdge(i) for i in range(1, n + 2)], [o.GetXaxis().GetBinLowEdge(i) for i in range(1, n + 2)])
         same(what + " entries", c.GetEntries(), o.GetEntries())
