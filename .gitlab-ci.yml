@@ -40,16 +40,16 @@ python:
 
 oracle-root:
   stage: oracle
-  image: registry.cern.ch/docker.io/rootproject/root:6.38.04-ubuntu24.04
+  image: registry.cern.ch/docker.io/rootproject/root:6.38.00-ubuntu25.10
   needs:
     - job: test
       artifacts: true
   script:
     - |
-      if ! python3 -c "import uproot, awkward, lz4, zstandard" 2>/dev/null; then
+      if ! python3 -c "import numpy, uproot, awkward, lz4, zstandard" 2>/dev/null; then
         if ! python3 -m pip --version >/dev/null 2>&1; then
           apt-get update -qq && apt-get install -y -qq --no-install-recommends python3-pip
         fi
-        python3 -m pip install --break-system-packages --quiet uproot awkward lz4 zstandard
+        python3 -m pip install --break-system-packages --quiet numpy uproot awkward lz4 zstandard
       fi
     - ./tests/vectors/verify_all.sh --skip-cargo --prebuilt target/release/examples --require-oracles
