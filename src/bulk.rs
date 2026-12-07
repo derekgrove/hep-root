@@ -462,9 +462,12 @@ impl NestedValues {
 // ---------------------------------------------------------------------------
 // Basket slicing and bulk reading
 
-/// Whether every entry of the branch is exactly one value, stored back to back.
+/// Whether every entry of the branch is a single scalar value, matching `columns::Shape::Scalar`.
 fn scalar(branch: &Branch) -> bool {
-    branch.entry_offset_len <= 0 && branch.leaves.iter().all(|leaf| leaf.len <= 1 && leaf.count.is_none())
+    let split_member = branch.kind == "TBranchElement" && matches!(branch.element_type, 31 | 41);
+    !split_member
+        && layout(branch) != Layout::Vector
+        && branch.leaves.iter().all(|leaf| leaf.len <= 1 && leaf.count.is_none())
 }
 
 /// The bytes of one `std::vector` entry's items, after checking its 10-byte header.
@@ -625,7 +628,7 @@ fn take(branch: &Branch, basket: &Basket, from: usize, to: usize, pack: Option<F
     if from > to || to > nev_buf {
         return Err(Error::format(at, format!("branch {}: basket slice {from}..{to} outside its {nev_buf} entries", branch.name)));
     }
-    let Some(counts) = values.counts.as_mut() else {
+    if values.counts.is_none() && branch.entry_offset_len <= 0 {
         let border = usize::try_from(basket.last).ok().and_then(|last| last.checked_sub(basket.key.key_len as usize));
         let expected = nev_buf.checked_mul(wire_width);
         if expected.is_none() || border != expected || expected.is_some_and(|need| basket.data.len() < need) {
@@ -643,7 +646,7 @@ fn take(branch: &Branch, basket: &Basket, from: usize, to: usize, pack: Option<F
             little(&mut values.bytes, slice, wire_width);
         }
         return Ok(());
-    };
+    }
     let vector = layout(branch) == Layout::Vector;
     let entry_bounds = bounds(branch, basket)?;
     let selected = entry_bounds
@@ -657,12 +660,21 @@ fn take(branch: &Branch, basket: &Basket, from: usize, to: usize, pack: Option<F
         let items = if vector { vector_items(branch, values.kind, entry)? } else { entry };
         if let Some(p) = pack {
             let n = p.decode_to_le(items, to_f64, &mut values.bytes)?;
-            counts.push(n);
+            if let Some(counts) = values.counts.as_mut() {
+                counts.push(n);
+            } else if n != 1 {
+                return Err(Error::format(at, format!("branch {}: scalar entry holds {n} values, expected 1", branch.name)));
+            }
         } else {
             if !items.len().is_multiple_of(wire_width) {
                 return Err(Error::format(at, format!("branch {}: an entry is not a whole number of values", branch.name)));
             }
-            counts.push(items.len() / wire_width);
+            let n = items.len() / wire_width;
+            if let Some(counts) = values.counts.as_mut() {
+                counts.push(n);
+            } else if n != 1 {
+                return Err(Error::format(at, format!("branch {}: scalar entry holds {n} values, expected 1", branch.name)));
+            }
             little(&mut values.bytes, items, wire_width);
         }
     }
@@ -853,5 +865,167 @@ impl<S: ByteSource> RootFile<S> {
         let mut out = NestedValues::empty(kind, depth);
         for_each_entry_in_range(self, branch, first, last, |bytes| append_nested_vector_entry(kind, depth, bytes, &mut out))?;
         Ok(out)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+
+    use super::*;
+    use crate::columns::{inventory, Shape};
+    use crate::file::Key;
+    use crate::source::MemorySource;
+    use crate::tree::{Basket, Branch, Leaf, Tree};
+
+    fn dummy_root_file() -> RootFile<MemorySource> {
+        let dir = crate::write::Directory::new();
+        let bytes = dir.to_bytes("test.root", &crate::write::Options::default()).unwrap();
+        RootFile::open(MemorySource(bytes)).unwrap()
+    }
+
+    fn build_offset_basket(entries_be: &[&[u8]], key_len: u16) -> Basket {
+        let mut data = Vec::new();
+        let mut offsets = Vec::with_capacity(entries_be.len());
+        for entry in entries_be {
+            offsets.push((data.len() as i32) + i32::from(key_len));
+            data.extend_from_slice(entry);
+        }
+        let border = data.len() as i32;
+        data.extend_from_slice(&(entries_be.len() as i32).to_be_bytes());
+        for off in offsets {
+            data.extend_from_slice(&off.to_be_bytes());
+        }
+        Basket {
+            index: 0,
+            key: Key {
+                nbytes: 0,
+                version: 2,
+                obj_len: data.len() as u32,
+                datime: 0,
+                key_len,
+                cycle: 1,
+                seek_key: 100,
+                seek_pdir: 0,
+                class_name: "TBasket".into(),
+                name: "x".into(),
+                title: "Events".into(),
+            },
+            nev_buf: entries_be.len() as i32,
+            last: border + i32::from(key_len),
+            first_entry: 0,
+            data,
+        }
+    }
+
+    fn scalar_branch_with_offset_table(entries_be: &[&[u8]]) -> Branch {
+        let basket = build_offset_basket(entries_be, 64);
+        Branch {
+            name: "x".into(),
+            title: "x/F".into(),
+            kind: "TBranchElement".into(),
+            version: 10,
+            class_name: "MyStruct".into(),
+            compress: 0,
+            basket_size: 32000,
+            entry_offset_len: 1000,
+            write_basket: 0,
+            entry_number: entries_be.len() as i64,
+            split_level: 0,
+            entries: entries_be.len() as i64,
+            first_entry: 0,
+            tot_bytes: 0,
+            zip_bytes: 0,
+            basket_bytes: Vec::new(),
+            basket_entry: vec![0, entries_be.len() as i64],
+            basket_seek: Vec::new(),
+            embedded_baskets: vec![Arc::new(basket)],
+            kept_unread: None,
+            branches: Vec::new(),
+            leaves: vec![Leaf {
+                name: "x".into(),
+                title: "x".into(),
+                class: "TLeafF".into(),
+                len: 1,
+                unsigned: false,
+                element_type: -1,
+                count: None,
+            }],
+            element_type: 0,
+            streamer_type: 5,
+            checksum: 0,
+            class_version: 1,
+            element_id: 0,
+        }
+    }
+
+    #[test]
+    fn scalar_branch_with_entry_offset_len_matches_inventory_and_validates_entry_count() {
+        let e0 = 1.5f32.to_be_bytes();
+        let e1 = (-2.25f32).to_be_bytes();
+        let e2 = 4.0f32.to_be_bytes();
+        let branch = scalar_branch_with_offset_table(&[&e0[..], &e1[..], &e2[..]]);
+
+        // Reconciled with columns::inventory: Shape::Scalar and scalar(&branch) == true.
+        let tree = Tree {
+            name: "Events".into(),
+            title: String::new(),
+            version: 20,
+            entries: 3,
+            branches: vec![branch.clone()],
+            aliases: None,
+        };
+        let inv = inventory(&tree);
+        assert_eq!(inv.len(), 1);
+        assert_eq!(inv[0].shape, Shape::Scalar);
+        assert!(scalar(&branch));
+
+        // read_range and read_branches both return counts: None with exact decoded values.
+        let rf = dummy_root_file();
+        let vals = rf.read_range(&branch, 0, 3).unwrap();
+        assert_eq!(vals.counts, None);
+        assert_eq!(vals.to_f32_vec().unwrap(), vec![1.5, -2.25, 4.0]);
+
+        let multi = rf.read_branches(&[&branch], 1, 3).unwrap();
+        assert_eq!(multi[0].counts, None);
+        assert_eq!(multi[0].to_f32_vec().unwrap(), vec![-2.25, 4.0]);
+
+        // Scalar branch with entry_offset_len > 0 holding 2 values in an entry must return Error::Format.
+        let mut two_vals = Vec::new();
+        two_vals.extend_from_slice(&1.0f32.to_be_bytes());
+        two_vals.extend_from_slice(&2.0f32.to_be_bytes());
+        let bad_two = scalar_branch_with_offset_table(&[&e0[..], &two_vals[..], &e2[..]]);
+        let err_two = rf.read_range(&bad_two, 0, 3).unwrap_err();
+        assert!(
+            matches!(&err_two, Error::Format { message, .. } if message.contains("expected 1")),
+            "expected Error::Format for 2-value scalar entry, got {err_two:?}"
+        );
+
+        // Scalar branch with entry_offset_len > 0 holding 0 values in an entry must return Error::Format.
+        let bad_zero = scalar_branch_with_offset_table(&[&e0[..], &[], &e2[..]]);
+        let err_zero = rf.read_range(&bad_zero, 0, 3).unwrap_err();
+        assert!(
+            matches!(&err_zero, Error::Format { message, .. } if message.contains("expected 1")),
+            "expected Error::Format for 0-value scalar entry, got {err_zero:?}"
+        );
+
+        // Non-scalar layouts remain non-scalar regardless of entry_offset_len.
+        let mut split_member = branch.clone();
+        split_member.element_type = 41;
+        assert!(!scalar(&split_member));
+
+        let mut fixed = branch.clone();
+        fixed.leaves[0].len = 3;
+        assert!(!scalar(&fixed));
+
+        let mut counted = branch.clone();
+        counted.leaves[0].count = Some("n".into());
+        assert!(!scalar(&counted));
+
+        let mut vec_branch = branch;
+        vec_branch.class_name = "std::vector<float>".into();
+        vec_branch.element_type = 0;
+        vec_branch.streamer_type = -1;
+        assert!(!scalar(&vec_branch));
     }
 }

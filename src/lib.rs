@@ -100,7 +100,10 @@ pub use merge::merge_files_with_remote;
 pub use objects::{classify, ObjectKind};
 pub use profile::{Profile, Profile2D, Profile3D, ProfileBins, ProfileErrorMode};
 #[cfg(feature = "remote")]
-pub use remote::{AnySource, RemoteClient, RemoteFile, RemoteOptions, ResolvedUrl};
+pub use remote::{
+    AnySource, HeadInfo, RemoteClient, RemoteEvent, RemoteFailure, RemoteFile, RemoteObserver,
+    RemoteOptions, RemoteScheme, ResolvedUrl,
+};
 pub use rntuple::{FieldData, RNTuple};
 pub use roofit::{
     Category, CategoryDiff, DataColumn, DataHist, DataHistAxis, DataSetData, Dataset, DatasetDiff, FitResult,

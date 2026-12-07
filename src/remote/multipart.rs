@@ -27,7 +27,11 @@ pub struct NotedReader<R> {
 
 impl<R> NotedReader<R> {
     pub fn new(inner: R) -> Self {
-        Self { inner, failed: None, bytes_read: 0 }
+        Self {
+            inner,
+            failed: None,
+            bytes_read: 0,
+        }
     }
 }
 
@@ -81,14 +85,22 @@ pub fn parse_boundary(content_type: &str) -> Option<String> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ContentRange {
     /// `bytes first-last/total` (with `length = last - first + 1`).
-    Span { offset: u64, length: u64, total: Option<u64> },
+    Span {
+        offset: u64,
+        length: u64,
+        total: Option<u64>,
+    },
     /// `bytes */total` (typically returned on `416 Range Not Satisfiable`).
     Unsatisfied { total: Option<u64> },
 }
 
-/// Parse an HTTP `Content-Range` header value.
+/// Parse an HTTP `Content-Range` header value (RFC 9110 §14.1, case-insensitive `bytes` unit).
 pub fn parse_content_range(value: &str) -> Option<ContentRange> {
-    let rest = value.trim().strip_prefix("bytes")?;
+    let trimmed = value.trim();
+    if !trimmed.get(..5)?.eq_ignore_ascii_case("bytes") {
+        return None;
+    }
+    let rest = &trimmed[5..];
     if !rest.starts_with(|c: char| c.is_ascii_whitespace()) {
         return None;
     }
@@ -112,7 +124,11 @@ pub fn parse_content_range(value: &str) -> Option<ContentRange> {
             return None;
         }
     }
-    Some(ContentRange::Span { offset: first, length, total })
+    Some(ContentRange::Span {
+        offset: first,
+        length,
+        total,
+    })
 }
 
 /// Read one LF-terminated line bounded to [`MAX_LINE_BYTES`], returning `None` at EOF.
@@ -134,9 +150,16 @@ fn read_bounded_line(reader: &mut impl BufRead) -> Result<Option<String>, String
 /// Decode all [`Part`]s of a `multipart/byteranges` response for a request totaling `asked_bytes`.
 ///
 /// Refuses responses whose cumulative payload exceeds `2 * asked_bytes + 1 MiB` or [`MAX_PARTS`].
-pub fn parse_parts(reader: impl Read, boundary: &str, asked_bytes: u64) -> Result<Vec<Part>, String> {
-    let max_payload = asked_bytes.saturating_mul(2).saturating_add(MAX_OVERHEAD_BYTES);
-    let max_wire = max_payload.saturating_add((MAX_PARTS as u64).saturating_mul(4 * MAX_LINE_BYTES));
+pub fn parse_parts(
+    reader: impl Read,
+    boundary: &str,
+    asked_bytes: u64,
+) -> Result<Vec<Part>, String> {
+    let max_payload = asked_bytes
+        .saturating_mul(2)
+        .saturating_add(MAX_OVERHEAD_BYTES);
+    let max_wire =
+        max_payload.saturating_add((MAX_PARTS as u64).saturating_mul(4 * MAX_LINE_BYTES));
     let mut reader = BufReader::new(reader.take(max_wire));
     let open = format!("--{boundary}");
     let close = format!("--{boundary}--");
@@ -152,8 +175,13 @@ pub fn parse_parts(reader: impl Read, boundary: &str, asked_bytes: u64) -> Resul
             }
         };
         match marker {
-            None => return Ok(parts),
-            Some(line) if line == close => return Ok(parts),
+            None => return Err("multipart response truncated before closing boundary".into()),
+            Some(line) if line == close => {
+                // Drain a small trailing epilogue / chunked `0\r\n\r\n` terminator so HTTP/1.1
+                // keep-alive connection pools observe EOF and reuse the socket.
+                let _ = std::io::copy(&mut reader.take(1024), &mut std::io::sink());
+                return Ok(parts);
+            }
             Some(line) if line == open => {}
             Some(_) => return Err("response body is not valid multipart/byteranges".into()),
         }
@@ -167,23 +195,35 @@ pub fn parse_parts(reader: impl Read, boundary: &str, asked_bytes: u64) -> Resul
             }
             if let Some((name, value)) = header.split_once(':') {
                 if name.trim().eq_ignore_ascii_case("content-range") {
-                    if let Some(ContentRange::Span { offset, length, .. }) = parse_content_range(value) {
+                    if let Some(ContentRange::Span { offset, length, .. }) =
+                        parse_content_range(value)
+                    {
                         span = Some((offset, length));
                     }
                 }
             }
         }
 
-        let (offset, length) = span.ok_or_else(|| "multipart part is missing a valid Content-Range header".to_string())?;
+        let (offset, length) = span
+            .ok_or_else(|| "multipart part is missing a valid Content-Range header".to_string())?;
         payload_total = payload_total.saturating_add(length);
         if payload_total > max_payload || parts.len() >= MAX_PARTS {
             return Err("multipart response exceeds allowed byte or part budget".into());
         }
-        let len_usize = usize::try_from(length).map_err(|_| "multipart part length overflows usize".to_string())?;
-        let mut bytes = vec![0u8; len_usize];
+        let len_usize = usize::try_from(length)
+            .map_err(|_| "multipart part length overflows usize".to_string())?;
+        let mut bytes = Vec::with_capacity(len_usize.min(1 << 20));
         reader
-            .read_exact(&mut bytes)
+            .by_ref()
+            .take(length)
+            .read_to_end(&mut bytes)
             .map_err(|e| format!("multipart part body truncated ({})", e.kind()))?;
+        if bytes.len() != len_usize {
+            return Err(format!(
+                "multipart part body truncated (expected {len_usize} bytes, got {})",
+                bytes.len()
+            ));
+        }
         parts.push(Part { offset, bytes });
     }
 }
@@ -211,7 +251,10 @@ mod tests {
 
     #[test]
     fn boundary_and_content_range_parsing() {
-        assert_eq!(parse_boundary("multipart/byteranges; boundary=EOS").as_deref(), Some("EOS"));
+        assert_eq!(
+            parse_boundary("multipart/byteranges; boundary=EOS").as_deref(),
+            Some("EOS")
+        );
         assert_eq!(
             parse_boundary("Multipart/Byteranges; charset=utf-8; Boundary=\"a b\"").as_deref(),
             Some("a b")
@@ -221,11 +264,41 @@ mod tests {
 
         assert_eq!(
             parse_content_range("bytes 10-19/100"),
-            Some(ContentRange::Span { offset: 10, length: 10, total: Some(100) })
+            Some(ContentRange::Span {
+                offset: 10,
+                length: 10,
+                total: Some(100)
+            })
         );
         assert_eq!(
+            parse_content_range("Bytes 10-19/100"),
+            Some(ContentRange::Span {
+                offset: 10,
+                length: 10,
+                total: Some(100)
+            })
+        );
+        assert_eq!(
+            parse_content_range("BYTES 0-0/*"),
+            Some(ContentRange::Span {
+                offset: 0,
+                length: 1,
+                total: None
+            })
+        );
+        assert_eq!(
+            parse_content_range("ByTeS */0"),
+            Some(ContentRange::Unsatisfied { total: Some(0) })
+        );
+        assert_eq!(parse_content_range("bytes10-19/100"), None);
+        assert_eq!(parse_content_range("ébytes 0-0/1"), None);
+        assert_eq!(
             parse_content_range("bytes 0-0/*"),
-            Some(ContentRange::Span { offset: 0, length: 1, total: None })
+            Some(ContentRange::Span {
+                offset: 0,
+                length: 1,
+                total: None
+            })
         );
         assert_eq!(
             parse_content_range("bytes */0"),
@@ -238,28 +311,80 @@ mod tests {
     #[test]
     fn parses_binary_parts_containing_boundary_sequences() {
         let tricky = b"\r\n--BOUND\r\n\n\n--BOUND--";
-        let wire = build_multipart(&[(10, b"hello"), (500, tricky), (0, &[0, 255, 10, 13])], true);
+        let wire = build_multipart(
+            &[(10, b"hello"), (500, tricky), (0, &[0, 255, 10, 13])],
+            true,
+        );
         let decoded = parse_parts(&wire[..], "BOUND", 64).unwrap();
         assert_eq!(decoded.len(), 3);
-        assert_eq!(decoded[0], Part { offset: 10, bytes: b"hello".to_vec() });
-        assert_eq!(decoded[1], Part { offset: 500, bytes: tricky.to_vec() });
-        assert_eq!(decoded[2], Part { offset: 0, bytes: vec![0, 255, 10, 13] });
+        assert_eq!(
+            decoded[0],
+            Part {
+                offset: 10,
+                bytes: b"hello".to_vec()
+            }
+        );
+        assert_eq!(
+            decoded[1],
+            Part {
+                offset: 500,
+                bytes: tricky.to_vec()
+            }
+        );
+        assert_eq!(
+            decoded[2],
+            Part {
+                offset: 0,
+                bytes: vec![0, 255, 10, 13]
+            }
+        );
+
+        // Case-insensitive `Bytes` unit inside multipart part headers.
+        let mixed_case = b"--BOUND\r\nContent-Range: Bytes 10-14/100\r\n\r\nhello\r\n--BOUND--\r\n";
+        let decoded2 = parse_parts(&mixed_case[..], "BOUND", 5).unwrap();
+        assert_eq!(
+            decoded2,
+            vec![Part {
+                offset: 10,
+                bytes: b"hello".to_vec()
+            }]
+        );
     }
 
     #[test]
     fn rejects_hostile_or_malformed_multipart_bodies() {
         let valid = build_multipart(&[(10, b"abcdef")], true);
-        assert!(parse_parts(&valid[..valid.len() - 15], "BOUND", 6).unwrap_err().contains("truncated"));
-        assert!(parse_parts(&valid[..], "WRONG", 6).unwrap_err().contains("not valid"));
+        assert!(parse_parts(&valid[..valid.len() - 15], "BOUND", 6)
+            .unwrap_err()
+            .contains("truncated"));
+        assert!(parse_parts(&valid[..], "WRONG", 6)
+            .unwrap_err()
+            .contains("not valid"));
+
+        // Clean EOF without closing `--BOUND--` boundary must error as truncated (not Ok(partial)).
+        let no_close = build_multipart(&[(10, b"abcdef")], false);
+        let err = parse_parts(&no_close[..], "BOUND", 6).unwrap_err();
+        assert!(err.contains("truncated before closing boundary"), "{err}");
+
+        // Hostile large Content-Range followed by immediate EOF must fail without allocating declared len.
+        let bogus_huge = b"--BOUND\r\nContent-Range: bytes 0-99999999/100000000\r\n\r\nabc";
+        let err_huge = parse_parts(&bogus_huge[..], "BOUND", 60_000_000).unwrap_err();
+        assert!(err_huge.contains("truncated"), "{err_huge}");
 
         let missing_cr = b"--BOUND\r\nContent-Type: text/plain\r\n\r\nabc\r\n--BOUND--\r\n";
-        assert!(parse_parts(&missing_cr[..], "BOUND", 3).unwrap_err().contains("Content-Range"));
+        assert!(parse_parts(&missing_cr[..], "BOUND", 3)
+            .unwrap_err()
+            .contains("Content-Range"));
 
         let oversized = vec![0xABu8; (MAX_OVERHEAD_BYTES as usize) * 2 + 128];
         let wire = build_multipart(&[(0, &oversized)], true);
-        assert!(parse_parts(&wire[..], "BOUND", 4).unwrap_err().contains("budget"));
+        assert!(parse_parts(&wire[..], "BOUND", 4)
+            .unwrap_err()
+            .contains("budget"));
 
         let long_hdr = format!("--BOUND\r\nX-Pad: {}\r\n\r\n", "a".repeat(2048));
-        assert!(parse_parts(long_hdr.as_bytes(), "BOUND", 4).unwrap_err().contains("1024"));
+        assert!(parse_parts(long_hdr.as_bytes(), "BOUND", 4)
+            .unwrap_err()
+            .contains("1024"));
     }
 }

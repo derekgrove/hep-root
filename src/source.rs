@@ -59,9 +59,7 @@ impl ByteSource for LocalFile {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        positioned_read(&self.file, offset, buf).map_err(|error| {
-            Error::format(offset, format!("cannot read {} bytes: {error}", buf.len()))
-        })
+        positioned_read(&self.file, offset, buf).map_err(Error::Io)
     }
 
     fn describe(&self) -> String {
@@ -268,5 +266,41 @@ mod tests {
         let half = (MOST_JOINED / 2) as usize;
         assert_eq!(joined(&[(0, half), (half as u64, half), (2 * half as u64, 1)], 0).len(), 2);
         assert!(joined(&[], 8).is_empty());
+    }
+
+    #[test]
+    fn local_file_read_at_returns_io_error_not_format_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "hep_root_local_io_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("small.bin");
+        std::fs::write(&path, b"hello").unwrap();
+
+        let local = LocalFile::open(&path).unwrap();
+        let mut buf = [0u8; 4];
+        let err = local.read_at(10, &mut buf).unwrap_err();
+        assert!(
+            matches!(&err, Error::Io(io_err) if io_err.kind() == std::io::ErrorKind::UnexpectedEof),
+            "expected Error::Io(UnexpectedEof), got {err:?}"
+        );
+
+        #[cfg(unix)]
+        {
+            // Opening a directory succeeds on Unix, and positioned_read fails with EISDIR (OS I/O error).
+            let dir_source = LocalFile::open(&dir).unwrap();
+            let os_err = dir_source.read_at(0, &mut buf).unwrap_err();
+            assert!(
+                matches!(&os_err, Error::Io(io_err) if io_err.raw_os_error().is_some()),
+                "expected Error::Io with OS errno, got {os_err:?}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
