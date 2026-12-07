@@ -104,14 +104,16 @@ hep-root to-rntuple events.root:Events events_rntuple.root:Events --compression 
 | [RooFit, Combine & RooStats](docs/roofit.md) | `RooFitResult`, `RooWorkspace`, `RooDataHist`, `RooDataSet`, `RooHistPdf`, `RooFormulaVar`, `ModelConfig`, `HypoTestResult`, `HypoTestInverterResult`, `Workspace::diff` |
 | [Writing, updating, merging & CLI](docs/writing-and-merging.md) | Streaming 64-bit `FileWriter`, safe `UPDATE` mode `FileUpdater`, pure-Rust `hadd`-style `merge_files`, CLI reference |
 | [Python package](python/README.md) | `abi3` wheels (`pip install hep-root`), remote/in-memory `open(...)`, NumPy / Arrow / Awkward / Polars / Parquet |
-| [Benchmarks](docs/benchmarks.md) | Reproducible Python (`bench_vs_uproot.py`) & pure-Rust (`bench_rust`) harnesses, methodology, full tables |
+| [Benchmarks](docs/benchmarks.md) | Reproducible `uproot`, compiled CERN ROOT 6.38 / `hadd`, and pure-Rust harnesses + full tables |
 | [Verification & fuzzing](docs/verification.md) | Live CERN ROOT 6.38 & `uproot` oracles (`verify_all.sh`), hostile-input bounds, 13 `cargo-fuzz` targets |
 
 Full Rust API docs live at [docs.rs/hep-root](https://docs.rs/hep-root).
 
 ## Benchmarking
 
-Both the Python ([`tests/vectors/bench_vs_uproot.py`](tests/vectors/bench_vs_uproot.py)) and pure-Rust ([`examples/bench_rust.rs`](examples/bench_rust.rs)) benchmarks are checked in so anyone can reproduce and verify the numbers locally (bit-exact outputs are asserted before timing). Reference summary on Apple M5 (`--entries 100000 --repeats 3 --threads 4`, `hep-root` 0.6.0 vs `uproot` 5.7.5 + `awkward` 2.11.0; full tables & pure-Rust merge/convert numbers in [`docs/benchmarks.md`](docs/benchmarks.md)):
+All benchmark harnesses are checked into the repo so anyone can reproduce and verify them locally (bit-exact outputs/checksums are asserted before timing). Reference summaries on Apple M5 (`--entries 100000 --repeats 3 --threads 4`; full methodology and all tables in [`docs/benchmarks.md`](docs/benchmarks.md)):
+
+**Python: `hep-root` 0.6.0 vs `uproot` 5.7.5** (`tests/vectors/bench_vs_uproot.py`, apples-to-apples `np`/`ak`):
 
 | Workload | `uproot` 5.7.5 | `hep-root` 1T | `hep-root` 4T | Speedup (1T / 4T) |
 | :--- | ---: | ---: | ---: | ---: |
@@ -122,10 +124,23 @@ Both the Python ([`tests/vectors/bench_vs_uproot.py`](tests/vectors/bench_vs_upr
 | RNTuple v1.0 (ZSTD, ak) | 24.2 ms (316 MB/s) | 18.9 ms (404 MB/s) | 11.1 ms (686 MB/s) | 1.28x / 2.17x |
 | RNTuple v1.0 (ZLIB, ak) | 29.0 ms (263 MB/s) | 16.4 ms (466 MB/s) | 9.8 ms (776 MB/s) | 1.77x / 2.95x |
 
+**Pure Rust: `hep-root` 0.6.0 vs compiled CERN ROOT 6.38.04 & `hadd`** (`tests/vectors/bench_vs_root.py`, ACLiC `-O2` C++):
+
+| Workload | ROOT 6.38.04 | `hep-root` 0.6.0 | Speedup |
+| :--- | ---: | ---: | ---: |
+| TTree read, 10 cols (LZ4, 1T / 4T) | 13.3 ms / 19.4 ms | 7.1 ms / 4.1 ms | 1.86x / 4.75x |
+| TTree read, 10 cols (ZLIB, 1T / 4T) | 36.5 ms / 42.6 ms | 23.6 ms / 8.2 ms | 1.55x / 5.19x |
+| RNTuple v1.0 read, 9 fields (LZ4, 1T / 4T) | 6.8 ms / 9.9 ms | 8.8 ms / 5.7 ms | 0.77x / 1.74x |
+| RNTuple v1.0 read, 9 fields (ZSTD, 1T / 4T) | 7.9 ms / 10.8 ms | 14.6 ms / 7.4 ms | 0.54x / 1.46x |
+| Merge 4× LZ4 TTree (27.8 MB, CLI vs `hadd -f` / `-fk`) | 777.6 ms / 272.0 ms | 19.2 ms | 40.6x / 14.2x |
+| `RooWorkspace` + `RooStats` read (warm in-process) | 0.53 ms | 1.26 ms | 0.42x |
+| `RooFitResult` inspect (cold CLI startup + read) | 362.1 ms | 3.3 ms | 111.4x |
+
 Reproduce on your own hardware:
 
 ```sh
 python3 tests/vectors/bench_vs_uproot.py --entries 100000 --repeats 3 --threads 4
+python3 tests/vectors/bench_vs_root.py --entries 100000 --repeats 3 --threads 4
 cargo run --release --example bench_rust -- --entries 100000 --repeats 3 --threads 4
 ```
 

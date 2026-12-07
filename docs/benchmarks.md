@@ -1,9 +1,10 @@
 # Reproducible Benchmarks
 
-Both benchmark harnesses are checked into this repository (and included in the crate archive) so anyone can run and verify every number on their own hardware:
+All three benchmark harnesses are checked into this repository (and included in the crate archive) so anyone can run and verify every number on their own hardware:
 
 - **Python (`hep-root` vs `uproot`)**: [`tests/vectors/bench_vs_uproot.py`](../tests/vectors/bench_vs_uproot.py)
-- **Pure Rust (no Python or ROOT required)**: [`examples/bench_rust.rs`](../examples/bench_rust.rs)
+- **Compiled CERN ROOT C++ / `hadd` vs pure-Rust `hep-root`**: [`tests/vectors/bench_vs_root.py`](../tests/vectors/bench_vs_root.py)
+- **Pure Rust standalone (no Python or ROOT required)**: [`examples/bench_rust.rs`](../examples/bench_rust.rs)
 
 > Positioning: `hep-root` is built to **complement — not replace — `uproot` and `awkward`**. Every benchmark verifies bit-exact numerical agreement before recording timings, runs 1 warm-up + median of repeats on freshly generated deterministic multi-basket / multi-cluster files, and reports throughput in uncompressed decoded MB/s.
 
@@ -36,7 +37,45 @@ Options: `--entries N` (default `250000`), `--repeats R` (default `5`), `--threa
 | RNTuple v1.0 (ZSTD, ak) | 4.93 | 24.2 ms (316 MB/s) | 18.9 ms (404 MB/s) | 11.1 ms (686 MB/s) | 1.28x / 2.17x |
 | RNTuple v1.0 (ZLIB, ak) | 4.51 | 29.0 ms (263 MB/s) | 16.4 ms (466 MB/s) | 9.8 ms (776 MB/s) | 1.77x / 2.95x |
 
-## 2. Pure Rust: Parallel Decompression, Fast Raw-Basket Merge, and `TTree` → `RNTuple`
+## 2. Compiled CERN ROOT C++ / `hadd` vs Pure-Rust `hep-root`
+
+### Run it yourself
+
+```sh
+python3 tests/vectors/bench_vs_root.py --entries 100000 --repeats 3 --threads 4
+```
+
+Requires `cargo`, `root`, and `hadd` on `PATH` (or pass `--root` / `--hadd`). The script compiles its C++ ROOT benchmark macro once via ACLiC (`-O2`, zero Cling interpreter overhead inside the timed loops), runs both ROOT and `hep-root` on the exact same `.root` files, and asserts identical event sums, jet counts, floating sums, merged entries, and RooFit values before reporting timings.
+
+### Reference run
+
+- **Hardware / OS**: Apple M5 (10 logical cores), macOS (arm64)
+- **Versions**: CERN ROOT `6.38.04` (compiled ACLiC `-O2` C++ / `hadd`) vs `hep-root` `0.6.0` (pure Rust `--release`)
+- **Workload**: 100,000 entries (8 flat + 2 jagged branches), 3 timed repeats after 1 warm-up, 64 KiB basket/page target, MT=4 threads. Warm 1T uses `TTree::GetEntry` / `ROOT::RNTupleReader`; warm 4T uses compiled `ROOT::RDataFrame::ForeachSlot` with `EnableImplicitMT(4)`.
+
+#### Warm in-process reads
+
+| Workload | ROOT 1T (ms / MB/s) | `hep-root` 1T (ms / MB/s) | ROOT 4T `RDataFrame` (ms / MB/s) | `hep-root` 4T (ms / MB/s) | Speedup (1T / 4T) |
+| :--- | ---: | ---: | ---: | ---: | ---: |
+| TTree (LZ4) | 13.3 ms (489 MB/s) | 7.1 ms (911 MB/s) | 19.4 ms (334 MB/s) | 4.1 ms (1587 MB/s) | 1.86x / 4.75x |
+| TTree (ZSTD) | 14.4 ms (449 MB/s) | 12.6 ms (515 MB/s) | 20.2 ms (321 MB/s) | 5.7 ms (1133 MB/s) | 1.15x / 3.53x |
+| TTree (ZLIB) | 36.5 ms (178 MB/s) | 23.6 ms (275 MB/s) | 42.6 ms (152 MB/s) | 8.2 ms (791 MB/s) | 1.55x / 5.19x |
+| RNTuple v1.0 (LZ4) | 6.8 ms (1128 MB/s) | 8.8 ms (864 MB/s) | 9.9 ms (773 MB/s) | 5.7 ms (1346 MB/s) | 0.77x / 1.74x |
+| RNTuple v1.0 (ZSTD) | 7.9 ms (963 MB/s) | 14.6 ms (523 MB/s) | 10.8 ms (706 MB/s) | 7.4 ms (1031 MB/s) | 0.54x / 1.46x |
+| RNTuple v1.0 (ZLIB) | 16.2 ms (470 MB/s) | 13.8 ms (552 MB/s) | 10.7 ms (716 MB/s) | 9.7 ms (791 MB/s) | 1.17x / 1.10x |
+
+#### Merging & RooFit/RooStats workflows
+
+| Workflow | ROOT / `hadd` | `hep-root` (pure Rust) | Speedup |
+| :--- | ---: | ---: | ---: |
+| Merge 4× LZ4 TTree (27.8 MB, CLI end-to-end vs `hadd -f`) | 777.6 ms | 19.2 ms | 40.56x |
+| Merge 4× LZ4 TTree (27.8 MB, CLI end-to-end vs `hadd -f -fk` fast-copy) | 272.0 ms | 19.2 ms | 14.19x |
+| `RooWorkspace` + `HypoTestInverterResult` read (warm in-process) | 0.53 ms | 1.26 ms | 0.42x |
+| `RooFitResult` inspect (cold CLI startup + read) | 362.1 ms | 3.3 ms | 111.4x |
+
+*Note: Single-threaded RNTuple LZ4/Zstd favors ROOT's C++ `RNTupleReader` (native C `liblz4`/`libzstd` vs pure-Rust `lz4_flex`/`ruzstd`), while multi-threaded reads and CLI merging/inspection favor `hep-root` (parallel basket/page decompression and zero Cling/runtime startup).*
+
+## 3. Pure Rust Standalone: Parallel Decompression, Fast Raw-Basket Merge, and `TTree` → `RNTuple`
 
 ### Run it yourself
 
