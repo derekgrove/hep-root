@@ -675,7 +675,32 @@ impl<S: ByteSource> RootFile<S> {
     /// and one call makes at most [`MAX_ZEROS_PER_READ`] of them: past that it is refused with `Error::Unsupported`,
     /// and fewer entries per call read them.
     pub fn read_field(&self, ntuple: &RNTuple, path: &str, first: u64, last: u64) -> Result<FieldData> {
-        read::read_field_with_fallback(self.source(), ntuple, path, first, last, Some(&|| self.streamer_infos()))
+        read::read_field_with_options(
+            self.source(),
+            ntuple,
+            path,
+            first,
+            last,
+            Some(&|| self.streamer_infos()),
+            self.decompression_threads(),
+        )
+    }
+
+    /// The values of multiple fields at `paths` for entries `first..last`, sharing one coalesced
+    /// page-fetch and parallel decompression wave per nesting level across all requested fields.
+    ///
+    /// Pages shared by multiple paths (for example, subfields of the same collection or repeated
+    /// field paths) are fetched and decoded once. Output order matches `paths`.
+    pub fn read_fields(&self, ntuple: &RNTuple, paths: &[&str], first: u64, last: u64) -> Result<Vec<FieldData>> {
+        read::read_fields_with_options(
+            self.source(),
+            ntuple,
+            paths,
+            first,
+            last,
+            Some(&|| self.streamer_infos()),
+            self.decompression_threads(),
+        )
     }
 }
 

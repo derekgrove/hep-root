@@ -74,7 +74,7 @@ pub(crate) fn read(r: &mut Reader, c: &mut Cursor, class: &str) -> Result<Object
             exact(c, end, class, version)?;
             Ok(object)
         }
-        "TBasket" => basket(c),
+        "TBasket" => basket(r, c),
         _ => r.class_buffer(c, class),
     }
 }
@@ -193,13 +193,13 @@ fn abs_binning(r: &mut Reader, c: &mut Cursor) -> Result<Object> {
 /// `fBufferSize`, `fNevBufSize` (negative when the IO bits byte follows), `fNevBuf`, `fLast` and a flag; then,
 /// unless the flag is 0, ends in 2 or is 80 or more, the entry offsets (a count and the offsets) and, for a flag
 /// above 40, the displacements; then, for a flag of 1 or above 10, the buffer's first `fLast` bytes (a count and the
-/// bytes in version 1). Members `fNevBuf`, `fLast`.
-fn basket(c: &mut Cursor) -> Result<Object> {
+/// bytes in version 1). Members `fKeylen`, `fNevBuf`, `fLast`, `fFlag`, and optionally `fEntryOffset` / `fBuffer`.
+fn basket(r: &mut Reader, c: &mut Cursor) -> Result<Object> {
     let _nbytes = c.i32()?;
     let key_version = c.i16()?;
     let _objlen = c.i32()?;
     let _datime = c.u32()?;
-    let _keylen = c.i16()?;
+    let key_len = c.i16()?;
     let _cycle = c.i16()?;
     c.skip(if key_version > 1000 { 16 } else { 8 })?;
     for _ in 0..3 {
@@ -212,29 +212,51 @@ fn basket(c: &mut Cursor) -> Result<Object> {
     }
     let nev_buf = c.i32()?;
     let last = c.i32()?;
-    let mut flag = c.u8()? as i8 as i32;
+    let raw_flag = c.u8()?;
+    let mut flag = raw_flag as i8 as i32;
     let generate_offsets = flag >= 80;
     if generate_offsets {
         flag -= 80;
     }
-    let arrays = |c: &mut Cursor| -> Result<()> {
-        let n = count(c, "TBasket offsets")?;
-        c.skip(n.checked_mul(4).ok_or_else(|| c.error("TBasket offsets"))?)
-    };
+    let mut entry_offsets = None;
     if !generate_offsets && flag != 0 && flag % 10 != 2 {
         if nev_buf != 0 {
-            arrays(c)?;
+            let n = count(c, "TBasket offsets")?;
+            let byte_len = n.checked_mul(4).ok_or_else(|| c.error("TBasket offsets"))?;
+            if byte_len > c.remaining() {
+                return Err(c.error(format!("TBasket offsets of {byte_len} bytes, {} remain", c.remaining())));
+            }
+            r.charge(c, byte_len)?;
+            entry_offsets = Some(c.bytes(byte_len)?.to_vec());
         }
         if flag > 40 {
-            arrays(c)?;
+            let n = count(c, "TBasket displacements")?;
+            c.skip(n.checked_mul(4).ok_or_else(|| c.error("TBasket displacements"))?)?;
         }
     }
+    let mut buffer = None;
     if flag == 1 || flag > 10 {
-        let n = if version > 1 { usize::try_from(last).map_err(|_| c.error(format!("TBasket fLast {last}")))? } else { count(c, "TBasket buffer")? };
-        c.skip(n)?;
+        let n = if version > 1 {
+            usize::try_from(last).map_err(|_| c.error(format!("TBasket fLast {last}")))?
+        } else {
+            count(c, "TBasket buffer")?
+        };
+        if n > c.remaining() {
+            return Err(c.error(format!("TBasket buffer of {n} bytes, {} remain", c.remaining())));
+        }
+        r.charge(c, n)?;
+        buffer = Some(c.bytes(n)?.to_vec());
     }
     let mut object = Object { class: "TBasket".into(), version: version as i32, ..Object::default() };
+    object.members.push(("fKeylen".into(), Value::Int(key_len as i64)));
     object.members.push(("fNevBuf".into(), Value::Int(nev_buf as i64)));
     object.members.push(("fLast".into(), Value::Int(last as i64)));
+    object.members.push(("fFlag".into(), Value::Int(raw_flag as i64)));
+    if let Some(offsets) = entry_offsets {
+        object.members.push(("fEntryOffset".into(), Value::Bytes(offsets)));
+    }
+    if let Some(buf) = buffer {
+        object.members.push(("fBuffer".into(), Value::Bytes(buf)));
+    }
     Ok(object)
 }

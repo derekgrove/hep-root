@@ -9,9 +9,11 @@ test:
   script:
     - rustup component add clippy
     - cargo test --all-targets --locked
+    - cargo test --all-targets --features cli --locked
     - cargo test --doc --locked
-    - cargo clippy --all-targets --locked -- -D warnings
-    - cargo build --release --examples --locked
+    - cargo clippy --all-targets --features cli --locked -- -D warnings
+    - RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
+    - cargo build --release --examples --features cli --bins --locked
   artifacts:
     expire_in: 1 day
     paths:
@@ -19,12 +21,14 @@ test:
       - target/release/examples/objects_json
       - target/release/examples/rntuple_json
       - target/release/examples/roofit_json
+      - target/release/examples/v06_vectors
+      - target/release/hep-root
 
 msrv:
   stage: test
   image: registry.cern.ch/docker.io/library/rust:1.87-bookworm
   script:
-    - cargo check --all-targets --locked
+    - cargo check --all-targets --features cli --locked
     - cargo test --lib --locked
 
 python:
@@ -33,9 +37,12 @@ python:
   script:
     - apt-get update -qq && apt-get install -y -qq --no-install-recommends python3-pip > /dev/null
     - export PIP_BREAK_SYSTEM_PACKAGES=1 PIP_ROOT_USER_ACTION=ignore
-    - pip install --quiet maturin==1.15.0 numpy awkward pyarrow
+    - pip install --quiet maturin==1.15.0 numpy
     - maturin build --release --locked --out python/dist -m python/Cargo.toml
     - pip install --quiet python/dist/*.whl
+    - hep-root --version
+    - python3 -m unittest discover -v python/tests
+    - pip install --quiet awkward pyarrow fsspec
     - python3 -m unittest discover -v python/tests
 
 oracle-root:
@@ -52,4 +59,4 @@ oracle-root:
         fi
         python3 -m pip install --break-system-packages --quiet numpy uproot awkward lz4 zstandard
       fi
-    - ./tests/vectors/verify_all.sh --skip-cargo --prebuilt target/release/examples --require-oracles
+    - ./tests/vectors/verify_all.sh --skip-cargo --prebuilt target/release/examples --cli target/release/hep-root --require-oracles

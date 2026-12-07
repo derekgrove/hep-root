@@ -1,10 +1,10 @@
 //! Writing and updating ROOT files without ROOT: nested directories, histograms of one, two and three dimensions
-//! and every content kind (`TH1C` ... `TH3D`, with axis titles and bin labels), profiles (`TProfile`, `TProfile2D`),
-//! graphs (`TGraph`, `TGraphErrors`, `TGraphAsymmErrors`), efficiencies (`TEfficiency`), metadata parameters
-//! (`TParameter<T>`), `TObjString`s, and rich multi-basket `TTree`s (scalars, fixed arrays, counted jagged arrays,
-//! unsplit numeric `std::vector<T>`, `std::string`, `TString`, `std::vector<std::string>`), with `None`, `Zlib`,
-//! `Lz4`, and `Zstd` compression, automatic 64-bit large-file layout (>2 GiB), streaming `Write + Seek` writing
-//! ([`FileWriter`], [`TreeWriter`]), and safe `UPDATE` mode ([`FileUpdater`]).
+//! and every content kind (`TH1C` ... `TH3D`, with axis titles and bin labels), profiles (`TProfile`, `TProfile2D`,
+//! `TProfile3D`), graphs (`TGraph`, `TGraphErrors`, `TGraphAsymmErrors`), efficiencies (`TEfficiency`), metadata
+//! parameters (`TParameter<T>`), `TObjString`s, `TNamed`s, and rich multi-basket `TTree`s (scalars, fixed arrays,
+//! counted jagged arrays, unsplit numeric `std::vector<T>`, `std::string`, `TString`, `std::vector<std::string>`),
+//! with `None`, `Zlib`, `Lz4`, and `Zstd` compression, automatic 64-bit large-file layout (>2 GiB), streaming
+//! `Write + Seek` writing ([`FileWriter`], [`TreeWriter`]), and safe `UPDATE` mode ([`FileUpdater`]).
 //!
 //! Files can be built in memory as a top [`Directory`] and written via [`Directory::write_file`] or
 //! [`Directory::to_bytes`], streamed directly to disk or any `Write + Seek` sink with [`FileWriter`] and
@@ -56,7 +56,7 @@ use buf::string_len;
 pub use compress::Compression;
 pub use graph::{Graph, GraphClass};
 pub use histogram::{Axis, Histogram, HistogramClass};
-pub use objects::{Efficiency, ObjString, Parameter, ParameterValue};
+pub use objects::{Efficiency, Named, ObjString, Parameter, ParameterValue};
 pub use profile::Profile;
 pub use streaming::{FileWriter, RNTupleStream, TreeWriter};
 pub use tree::{BranchKind, BranchSpec, Column, Tree};
@@ -136,6 +136,7 @@ enum Item {
     Efficiency(Box<Efficiency>),
     Parameter(Parameter),
     ObjString(String, ObjString),
+    Named(Named),
     Tree(Tree),
 }
 
@@ -189,9 +190,9 @@ impl Directory {
         Ok(())
     }
 
-    /// Add a profile, after checking it as a histogram (see `add_histogram`), with a base of class `TH1D` or `TH2D`,
-    /// one sum of weight times y squared (the base's `sumw2`) and one bin entry per cell, and none or one sum of
-    /// squared weights per cell.
+    /// Add a profile, after checking it as a histogram (see `add_histogram`), with a base of class `TH1D`, `TH2D`,
+    /// or `TH3D`, one sum of weight times y/z/t squared (the base's `sumw2`) and one bin entry per cell, and none or
+    /// one sum of squared weights per cell.
     pub fn add_profile(&mut self, profile: Profile) -> Result<(), WriteError> {
         profile.check()?;
         self.claim(&profile.histogram.name, "profile")?;
@@ -220,6 +221,14 @@ impl Directory {
         obj.check(name)?;
         self.claim(name, "ObjString")?;
         self.items.push(Item::ObjString(name.to_string(), obj));
+        Ok(())
+    }
+
+    /// Add a `TNamed` after validating its name and title.
+    pub fn add_named(&mut self, named: Named) -> Result<(), WriteError> {
+        named.check()?;
+        self.claim(&named.name, "Named")?;
+        self.items.push(Item::Named(named));
         Ok(())
     }
 
@@ -301,6 +310,7 @@ fn write_directory_items<W: Write + Seek>(fw: &mut FileWriter<W>, path: &str, di
             Item::Efficiency(e) => fw.add_efficiency(path, e)?,
             Item::Parameter(p) => fw.add_parameter(path, p)?,
             Item::ObjString(name, o) => fw.add_obj_string(path, name, o)?,
+            Item::Named(n) => fw.add_named(path, n)?,
             Item::Tree(t) => fw.add_tree(path, t)?,
         }
     }

@@ -12,15 +12,15 @@ use super::buf::Buf;
 use super::compress::{self, Compression, RBlobSink};
 use super::graph::{Graph, GraphClass};
 use super::histogram::Histogram;
-use super::objects::{Efficiency, ObjString, Parameter, OBJ_STRING_TITLE};
+use super::objects::{Efficiency, Named, ObjString, Parameter, OBJ_STRING_TITLE};
 use super::profile::Profile;
 use super::streaming::{
     dir_record_for, file_header_bytes, key_header_for, key_len_for, split_dir_path, tfree_payload,
     BranchStreamState, RNTupleStream, RNTupleTarget, RawStreamerList, TreeTarget, TreeWriter, STREAMER_INFO_EXT,
 };
 use super::tree::{
-    append_entry_offsets, basket_header, basket_key_len, encode_tree_record, kind_leaf, validate_branch_specs,
-    BranchKind, BranchRecordMeta, BranchSpec, Column, PlacedBasket, Tree,
+    append_entry_offsets, basket_header, basket_header_with_cycle, basket_key_len, encode_tree_record, kind_leaf,
+    validate_branch_specs, BranchKind, BranchRecordMeta, BranchSpec, Column, PlacedBasket, Tree,
 };
 use super::{check_key, check_name, datime, Options, WriteError, BEGIN, DEFAULT_BASKET_SIZE, DIR_RECORD, FILE_VERSION, MAX_FILE_SIZE, MAX_OBJECT_SIZE};
 use crate::cursor::Cursor;
@@ -535,7 +535,7 @@ impl<W: Read + Write + Seek> FileUpdater<W> {
         Ok(())
     }
 
-    /// Add a profile to `dir` (bumping cycle if name already exists).
+    /// Add a profile (`TProfile`, `TProfile2D`, or `TProfile3D`) to `dir` (bumping cycle if name already exists).
     pub fn add_profile(&mut self, dir: &str, profile: &Profile) -> Result<(), WriteError> {
         profile.check()?;
         let dir_id = self.ensure_dir(dir)?;
@@ -545,7 +545,10 @@ impl<W: Read + Write + Seek> FileUpdater<W> {
         let record = profile.record(kl);
         self.write_object_in_dir(dir_id, is_large, profile.class_name(), &h.name, &h.title, pdir, cycle, &record)?;
         self.ensure_histogram_streamers(h);
-        let ver = if h.class.dimension() == 2 { 8 } else { 7 };
+        let ver = match h.class.dimension() {
+            3 | 2 => 8,
+            _ => 7,
+        };
         self.ensure_streamer_classes(&[(profile.class_name(), ver)]);
         Ok(())
     }
@@ -604,6 +607,18 @@ impl<W: Read + Write + Seek> FileUpdater<W> {
         let record = obj.record();
         self.write_object_in_dir(dir_id, is_large, "TObjString", name, OBJ_STRING_TITLE, pdir, cycle, &record)?;
         self.ensure_streamer_classes(&[("TObjString", 1), ("TObject", 1)]);
+        Ok(())
+    }
+
+    /// Add a `TNamed` to `dir` (bumping cycle if name already exists).
+    pub fn add_named(&mut self, dir: &str, named: &Named) -> Result<(), WriteError> {
+        named.check()?;
+        let dir_id = self.ensure_dir(dir)?;
+        let cycle = self.next_cycle(dir_id, &named.name)?;
+        let (is_large, _kl, pdir) = self.next_object_key_info(dir_id, "TNamed", &named.name, &named.title)?;
+        let record = named.record();
+        self.write_object_in_dir(dir_id, is_large, "TNamed", &named.name, &named.title, pdir, cycle, &record)?;
+        self.ensure_streamer_classes(&[("TNamed", 1), ("TObject", 1)]);
         Ok(())
     }
 
@@ -1042,6 +1057,71 @@ impl<W: Write + Seek> FileUpdater<W> {
         self.update_large();
         self.any_mutated = true;
         Ok(PlacedBasket { seek: at, nbytes, tot_bytes: keylen + payload.len(), first_entry })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_raw_basket_payload(
+        &mut self,
+        branch: &str,
+        tree: &str,
+        pdir: u64,
+        cycle: i16,
+        buffer_size: usize,
+        nev_buf_size: i32,
+        nev_buf: usize,
+        first_entry: u64,
+        obj_len: usize,
+        last: usize,
+        raw_payload: &[u8],
+    ) -> Result<PlacedBasket, WriteError> {
+        if obj_len > MAX_OBJECT_SIZE || raw_payload.len() > MAX_OBJECT_SIZE || raw_payload.len() > obj_len {
+            return Err(WriteError::Invalid(format!(
+                "tree {tree:?}: branch {branch:?} raw basket lengths invalid (payload {}, obj_len {obj_len})",
+                raw_payload.len()
+            )));
+        }
+        let keylen = basket_key_len(branch, tree);
+        if keylen > i16::MAX as usize {
+            return Err(WriteError::Invalid(format!(
+                "tree {tree:?}: branch {branch:?} basket key header exceeds {}",
+                i16::MAX
+            )));
+        }
+        if last < keylen || last - keylen > obj_len {
+            return Err(WriteError::Invalid(format!(
+                "tree {tree:?}: branch {branch:?} raw basket fLast {last} out of range for keylen {keylen} and obj_len {obj_len}"
+            )));
+        }
+        let nbytes = keylen
+            .checked_add(raw_payload.len())
+            .filter(|&n| n <= i32::MAX as usize)
+            .ok_or_else(|| WriteError::Invalid(format!("tree {tree:?}: branch {branch:?} raw basket nbytes overflow")))?;
+        let tot_bytes = keylen
+            .checked_add(obj_len)
+            .ok_or_else(|| WriteError::Invalid(format!("tree {tree:?}: branch {branch:?} raw basket tot_bytes overflow")))?;
+        let at = self.pos;
+        let hdr = basket_header_with_cycle(
+            nbytes,
+            obj_len,
+            self.dt,
+            keylen,
+            cycle,
+            at,
+            pdir,
+            branch,
+            tree,
+            buffer_size,
+            nev_buf_size,
+            nev_buf,
+            last,
+        );
+        self.io.seek(SeekFrom::Start(self.pos))?;
+        self.io.write_all(&hdr)?;
+        self.io.write_all(raw_payload)?;
+        self.pos += nbytes as u64;
+        self.update_large();
+        self.any_mutated = true;
+        Ok(PlacedBasket { seek: at, nbytes, tot_bytes, first_entry })
     }
 
     pub(crate) fn finish_tree_record(

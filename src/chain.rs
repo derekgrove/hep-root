@@ -4,6 +4,7 @@
 //! coalesced reads per file, checks type/layout compatibility across file boundaries, and aggregates
 //! [`ReadStats`] across all underlying files.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::OnceLock;
 
 use crate::bulk::{NestedValues, Values};
@@ -91,6 +92,8 @@ pub struct TreeChain<S: ByteSource> {
     file_entries: Vec<i64>,
     /// Cumulative entry boundaries, length `files.len() + 1`, starting at `0`.
     starts: Vec<i64>,
+    /// Thread count for parallel basket decompression propagated to underlying files.
+    decompression_threads: AtomicUsize,
 }
 
 impl<S: ByteSource> TreeChain<S> {
@@ -119,7 +122,8 @@ impl<S: ByteSource> TreeChain<S> {
             starts.push(total);
         }
         let trees = (0..files.len()).map(|_| OnceLock::new()).collect();
-        Ok(TreeChain { tree_path, files, trees, file_entries, starts })
+        let decompression_threads = AtomicUsize::new(files.first().map_or(0, RootFile::decompression_threads));
+        Ok(TreeChain { tree_path, files, trees, file_entries, starts, decompression_threads })
     }
 
     /// The tree path read from every file in the chain.
@@ -171,6 +175,23 @@ impl<S: ByteSource> TreeChain<S> {
     /// Per-file `(source_description, ReadStats)` breakdown.
     pub fn file_stats(&self) -> Vec<(String, ReadStats)> {
         per_file_stats(&self.files)
+    }
+
+    /// Set the thread count used for parallel basket decompression on every file in the chain.
+    ///
+    /// - `0` (default): automatic (`available_parallelism().min(8)`).
+    /// - `1`: single-threaded.
+    /// - `N > 1`: up to `N` worker threads (capped at 32).
+    pub fn set_decompression_threads(&self, threads: usize) {
+        self.decompression_threads.store(threads, Ordering::Relaxed);
+        for file in &self.files {
+            file.set_decompression_threads(threads);
+        }
+    }
+
+    /// Configured decompression thread setting (`0` = auto, `1` = single-threaded, `N > 1` = up to `N`).
+    pub fn decompression_threads(&self) -> usize {
+        self.decompression_threads.load(Ordering::Relaxed)
     }
 
     /// Slices `(file_index, local_first, local_last)` covering global `first..last`.
@@ -329,6 +350,7 @@ pub struct RNTupleChain<S: ByteSource> {
     ntuples: Vec<RNTuple>,
     file_entries: Vec<u64>,
     starts: Vec<u64>,
+    decompression_threads: AtomicUsize,
 }
 
 impl<S: ByteSource> RNTupleChain<S> {
@@ -355,7 +377,8 @@ impl<S: ByteSource> RNTupleChain<S> {
             starts.push(total);
             ntuples.push(nt);
         }
-        Ok(RNTupleChain { ntuple_path, files, ntuples, file_entries, starts })
+        let decompression_threads = AtomicUsize::new(files.first().map_or(0, RootFile::decompression_threads));
+        Ok(RNTupleChain { ntuple_path, files, ntuples, file_entries, starts, decompression_threads })
     }
 
     /// The RNTuple path read from every file in the chain.
@@ -400,6 +423,23 @@ impl<S: ByteSource> RNTupleChain<S> {
     /// Per-file `(source_description, ReadStats)` breakdown.
     pub fn file_stats(&self) -> Vec<(String, ReadStats)> {
         per_file_stats(&self.files)
+    }
+
+    /// Set the thread count used for parallel page decompression on every file in the chain.
+    ///
+    /// - `0` (default): automatic (`available_parallelism().min(8)`).
+    /// - `1`: single-threaded.
+    /// - `N > 1`: up to `N` worker threads (capped at 32).
+    pub fn set_decompression_threads(&self, threads: usize) {
+        self.decompression_threads.store(threads, Ordering::Relaxed);
+        for file in &self.files {
+            file.set_decompression_threads(threads);
+        }
+    }
+
+    /// Configured decompression thread setting (`0` = auto, `1` = single-threaded, `N > 1` = up to `N`).
+    pub fn decompression_threads(&self) -> usize {
+        self.decompression_threads.load(Ordering::Relaxed)
     }
 
     fn slices(&self, first: u64, last: u64) -> Result<Vec<(usize, u64, u64)>> {

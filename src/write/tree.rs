@@ -933,13 +933,33 @@ pub(crate) fn basket_header(
     nev_buf: usize,
     last: usize,
 ) -> Vec<u8> {
+    basket_header_with_cycle(nbytes, objlen, dt, keylen, 0, seek, pdir, branch, tree, buffer_size, nev_buf_size, nev_buf, last)
+}
+
+/// Build a `TBasket` key + basket header (always v1004, 64-bit seeks) with an explicit cycle number.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn basket_header_with_cycle(
+    nbytes: usize,
+    objlen: usize,
+    dt: u32,
+    keylen: usize,
+    cycle: i16,
+    seek: u64,
+    pdir: u64,
+    branch: &str,
+    tree: &str,
+    buffer_size: usize,
+    nev_buf_size: i32,
+    nev_buf: usize,
+    last: usize,
+) -> Vec<u8> {
     let mut key = Buf::default();
     key.i32(nbytes as i32)
         .i16(1004)
         .i32(objlen as i32)
         .u32(dt)
         .i16(keylen as i16)
-        .i16(0)
+        .i16(cycle)
         .i64(seek as i64)
         .i64(pdir as i64);
     key.string("TBasket").string(branch).string(tree);

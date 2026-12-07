@@ -300,6 +300,8 @@ struct Reader<'a, B: ByteSource + ?Sized> {
     /// Optional provider of file-level `TStreamerInfo` records, called only if `nt.streamer_infos` lacks a class.
     file_infos: Option<FallbackInfos<'a>>,
     file_infos_loaded: bool,
+    /// Configured decompression thread count (`0` = auto, `1` = single-threaded).
+    threads: usize,
 }
 
 impl<B: ByteSource + ?Sized> Reader<'_, B> {
@@ -438,22 +440,29 @@ impl<B: ByteSource + ?Sized> Reader<'_, B> {
             spans.push((page.locator.offset, size));
         }
         let raws = read_blobs(self.source, &spans, nt.anchor.max_key_size, "an RNTuple page")?;
-        for ((cluster, id, index), raw) in keys.into_iter().zip(raws) {
+        let total_bytes: usize = raws.iter().map(Vec::len).fold(0usize, usize::saturating_add);
+        let items: Vec<(PageKey, Vec<u8>)> = keys.into_iter().zip(raws).collect();
+        let decoded = crate::parallel::try_map_indexed(self.threads, total_bytes, items, |_, ((cluster, id, index), raw)| {
             let page = nt.clusters[cluster].columns[id].pages[index];
             let column = &nt.columns[id];
-            let what = format!("{}, page {index} of column {id} in cluster {cluster}", self.name(column.field));
+            let what = format!("RNTuple {}, field {}, page {index} of column {id} in cluster {cluster}", nt.name, nt.path(column.field));
             let at = page.locator.offset;
             let (body, tail) = raw.split_at(page.locator.size as usize);
             if page.checksum {
                 let stored = u64::from_le_bytes(tail.try_into().unwrap());
-                if xxh3(body) != stored {
-                    return Err(Error::format(at, format!("{what}: checksum {stored:016x} does not match the page ({:016x})", xxh3(body))));
+                let actual = xxh3(body);
+                if actual != stored {
+                    return Err(Error::format(at, format!("{what}: checksum {stored:016x} does not match the page ({actual:016x})")));
                 }
             }
             let len = packed_len(page.elements as u64, column.bits).ok_or_else(|| Error::format(at, format!("{what}: {} elements", page.elements)))?;
             let data = inflate(body, len, &what, at)?;
-            let elements = decode(column.column_type, column.bits, column.value_range, &data, page.elements as usize).map_err(|m| Error::format(at, format!("{what}: {m}")))?;
-            self.pages.insert((cluster, id, index), elements);
+            let elements = decode(column.column_type, column.bits, column.value_range, &data, page.elements as usize)
+                .map_err(|m| Error::format(at, format!("{what}: {m}")))?;
+            Ok(((cluster, id, index), elements))
+        })?;
+        for (key, elements) in decoded {
+            self.pages.insert(key, elements);
         }
         Ok(())
     }
@@ -641,21 +650,42 @@ fn rebase(start: u64, ends: &[u64]) -> Vec<u64> {
 }
 
 pub(crate) fn read_field<B: ByteSource + ?Sized>(source: &B, nt: &RNTuple, path: &str, first: u64, last: u64) -> Result<FieldData> {
-    read_field_with_fallback(source, nt, path, first, last, None)
+    read_field_with_options(source, nt, path, first, last, None, 1)
 }
 
-pub(crate) fn read_field_with_fallback<B: ByteSource + ?Sized>(
+pub(crate) fn read_field_with_options<B: ByteSource + ?Sized>(
     source: &B,
     nt: &RNTuple,
     path: &str,
     first: u64,
     last: u64,
     file_infos: Option<FallbackInfos<'_>>,
+    threads: usize,
 ) -> Result<FieldData> {
-    let chain = nt.chain(path).ok_or_else(|| Error::KeyNotFound(format!("RNTuple {} has no field {path}", nt.name)))?;
+    let mut out = read_fields_with_options(source, nt, &[path], first, last, file_infos, threads)?;
+    Ok(out.pop().expect("one field requested"))
+}
+
+pub(crate) fn read_fields_with_options<B: ByteSource + ?Sized>(
+    source: &B,
+    nt: &RNTuple,
+    paths: &[&str],
+    first: u64,
+    last: u64,
+    file_infos: Option<FallbackInfos<'_>>,
+    threads: usize,
+) -> Result<Vec<FieldData>> {
+    let mut chains = Vec::with_capacity(paths.len());
+    for &path in paths {
+        let chain = nt.chain(path).ok_or_else(|| Error::KeyNotFound(format!("RNTuple {} has no field {path}", nt.name)))?;
+        chains.push(chain);
+    }
     if first > last || last > nt.entries {
         let entry = if first > last { first } else { last };
         return Err(Error::EntryOutOfRange { entry: entry.min(i64::MAX as u64) as i64, entries: nt.entries.min(i64::MAX as u64) as i64 });
+    }
+    if chains.is_empty() {
+        return Ok(Vec::new());
     }
     let at = nt.clusters.partition_point(|c| c.first_entry + c.entries <= first);
     let parts: Vec<(usize, u64, u64)> = nt.clusters[at..]
@@ -676,29 +706,38 @@ pub(crate) fn read_field_with_fallback<B: ByteSource + ?Sized>(
         streamer_table: None,
         file_infos,
         file_infos_loaded: false,
+        threads,
     };
-    let (top, below) = (chain[0], &chain[1..]);
     loop {
-        reader.zeros = 0;
-        for &(cluster, from, to) in &parts {
-            reader.walk(top, below, Some(cluster), from, to)?;
+        for chain in &chains {
+            reader.zeros = 0;
+            let (top, below) = (chain[0], &chain[1..]);
+            for &(cluster, from, to) in &parts {
+                reader.walk(top, below, Some(cluster), from, to)?;
+            }
         }
         if reader.wanted.is_empty() {
             break;
         }
         reader.fetch()?;
     }
-    (reader.building, reader.zeros) = (true, 0);
-    let mut out: Option<FieldData> = None;
-    for &(cluster, from, to) in &parts {
-        let data = reader.walk(top, below, Some(cluster), from, to)?.expect("every page wanted is read");
-        match &mut out {
-            Some(out) => out.extend(data),
-            None => out = Some(data),
+    reader.building = true;
+    let mut results = Vec::with_capacity(chains.len());
+    for chain in &chains {
+        reader.zeros = 0;
+        let (top, below) = (chain[0], &chain[1..]);
+        let mut out: Option<FieldData> = None;
+        for &(cluster, from, to) in &parts {
+            let data = reader.walk(top, below, Some(cluster), from, to)?.expect("every page wanted is read");
+            match &mut out {
+                Some(out) => out.extend(data),
+                None => out = Some(data),
+            }
         }
+        results.push(match out {
+            Some(out) => out,
+            None => reader.walk(top, below, None, 0, 0)?.expect("an empty range reads no page"),
+        });
     }
-    match out {
-        Some(out) => Ok(out),
-        None => Ok(reader.walk(top, below, None, 0, 0)?.expect("an empty range reads no page")),
-    }
+    Ok(results)
 }

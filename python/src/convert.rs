@@ -5,14 +5,20 @@ use hep_root::analysis::{
 };
 use hep_root::bulk::{NestedValues, Values};
 use hep_root::columns::Kind;
+use hep_root::convert::{ConvertReport, JaggedContainer, UnsupportedBranchPolicy};
 use hep_root::efficiency::{Efficiency, EfficiencyStatistic};
 use hep_root::graph::{Graph, Graph2D};
 use hep_root::histogram::{AnyHistogram, Axis, BinErrorOption};
 use hep_root::members::{Object, StreamedObject, Value};
+use hep_root::merge::{MergeReport, MetadataConflictPolicy};
 use hep_root::objects::ObjectKind;
 use hep_root::profile::{Profile, Profile2D, Profile3D, ProfileBins, ProfileErrorMode};
 use hep_root::rntuple::{ColumnEncoding, ColumnType, EntryValue, FieldData, FieldSpec, RNTupleSchema};
-use hep_root::roofit::{Category, Dataset, FitResult, NamedSet, Node, Variable, Workspace};
+use hep_root::roofit::{
+    Category, CategoryDiff, DataColumn, DataHist, DataHistAxis, DataSetData, Dataset, DatasetDiff, FitResult,
+    FormulaVar, HistPdf, HypoTestInverterPoint, HypoTestInverterResult, HypoTestResult, ModelConfig, NamedSet, Node,
+    NodeDiff, SamplingDistribution, SnapshotDiff, Variable, VariableDiff, Workspace, WorkspaceDiff,
+};
 use hep_root::write::{self, BranchKind, BranchSpec, Column, Compression, HistogramClass, Options};
 use numpy::{IntoPyArray, PyArrayMethods, PyReadonlyArray1, PyUntypedArray, PyUntypedArrayMethods};
 use pyo3::exceptions::{PyTypeError, PyValueError};
@@ -34,6 +40,13 @@ pub fn object_kind_label(kind: ObjectKind) -> String {
         ObjectKind::FitResult => "FitResult".into(),
         ObjectKind::Variables => "Variables".into(),
         ObjectKind::Workspace => "Workspace".into(),
+        ObjectKind::DataHist => "DataHist".into(),
+        ObjectKind::DataSet => "DataSet".into(),
+        ObjectKind::HistPdf => "HistPdf".into(),
+        ObjectKind::FormulaVar => "FormulaVar".into(),
+        ObjectKind::ModelConfig => "ModelConfig".into(),
+        ObjectKind::HypoTestResult => "HypoTestResult".into(),
+        ObjectKind::HypoTestInverterResult => "HypoTestInverterResult".into(),
         ObjectKind::Parameter => "Parameter".into(),
         ObjectKind::ObjString => "ObjString".into(),
         ObjectKind::Named => "Named".into(),
@@ -582,6 +595,458 @@ fn named_set_to_dict<'py>(py: Python<'py>, ns: &NamedSet) -> PyResult<Py<PyAny>>
     Ok(d.into_any().unbind())
 }
 
+pub fn data_hist_axis_to_dict<'py>(py: Python<'py>, axis: &DataHistAxis) -> PyResult<Py<PyAny>> {
+    let d = PyDict::new(py);
+    match axis {
+        DataHistAxis::Real {
+            name,
+            title,
+            bins,
+            min,
+            max,
+            edges,
+            uniform,
+        } => {
+            d.set_item("kind", "Real")?;
+            d.set_item("name", name)?;
+            d.set_item("title", title)?;
+            d.set_item("bins", *bins)?;
+            d.set_item("min", *min)?;
+            d.set_item("max", *max)?;
+            d.set_item("edges", edges.clone().into_pyarray(py))?;
+            d.set_item("uniform", *uniform)?;
+            d.set_item("states", Vec::<(String, i32)>::new())?;
+        }
+        DataHistAxis::Category { name, title, states } => {
+            d.set_item("kind", "Category")?;
+            d.set_item("name", name)?;
+            d.set_item("title", title)?;
+            d.set_item("bins", states.len())?;
+            d.set_item("min", py.None())?;
+            d.set_item("max", py.None())?;
+            d.set_item("edges", py.None())?;
+            d.set_item("uniform", false)?;
+            d.set_item("states", states)?;
+        }
+    }
+    Ok(d.into_any().unbind())
+}
+
+pub fn data_hist_to_dict<'py>(py: Python<'py>, dh: DataHist) -> PyResult<Py<PyAny>> {
+    let bin_errors = dh.bin_errors();
+    let d = PyDict::new(py);
+    d.set_item("name", dh.name)?;
+    d.set_item("title", dh.title)?;
+    d.set_item(
+        "axes",
+        PyList::new(
+            py,
+            dh.axes
+                .iter()
+                .map(|a| data_hist_axis_to_dict(py, a))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?,
+    )?;
+    d.set_item("weights", dh.weights.into_pyarray(py))?;
+    d.set_item("sumw2", dh.sumw2.into_pyarray(py))?;
+    d.set_item("errors_low", dh.errors_low.into_pyarray(py))?;
+    d.set_item("errors_high", dh.errors_high.into_pyarray(py))?;
+    d.set_item("bin_volumes", dh.bin_volumes.into_pyarray(py))?;
+    d.set_item("bin_errors", bin_errors.into_pyarray(py))?;
+    d.set_item("sum_entries", dh.sum_entries)?;
+    Ok(d.into_any().unbind())
+}
+
+pub fn data_column_to_dict<'py>(py: Python<'py>, col: DataColumn) -> PyResult<Py<PyAny>> {
+    let d = PyDict::new(py);
+    match col {
+        DataColumn::Real { name, title, values } => {
+            d.set_item("kind", "Real")?;
+            d.set_item("name", name)?;
+            d.set_item("title", title)?;
+            d.set_item("values", values.into_pyarray(py))?;
+            d.set_item("states", Vec::<(String, i32)>::new())?;
+            d.set_item("indices", py.None())?;
+        }
+        DataColumn::Category {
+            name,
+            title,
+            states,
+            indices,
+        } => {
+            d.set_item("kind", "Category")?;
+            d.set_item("name", name)?;
+            d.set_item("title", title)?;
+            d.set_item("values", py.None())?;
+            d.set_item("states", states)?;
+            d.set_item("indices", indices.into_pyarray(py))?;
+        }
+    }
+    Ok(d.into_any().unbind())
+}
+
+pub fn data_set_to_dict<'py>(py: Python<'py>, ds: DataSetData) -> PyResult<Py<PyAny>> {
+    let d = PyDict::new(py);
+    d.set_item("name", ds.name)?;
+    d.set_item("title", ds.title)?;
+    d.set_item("store_class", ds.store_class)?;
+    d.set_item("entries", ds.entries)?;
+    d.set_item("sum_entries", ds.sum_entries)?;
+    d.set_item("weight_variable", ds.weight_variable)?;
+    d.set_item(
+        "columns",
+        PyList::new(
+            py,
+            ds.columns
+                .into_iter()
+                .map(|c| data_column_to_dict(py, c))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?,
+    )?;
+    match ds.weights {
+        Some(w) => d.set_item("weights", w.into_pyarray(py))?,
+        None => d.set_item("weights", py.None())?,
+    }
+    match ds.weight_errors_low {
+        Some(w) => d.set_item("weight_errors_low", w.into_pyarray(py))?,
+        None => d.set_item("weight_errors_low", py.None())?,
+    }
+    match ds.weight_errors_high {
+        Some(w) => d.set_item("weight_errors_high", w.into_pyarray(py))?,
+        None => d.set_item("weight_errors_high", py.None())?,
+    }
+    Ok(d.into_any().unbind())
+}
+
+pub fn hist_pdf_to_dict<'py>(py: Python<'py>, hp: HistPdf) -> PyResult<Py<PyAny>> {
+    let d = PyDict::new(py);
+    d.set_item("name", hp.name)?;
+    d.set_item("title", hp.title)?;
+    d.set_item("data_hist", data_hist_to_dict(py, hp.data_hist)?)?;
+    d.set_item("interpolation_order", hp.interpolation_order)?;
+    d.set_item("unit_norm", hp.unit_norm)?;
+    d.set_item("cdf_boundaries", hp.cdf_boundaries)?;
+    d.set_item("pdf_observables", hp.pdf_observables)?;
+    d.set_item("hist_observables", hp.hist_observables)?;
+    Ok(d.into_any().unbind())
+}
+
+pub fn formula_var_to_dict<'py>(py: Python<'py>, fv: FormulaVar) -> PyResult<Py<PyAny>> {
+    let d = PyDict::new(py);
+    d.set_item("name", fv.name)?;
+    d.set_item("title", fv.title)?;
+    d.set_item("expression", fv.expression)?;
+    d.set_item("dependents", fv.dependents)?;
+    d.set_item("servers", fv.servers)?;
+    Ok(d.into_any().unbind())
+}
+
+pub fn model_config_to_dict<'py>(py: Python<'py>, mc: ModelConfig) -> PyResult<Py<PyAny>> {
+    let d = PyDict::new(py);
+    d.set_item("name", mc.name)?;
+    d.set_item("title", mc.title)?;
+    d.set_item("pdf_name", mc.pdf_name)?;
+    d.set_item("prior_pdf_name", mc.prior_pdf_name)?;
+    d.set_item("data_name", mc.data_name)?;
+    d.set_item("proto_data_name", mc.proto_data_name)?;
+    d.set_item("snapshot_name", mc.snapshot_name)?;
+    d.set_item("poi_set", mc.poi_set)?;
+    d.set_item("nuisance_set", mc.nuisance_set)?;
+    d.set_item("observables_set", mc.observables_set)?;
+    d.set_item("global_observables_set", mc.global_observables_set)?;
+    d.set_item("conditional_observables_set", mc.conditional_observables_set)?;
+    d.set_item("constraint_parameters_set", mc.constraint_parameters_set)?;
+    d.set_item("external_constraints_set", mc.external_constraints_set)?;
+    d.set_item("poi", mc.poi)?;
+    d.set_item("nuisance_parameters", mc.nuisance_parameters)?;
+    d.set_item("observables", mc.observables)?;
+    d.set_item("global_observables", mc.global_observables)?;
+    Ok(d.into_any().unbind())
+}
+
+pub fn sampling_distribution_to_dict<'py>(py: Python<'py>, sd: SamplingDistribution) -> PyResult<Py<PyAny>> {
+    let d = PyDict::new(py);
+    d.set_item("name", sd.name)?;
+    d.set_item("title", sd.title)?;
+    d.set_item("var_name", sd.var_name)?;
+    d.set_item("values", sd.values.into_pyarray(py))?;
+    d.set_item("weights", sd.weights.into_pyarray(py))?;
+    Ok(d.into_any().unbind())
+}
+
+pub fn hypo_test_result_to_dict<'py>(py: Python<'py>, r: HypoTestResult) -> PyResult<Py<PyAny>> {
+    let d = PyDict::new(py);
+    d.set_item("name", r.name)?;
+    d.set_item("title", r.title)?;
+    d.set_item("null_pvalue", r.null_pvalue)?;
+    d.set_item("alternate_pvalue", r.alternate_pvalue)?;
+    d.set_item("null_pvalue_error", r.null_pvalue_error)?;
+    d.set_item("alternate_pvalue_error", r.alternate_pvalue_error)?;
+    d.set_item("test_statistic_data", r.test_statistic_data)?;
+    d.set_item("pvalue_is_right_tail", r.pvalue_is_right_tail)?;
+    d.set_item("background_is_alt", r.background_is_alt)?;
+    match r.null_distribution {
+        Some(sd) => d.set_item("null_distribution", sampling_distribution_to_dict(py, sd)?)?,
+        None => d.set_item("null_distribution", py.None())?,
+    }
+    match r.alt_distribution {
+        Some(sd) => d.set_item("alt_distribution", sampling_distribution_to_dict(py, sd)?)?,
+        None => d.set_item("alt_distribution", py.None())?,
+    }
+    Ok(d.into_any().unbind())
+}
+
+pub fn hypo_test_inverter_point_to_dict<'py>(py: Python<'py>, pt: HypoTestInverterPoint) -> PyResult<Py<PyAny>> {
+    let d = PyDict::new(py);
+    d.set_item("x", pt.x)?;
+    d.set_item("result", hypo_test_result_to_dict(py, pt.result)?)?;
+    match pt.expected_pvalues {
+        Some(sd) => d.set_item("expected_pvalues", sampling_distribution_to_dict(py, sd)?)?,
+        None => d.set_item("expected_pvalues", py.None())?,
+    }
+    Ok(d.into_any().unbind())
+}
+
+pub fn hypo_test_inverter_result_to_dict<'py>(py: Python<'py>, r: HypoTestInverterResult) -> PyResult<Py<PyAny>> {
+    let d = PyDict::new(py);
+    d.set_item("name", r.name)?;
+    d.set_item("title", r.title)?;
+    d.set_item("confidence_level", r.confidence_level)?;
+    d.set_item("use_cls", r.use_cls)?;
+    d.set_item("is_two_sided", r.is_two_sided)?;
+    d.set_item("upper_limit", r.upper_limit)?;
+    d.set_item("upper_limit_error", r.upper_limit_error)?;
+    d.set_item("lower_limit", r.lower_limit)?;
+    d.set_item("lower_limit_error", r.lower_limit_error)?;
+    d.set_item(
+        "points",
+        PyList::new(
+            py,
+            r.points
+                .into_iter()
+                .map(|pt| hypo_test_inverter_point_to_dict(py, pt))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?,
+    )?;
+    d.set_item("expected_limit", r.expected_limit)?;
+    d.set_item("expected_limit_minus_2sigma", r.expected_limit_minus_2sigma)?;
+    d.set_item("expected_limit_minus_1sigma", r.expected_limit_minus_1sigma)?;
+    d.set_item("expected_limit_plus_1sigma", r.expected_limit_plus_1sigma)?;
+    d.set_item("expected_limit_plus_2sigma", r.expected_limit_plus_2sigma)?;
+    Ok(d.into_any().unbind())
+}
+
+fn variable_diff_to_dict<'py>(py: Python<'py>, vd: &VariableDiff) -> PyResult<Py<PyAny>> {
+    let d = PyDict::new(py);
+    d.set_item("name", &vd.name)?;
+    d.set_item("old", variable_to_dict(py, &vd.old)?)?;
+    d.set_item("new", variable_to_dict(py, &vd.new)?)?;
+    d.set_item("value_changed", vd.value_changed)?;
+    d.set_item("error_changed", vd.error_changed)?;
+    d.set_item("range_changed", vd.range_changed)?;
+    d.set_item("constant_changed", vd.constant_changed)?;
+    Ok(d.into_any().unbind())
+}
+
+fn category_diff_to_dict<'py>(py: Python<'py>, cd: &CategoryDiff) -> PyResult<Py<PyAny>> {
+    let d = PyDict::new(py);
+    d.set_item("name", &cd.name)?;
+    d.set_item("old", category_to_dict(py, &cd.old)?)?;
+    d.set_item("new", category_to_dict(py, &cd.new)?)?;
+    d.set_item("states_changed", cd.states_changed)?;
+    d.set_item("index_changed", cd.index_changed)?;
+    Ok(d.into_any().unbind())
+}
+
+fn node_diff_to_dict<'py>(py: Python<'py>, nd: &NodeDiff) -> PyResult<Py<PyAny>> {
+    let d = PyDict::new(py);
+    d.set_item("name", &nd.name)?;
+    d.set_item("old_class", &nd.old_class)?;
+    d.set_item("new_class", &nd.new_class)?;
+    Ok(d.into_any().unbind())
+}
+
+fn dataset_diff_to_dict<'py>(py: Python<'py>, dd: &DatasetDiff) -> PyResult<Py<PyAny>> {
+    let d = PyDict::new(py);
+    d.set_item("name", &dd.name)?;
+    d.set_item("old", dataset_to_dict(py, &dd.old)?)?;
+    d.set_item("new", dataset_to_dict(py, &dd.new)?)?;
+    Ok(d.into_any().unbind())
+}
+
+fn snapshot_diff_to_dict<'py>(py: Python<'py>, sd: &SnapshotDiff) -> PyResult<Py<PyAny>> {
+    let d = PyDict::new(py);
+    d.set_item("name", &sd.name)?;
+    d.set_item("members_added", &sd.members_added)?;
+    d.set_item("members_removed", &sd.members_removed)?;
+    d.set_item(
+        "variables_changed",
+        PyList::new(
+            py,
+            sd.variables_changed
+                .iter()
+                .map(|v| variable_diff_to_dict(py, v))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?,
+    )?;
+    Ok(d.into_any().unbind())
+}
+
+pub fn workspace_diff_to_dict<'py>(py: Python<'py>, diff: WorkspaceDiff) -> PyResult<Py<PyAny>> {
+    let d = PyDict::new(py);
+    d.set_item(
+        "variables_added",
+        PyList::new(
+            py,
+            diff.variables_added
+                .iter()
+                .map(|v| variable_to_dict(py, v))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?,
+    )?;
+    d.set_item(
+        "variables_removed",
+        PyList::new(
+            py,
+            diff.variables_removed
+                .iter()
+                .map(|v| variable_to_dict(py, v))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?,
+    )?;
+    d.set_item(
+        "variables_changed",
+        PyList::new(
+            py,
+            diff.variables_changed
+                .iter()
+                .map(|v| variable_diff_to_dict(py, v))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?,
+    )?;
+    d.set_item(
+        "categories_added",
+        PyList::new(
+            py,
+            diff.categories_added
+                .iter()
+                .map(|c| category_to_dict(py, c))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?,
+    )?;
+    d.set_item(
+        "categories_removed",
+        PyList::new(
+            py,
+            diff.categories_removed
+                .iter()
+                .map(|c| category_to_dict(py, c))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?,
+    )?;
+    d.set_item(
+        "categories_changed",
+        PyList::new(
+            py,
+            diff.categories_changed
+                .iter()
+                .map(|c| category_diff_to_dict(py, c))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?,
+    )?;
+    d.set_item(
+        "nodes_added",
+        PyList::new(
+            py,
+            diff.nodes_added
+                .iter()
+                .map(|n| node_to_dict(py, n))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?,
+    )?;
+    d.set_item(
+        "nodes_removed",
+        PyList::new(
+            py,
+            diff.nodes_removed
+                .iter()
+                .map(|n| node_to_dict(py, n))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?,
+    )?;
+    d.set_item(
+        "nodes_changed",
+        PyList::new(
+            py,
+            diff.nodes_changed
+                .iter()
+                .map(|n| node_diff_to_dict(py, n))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?,
+    )?;
+    d.set_item(
+        "datasets_added",
+        PyList::new(
+            py,
+            diff.datasets_added
+                .iter()
+                .map(|ds| dataset_to_dict(py, ds))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?,
+    )?;
+    d.set_item(
+        "datasets_removed",
+        PyList::new(
+            py,
+            diff.datasets_removed
+                .iter()
+                .map(|ds| dataset_to_dict(py, ds))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?,
+    )?;
+    d.set_item(
+        "datasets_changed",
+        PyList::new(
+            py,
+            diff.datasets_changed
+                .iter()
+                .map(|ds| dataset_diff_to_dict(py, ds))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?,
+    )?;
+    d.set_item(
+        "snapshots_added",
+        PyList::new(
+            py,
+            diff.snapshots_added
+                .iter()
+                .map(|s| named_set_to_dict(py, s))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?,
+    )?;
+    d.set_item(
+        "snapshots_removed",
+        PyList::new(
+            py,
+            diff.snapshots_removed
+                .iter()
+                .map(|s| named_set_to_dict(py, s))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?,
+    )?;
+    d.set_item(
+        "snapshots_changed",
+        PyList::new(
+            py,
+            diff.snapshots_changed
+                .iter()
+                .map(|s| snapshot_diff_to_dict(py, s))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?,
+    )?;
+    Ok(d.into_any().unbind())
+}
+
 pub fn workspace_to_dict<'py>(py: Python<'py>, w: Workspace) -> PyResult<Py<PyAny>> {
     let d = PyDict::new(py);
     d.set_item("name", &w.name)?;
@@ -618,6 +1083,67 @@ pub fn workspace_to_dict<'py>(py: Python<'py>, w: Workspace) -> PyResult<Py<PyAn
         "generic_objects",
         PyList::new(py, w.generic_objects.iter().map(|x| node_to_dict(py, x)).collect::<PyResult<Vec<_>>>()?)?,
     )?;
+    d.set_item(
+        "data_hists",
+        PyList::new(py, w.data_hists.into_iter().map(|x| data_hist_to_dict(py, x)).collect::<PyResult<Vec<_>>>()?)?,
+    )?;
+    d.set_item(
+        "data_sets",
+        PyList::new(py, w.data_sets.into_iter().map(|x| data_set_to_dict(py, x)).collect::<PyResult<Vec<_>>>()?)?,
+    )?;
+    d.set_item(
+        "hist_pdfs",
+        PyList::new(py, w.hist_pdfs.into_iter().map(|x| hist_pdf_to_dict(py, x)).collect::<PyResult<Vec<_>>>()?)?,
+    )?;
+    d.set_item(
+        "formulas",
+        PyList::new(py, w.formulas.into_iter().map(|x| formula_var_to_dict(py, x)).collect::<PyResult<Vec<_>>>()?)?,
+    )?;
+    d.set_item(
+        "model_configs",
+        PyList::new(py, w.model_configs.into_iter().map(|x| model_config_to_dict(py, x)).collect::<PyResult<Vec<_>>>()?)?,
+    )?;
+    d.set_item(
+        "hypo_test_results",
+        PyList::new(
+            py,
+            w.hypo_test_results
+                .into_iter()
+                .map(|x| hypo_test_result_to_dict(py, x))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?,
+    )?;
+    d.set_item(
+        "hypo_test_inverter_results",
+        PyList::new(
+            py,
+            w.hypo_test_inverter_results
+                .into_iter()
+                .map(|x| hypo_test_inverter_result_to_dict(py, x))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?,
+    )?;
+    Ok(d.into_any().unbind())
+}
+
+pub fn merge_report_to_dict<'py>(py: Python<'py>, r: MergeReport) -> PyResult<Py<PyAny>> {
+    let d = PyDict::new(py);
+    d.set_item("files_merged", r.files_merged)?;
+    d.set_item("objects_merged", r.objects_merged)?;
+    d.set_item("trees_merged", r.trees_merged)?;
+    d.set_item("trees_fast_copied", r.trees_fast_copied)?;
+    d.set_item("trees_reencoded", r.trees_reencoded)?;
+    d.set_item("rntuples_merged", r.rntuples_merged)?;
+    d.set_item("directories_created", r.directories_created)?;
+    Ok(d.into_any().unbind())
+}
+
+pub fn convert_report_to_dict<'py>(py: Python<'py>, r: ConvertReport) -> PyResult<Py<PyAny>> {
+    let d = PyDict::new(py);
+    d.set_item("entries", r.entries)?;
+    d.set_item("fields_converted", r.fields_converted)?;
+    d.set_item("branches_skipped", r.branches_skipped)?;
+    d.set_item("clusters", r.clusters)?;
     Ok(d.into_any().unbind())
 }
 
@@ -1042,6 +1568,107 @@ pub fn parse_efficiency_statistic(s: &str) -> PyResult<EfficiencyStatistic> {
         "Bayesian" => Ok(EfficiencyStatistic::Bayesian),
         "MidP" => Ok(EfficiencyStatistic::MidP),
         other => Err(PyValueError::new_err(format!("unknown EfficiencyStatistic {other:?}"))),
+    }
+}
+
+pub fn parse_profile_error_mode(s: &str) -> PyResult<ProfileErrorMode> {
+    match s {
+        "Mean" | "mean" | "" => Ok(ProfileErrorMode::Mean),
+        "Spread" | "spread" | "s" | "S" => Ok(ProfileErrorMode::Spread),
+        "SpreadI" | "spreadi" | "i" | "I" => Ok(ProfileErrorMode::SpreadI),
+        "SpreadG" | "spreadg" | "g" | "G" => Ok(ProfileErrorMode::SpreadG),
+        other => Err(PyValueError::new_err(format!(
+            "unknown ProfileErrorMode {other:?} (expected 'Mean', 'Spread', 'SpreadI', or 'SpreadG')"
+        ))),
+    }
+}
+
+pub fn parse_write_profile(
+    name: &str,
+    title: &str,
+    axes_py: Vec<Bound<'_, PyAny>>,
+    contents: Vec<f64>,
+    sumw2: Vec<f64>,
+    bin_entries: Vec<f64>,
+    bin_sumw2: Option<Vec<f64>>,
+    error_mode: Option<&str>,
+    min: Option<f64>,
+    max: Option<f64>,
+    entries: Option<f64>,
+    x_title: Option<String>,
+    y_title: Option<String>,
+    z_title: Option<String>,
+    labels: Option<[Vec<(usize, String)>; 3]>,
+) -> PyResult<write::Profile> {
+    let axes: Vec<write::Axis> = axes_py.iter().map(parse_write_axis).collect::<PyResult<_>>()?;
+    let mut p = match axes.len() {
+        1 => write::Profile::new(name, title, axes[0].clone()),
+        2 => write::Profile::new_2d(name, title, axes[0].clone(), axes[1].clone()),
+        3 => write::Profile::new_3d(name, title, axes[0].clone(), axes[1].clone(), axes[2].clone()),
+        n => {
+            return Err(PyValueError::new_err(format!(
+                "profile expects 1, 2, or 3 axes, got {n}"
+            )))
+        }
+    };
+    p.histogram.contents = contents;
+    p.histogram.sumw2 = sumw2;
+    p.histogram.entries = entries;
+    if let Some(t) = x_title {
+        p.histogram.x_title = t;
+    }
+    if let Some(t) = y_title {
+        p.histogram.y_title = t;
+    }
+    if let Some(t) = z_title {
+        p.histogram.z_title = t;
+    }
+    if let Some(lbls) = labels {
+        p.histogram.labels = lbls;
+    }
+    p.bin_entries = bin_entries;
+    if let Some(bs2) = bin_sumw2 {
+        p.bin_sumw2 = bs2;
+    }
+    if let Some(mode) = error_mode {
+        p.error_mode = parse_profile_error_mode(mode)?;
+    }
+    if let Some(lo) = min {
+        p.min = lo;
+    }
+    if let Some(hi) = max {
+        p.max = hi;
+    }
+    Ok(p)
+}
+
+pub fn parse_metadata_conflict(s: &str) -> PyResult<MetadataConflictPolicy> {
+    match s.to_ascii_lowercase().as_str() {
+        "keep_first" | "keep-first" | "keepfirst" => Ok(MetadataConflictPolicy::KeepFirst),
+        "error" | "error_on_mismatch" | "error-on-mismatch" => Ok(MetadataConflictPolicy::ErrorOnMismatch),
+        other => Err(PyValueError::new_err(format!(
+            "unknown metadata_conflict policy {other:?} (expected 'keep_first' or 'error')"
+        ))),
+    }
+}
+
+pub fn parse_jagged_container(s: &str) -> PyResult<JaggedContainer> {
+    match s.to_ascii_lowercase().as_str() {
+        "vector" | "std::vector" | "stdvector" => Ok(JaggedContainer::StdVector),
+        "rvec" | "root::vecops::rvec" => Ok(JaggedContainer::RVec),
+        other => Err(PyValueError::new_err(format!(
+            "unknown jagged_container {other:?} (expected 'vector' or 'rvec')"
+        ))),
+    }
+}
+
+pub fn parse_unsupported_policy(s: &str) -> PyResult<UnsupportedBranchPolicy> {
+    match s.to_ascii_lowercase().as_str() {
+        "error" => Ok(UnsupportedBranchPolicy::Error),
+        "skip" => Ok(UnsupportedBranchPolicy::Skip),
+        other => Err(PyValueError::new_err(format!(
+            "unknown unsupported_policy {other:?} (expected 'error' or 'skip')"
+        ))),
     }
 }
 

@@ -296,6 +296,52 @@ impl Basket {
     }
 }
 
+/// Parse and decompress a basket from its on-disk bytes (`basket_bytes[index]` from `basket_seek[index]`).
+pub(crate) fn parse_basket_raw(branch: &Branch, index: usize, raw: &[u8]) -> Result<Basket> {
+    let seek = *branch.basket_seek.get(index).ok_or_else(|| Error::NoBasket { branch: branch.name.clone(), entry: -1 })?;
+    let nbytes = *branch.basket_bytes.get(index).ok_or_else(|| Error::NoBasket { branch: branch.name.clone(), entry: -1 })?;
+    let first_entry = *branch.basket_entry.get(index).ok_or_else(|| Error::NoBasket { branch: branch.name.clone(), entry: -1 })?;
+    let mut c = Cursor::new(raw, seek.max(0) as u64);
+    let key = parse_key(&mut c)?;
+    if key.seek_key != seek as u64 || key.nbytes != nbytes as u32 {
+        return Err(Error::SourceChanged(format!("basket {index} of {} at {seek}: key header does not match the branch bookkeeping", branch.name)));
+    }
+    if key.name != branch.name {
+        return Err(Error::SourceChanged(format!("basket at {seek} belongs to branch {} not {}", key.name, branch.name)));
+    }
+    let _version = c.u16()?;
+    let _buffer_size = c.i32()?;
+    let _nev_buf_size = c.i32()?;
+    let nev_buf = c.i32()?;
+    if nev_buf < 0 {
+        return Err(c.error(format!("basket {index} of {} has negative fNevBuf {nev_buf}", branch.name)));
+    }
+    let last = c.i32()?;
+    let _flag = c.u8()?;
+    let key_len = key.key_len as usize;
+    if c.pos() > key_len {
+        return Err(c.error("basket header longer than its key length"));
+    }
+    let body = raw
+        .get(key_len..)
+        .ok_or_else(|| c.error(format!("basket shorter than its key length ({key_len} > {})", raw.len())))?;
+    let data = if key.compressed() {
+        decompress(body, key.obj_len as usize).map_err(|e| match e {
+            Error::Compression { algorithm, message } => {
+                let entries = branch.basket_entry.get(index + 1).map_or(String::new(), |end| format!("entries {first_entry} to {}, ", end.saturating_sub(1)));
+                Error::Compression { algorithm, message: format!("{message}, in basket {index} of branch {} ({entries}{nbytes} bytes at byte {seek})", branch.name) }
+            }
+            e => e,
+        })?
+    } else {
+        let obj_len = key.obj_len as usize;
+        body.get(..obj_len)
+            .ok_or_else(|| Error::format(seek.max(0) as u64, "uncompressed basket shorter than its object length"))?
+            .to_vec()
+    };
+    Ok(Basket { index, key, nev_buf, last, first_entry, data })
+}
+
 impl<S: ByteSource> RootFile<S> {
     pub fn read_basket(&self, branch: &Branch, index: usize) -> Result<Basket> {
         if let Some(basket) = branch.embedded(index) {
@@ -307,53 +353,7 @@ impl<S: ByteSource> RootFile<S> {
             return Err(Error::Unsupported(format!("basket {index} of {} has no on-disk location", branch.name)));
         }
         let raw = self.read(seek as u64, nbytes as usize)?;
-        self.parse_basket(branch, index, &raw)
-    }
-
-    /// A basket from its on-disk bytes (`basket_bytes[index]` from `basket_seek[index]`).
-    fn parse_basket(&self, branch: &Branch, index: usize, raw: &[u8]) -> Result<Basket> {
-        let seek = *branch.basket_seek.get(index).ok_or_else(|| Error::NoBasket { branch: branch.name.clone(), entry: -1 })?;
-        let nbytes = *branch.basket_bytes.get(index).ok_or_else(|| Error::NoBasket { branch: branch.name.clone(), entry: -1 })?;
-        let first_entry = *branch.basket_entry.get(index).ok_or_else(|| Error::NoBasket { branch: branch.name.clone(), entry: -1 })?;
-        let mut c = Cursor::new(raw, seek.max(0) as u64);
-        let key = parse_key(&mut c)?;
-        if key.seek_key != seek as u64 || key.nbytes != nbytes as u32 {
-            return Err(Error::SourceChanged(format!("basket {index} of {} at {seek}: key header does not match the branch bookkeeping", branch.name)));
-        }
-        if key.name != branch.name {
-            return Err(Error::SourceChanged(format!("basket at {seek} belongs to branch {} not {}", key.name, branch.name)));
-        }
-        let _version = c.u16()?;
-        let _buffer_size = c.i32()?;
-        let _nev_buf_size = c.i32()?;
-        let nev_buf = c.i32()?;
-        if nev_buf < 0 {
-            return Err(c.error(format!("basket {index} of {} has negative fNevBuf {nev_buf}", branch.name)));
-        }
-        let last = c.i32()?;
-        let _flag = c.u8()?;
-        let key_len = key.key_len as usize;
-        if c.pos() > key_len {
-            return Err(c.error("basket header longer than its key length"));
-        }
-        let body = raw
-            .get(key_len..)
-            .ok_or_else(|| c.error(format!("basket shorter than its key length ({key_len} > {})", raw.len())))?;
-        let data = if key.compressed() {
-            decompress(body, key.obj_len as usize).map_err(|e| match e {
-                Error::Compression { algorithm, message } => {
-                    let entries = branch.basket_entry.get(index + 1).map_or(String::new(), |end| format!("entries {first_entry} to {}, ", end.saturating_sub(1)));
-                    Error::Compression { algorithm, message: format!("{message}, in basket {index} of branch {} ({entries}{nbytes} bytes at byte {seek})", branch.name) }
-                }
-                e => e,
-            })?
-        } else {
-            let obj_len = key.obj_len as usize;
-            body.get(..obj_len)
-                .ok_or_else(|| Error::format(seek.max(0) as u64, "uncompressed basket shorter than its object length"))?
-                .to_vec()
-        };
-        Ok(Basket { index, key, nev_buf, last, first_entry, data })
+        parse_basket_raw(branch, index, &raw)
     }
 
     /// `read_basket` through the per-file cache: a basket already inflated
@@ -392,23 +392,45 @@ impl<S: ByteSource> RootFile<S> {
 
     /// Baskets `(branch, index)` of any trees, read with coalesced requests
     /// (`RootFile::read_spans`) and not cached (whole columns, read once).
+    ///
+    /// On-disk baskets are decompressed and parsed in parallel according to
+    /// [`RootFile::decompression_threads`] when at least two on-disk baskets totaling at least
+    /// `64 KiB` of raw input are fetched, preserving exact `wanted` order and deterministic error reporting.
     pub fn read_baskets(&self, wanted: &[(&Branch, usize)]) -> Result<Vec<Basket>> {
-        let mut spans = Vec::with_capacity(wanted.len());
-        for (branch, index) in wanted.iter().filter(|(branch, index)| branch.embedded(*index).is_none()) {
-            let (seek, nbytes) = (*branch.basket_seek.get(*index).unwrap_or(&0), *branch.basket_bytes.get(*index).unwrap_or(&0));
-            if seek <= 0 || nbytes <= 0 {
-                return Err(Error::Unsupported(format!("basket {index} of {} has no on-disk location", branch.name)));
+        let mut disk_targets: Vec<(&Branch, usize)> = Vec::new();
+        let mut spans: Vec<(u64, u64)> = Vec::new();
+        for &(branch, index) in wanted {
+            if branch.embedded(index).is_none() {
+                let (seek, nbytes) = (*branch.basket_seek.get(index).unwrap_or(&0), *branch.basket_bytes.get(index).unwrap_or(&0));
+                if seek <= 0 || nbytes <= 0 {
+                    return Err(Error::Unsupported(format!("basket {index} of {} has no on-disk location", branch.name)));
+                }
+                disk_targets.push((branch, index));
+                spans.push((seek as u64, nbytes as u64));
             }
-            spans.push((seek as u64, nbytes as u64));
         }
-        let mut raws = self.read_spans(&spans)?.into_iter();
-        wanted
-            .iter()
-            .map(|(branch, index)| match branch.embedded(*index) {
-                Some(basket) => Ok((**basket).clone()),
-                None => self.parse_basket(branch, *index, &raws.next().expect("one span per basket in the file")),
-            })
-            .collect()
+        let raws = if spans.is_empty() { Vec::new() } else { self.read_spans(&spans)? };
+        let total_bytes: usize = raws.iter().map(Vec::len).fold(0usize, usize::saturating_add);
+        let items: Vec<(&Branch, usize, Vec<u8>)> = disk_targets
+            .into_iter()
+            .zip(raws)
+            .map(|((branch, index), raw)| (branch, index, raw))
+            .collect();
+        let mut decoded = crate::parallel::try_map_indexed(
+            self.decompression_threads(),
+            total_bytes,
+            items,
+            |_, (branch, index, raw)| parse_basket_raw(branch, index, &raw),
+        )?
+        .into_iter();
+        let mut out = Vec::with_capacity(wanted.len());
+        for &(branch, index) in wanted {
+            match branch.embedded(index) {
+                Some(basket) => out.push((**basket).clone()),
+                None => out.push(decoded.next().expect("one span per basket in the file")),
+            }
+        }
+        Ok(out)
     }
 
     /// The serialized bytes of one entry of a leaf-level branch.

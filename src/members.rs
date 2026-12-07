@@ -47,6 +47,8 @@ pub enum Value {
     Doubles(Vec<f64>),
     /// Any other array or container.
     Array(Vec<Value>),
+    /// Raw byte buffer (e.g. an embedded `TBasket` payload).
+    Bytes(Vec<u8>),
     /// An object streamed in place.
     Object(Box<Object>),
     /// An object read through an object pointer: its index in `StreamedObject::objects` (or `Reader::objects`).
@@ -111,6 +113,14 @@ impl Value {
     pub fn as_array(&self) -> Option<&[Value]> {
         match self {
             Value::Array(v) => Some(v.as_slice()),
+            _ => None,
+        }
+    }
+
+    /// Borrow as `&[u8]` if this is [`Value::Bytes`].
+    pub fn as_bytes(&self) -> Option<&[u8]> {
+        match self {
+            Value::Bytes(v) => Some(v.as_slice()),
             _ => None,
         }
     }
@@ -371,6 +381,11 @@ impl Object {
     /// The value array member `name` of this object or its bases.
     pub fn get_array(&self, name: &str) -> Option<&[Value]> {
         self.get(name)?.as_array()
+    }
+
+    /// The raw byte buffer member `name` of this object or its bases.
+    pub fn get_bytes(&self, name: &str) -> Option<&[u8]> {
+        self.get(name)?.as_bytes()
     }
 
     /// The embedded object member `name` of this object or its bases.
@@ -782,7 +797,7 @@ impl<'i> Reader<'i> {
     }
 
     /// Charges `bytes` of memory to the buffer's budget: an error once it is spent.
-    fn charge(&mut self, c: &Cursor, bytes: usize) -> Result<()> {
+    pub(crate) fn charge(&mut self, c: &Cursor, bytes: usize) -> Result<()> {
         match self.budget.checked_sub(bytes) {
             Some(left) => {
                 self.budget = left;
@@ -1814,6 +1829,7 @@ pub(crate) fn kind_of(v: &Value) -> &'static str {
         Value::Float(_) => "a number",
         Value::Str(_) => "a string",
         Value::Doubles(_) | Value::Array(_) => "an array",
+        Value::Bytes(_) => "bytes",
         Value::Object(_) | Value::Pointer(_) => "an object",
     }
 }

@@ -3,6 +3,7 @@
 //! its path (`key_at`) and one-dimensional histograms (`histogram_at`).
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 
 use crate::cursor::Cursor;
@@ -110,6 +111,8 @@ pub struct RootFile<S: ByteSource> {
     names: OnceLock<HashMap<String, usize>>,
     /// Cached parsed streamer-info table, populated lazily on first use.
     streamer_table: OnceLock<Arc<crate::members::StreamerTable>>,
+    /// Thread count for parallel basket and RNTuple page decompression (`0` = auto, `1` = single-threaded).
+    decompression_threads: AtomicUsize,
 }
 
 /// A tree (a `TTree`, `TNtuple` or `TNtupleD`) found by `RootFile::trees_listing`.
@@ -231,7 +234,16 @@ impl<S: ByteSource> RootFile<S> {
         let mut list = vec![0u8; nbytes_keys];
         source.read_at(directory.seek_keys, &mut list)?;
         let keys = parse_key_list(&list, directory.seek_keys)?;
-        Ok(RootFile { source, header, directory, keys, baskets: BasketCache::new(DEFAULT_BASKET_CACHE), names: OnceLock::new(), streamer_table: OnceLock::new() })
+        Ok(RootFile {
+            source,
+            header,
+            directory,
+            keys,
+            baskets: BasketCache::new(DEFAULT_BASKET_CACHE),
+            names: OnceLock::new(),
+            streamer_table: OnceLock::new(),
+            decompression_threads: AtomicUsize::new(0),
+        })
     }
 
     pub fn header(&self) -> &FileHeader {
@@ -252,6 +264,23 @@ impl<S: ByteSource> RootFile<S> {
 
     pub fn stats(&self) -> ReadStats {
         self.source.stats()
+    }
+
+    /// Set the thread count used for parallel basket and RNTuple page decompression.
+    ///
+    /// - `0` (default): automatic (`available_parallelism().min(8)`).
+    /// - `1`: single-threaded (never spawns worker threads).
+    /// - `N > 1`: up to `N` worker threads (capped at 32).
+    ///
+    /// Small reads below the parallel byte threshold or with fewer than two baskets/pages always
+    /// run inline on the calling thread regardless of this setting.
+    pub fn set_decompression_threads(&self, threads: usize) {
+        self.decompression_threads.store(threads, Ordering::Relaxed);
+    }
+
+    /// Configured decompression thread setting (`0` = auto, `1` = single-threaded, `N > 1` = up to `N`).
+    pub fn decompression_threads(&self) -> usize {
+        self.decompression_threads.load(Ordering::Relaxed)
     }
 
     /// Cached reusable [`crate::members::StreamerTable`] built from the file's `TStreamerInfo` list

@@ -9,6 +9,7 @@
 
 mod convert;
 mod read;
+mod source;
 mod write;
 
 use hep_root::{write::WriteError, Error};
@@ -18,6 +19,7 @@ use pyo3::prelude::*;
 pub(crate) fn map_err(err: Error) -> PyErr {
     match err {
         Error::Io(e) => PyOSError::new_err(e.to_string()),
+        Error::Remote(msg) => PyOSError::new_err(msg),
         Error::KeyNotFound(k) => PyKeyError::new_err(format!("key not found: {k}")),
         Error::BranchNotFound(b) => PyKeyError::new_err(format!("branch not found: {b}")),
         Error::Unsupported(msg) => PyNotImplementedError::new_err(msg),

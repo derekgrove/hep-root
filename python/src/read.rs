@@ -1,5 +1,5 @@
-//! PyO3 bindings for reading ROOT files, trees, RNTuples, RooFit objects, histograms, profiles,
-//! efficiencies, graphs, analysis objects, streamed objects, and multi-file chains.
+//! PyO3 bindings for reading ROOT files, trees, RNTuples, RooFit/RooStats objects, histograms,
+//! profiles, efficiencies, graphs, analysis objects, streamed objects, and multi-file chains.
 //!
 //! Every file I/O, decompression, and parsing operation releases the Python GIL via `py.detach`.
 
@@ -22,6 +22,7 @@ use pyo3::types::{PyDict, PyList, PyTuple};
 
 use crate::convert;
 use crate::map_err;
+use crate::source::{extract_bytes_like, NamedMemorySource, PyFileLikeSource, PySource};
 
 enum BranchReadResult {
     Numeric(Values),
@@ -31,8 +32,16 @@ enum BranchReadResult {
     Objects(Vec<StreamedObject>),
 }
 
+fn is_numeric_branch(branch: &Branch) -> bool {
+    !is_string(branch)
+        && !is_string_vector(branch)
+        && nested_vector_info(branch).is_none()
+        && !is_object_branch(branch)
+        && !is_object_vector_branch(branch)
+}
+
 fn read_branch_any(
-    file: &RootFile<LocalFile>,
+    file: &RootFile<PySource>,
     branch: &Branch,
     first: i64,
     last: i64,
@@ -62,15 +71,24 @@ fn branch_result_to_py<'py>(py: Python<'py>, res: BranchReadResult) -> PyResult<
         .unbind()),
         BranchReadResult::StringVectors(sv) => Ok(PyTuple::new(
             py,
-            &["string_vectors".into_pyobject(py)?.into_any().unbind(), sv.into_pyobject(py)?.into_any().unbind()],
+            &[
+                "string_vectors".into_pyobject(py)?.into_any().unbind(),
+                sv.into_pyobject(py)?.into_any().unbind(),
+            ],
         )?
         .into_any()
         .unbind()),
         BranchReadResult::Objects(objs) => {
-            let py_objs: Vec<Py<PyAny>> = objs.iter().map(|o| convert::streamed_to_py(py, o)).collect::<PyResult<_>>()?;
+            let py_objs: Vec<Py<PyAny>> = objs
+                .iter()
+                .map(|o| convert::streamed_to_py(py, o))
+                .collect::<PyResult<_>>()?;
             Ok(PyTuple::new(
                 py,
-                &["objects".into_pyobject(py)?.into_any().unbind(), PyList::new(py, py_objs)?.into_any().unbind()],
+                &[
+                    "objects".into_pyobject(py)?.into_any().unbind(),
+                    PyList::new(py, py_objs)?.into_any().unbind(),
+                ],
             )?
             .into_any()
             .unbind())
@@ -93,7 +111,11 @@ fn key_to_dict<'py>(py: Python<'py>, k: &Key) -> PyResult<Py<PyAny>> {
 
 fn collect_branch_paths(prefix: &str, branches: &[Branch], out: &mut Vec<(String, BranchMeta)>) {
     for b in branches {
-        let path = if prefix.is_empty() { b.name.clone() } else { format!("{prefix}/{}", b.name) };
+        let path = if prefix.is_empty() {
+            b.name.clone()
+        } else {
+            format!("{prefix}/{}", b.name)
+        };
         let leaf_type = b.leaves.first().map(|l| l.class.clone()).unwrap_or_default();
         let meta = BranchMeta {
             name: b.name.clone(),
@@ -130,18 +152,60 @@ struct BranchMeta {
 #[pyclass(name = "_RootFile")]
 pub struct PyRootFile {
     path: String,
-    inner: Arc<RootFile<LocalFile>>,
+    inner: Arc<RootFile<PySource>>,
 }
 
 #[pymethods]
 impl PyRootFile {
     #[new]
-    fn open(py: Python<'_>, path: String) -> PyResult<Self> {
+    #[pyo3(signature = (path, threads=0))]
+    fn open(py: Python<'_>, path: String, threads: usize) -> PyResult<Self> {
         let p = path.clone();
         let rf = py
-            .detach(move || LocalFile::open(&p).and_then(RootFile::open))
+            .detach(move || LocalFile::open(&p).map(PySource::Local).and_then(RootFile::open))
             .map_err(map_err)?;
-        Ok(PyRootFile { path, inner: Arc::new(rf) })
+        rf.set_decompression_threads(threads);
+        Ok(PyRootFile {
+            path,
+            inner: Arc::new(rf),
+        })
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (data, threads=0, name="memory"))]
+    fn from_bytes(py: Python<'_>, data: &Bound<'_, PyAny>, threads: usize, name: &str) -> PyResult<Self> {
+        let bytes = extract_bytes_like(data)?;
+        let path = name.to_string();
+        let desc = path.clone();
+        let rf = py
+            .detach(move || RootFile::open(PySource::Memory(NamedMemorySource::new(bytes, desc))))
+            .map_err(map_err)?;
+        rf.set_decompression_threads(threads);
+        Ok(PyRootFile {
+            path,
+            inner: Arc::new(rf),
+        })
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (obj, size, description="file-like", threads=0))]
+    fn from_file_like(
+        py: Python<'_>,
+        obj: Py<PyAny>,
+        size: u64,
+        description: &str,
+        threads: usize,
+    ) -> PyResult<Self> {
+        let path = description.to_string();
+        let src = PyFileLikeSource::new(py, obj, size, path.clone())?;
+        let rf = py
+            .detach(move || RootFile::open(PySource::PyFile(src)))
+            .map_err(map_err)?;
+        rf.set_decompression_threads(threads);
+        Ok(PyRootFile {
+            path,
+            inner: Arc::new(rf),
+        })
     }
 
     #[getter]
@@ -152,6 +216,16 @@ impl PyRootFile {
     #[getter]
     fn version(&self) -> u32 {
         self.inner.header().version
+    }
+
+    #[getter]
+    fn decompression_threads(&self) -> usize {
+        self.inner.decompression_threads()
+    }
+
+    #[setter]
+    fn set_decompression_threads(&self, threads: usize) {
+        self.inner.set_decompression_threads(threads);
     }
 
     fn stats(&self) -> (u64, u64, u64) {
@@ -172,8 +246,15 @@ impl PyRootFile {
                 }
             })
             .map_err(map_err)?;
-        let selected: Vec<&Key> = if latest { latest_cycles(&keys) } else { keys.iter().collect() };
-        let items: Vec<Py<PyAny>> = selected.into_iter().map(|k| key_to_dict(py, k)).collect::<PyResult<_>>()?;
+        let selected: Vec<&Key> = if latest {
+            latest_cycles(&keys)
+        } else {
+            keys.iter().collect()
+        };
+        let items: Vec<Py<PyAny>> = selected
+            .into_iter()
+            .map(|k| key_to_dict(py, k))
+            .collect::<PyResult<_>>()?;
         Ok(PyList::new(py, items)?.into_any().unbind())
     }
 
@@ -201,14 +282,20 @@ impl PyRootFile {
         let file = Arc::clone(&self.inner);
         let p = path.to_string();
         let t = py.detach(move || file.tree_at(&p)).map_err(map_err)?;
-        Ok(PyTree { file: Arc::clone(&self.inner), tree: Arc::new(t) })
+        Ok(PyTree {
+            file: Arc::clone(&self.inner),
+            tree: Arc::new(t),
+        })
     }
 
     fn rntuple(&self, py: Python<'_>, path: &str) -> PyResult<PyRNTuple> {
         let file = Arc::clone(&self.inner);
         let p = path.to_string();
         let nt = py.detach(move || file.rntuple_at(&p)).map_err(map_err)?;
-        Ok(PyRNTuple { file: Arc::clone(&self.inner), ntuple: Arc::new(nt) })
+        Ok(PyRNTuple {
+            file: Arc::clone(&self.inner),
+            ntuple: Arc::new(nt),
+        })
     }
 
     fn fit_result<'py>(&self, py: Python<'py>, path: &str) -> PyResult<Py<PyAny>> {
@@ -222,7 +309,10 @@ impl PyRootFile {
         let file = Arc::clone(&self.inner);
         let p = path.to_string();
         let vars = py.detach(move || file.variables_at(&p)).map_err(map_err)?;
-        let list: Vec<Py<PyAny>> = vars.iter().map(|v| convert::variable_to_dict(py, v)).collect::<PyResult<_>>()?;
+        let list: Vec<Py<PyAny>> = vars
+            .iter()
+            .map(|v| convert::variable_to_dict(py, v))
+            .collect::<PyResult<_>>()?;
         Ok(PyList::new(py, list)?.into_any().unbind())
     }
 
@@ -231,6 +321,80 @@ impl PyRootFile {
         let p = path.to_string();
         let ws = py.detach(move || file.workspace_at(&p)).map_err(map_err)?;
         convert::workspace_to_dict(py, ws)
+    }
+
+    fn diff_workspace<'py>(
+        &self,
+        py: Python<'py>,
+        path: &str,
+        other: &PyRootFile,
+        other_path: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let file_a = Arc::clone(&self.inner);
+        let file_b = Arc::clone(&other.inner);
+        let pa = path.to_string();
+        let pb = other_path.to_string();
+        let diff = py
+            .detach(move || {
+                let wa = file_a.workspace_at(&pa)?;
+                let wb = file_b.workspace_at(&pb)?;
+                Ok::<_, Error>(wa.diff(&wb))
+            })
+            .map_err(map_err)?;
+        convert::workspace_diff_to_dict(py, diff)
+    }
+
+    fn data_hist<'py>(&self, py: Python<'py>, path: &str) -> PyResult<Py<PyAny>> {
+        let file = Arc::clone(&self.inner);
+        let p = path.to_string();
+        let dh = py.detach(move || file.data_hist_at(&p)).map_err(map_err)?;
+        convert::data_hist_to_dict(py, dh)
+    }
+
+    fn data_set<'py>(&self, py: Python<'py>, path: &str) -> PyResult<Py<PyAny>> {
+        let file = Arc::clone(&self.inner);
+        let p = path.to_string();
+        let ds = py.detach(move || file.data_set_at(&p)).map_err(map_err)?;
+        convert::data_set_to_dict(py, ds)
+    }
+
+    fn hist_pdf<'py>(&self, py: Python<'py>, path: &str) -> PyResult<Py<PyAny>> {
+        let file = Arc::clone(&self.inner);
+        let p = path.to_string();
+        let hp = py.detach(move || file.hist_pdf_at(&p)).map_err(map_err)?;
+        convert::hist_pdf_to_dict(py, hp)
+    }
+
+    fn formula_var<'py>(&self, py: Python<'py>, path: &str) -> PyResult<Py<PyAny>> {
+        let file = Arc::clone(&self.inner);
+        let p = path.to_string();
+        let fv = py.detach(move || file.formula_var_at(&p)).map_err(map_err)?;
+        convert::formula_var_to_dict(py, fv)
+    }
+
+    fn model_config<'py>(&self, py: Python<'py>, path: &str) -> PyResult<Py<PyAny>> {
+        let file = Arc::clone(&self.inner);
+        let p = path.to_string();
+        let mc = py.detach(move || file.model_config_at(&p)).map_err(map_err)?;
+        convert::model_config_to_dict(py, mc)
+    }
+
+    fn hypo_test_result<'py>(&self, py: Python<'py>, path: &str) -> PyResult<Py<PyAny>> {
+        let file = Arc::clone(&self.inner);
+        let p = path.to_string();
+        let htr = py
+            .detach(move || file.hypo_test_result_at(&p))
+            .map_err(map_err)?;
+        convert::hypo_test_result_to_dict(py, htr)
+    }
+
+    fn hypo_test_inverter_result<'py>(&self, py: Python<'py>, path: &str) -> PyResult<Py<PyAny>> {
+        let file = Arc::clone(&self.inner);
+        let p = path.to_string();
+        let htir = py
+            .detach(move || file.hypo_test_inverter_result_at(&p))
+            .map_err(map_err)?;
+        convert::hypo_test_inverter_result_to_dict(py, htir)
     }
 
     fn efficiency<'py>(&self, py: Python<'py>, path: &str) -> PyResult<Py<PyAny>> {
@@ -267,7 +431,10 @@ impl PyRootFile {
                 let prof = py.detach(move || file.profile3d(&key)).map_err(map_err)?;
                 convert::profile3d_to_dict(py, prof)
             }
-            _ => Err(PyValueError::new_err(format!("{} is not a TProfile/TProfile2D/TProfile3D", key.class_name))),
+            _ => Err(PyValueError::new_err(format!(
+                "{} is not a TProfile/TProfile2D/TProfile3D",
+                key.class_name
+            ))),
         }
     }
 
@@ -286,7 +453,10 @@ impl PyRootFile {
                 let g = py.detach(move || file.graph2d(&key)).map_err(map_err)?;
                 convert::graph2d_to_dict(py, g)
             }
-            _ => Err(PyValueError::new_err(format!("{} is not a TGraph or TGraph2D", key.class_name))),
+            _ => Err(PyValueError::new_err(format!(
+                "{} is not a TGraph or TGraph2D",
+                key.class_name
+            ))),
         }
     }
 
@@ -363,7 +533,7 @@ impl PyRootFile {
 
 #[pyclass(name = "_Tree")]
 pub struct PyTree {
-    file: Arc<RootFile<LocalFile>>,
+    file: Arc<RootFile<PySource>>,
     tree: Arc<Tree>,
 }
 
@@ -413,7 +583,9 @@ impl PyTree {
         let last = stop.unwrap_or(tree.entries);
         let res = py
             .detach(move || {
-                let b = tree.branch(&bname).ok_or_else(|| Error::BranchNotFound(bname.clone()))?;
+                let b = tree
+                    .branch(&bname)
+                    .ok_or_else(|| Error::BranchNotFound(bname.clone()))?;
                 read_branch_any(&file, b, start, last)
             })
             .map_err(map_err)?;
@@ -433,12 +605,42 @@ impl PyTree {
         let last = stop.unwrap_or(tree.entries);
         let results: Vec<(String, BranchReadResult)> = py
             .detach(move || {
-                let mut out = Vec::with_capacity(branches.len());
-                for bname in branches {
-                    let b = tree.branch(&bname).ok_or_else(|| Error::BranchNotFound(bname.clone()))?;
-                    let res = read_branch_any(&file, b, start, last)?;
-                    out.push((bname, res));
+                let mut resolved: Vec<&Branch> = Vec::with_capacity(branches.len());
+                for bname in &branches {
+                    let b = tree
+                        .branch(bname)
+                        .ok_or_else(|| Error::BranchNotFound(bname.clone()))?;
+                    resolved.push(b);
                 }
+
+                // Coalesce all numeric branches into one single-pass I/O + parallel decompression call.
+                let mut numeric_indices = Vec::new();
+                let mut numeric_refs = Vec::new();
+                for (i, &b) in resolved.iter().enumerate() {
+                    if is_numeric_branch(b) {
+                        numeric_indices.push(i);
+                        numeric_refs.push(b);
+                    }
+                }
+
+                let mut slots: Vec<Option<BranchReadResult>> = (0..branches.len()).map(|_| None).collect();
+                if !numeric_refs.is_empty() {
+                    let numeric_vals = file.read_branches(&numeric_refs, start, last)?;
+                    for (idx, val) in numeric_indices.into_iter().zip(numeric_vals) {
+                        slots[idx] = Some(BranchReadResult::Numeric(val));
+                    }
+                }
+                for (i, &b) in resolved.iter().enumerate() {
+                    if slots[i].is_none() {
+                        slots[i] = Some(read_branch_any(&file, b, start, last)?);
+                    }
+                }
+
+                let out = branches
+                    .into_iter()
+                    .zip(slots)
+                    .map(|(name, slot)| (name, slot.expect("every requested branch filled")))
+                    .collect();
                 Ok::<_, Error>(out)
             })
             .map_err(map_err)?;
@@ -452,7 +654,7 @@ impl PyTree {
 
 #[pyclass(name = "_RNTuple")]
 pub struct PyRNTuple {
-    file: Arc<RootFile<LocalFile>>,
+    file: Arc<RootFile<PySource>>,
     ntuple: Arc<RNTuple>,
 }
 
@@ -506,7 +708,9 @@ impl PyRNTuple {
         let nt = Arc::clone(&self.ntuple);
         let fname = field.to_string();
         let last = stop.unwrap_or(nt.entries);
-        let data = py.detach(move || file.read_field(&nt, &fname, start, last)).map_err(map_err)?;
+        let data = py
+            .detach(move || file.read_field(&nt, &fname, start, last))
+            .map_err(map_err)?;
         convert::field_data_to_py(py, data)
     }
 
@@ -523,12 +727,9 @@ impl PyRNTuple {
         let last = stop.unwrap_or(nt.entries);
         let results = py
             .detach(move || {
-                let mut out = Vec::with_capacity(fields.len());
-                for fname in fields {
-                    let data = file.read_field(&nt, &fname, start, last)?;
-                    out.push((fname, data));
-                }
-                Ok::<_, Error>(out)
+                let refs: Vec<&str> = fields.iter().map(String::as_str).collect();
+                let datas = file.read_fields(&nt, &refs, start, last)?;
+                Ok::<_, Error>(fields.into_iter().zip(datas).collect::<Vec<_>>())
             })
             .map_err(map_err)?;
         let d = PyDict::new(py);
@@ -547,13 +748,18 @@ pub struct PyTreeChain {
 #[pymethods]
 impl PyTreeChain {
     #[new]
-    fn open(py: Python<'_>, paths: Vec<String>, tree_path: String) -> PyResult<Self> {
+    #[pyo3(signature = (paths, tree_path, threads=0))]
+    fn open(py: Python<'_>, paths: Vec<String>, tree_path: String, threads: usize) -> PyResult<Self> {
         let chain = py
             .detach(move || {
-                let sources: Vec<LocalFile> = paths.iter().map(LocalFile::open).collect::<hep_root::Result<_>>()?;
+                let sources: Vec<LocalFile> = paths
+                    .iter()
+                    .map(LocalFile::open)
+                    .collect::<hep_root::Result<_>>()?;
                 TreeChain::open(sources, tree_path)
             })
             .map_err(map_err)?;
+        chain.set_decompression_threads(threads);
         Ok(PyTreeChain { inner: Arc::new(chain) })
     }
 
@@ -565,6 +771,16 @@ impl PyTreeChain {
     #[getter]
     fn file_entries(&self) -> Vec<i64> {
         self.inner.file_entries().to_vec()
+    }
+
+    #[getter]
+    fn decompression_threads(&self) -> usize {
+        self.inner.decompression_threads()
+    }
+
+    #[setter]
+    fn set_decompression_threads(&self, threads: usize) {
+        self.inner.set_decompression_threads(threads);
     }
 
     fn stats(&self) -> (u64, u64, u64) {
@@ -579,16 +795,19 @@ impl PyTreeChain {
         let last = stop.unwrap_or(chain.entries());
         let res = py
             .detach(move || {
-                // Detect branch category from the first file's tree (or return empty numeric if no files).
                 if chain.files().is_empty() {
                     return Err(Error::BranchNotFound(bname));
                 }
                 let tree = chain.tree(0)?;
-                let b = tree.branch(&bname).ok_or_else(|| Error::BranchNotFound(bname.clone()))?;
+                let b = tree
+                    .branch(&bname)
+                    .ok_or_else(|| Error::BranchNotFound(bname.clone()))?;
                 if is_string(b) {
                     Ok(BranchReadResult::Strings(chain.read_strings(&bname, start, last)?))
                 } else if is_string_vector(b) {
-                    Ok(BranchReadResult::StringVectors(chain.read_string_vectors(&bname, start, last)?))
+                    Ok(BranchReadResult::StringVectors(
+                        chain.read_string_vectors(&bname, start, last)?,
+                    ))
                 } else if nested_vector_info(b).is_some() {
                     Ok(BranchReadResult::Nested(chain.read_nested_range(&bname, start, last)?))
                 } else if is_object_branch(b) || is_object_vector_branch(b) {
@@ -610,13 +829,18 @@ pub struct PyRNTupleChain {
 #[pymethods]
 impl PyRNTupleChain {
     #[new]
-    fn open(py: Python<'_>, paths: Vec<String>, ntuple_path: String) -> PyResult<Self> {
+    #[pyo3(signature = (paths, ntuple_path, threads=0))]
+    fn open(py: Python<'_>, paths: Vec<String>, ntuple_path: String, threads: usize) -> PyResult<Self> {
         let chain = py
             .detach(move || {
-                let sources: Vec<LocalFile> = paths.iter().map(LocalFile::open).collect::<hep_root::Result<_>>()?;
+                let sources: Vec<LocalFile> = paths
+                    .iter()
+                    .map(LocalFile::open)
+                    .collect::<hep_root::Result<_>>()?;
                 RNTupleChain::open(sources, ntuple_path)
             })
             .map_err(map_err)?;
+        chain.set_decompression_threads(threads);
         Ok(PyRNTupleChain { inner: Arc::new(chain) })
     }
 
@@ -630,6 +854,16 @@ impl PyRNTupleChain {
         self.inner.file_entries().to_vec()
     }
 
+    #[getter]
+    fn decompression_threads(&self) -> usize {
+        self.inner.decompression_threads()
+    }
+
+    #[setter]
+    fn set_decompression_threads(&self, threads: usize) {
+        self.inner.set_decompression_threads(threads);
+    }
+
     fn stats(&self) -> (u64, u64, u64) {
         let s = self.inner.stats();
         (s.requests, s.ranges.len() as u64, s.bytes)
@@ -640,7 +874,9 @@ impl PyRNTupleChain {
         let chain = Arc::clone(&self.inner);
         let fname = field.to_string();
         let last = stop.unwrap_or(chain.entries());
-        let data = py.detach(move || chain.read_field(&fname, start, last)).map_err(map_err)?;
+        let data = py
+            .detach(move || chain.read_field(&fname, start, last))
+            .map_err(map_err)?;
         convert::field_data_to_py(py, data)
     }
 }

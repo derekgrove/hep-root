@@ -5,7 +5,7 @@ build-backend = "maturin"
 [project]
 name = "hep-root"
 dynamic = ["version"]
-description = "Pure-Rust ROOT file I/O for Python complementing uproot: RooFit workspaces/fit results without ROOT, TEfficiency, Format 1.0 RNTuple reading & writing, safe UPDATE mode, and GIL-free bulk reads into NumPy, PyArrow, Awkward Array, and Polars."
+description = "Pure-Rust ROOT file I/O and CLI for Python complementing uproot: hadd-style merging, deeper RooFit/RooStats without ROOT, TTree-to-RNTuple & Parquet conversion, TEfficiency, Format 1.0 RNTuple reading/writing, remote/in-memory open, and multi-threaded GIL-free bulk reads."
 readme = "README.md"
 license = "MIT"
 # PEP 639 auto-discovers `LICENSE` for wheels without colliding with the parent crate's `LICENSE` in `maturin sdist`.
@@ -30,7 +30,10 @@ Repository = "https://gitlab.cern.ch/dgrove/hep-root"
 Documentation = "https://gitlab.cern.ch/dgrove/hep-root/-/blob/main/python/README.md"
 
 [project.optional-dependencies]
-all = ["awkward", "pyarrow", "polars"]
+all = ["awkward", "pyarrow", "polars", "fsspec"]
+
+[project.scripts]
+hep-root = "hep_root.cli:main"
 
 [tool.maturin]
 python-source = "python"

@@ -2,8 +2,8 @@
 
 [package]
 name = "hep-root-py"
-version = "0.5.0"
-description = "Python bindings for hep-root: pure-Rust ROOT file I/O complementing uproot with RooFit reading without ROOT, TEfficiency, Format 1.0 RNTuple reading/writing, safe UPDATE mode, and GIL-free NumPy/PyArrow/Polars bulk reads."
+version = "0.6.0"
+description = "Python bindings for hep-root: pure-Rust ROOT I/O complementing uproot with hadd-style merging, deeper RooFit/RooStats reading without ROOT, TTree-to-RNTuple/Parquet conversion, TEfficiency, Format 1.0 RNTuple I/O, remote/in-memory open, and multi-threaded GIL-free bulk reads."
 authors = ["Derek Grove <derek.william.grove@cern.ch>"]
 repository = "https://gitlab.cern.ch/dgrove/hep-root"
 edition = "2021"

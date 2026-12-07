@@ -199,7 +199,8 @@ fn the_objects_are_classified() {
     for (name, kind) in [("w", ObjectKind::Workspace), ("fit", ObjectKind::FitResult), ("params", ObjectKind::Variables), ("plist", ObjectKind::Variables)] {
         assert!(kinds.contains(&(name, kind)), "{name}");
     }
-    assert_eq!(classify("RooDataSet"), ObjectKind::NotRead);
+    assert_eq!(classify("RooDataSet"), ObjectKind::DataSet);
+    assert_eq!(classify("RooRealVar"), ObjectKind::NotRead);
 }
 
 #[test]

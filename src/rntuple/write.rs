@@ -1112,6 +1112,54 @@ impl<S: RBlobSink> RNTupleWriter<S> {
         Ok(())
     }
 
+    /// Advance entry/cluster counters for an empty-schema (`0`-field) RNTuple in `O(clusters)` time,
+    /// bounding the number of clusters to prevent hang/OOM on hostile entry counts with no backing data.
+    pub(crate) fn fill_empty(&mut self, mut count: u64) -> Result<(), WriteError> {
+        if !self.schema.top_fields.is_empty() {
+            return Err(WriteError::Invalid(format!(
+                "RNTuple {}: fill_empty requires an empty schema, found {} top-level fields",
+                self.name,
+                self.schema.top_fields.len()
+            )));
+        }
+        if count == 0 {
+            return Ok(());
+        }
+        const MAX_EMPTY_CLUSTERS: usize = 16_384;
+        if self.options.cluster_entries == 0 {
+            let new_written = self
+                .cluster_entries_written
+                .checked_add(count)
+                .filter(|&n| n < (1u64 << 56))
+                .ok_or_else(|| WriteError::Invalid("cluster entry count exceeds 56-bit Format 1.0 limit".into()))?;
+            self.cluster_entries_written = new_written;
+            return Ok(());
+        }
+        let max_new = count.div_ceil(self.options.cluster_entries);
+        if max_new > MAX_EMPTY_CLUSTERS as u64
+            || self.pending_clusters.len().saturating_add(max_new as usize) > MAX_EMPTY_CLUSTERS
+        {
+            return Err(WriteError::Invalid(format!(
+                "RNTuple {}: empty-schema cluster count exceeds bound ({MAX_EMPTY_CLUSTERS})",
+                self.name
+            )));
+        }
+        while count > 0 {
+            let rem = self.options.cluster_entries.saturating_sub(self.cluster_entries_written).max(1);
+            let take = count.min(rem);
+            self.cluster_entries_written = self
+                .cluster_entries_written
+                .checked_add(take)
+                .filter(|&n| n < (1u64 << 56))
+                .ok_or_else(|| WriteError::Invalid("cluster entry count exceeds 56-bit Format 1.0 limit".into()))?;
+            count -= take;
+            if self.cluster_entries_written >= self.options.cluster_entries {
+                self.commit_cluster()?;
+            }
+        }
+        Ok(())
+    }
+
     /// Flush all buffered pages and close the current cluster (no-op if no entries were filled since the last commit).
     pub(crate) fn commit_cluster(&mut self) -> Result<(), WriteError> {
         if self.cluster_entries_written == 0 {
@@ -1127,7 +1175,10 @@ impl<S: RBlobSink> RNTupleWriter<S> {
         let first_entry = self.current_cluster_first_entry;
         let entries = self.cluster_entries_written;
         self.pending_clusters.push(PendingCluster { first_entry, entries, columns: written_cols });
-        self.current_cluster_first_entry += entries;
+        self.current_cluster_first_entry = self
+            .current_cluster_first_entry
+            .checked_add(entries)
+            .ok_or_else(|| WriteError::Invalid("total RNTuple entry count overflows u64".into()))?;
         self.cluster_entries_written = 0;
         Ok(())
     }

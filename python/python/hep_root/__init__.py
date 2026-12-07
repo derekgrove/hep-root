@@ -4,20 +4,30 @@
 instead it fills concrete gaps in the Python HEP ecosystem without requiring a ROOT
 installation:
 
-- Reading ``RooWorkspace``, ``RooFitResult``, and ``RooArgSet``/``RooArgList``
-  (``FitDiagnostics``, CMS Combine workspaces) with no PyROOT dependency;
-- Reading ``TEfficiency`` (with exact ROOT confidence intervals for all 9 statistic options);
+- Reading ``RooWorkspace`` (with structural & numerical ``Workspace.diff``), ``RooFitResult``,
+  ``RooArgSet``/``RooArgList``, ``RooDataHist``, ``RooDataSet``, ``RooHistPdf``,
+  ``RooFormulaVar``, and RooStats (``ModelConfig``, ``HypoTestResult``,
+  ``HypoTestInverterResult``) with no PyROOT dependency;
+- Reading & writing ``TEfficiency`` (with exact ROOT confidence intervals for all 9 statistic
+  options), ``TProfile``/``TProfile2D``/``TProfile3D``, ``TGraph*``, and ``TNamed``;
+- Pure-Rust ``hadd``-style file merging (:func:`merge`), streaming ``TTree`` → Format 1.0
+  ``ROOT::RNTuple`` conversion (:func:`tree_to_rntuple`), and Parquet ↔ RNTuple interop
+  (:func:`rntuple_to_parquet`, :func:`parquet_to_rntuple`);
 - Writing Format 1.0 ``ROOT::RNTuple`` files, safe in-place ``UPDATE`` mode, and streaming
-  multi-basket ``TTree`` / 64-bit ``TFile`` writing, plus reading RNTuple chunked blobs and
-  ``Structure::Streamer`` fields;
-- GIL-free bulk reading straight into NumPy, PyArrow, Awkward Array, and Polars via
-  zero-copy buffer handoff from contiguous Rust buffers.
+  multi-basket ``TTree`` / 64-bit ``TFile`` writing, plus reading from local paths, in-memory
+  bytes, file-like objects, HTTP/HTTPS range URLs, and ``fsspec`` filesystems;
+- GIL-free parallel-decompression bulk reading straight into NumPy, PyArrow, Awkward Array,
+  and Polars via zero-copy buffer handoff from contiguous Rust buffers.
 """
 
 from __future__ import annotations
 
+import math as _math
 import os as _os
-from dataclasses import dataclass
+import struct as _struct
+import urllib.parse as _urlparse
+import urllib.request as _urlrequest
+from dataclasses import dataclass, field
 from typing import Any, Iterable, Iterator, Mapping, NamedTuple, Sequence
 
 import numpy as _np
@@ -66,6 +76,29 @@ class BranchInfo:
     is_nested: bool
     is_object: bool
     has_subbranches: bool
+
+
+@dataclass(frozen=True)
+class MergeReport:
+    """Summary returned by :func:`merge`."""
+
+    files_merged: int
+    objects_merged: int
+    trees_merged: int
+    trees_fast_copied: int
+    trees_reencoded: int
+    rntuples_merged: int
+    directories_created: int
+
+
+@dataclass(frozen=True)
+class ConvertReport:
+    """Summary returned by :func:`tree_to_rntuple`."""
+
+    entries: int
+    fields_converted: list[str]
+    branches_skipped: list[tuple[str, str]]
+    clusters: int
 
 
 class JaggedArray(NamedTuple):
@@ -150,6 +183,10 @@ class NestedArray(NamedTuple):
         import polars as pl
 
         return pl.from_arrow(self.to_arrow())
+
+
+# ---------------------------------------------------------------------------
+# RooFit & RooStats value types
 
 
 @dataclass(frozen=True)
@@ -253,6 +290,424 @@ class NamedSet:
 
 
 @dataclass(frozen=True)
+class DataHistAxis:
+    """One axis of a ``RooDataHist`` (``kind == 'Real'`` or ``'Category'``)."""
+
+    kind: str
+    name: str
+    title: str
+    bins: int
+    min: float | None
+    max: float | None
+    edges: _np.ndarray | None
+    uniform: bool
+    states: list[tuple[str, int]]
+
+    def __len__(self) -> int:
+        return self.bins
+
+
+@dataclass(frozen=True)
+class DataHist:
+    """A ``RooDataHist`` binned RooFit dataset."""
+
+    name: str
+    title: str
+    axes: list[DataHistAxis]
+    weights: _np.ndarray
+    sumw2: _np.ndarray
+    errors_low: _np.ndarray
+    errors_high: _np.ndarray
+    bin_volumes: _np.ndarray
+    bin_errors: _np.ndarray
+    sum_entries: float
+
+    @property
+    def num_bins(self) -> int:
+        return int(self.weights.size)
+
+
+@dataclass(frozen=True)
+class DataColumn:
+    """One observable column of a ``RooDataSet`` (``kind == 'Real'`` or ``'Category'``)."""
+
+    kind: str
+    name: str
+    title: str
+    values: _np.ndarray | None
+    states: list[tuple[str, int]]
+    indices: _np.ndarray | None
+
+
+@dataclass(frozen=True)
+class DataSetData:
+    """A ``RooDataSet`` with extracted observable column arrays and optional event weights."""
+
+    name: str
+    title: str
+    store_class: str
+    entries: int
+    sum_entries: float | None
+    weight_variable: str | None
+    columns: list[DataColumn]
+    weights: _np.ndarray | None
+    weight_errors_low: _np.ndarray | None
+    weight_errors_high: _np.ndarray | None
+
+    def column(self, name: str) -> DataColumn | None:
+        for col in self.columns:
+            if col.name == name:
+                return col
+        return None
+
+    def real_column(self, name: str) -> _np.ndarray | None:
+        col = self.column(name)
+        if col is not None and col.kind == "Real":
+            return col.values
+        return None
+
+    def category_column(self, name: str) -> tuple[list[tuple[str, int]], _np.ndarray] | None:
+        col = self.column(name)
+        if col is not None and col.kind == "Category" and col.indices is not None:
+            return (col.states, col.indices)
+        return None
+
+
+@dataclass(frozen=True)
+class HistPdf:
+    """A ``RooHistPdf`` histogram-based probability density function."""
+
+    name: str
+    title: str
+    data_hist: DataHist
+    interpolation_order: int
+    unit_norm: bool
+    cdf_boundaries: bool
+    pdf_observables: list[str]
+    hist_observables: list[str]
+
+
+@dataclass(frozen=True)
+class FormulaVar:
+    """A ``RooFormulaVar`` formula-defined real-valued function."""
+
+    name: str
+    title: str
+    expression: str
+    dependents: list[str]
+    servers: list[str]
+
+
+@dataclass(frozen=True)
+class ModelConfig:
+    """A ``RooStats::ModelConfig`` statistical model specification."""
+
+    name: str
+    title: str
+    pdf_name: str
+    prior_pdf_name: str
+    data_name: str
+    proto_data_name: str
+    snapshot_name: str
+    poi_set: str
+    nuisance_set: str
+    observables_set: str
+    global_observables_set: str
+    conditional_observables_set: str
+    constraint_parameters_set: str
+    external_constraints_set: str
+    poi: list[str]
+    nuisance_parameters: list[str]
+    observables: list[str]
+    global_observables: list[str]
+
+
+@dataclass(frozen=True)
+class SamplingDistribution:
+    """A ``RooStats::SamplingDistribution`` test-statistic or p-value sample distribution."""
+
+    name: str
+    title: str
+    var_name: str
+    values: _np.ndarray
+    weights: _np.ndarray
+
+
+@dataclass(frozen=True)
+class HypoTestResult:
+    """A ``RooStats::HypoTestResult`` result of a single hypothesis test."""
+
+    name: str
+    title: str
+    null_pvalue: float
+    alternate_pvalue: float
+    null_pvalue_error: float
+    alternate_pvalue_error: float
+    test_statistic_data: float
+    pvalue_is_right_tail: bool
+    background_is_alt: bool
+    null_distribution: SamplingDistribution | None
+    alt_distribution: SamplingDistribution | None
+
+    @property
+    def cl_b(self) -> float:
+        """``CLb()``: confidence level of the background-only hypothesis."""
+        return self.null_pvalue if not self.background_is_alt else self.alternate_pvalue
+
+    @property
+    def cls_b(self) -> float:
+        """``CLsplusb()``: confidence level of the signal+background hypothesis."""
+        return self.alternate_pvalue if not self.background_is_alt else self.null_pvalue
+
+    @property
+    def cl_s(self) -> float:
+        """``CLs()``: ``CLsplusb() / CLb()``, or ``-1.0`` when ``CLb() == 0.0`` (matching ROOT)."""
+        clb = self.cl_b
+        return -1.0 if clb == 0.0 else self.cls_b / clb
+
+
+@dataclass(frozen=True)
+class HypoTestInverterPoint:
+    """One scanned parameter point in a :class:`HypoTestInverterResult`."""
+
+    x: float
+    result: HypoTestResult
+    expected_pvalues: SamplingDistribution | None
+
+
+@dataclass(frozen=True)
+class HypoTestInverterResult:
+    """A ``RooStats::HypoTestInverterResult`` scan with observed and expected limits."""
+
+    name: str
+    title: str
+    confidence_level: float
+    use_cls: bool
+    is_two_sided: bool
+    upper_limit: float
+    upper_limit_error: float
+    lower_limit: float
+    lower_limit_error: float
+    points: list[HypoTestInverterPoint]
+    expected_limit: float
+    expected_limit_minus_2sigma: float
+    expected_limit_minus_1sigma: float
+    expected_limit_plus_1sigma: float
+    expected_limit_plus_2sigma: float
+
+
+@dataclass(frozen=True)
+class VariableDiff:
+    """Difference in a single ``RooRealVar`` between two workspaces."""
+
+    name: str
+    old: Variable
+    new: Variable
+    value_changed: bool
+    error_changed: bool
+    range_changed: bool
+    constant_changed: bool
+
+
+@dataclass(frozen=True)
+class CategoryDiff:
+    """Difference in a single ``RooCategory`` between two workspaces."""
+
+    name: str
+    old: Category
+    new: Category
+    states_changed: bool
+    index_changed: bool
+
+
+@dataclass(frozen=True)
+class NodeDiff:
+    """Difference in a workspace node's class name."""
+
+    name: str
+    old_class: str
+    new_class: str
+
+
+@dataclass(frozen=True)
+class DatasetDiff:
+    """Difference in a workspace dataset."""
+
+    name: str
+    old: Dataset
+    new: Dataset
+
+
+@dataclass(frozen=True)
+class SnapshotDiff:
+    """Difference in a workspace snapshot."""
+
+    name: str
+    members_added: list[str]
+    members_removed: list[str]
+    variables_changed: list[VariableDiff]
+
+
+@dataclass(frozen=True)
+class WorkspaceDiff:
+    """Structural and numerical diff between two ``RooWorkspace``s (:meth:`Workspace.diff`)."""
+
+    variables_added: list[Variable] = field(default_factory=list)
+    variables_removed: list[Variable] = field(default_factory=list)
+    variables_changed: list[VariableDiff] = field(default_factory=list)
+    categories_added: list[Category] = field(default_factory=list)
+    categories_removed: list[Category] = field(default_factory=list)
+    categories_changed: list[CategoryDiff] = field(default_factory=list)
+    nodes_added: list[Node] = field(default_factory=list)
+    nodes_removed: list[Node] = field(default_factory=list)
+    nodes_changed: list[NodeDiff] = field(default_factory=list)
+    datasets_added: list[Dataset] = field(default_factory=list)
+    datasets_removed: list[Dataset] = field(default_factory=list)
+    datasets_changed: list[DatasetDiff] = field(default_factory=list)
+    snapshots_added: list[NamedSet] = field(default_factory=list)
+    snapshots_removed: list[NamedSet] = field(default_factory=list)
+    snapshots_changed: list[SnapshotDiff] = field(default_factory=list)
+
+    def is_empty(self) -> bool:
+        """Whether the two workspaces have no differences."""
+        return (
+            not self.variables_added
+            and not self.variables_removed
+            and not self.variables_changed
+            and not self.categories_added
+            and not self.categories_removed
+            and not self.categories_changed
+            and not self.nodes_added
+            and not self.nodes_removed
+            and not self.nodes_changed
+            and not self.datasets_added
+            and not self.datasets_removed
+            and not self.datasets_changed
+            and not self.snapshots_added
+            and not self.snapshots_removed
+            and not self.snapshots_changed
+        )
+
+
+def _float_bits_eq(a: float, b: float) -> bool:
+    if _math.isnan(a) and _math.isnan(b):
+        return True
+    if a == 0.0 and b == 0.0:
+        return True
+    return _struct.pack("<d", float(a)) == _struct.pack("<d", float(b))
+
+
+def _opt_float_bits_eq(a: float | None, b: float | None) -> bool:
+    if a is None and b is None:
+        return True
+    if a is None or b is None:
+        return False
+    return _float_bits_eq(a, b)
+
+
+def _arr_float_bits_eq(a: _np.ndarray, b: _np.ndarray) -> bool:
+    if a.shape != b.shape:
+        return False
+    af = _np.asarray(a, dtype=_np.float64).ravel()
+    bf = _np.asarray(b, dtype=_np.float64).ravel()
+    if af.size == 0:
+        return True
+    nan_both = _np.isnan(af) & _np.isnan(bf)
+    zero_both = (af == 0.0) & (bf == 0.0)
+    bits_eq = af.view(_np.uint64) == bf.view(_np.uint64)
+    return bool(_np.all(nan_both | zero_both | bits_eq))
+
+
+def _opt_arr_float_bits_eq(a: _np.ndarray | None, b: _np.ndarray | None) -> bool:
+    if a is None and b is None:
+        return True
+    if a is None or b is None:
+        return False
+    return _arr_float_bits_eq(a, b)
+
+
+def _diff_variable(old: Variable, new: Variable) -> VariableDiff | None:
+    value_changed = not _float_bits_eq(old.value, new.value)
+    error_changed = (
+        not _float_bits_eq(old.error, new.error)
+        or old.has_error != new.has_error
+        or not _float_bits_eq(old.error_low, new.error_low)
+        or not _float_bits_eq(old.error_high, new.error_high)
+        or old.has_asym_error != new.has_asym_error
+    )
+    range_changed = not _float_bits_eq(old.min, new.min) or not _float_bits_eq(old.max, new.max)
+    constant_changed = old.constant != new.constant
+    if value_changed or error_changed or range_changed or constant_changed:
+        return VariableDiff(
+            name=old.name,
+            old=old,
+            new=new,
+            value_changed=value_changed,
+            error_changed=error_changed,
+            range_changed=range_changed,
+            constant_changed=constant_changed,
+        )
+    return None
+
+
+def _data_hist_eq(a: DataHist, b: DataHist) -> bool:
+    if a.name != b.name or len(a.axes) != len(b.axes):
+        return False
+    for x, y in zip(a.axes, b.axes):
+        if x.kind != y.kind or x.name != y.name:
+            return False
+        if x.kind == "Real":
+            if (
+                x.bins != y.bins
+                or not _opt_float_bits_eq(x.min, y.min)
+                or not _opt_float_bits_eq(x.max, y.max)
+                or not _opt_arr_float_bits_eq(x.edges, y.edges)
+                or x.uniform != y.uniform
+            ):
+                return False
+        else:
+            if x.states != y.states:
+                return False
+    return (
+        _arr_float_bits_eq(a.weights, b.weights)
+        and _arr_float_bits_eq(a.sumw2, b.sumw2)
+        and _arr_float_bits_eq(a.errors_low, b.errors_low)
+        and _arr_float_bits_eq(a.errors_high, b.errors_high)
+        and _arr_float_bits_eq(a.bin_volumes, b.bin_volumes)
+        and _float_bits_eq(a.sum_entries, b.sum_entries)
+    )
+
+
+def _data_set_eq(a: DataSetData, b: DataSetData) -> bool:
+    if (
+        a.name != b.name
+        or a.store_class != b.store_class
+        or a.entries != b.entries
+        or not _opt_float_bits_eq(a.sum_entries, b.sum_entries)
+        or a.weight_variable != b.weight_variable
+        or not _opt_arr_float_bits_eq(a.weights, b.weights)
+        or not _opt_arr_float_bits_eq(a.weight_errors_low, b.weight_errors_low)
+        or not _opt_arr_float_bits_eq(a.weight_errors_high, b.weight_errors_high)
+        or len(a.columns) != len(b.columns)
+    ):
+        return False
+    for x, y in zip(a.columns, b.columns):
+        if x.kind != y.kind or x.name != y.name:
+            return False
+        if x.kind == "Real":
+            if not _opt_arr_float_bits_eq(x.values, y.values):
+                return False
+        else:
+            if x.states != y.states:
+                return False
+            if (x.indices is None) != (y.indices is None):
+                return False
+            if x.indices is not None and y.indices is not None and not _np.array_equal(x.indices, y.indices):
+                return False
+    return True
+
+
+@dataclass(frozen=True)
 class Workspace:
     """Contents of a ``RooWorkspace`` read without ROOT."""
 
@@ -266,6 +721,13 @@ class Workspace:
     snapshots: list[NamedSet]
     named_sets: list[NamedSet]
     generic_objects: list[Node]
+    data_hists: list[DataHist] = field(default_factory=list)
+    data_sets: list[DataSetData] = field(default_factory=list)
+    hist_pdfs: list[HistPdf] = field(default_factory=list)
+    formulas: list[FormulaVar] = field(default_factory=list)
+    model_configs: list[ModelConfig] = field(default_factory=list)
+    hypo_test_results: list[HypoTestResult] = field(default_factory=list)
+    hypo_test_inverter_results: list[HypoTestInverterResult] = field(default_factory=list)
 
     def class_of(self, name: str) -> str | None:
         for obj in (*self.nodes, *self.generic_objects, *self.datasets, *self.embedded_datasets):
@@ -278,6 +740,193 @@ class Workspace:
             if v.name == name:
                 return v
         return None
+
+    def data_hist(self, name: str) -> DataHist | None:
+        for d in self.data_hists:
+            if d.name == name:
+                return d
+        return None
+
+    def data_set(self, name: str) -> DataSetData | None:
+        for d in self.data_sets:
+            if d.name == name:
+                return d
+        return None
+
+    def hist_pdf(self, name: str) -> HistPdf | None:
+        for p in self.hist_pdfs:
+            if p.name == name:
+                return p
+        return None
+
+    def formula(self, name: str) -> FormulaVar | None:
+        for f in self.formulas:
+            if f.name == name:
+                return f
+        return None
+
+    def model_config(self, name: str) -> ModelConfig | None:
+        for m in self.model_configs:
+            if m.name == name:
+                return m
+        return None
+
+    def hypo_test_result(self, name: str) -> HypoTestResult | None:
+        for r in self.hypo_test_results:
+            if r.name == name:
+                return r
+        return None
+
+    def hypo_test_inverter_result(self, name: str) -> HypoTestInverterResult | None:
+        for r in self.hypo_test_inverter_results:
+            if r.name == name:
+                return r
+        return None
+
+    def diff(self, other: Workspace) -> WorkspaceDiff:
+        """Compare ``self`` (baseline) against ``other`` (modified), matching ``hep_root::Workspace::diff``."""
+        variables_added: list[Variable] = []
+        variables_removed: list[Variable] = []
+        variables_changed: list[VariableDiff] = []
+        old_vars = {v.name: v for v in self.variables}
+        new_vars = {v.name: v for v in other.variables}
+        for v in other.variables:
+            if v.name not in old_vars:
+                variables_added.append(v)
+        for v in self.variables:
+            nv = new_vars.get(v.name)
+            if nv is None:
+                variables_removed.append(v)
+            else:
+                vd = _diff_variable(v, nv)
+                if vd is not None:
+                    variables_changed.append(vd)
+
+        categories_added: list[Category] = []
+        categories_removed: list[Category] = []
+        categories_changed: list[CategoryDiff] = []
+        old_cats = {c.name: c for c in self.categories}
+        new_cats = {c.name: c for c in other.categories}
+        for c in other.categories:
+            if c.name not in old_cats:
+                categories_added.append(c)
+        for c in self.categories:
+            nc = new_cats.get(c.name)
+            if nc is None:
+                categories_removed.append(c)
+            else:
+                states_changed = c.states != nc.states
+                index_changed = c.index != nc.index
+                if states_changed or index_changed:
+                    categories_changed.append(
+                        CategoryDiff(
+                            name=c.name,
+                            old=c,
+                            new=nc,
+                            states_changed=states_changed,
+                            index_changed=index_changed,
+                        )
+                    )
+
+        nodes_added: list[Node] = []
+        nodes_removed: list[Node] = []
+        nodes_changed: list[NodeDiff] = []
+        old_nodes = {n.name: n for n in self.nodes}
+        new_nodes = {n.name: n for n in other.nodes}
+        for n in other.nodes:
+            if n.name not in old_nodes:
+                nodes_added.append(n)
+        for n in self.nodes:
+            nn = new_nodes.get(n.name)
+            if nn is None:
+                nodes_removed.append(n)
+            elif n.class_name != nn.class_name:
+                nodes_changed.append(NodeDiff(name=n.name, old_class=n.class_name, new_class=nn.class_name))
+
+        datasets_added: list[Dataset] = []
+        datasets_removed: list[Dataset] = []
+        datasets_changed: list[DatasetDiff] = []
+        old_ds = {d.name: d for d in self.datasets}
+        new_ds = {d.name: d for d in other.datasets}
+        for d in other.datasets:
+            if d.name not in old_ds:
+                datasets_added.append(d)
+        for d in self.datasets:
+            nd = new_ds.get(d.name)
+            if nd is None:
+                datasets_removed.append(d)
+            else:
+                meta_changed = (
+                    d.class_name != nd.class_name
+                    or d.entries != nd.entries
+                    or not _opt_float_bits_eq(d.sum_entries, nd.sum_entries)
+                    or d.weight_variable != nd.weight_variable
+                )
+                dh_a, dh_b = self.data_hist(d.name), other.data_hist(d.name)
+                if dh_a is not None and dh_b is not None:
+                    dh_changed = not _data_hist_eq(dh_a, dh_b)
+                else:
+                    dh_changed = (dh_a is None) != (dh_b is None)
+                ds_a, ds_b = self.data_set(d.name), other.data_set(d.name)
+                if ds_a is not None and ds_b is not None:
+                    ds_changed = not _data_set_eq(ds_a, ds_b)
+                else:
+                    ds_changed = (ds_a is None) != (ds_b is None)
+                if meta_changed or dh_changed or ds_changed:
+                    datasets_changed.append(DatasetDiff(name=d.name, old=d, new=nd))
+
+        snapshots_added: list[NamedSet] = []
+        snapshots_removed: list[NamedSet] = []
+        snapshots_changed: list[SnapshotDiff] = []
+        old_snaps = {s.name: s for s in self.snapshots}
+        new_snaps = {s.name: s for s in other.snapshots}
+        for s in other.snapshots:
+            if s.name not in old_snaps:
+                snapshots_added.append(s)
+        for s in self.snapshots:
+            ns = new_snaps.get(s.name)
+            if ns is None:
+                snapshots_removed.append(s)
+            else:
+                old_m = set(s.members)
+                new_m = set(ns.members)
+                members_added = [m for m in ns.members if m not in old_m]
+                members_removed = [m for m in s.members if m not in new_m]
+                new_sv = {v.name: v for v in ns.variables}
+                snap_vars_changed: list[VariableDiff] = []
+                for v in s.variables:
+                    nv = new_sv.get(v.name)
+                    if nv is not None:
+                        vd = _diff_variable(v, nv)
+                        if vd is not None:
+                            snap_vars_changed.append(vd)
+                if members_added or members_removed or snap_vars_changed:
+                    snapshots_changed.append(
+                        SnapshotDiff(
+                            name=s.name,
+                            members_added=members_added,
+                            members_removed=members_removed,
+                            variables_changed=snap_vars_changed,
+                        )
+                    )
+
+        return WorkspaceDiff(
+            variables_added=variables_added,
+            variables_removed=variables_removed,
+            variables_changed=variables_changed,
+            categories_added=categories_added,
+            categories_removed=categories_removed,
+            categories_changed=categories_changed,
+            nodes_added=nodes_added,
+            nodes_removed=nodes_removed,
+            nodes_changed=nodes_changed,
+            datasets_added=datasets_added,
+            datasets_removed=datasets_removed,
+            datasets_changed=datasets_changed,
+            snapshots_added=snapshots_added,
+            snapshots_removed=snapshots_removed,
+            snapshots_changed=snapshots_changed,
+        )
 
 
 @dataclass(frozen=True)
@@ -471,7 +1120,7 @@ class NdHistogram:
 
 
 # ---------------------------------------------------------------------------
-# Internal conversion helpers (Rust tagged tuples -> np / arrow / ak / polars)
+# Internal conversion helpers (Rust dicts / tagged tuples -> dataclasses / arrays)
 
 
 def _dict_to_var(d: dict[str, Any]) -> Variable:
@@ -494,6 +1143,161 @@ def _dict_to_hist(d: dict[str, Any]) -> Histogram:
         sumw2=d["sumw2"],
         stats=d["stats"],
         bin_error_option=d["bin_error_option"],
+    )
+
+
+def _dict_to_data_hist(d: dict[str, Any]) -> DataHist:
+    return DataHist(
+        name=d["name"],
+        title=d["title"],
+        axes=[DataHistAxis(**a) for a in d["axes"]],
+        weights=d["weights"],
+        sumw2=d["sumw2"],
+        errors_low=d["errors_low"],
+        errors_high=d["errors_high"],
+        bin_volumes=d["bin_volumes"],
+        bin_errors=d["bin_errors"],
+        sum_entries=d["sum_entries"],
+    )
+
+
+def _dict_to_data_set(d: dict[str, Any]) -> DataSetData:
+    return DataSetData(
+        name=d["name"],
+        title=d["title"],
+        store_class=d["store_class"],
+        entries=d["entries"],
+        sum_entries=d["sum_entries"],
+        weight_variable=d["weight_variable"],
+        columns=[DataColumn(**c) for c in d["columns"]],
+        weights=d["weights"],
+        weight_errors_low=d["weight_errors_low"],
+        weight_errors_high=d["weight_errors_high"],
+    )
+
+
+def _dict_to_hist_pdf(d: dict[str, Any]) -> HistPdf:
+    return HistPdf(
+        name=d["name"],
+        title=d["title"],
+        data_hist=_dict_to_data_hist(d["data_hist"]),
+        interpolation_order=d["interpolation_order"],
+        unit_norm=d["unit_norm"],
+        cdf_boundaries=d["cdf_boundaries"],
+        pdf_observables=d["pdf_observables"],
+        hist_observables=d["hist_observables"],
+    )
+
+
+def _dict_to_formula_var(d: dict[str, Any]) -> FormulaVar:
+    return FormulaVar(**d)
+
+
+def _dict_to_model_config(d: dict[str, Any]) -> ModelConfig:
+    return ModelConfig(**d)
+
+
+def _dict_to_sampling_dist(d: dict[str, Any] | None) -> SamplingDistribution | None:
+    return SamplingDistribution(**d) if d is not None else None
+
+
+def _dict_to_hypo_test_result(d: dict[str, Any]) -> HypoTestResult:
+    return HypoTestResult(
+        name=d["name"],
+        title=d["title"],
+        null_pvalue=d["null_pvalue"],
+        alternate_pvalue=d["alternate_pvalue"],
+        null_pvalue_error=d["null_pvalue_error"],
+        alternate_pvalue_error=d["alternate_pvalue_error"],
+        test_statistic_data=d["test_statistic_data"],
+        pvalue_is_right_tail=d["pvalue_is_right_tail"],
+        background_is_alt=d["background_is_alt"],
+        null_distribution=_dict_to_sampling_dist(d["null_distribution"]),
+        alt_distribution=_dict_to_sampling_dist(d["alt_distribution"]),
+    )
+
+
+def _dict_to_hypo_test_inverter_result(d: dict[str, Any]) -> HypoTestInverterResult:
+    return HypoTestInverterResult(
+        name=d["name"],
+        title=d["title"],
+        confidence_level=d["confidence_level"],
+        use_cls=d["use_cls"],
+        is_two_sided=d["is_two_sided"],
+        upper_limit=d["upper_limit"],
+        upper_limit_error=d["upper_limit_error"],
+        lower_limit=d["lower_limit"],
+        lower_limit_error=d["lower_limit_error"],
+        points=[
+            HypoTestInverterPoint(
+                x=pt["x"],
+                result=_dict_to_hypo_test_result(pt["result"]),
+                expected_pvalues=_dict_to_sampling_dist(pt["expected_pvalues"]),
+            )
+            for pt in d["points"]
+        ],
+        expected_limit=d["expected_limit"],
+        expected_limit_minus_2sigma=d["expected_limit_minus_2sigma"],
+        expected_limit_minus_1sigma=d["expected_limit_minus_1sigma"],
+        expected_limit_plus_1sigma=d["expected_limit_plus_1sigma"],
+        expected_limit_plus_2sigma=d["expected_limit_plus_2sigma"],
+    )
+
+
+def _dict_to_workspace_diff(d: dict[str, Any]) -> WorkspaceDiff:
+    def _vd(x: dict[str, Any]) -> VariableDiff:
+        return VariableDiff(
+            name=x["name"],
+            old=_dict_to_var(x["old"]),
+            new=_dict_to_var(x["new"]),
+            value_changed=x["value_changed"],
+            error_changed=x["error_changed"],
+            range_changed=x["range_changed"],
+            constant_changed=x["constant_changed"],
+        )
+
+    return WorkspaceDiff(
+        variables_added=[_dict_to_var(v) for v in d["variables_added"]],
+        variables_removed=[_dict_to_var(v) for v in d["variables_removed"]],
+        variables_changed=[_vd(v) for v in d["variables_changed"]],
+        categories_added=[Category(**c) for c in d["categories_added"]],
+        categories_removed=[Category(**c) for c in d["categories_removed"]],
+        categories_changed=[
+            CategoryDiff(
+                name=c["name"],
+                old=Category(**c["old"]),
+                new=Category(**c["new"]),
+                states_changed=c["states_changed"],
+                index_changed=c["index_changed"],
+            )
+            for c in d["categories_changed"]
+        ],
+        nodes_added=[Node(**n) for n in d["nodes_added"]],
+        nodes_removed=[Node(**n) for n in d["nodes_removed"]],
+        nodes_changed=[NodeDiff(**n) for n in d["nodes_changed"]],
+        datasets_added=[Dataset(**ds) for ds in d["datasets_added"]],
+        datasets_removed=[Dataset(**ds) for ds in d["datasets_removed"]],
+        datasets_changed=[
+            DatasetDiff(name=ds["name"], old=Dataset(**ds["old"]), new=Dataset(**ds["new"]))
+            for ds in d["datasets_changed"]
+        ],
+        snapshots_added=[
+            NamedSet(ns["name"], ns["members"], [_dict_to_var(v) for v in ns["variables"]])
+            for ns in d["snapshots_added"]
+        ],
+        snapshots_removed=[
+            NamedSet(ns["name"], ns["members"], [_dict_to_var(v) for v in ns["variables"]])
+            for ns in d["snapshots_removed"]
+        ],
+        snapshots_changed=[
+            SnapshotDiff(
+                name=s["name"],
+                members_added=s["members_added"],
+                members_removed=s["members_removed"],
+                variables_changed=[_vd(v) for v in s["variables_changed"]],
+            )
+            for s in d["snapshots_changed"]
+        ],
     )
 
 
@@ -635,6 +1439,19 @@ def _rntuple_to_arrow(tagged: tuple[str, Any]) -> Any:
     if tag == "array":
         size, inner = payload
         return pa.FixedSizeListArray.from_arrays(_rntuple_to_arrow(inner), size)
+    if tag == "optional":
+        valid, inner = payload
+        inner_arr = _rntuple_to_arrow(inner)
+        held_py = inner_arr.to_pylist()
+        out_py: list[Any] = []
+        idx = 0
+        for ok in valid:
+            if ok:
+                out_py.append(held_py[idx])
+                idx += 1
+            else:
+                out_py.append(None)
+        return pa.array(out_py, type=inner_arr.type)
     if tag == "record":
         n, fields = payload
         if not fields:
@@ -696,6 +1513,181 @@ def _wrap_table(columns: dict[str, Any], library: str) -> Any:
 
 
 # ---------------------------------------------------------------------------
+# Zero-dependency stdlib HTTP/HTTPS range reader
+
+
+def _sanitize_url(url: str) -> str:
+    parsed = _urlparse.urlsplit(url)
+    if parsed.username is not None or parsed.password is not None:
+        host = parsed.hostname or ""
+        if ":" in host:
+            host = f"[{host}]"
+        netloc = f"{host}:{parsed.port}" if parsed.port is not None else host
+        return _urlparse.urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, parsed.fragment))
+    return url
+
+
+class _HttpRangeFile:
+    """Zero-dependency HTTP/HTTPS random-access range reader using Python stdlib ``urllib.request``."""
+
+    _COALESCE_GAP = 16 * 1024
+    _MAX_COALESCED = 16 * 1024 * 1024
+
+    def __init__(self, url: str, storage_options: Mapping[str, Any] | None = None) -> None:
+        opts = dict(storage_options) if storage_options else {}
+        self.url = url
+        self.description = _sanitize_url(url)
+        self._headers: dict[str, str] = {str(k): str(v) for k, v in dict(opts.get("headers", {})).items()}
+        self._timeout: float | None = opts.get("timeout", 60.0)
+        self._ssl_context: Any = opts.get("ssl_context", None)
+        self._proxies: Mapping[str, str] | None = opts.get("proxies", None)
+        self._pos = 0
+        self.size = self._probe_size()
+
+    def _open_request(self, req: _urlrequest.Request) -> Any:
+        if self._proxies is not None:
+            handlers: list[Any] = [_urlrequest.ProxyHandler(dict(self._proxies))]
+            if self._ssl_context is not None:
+                handlers.append(_urlrequest.HTTPSHandler(context=self._ssl_context))
+            opener = _urlrequest.build_opener(*handlers)
+            if self._timeout is not None:
+                return opener.open(req, timeout=self._timeout)
+            return opener.open(req)
+        kwargs: dict[str, Any] = {}
+        if self._timeout is not None:
+            kwargs["timeout"] = self._timeout
+        if self._ssl_context is not None:
+            kwargs["context"] = self._ssl_context
+        return _urlrequest.urlopen(req, **kwargs)
+
+    def _probe_size(self) -> int:
+        # 1. Try HEAD for Content-Length.
+        try:
+            req = _urlrequest.Request(self.url, method="HEAD", headers=dict(self._headers))
+            with self._open_request(req) as resp:
+                cl = resp.headers.get("Content-Length")
+                if cl is not None and cl.strip().isdigit():
+                    return int(cl.strip())
+        except OSError:
+            pass
+        # 2. Fallback to a 1-byte Range GET and parse Content-Range: bytes 0-0/<total>.
+        headers = dict(self._headers)
+        headers["Range"] = "bytes=0-0"
+        req = _urlrequest.Request(self.url, method="GET", headers=headers)
+        with self._open_request(req) as resp:
+            cr = resp.headers.get("Content-Range")
+            if cr and "/" in cr:
+                total = cr.rsplit("/", 1)[1].strip()
+                if total.isdigit():
+                    return int(total)
+            cl = resp.headers.get("Content-Length")
+            if cl is not None and cl.strip().isdigit():
+                return int(cl.strip())
+        raise OSError(f"HTTP server for {self.description!r} did not report Content-Length or Content-Range")
+
+    def _fetch_span(self, offset: int, length: int) -> bytes:
+        if length == 0:
+            return b""
+        end = offset + length - 1
+        headers = dict(self._headers)
+        headers["Range"] = f"bytes={offset}-{end}"
+        req = _urlrequest.Request(self.url, method="GET", headers=headers)
+        with self._open_request(req) as resp:
+            status = getattr(resp, "status", 200)
+            body = resp.read()
+            if status == 206:
+                if len(body) != length:
+                    raise OSError(
+                        f"HTTP partial read of {self.description!r} at {offset}+{length} returned {len(body)} bytes"
+                    )
+                return body
+            if status == 200:
+                if offset + length > len(body):
+                    raise OSError(
+                        f"HTTP response for {self.description!r} has {len(body)} bytes, shorter than {offset + length}"
+                    )
+                return body[offset : offset + length]
+            raise OSError(f"unexpected HTTP status {status} reading {self.description!r}")
+
+    def seek(self, offset: int, whence: int = _os.SEEK_SET) -> int:
+        if whence == _os.SEEK_SET:
+            self._pos = offset
+        elif whence == _os.SEEK_CUR:
+            self._pos += offset
+        elif whence == _os.SEEK_END:
+            self._pos = self.size + offset
+        else:
+            raise ValueError(f"invalid whence: {whence}")
+        return self._pos
+
+    def tell(self) -> int:
+        return self._pos
+
+    def read(self, size: int = -1) -> bytes:
+        if size < 0:
+            size = max(0, self.size - self._pos)
+        data = self._fetch_span(self._pos, size)
+        self._pos += len(data)
+        return data
+
+    def read_ranges(self, ranges: Sequence[tuple[int, int]]) -> list[bytes]:
+        if not ranges:
+            return []
+        if len(ranges) == 1:
+            off, ln = ranges[0]
+            return [self._fetch_span(off, ln)]
+        # Coalesce nearby ranges into bounded HTTP Range requests, then slice back in caller order.
+        indexed = sorted(enumerate(ranges), key=lambda kv: kv[1][0])
+        spans: list[tuple[int, int, list[tuple[int, int, int]]]] = []
+        for idx, (off, ln) in indexed:
+            end = off + ln
+            if spans:
+                s_start, s_end, members = spans[-1]
+                new_end = max(s_end, end)
+                if off <= s_end + self._COALESCE_GAP and (new_end - s_start) <= self._MAX_COALESCED:
+                    spans[-1] = (s_start, new_end, members)
+                    members.append((idx, off, ln))
+                    continue
+            spans.append((off, end, [(idx, off, ln)]))
+
+        out: list[bytes] = [b""] * len(ranges)
+        for s_start, s_end, members in spans:
+            buf = self._fetch_span(s_start, s_end - s_start)
+            for idx, off, ln in members:
+                rel = off - s_start
+                out[idx] = buf[rel : rel + ln]
+        return out
+
+    def close(self) -> None:
+        return None
+
+
+def _detect_file_like_size(obj: Any) -> int:
+    size_attr = getattr(obj, "size", None)
+    if isinstance(size_attr, int) and size_attr >= 0:
+        return size_attr
+    if callable(getattr(obj, "seek", None)) and callable(getattr(obj, "tell", None)):
+        pos = obj.tell()
+        obj.seek(0, _os.SEEK_END)
+        end = obj.tell()
+        obj.seek(pos, _os.SEEK_SET)
+        return int(end)
+    if callable(getattr(obj, "__len__", None)):
+        return int(len(obj))
+    raise TypeError(
+        f"cannot determine byte length of {type(obj).__name__}; pass a seekable file-like object or set .size"
+    )
+
+
+def _file_like_description(obj: Any) -> str:
+    for attr in ("description", "path", "name"):
+        val = getattr(obj, attr, None)
+        if isinstance(val, str) and val:
+            return val
+    return type(obj).__name__
+
+
+# ---------------------------------------------------------------------------
 # Readers: RootFile, Tree, RNTuple, TreeChain, RNTupleChain
 
 
@@ -736,14 +1728,16 @@ class Tree:
         stop: int | None = None,
         library: str = "np",
     ) -> Any:
-        """Read multiple branches over ``start..stop`` in one GIL-detached pass.
+        """Read multiple branches over ``start..stop`` in one GIL-detached coalesced pass.
 
         Returns a ``dict`` for ``library='np'|'ak'|'py'``, a ``pyarrow.Table`` for
         ``library='arrow'``, and a ``polars.DataFrame`` for ``library='polars'``.
         """
-        names = list(branches) if branches is not None else [
-            b["path"] for b in self._inner.branches() if not b["has_subbranches"]
-        ]
+        names = (
+            list(branches)
+            if branches is not None
+            else [b["path"] for b in self._inner.branches() if not b["has_subbranches"]]
+        )
         raw = self._inner.read_branches(names, start, stop)
         cols = {name: _convert_tree_branch(raw[name], library) for name in names}
         return _wrap_table(cols, library)
@@ -808,7 +1802,7 @@ class RNTuple:
         stop: int | None = None,
         library: str = "np",
     ) -> Any:
-        """Read multiple fields over ``start..stop`` in one GIL-detached pass."""
+        """Read multiple fields over ``start..stop`` in one GIL-detached coalesced pass."""
         names = list(fields) if fields is not None else self.top_fields
         raw = self._inner.read_fields(names, start, stop)
         cols = {name: _convert_rntuple_field(raw[name], library) for name in names}
@@ -832,15 +1826,107 @@ class RNTuple:
 
 
 class RootFile:
-    """An opened ROOT ``TFile`` (32-bit or 64-bit) with GIL-free readers."""
+    """An opened ROOT ``TFile`` (32-bit or 64-bit) with GIL-free readers.
 
-    def __init__(self, path: str | _os.PathLike[str]) -> None:
-        self._inner = _ext._RootFile(_os.fspath(path))
+    Supports local paths, in-memory byte buffers (``bytes``/``bytearray``/``memoryview``),
+    Python file-like objects, ``http://``/``https://`` range URLs, and ``fsspec`` URLs/files.
+    """
+
+    def __init__(
+        self,
+        source: Any,
+        *,
+        threads: int = 0,
+        storage_options: Mapping[str, Any] | None = None,
+        _inner: _ext._RootFile | None = None,
+        _owned_handle: Any = None,
+    ) -> None:
+        self._owned_handle = _owned_handle
+        if _inner is not None:
+            self._inner = _inner
+            return
+        if isinstance(source, (bytes, bytearray, memoryview)):
+            self._inner = _ext._RootFile.from_bytes(source, threads, "memory")
+            return
+        if isinstance(source, _os.PathLike):
+            self._inner = _ext._RootFile(_os.fspath(source), threads)
+            return
+        if isinstance(source, str):
+            if source.startswith(("http://", "https://")):
+                http_file = _HttpRangeFile(source, storage_options=storage_options)
+                self._owned_handle = http_file
+                self._inner = _ext._RootFile.from_file_like(
+                    http_file, http_file.size, http_file.description, threads
+                )
+                return
+            if source.startswith("file://"):
+                parsed = _urlparse.urlparse(source)
+                local_path = _urlrequest.url2pathname(parsed.path)
+                self._inner = _ext._RootFile(local_path, threads)
+                return
+            if "://" in source:
+                try:
+                    import fsspec
+                except ImportError as exc:
+                    raise ImportError(
+                        f"opening remote URL {source!r} requires fsspec: pip install fsspec"
+                    ) from exc
+                opts = dict(storage_options) if storage_options else {}
+                of = fsspec.open(source, "rb", **opts)
+                handle = of.open()
+                try:
+                    size = _detect_file_like_size(handle)
+                    self._inner = _ext._RootFile.from_file_like(handle, size, _sanitize_url(source), threads)
+                except Exception:
+                    handle.close()
+                    raise
+                self._owned_handle = handle
+                return
+            self._inner = _ext._RootFile(source, threads)
+            return
+        # File-like / fsspec / custom range-readable object
+        size = _detect_file_like_size(source)
+        desc = _file_like_description(source)
+        self._inner = _ext._RootFile.from_file_like(source, size, desc, threads)
+
+    @classmethod
+    def from_bytes(
+        cls,
+        data: bytes | bytearray | memoryview,
+        *,
+        threads: int = 0,
+        name: str = "memory",
+    ) -> RootFile:
+        """Open a ROOT file directly from an in-memory ``bytes``/``bytearray``/``memoryview``."""
+        return cls(None, _inner=_ext._RootFile.from_bytes(data, threads, name))
+
+    @classmethod
+    def from_file_like(
+        cls,
+        obj: Any,
+        size: int | None = None,
+        *,
+        description: str | None = None,
+        threads: int = 0,
+    ) -> RootFile:
+        """Open a ROOT file from any Python file-like or range-readable object."""
+        byte_len = _detect_file_like_size(obj) if size is None else int(size)
+        desc = _file_like_description(obj) if description is None else description
+        return cls(None, _inner=_ext._RootFile.from_file_like(obj, byte_len, desc, threads))
+
+    def close(self) -> None:
+        handle = self._owned_handle
+        if handle is not None:
+            self._owned_handle = None
+            close_fn = getattr(handle, "close", None)
+            if callable(close_fn):
+                close_fn()
 
     def __enter__(self) -> RootFile:
         return self
 
     def __exit__(self, *exc: object) -> None:
+        self.close()
         return None
 
     @property
@@ -850,6 +1936,14 @@ class RootFile:
     @property
     def version(self) -> int:
         return self._inner.version
+
+    @property
+    def decompression_threads(self) -> int:
+        return self._inner.decompression_threads
+
+    @decompression_threads.setter
+    def decompression_threads(self, threads: int) -> None:
+        self._inner.decompression_threads = threads
 
     def stats(self) -> ReadStats:
         return ReadStats(*self._inner.stats())
@@ -907,7 +2001,42 @@ class RootFile:
                 for ns in d["named_sets"]
             ],
             generic_objects=[Node(**n) for n in d["generic_objects"]],
+            data_hists=[_dict_to_data_hist(x) for x in d["data_hists"]],
+            data_sets=[_dict_to_data_set(x) for x in d["data_sets"]],
+            hist_pdfs=[_dict_to_hist_pdf(x) for x in d["hist_pdfs"]],
+            formulas=[_dict_to_formula_var(x) for x in d["formulas"]],
+            model_configs=[_dict_to_model_config(x) for x in d["model_configs"]],
+            hypo_test_results=[_dict_to_hypo_test_result(x) for x in d["hypo_test_results"]],
+            hypo_test_inverter_results=[
+                _dict_to_hypo_test_inverter_result(x) for x in d["hypo_test_inverter_results"]
+            ],
         )
+
+    def diff_workspace(self, path: str, other: RootFile, other_path: str | None = None) -> WorkspaceDiff:
+        """Compare workspace at ``path`` in ``self`` against ``other_path`` (defaults to ``path``) in ``other``."""
+        d = self._inner.diff_workspace(path, other._inner, path if other_path is None else other_path)
+        return _dict_to_workspace_diff(d)
+
+    def data_hist(self, path: str) -> DataHist:
+        return _dict_to_data_hist(self._inner.data_hist(path))
+
+    def data_set(self, path: str) -> DataSetData:
+        return _dict_to_data_set(self._inner.data_set(path))
+
+    def hist_pdf(self, path: str) -> HistPdf:
+        return _dict_to_hist_pdf(self._inner.hist_pdf(path))
+
+    def formula_var(self, path: str) -> FormulaVar:
+        return _dict_to_formula_var(self._inner.formula_var(path))
+
+    def model_config(self, path: str) -> ModelConfig:
+        return _dict_to_model_config(self._inner.model_config(path))
+
+    def hypo_test_result(self, path: str) -> HypoTestResult:
+        return _dict_to_hypo_test_result(self._inner.hypo_test_result(path))
+
+    def hypo_test_inverter_result(self, path: str) -> HypoTestInverterResult:
+        return _dict_to_hypo_test_inverter_result(self._inner.hypo_test_inverter_result(path))
 
     def efficiency(self, path: str) -> Efficiency:
         d = self._inner.efficiency(path)
@@ -1013,16 +2142,27 @@ class RootFile:
         return self._inner.streamed(path)
 
 
-def open(path: str | _os.PathLike[str]) -> RootFile:
-    """Open a local ROOT file for reading."""
-    return RootFile(path)
+def open(
+    source: Any,
+    *,
+    threads: int = 0,
+    storage_options: Mapping[str, Any] | None = None,
+) -> RootFile:
+    """Open a ROOT file from a local path, bytes/memoryview, file-like object, HTTP(S) URL, or ``fsspec`` URL."""
+    return RootFile(source, threads=threads, storage_options=storage_options)
 
 
 class TreeChain:
     """Multi-file ``TTree`` chain over an ordered sequence of ROOT files."""
 
-    def __init__(self, paths: Sequence[str | _os.PathLike[str]], tree_path: str) -> None:
-        self._inner = _ext._TreeChain([_os.fspath(p) for p in paths], tree_path)
+    def __init__(
+        self,
+        paths: Sequence[str | _os.PathLike[str]],
+        tree_path: str,
+        *,
+        threads: int = 0,
+    ) -> None:
+        self._inner = _ext._TreeChain([_os.fspath(p) for p in paths], tree_path, threads)
 
     @property
     def entries(self) -> int:
@@ -1031,6 +2171,14 @@ class TreeChain:
     @property
     def file_entries(self) -> list[int]:
         return self._inner.file_entries
+
+    @property
+    def decompression_threads(self) -> int:
+        return self._inner.decompression_threads
+
+    @decompression_threads.setter
+    def decompression_threads(self, threads: int) -> None:
+        self._inner.decompression_threads = threads
 
     def stats(self) -> ReadStats:
         return ReadStats(*self._inner.stats())
@@ -1053,8 +2201,14 @@ class TreeChain:
 class RNTupleChain:
     """Multi-file Format 1.0 ``ROOT::RNTuple`` chain over an ordered sequence of ROOT files."""
 
-    def __init__(self, paths: Sequence[str | _os.PathLike[str]], ntuple_path: str) -> None:
-        self._inner = _ext._RNTupleChain([_os.fspath(p) for p in paths], ntuple_path)
+    def __init__(
+        self,
+        paths: Sequence[str | _os.PathLike[str]],
+        ntuple_path: str,
+        *,
+        threads: int = 0,
+    ) -> None:
+        self._inner = _ext._RNTupleChain([_os.fspath(p) for p in paths], ntuple_path, threads)
 
     @property
     def entries(self) -> int:
@@ -1063,6 +2217,14 @@ class RNTupleChain:
     @property
     def file_entries(self) -> list[int]:
         return self._inner.file_entries
+
+    @property
+    def decompression_threads(self) -> int:
+        return self._inner.decompression_threads
+
+    @decompression_threads.setter
+    def decompression_threads(self, threads: int) -> None:
+        self._inner.decompression_threads = threads
 
     def stats(self) -> ReadStats:
         return ReadStats(*self._inner.stats())
@@ -1080,6 +2242,358 @@ class RNTupleChain:
     ) -> Any:
         cols = {f: self.array(f, start=start, stop=stop, library=library) for f in fields}
         return _wrap_table(cols, library)
+
+
+# ---------------------------------------------------------------------------
+# Merging, TTree -> RNTuple conversion, and Parquet <-> RNTuple interop
+
+
+def merge(
+    inputs: Sequence[str | _os.PathLike[str]],
+    output: str | _os.PathLike[str],
+    *,
+    compression: str = "lz4",
+    level: int | None = None,
+    metadata_conflict: str = "keep_first",
+    fast_tree_copy: bool = True,
+    basket_size: int | None = None,
+    large_file_threshold: int | None = None,
+    tree_batch_entries: int | None = None,
+    time: int | None = None,
+) -> MergeReport:
+    """Merge multiple ROOT files (``hadd``-style) in pure Rust with the GIL released."""
+    d = _ext.merge_files(
+        [_os.fspath(p) for p in inputs],
+        _os.fspath(output),
+        compression,
+        level,
+        metadata_conflict,
+        fast_tree_copy,
+        basket_size,
+        large_file_threshold,
+        tree_batch_entries,
+        time,
+    )
+    return MergeReport(**d)
+
+
+def tree_to_rntuple(
+    inputs: str | _os.PathLike[str] | Sequence[str | _os.PathLike[str]],
+    tree_path: str,
+    output: str | _os.PathLike[str],
+    *,
+    ntuple_name: str | None = None,
+    compression: str = "zstd",
+    level: int | None = None,
+    cluster_entries: int = 65536,
+    page_size: int | None = None,
+    batch_entries: int = 65536,
+    checksums: bool = True,
+    branches: Sequence[str] | None = None,
+    jagged_container: str = "vector",
+    unsupported_policy: str = "error",
+    description: str | None = None,
+) -> ConvertReport:
+    """Streamingly convert a ``TTree`` (single file or multi-file sequence) into a Format 1.0 ``ROOT::RNTuple``."""
+    branch_list = list(branches) if branches is not None else None
+    out_path = _os.fspath(output)
+    if isinstance(inputs, (str, _os.PathLike)):
+        d = _ext.tree_to_rntuple_file(
+            _os.fspath(inputs),
+            tree_path,
+            out_path,
+            ntuple_name,
+            compression,
+            level,
+            cluster_entries,
+            page_size,
+            batch_entries,
+            checksums,
+            branch_list,
+            jagged_container,
+            unsupported_policy,
+            description,
+        )
+    else:
+        d = _ext.chain_to_rntuple_file(
+            [_os.fspath(p) for p in inputs],
+            tree_path,
+            out_path,
+            ntuple_name,
+            compression,
+            level,
+            cluster_entries,
+            page_size,
+            batch_entries,
+            checksums,
+            branch_list,
+            jagged_container,
+            unsupported_policy,
+            description,
+        )
+    return ConvertReport(**d)
+
+
+def rntuple_to_parquet(
+    input_path: Any,
+    ntuple_path: str,
+    output_parquet: str | _os.PathLike[str],
+    *,
+    fields: Sequence[str] | None = None,
+    batch_size: int = 65536,
+    compression: str = "zstd",
+    threads: int = 0,
+) -> int:
+    """Streamingly export a Format 1.0 ``ROOT::RNTuple`` to an Apache Parquet file.
+
+    Requires optional ``pyarrow`` (``pip install pyarrow``). Returns the number of entries written.
+    """
+    try:
+        import pyarrow as pa
+        import pyarrow.parquet as pq
+    except ImportError as exc:
+        raise ImportError("rntuple_to_parquet requires pyarrow: pip install pyarrow") from exc
+
+    out_path = _os.fspath(output_parquet)
+    step = max(1, int(batch_size))
+    with open(input_path, threads=threads) as rf:
+        nt = rf.rntuple(ntuple_path)
+        names = list(fields) if fields is not None else nt.top_fields
+
+        def _read_arrow_batch(start: int, stop: int) -> Any:
+            raw = nt._inner.read_fields(names, start, stop)
+            pa_fields = []
+            pa_arrays = []
+            for name in names:
+                tagged = raw[name]
+                arr = _rntuple_to_arrow(tagged)
+                pa_fields.append(pa.field(name, arr.type, nullable=(tagged[0] == "optional")))
+                pa_arrays.append(arr)
+            return pa.Table.from_arrays(pa_arrays, schema=pa.schema(pa_fields))
+
+        if nt.entries == 0:
+            tbl = _read_arrow_batch(0, 0)
+            with pq.ParquetWriter(out_path, tbl.schema, compression=compression) as writer:
+                writer.write_table(tbl)
+            return 0
+
+        total = 0
+        writer = None
+        try:
+            pos = 0
+            while pos < nt.entries:
+                nxt = min(pos + step, nt.entries)
+                tbl = _read_arrow_batch(pos, nxt)
+                if writer is None:
+                    writer = pq.ParquetWriter(out_path, tbl.schema, compression=compression)
+                writer.write_table(tbl)
+                total += tbl.num_rows
+                pos = nxt
+        finally:
+            if writer is not None:
+                writer.close()
+        return total
+
+
+def _arrow_type_to_rntuple_spec(pa_type: Any, *, nullable: bool) -> Any:
+    import pyarrow as pa
+
+    if pa.types.is_dictionary(pa_type):
+        return _arrow_type_to_rntuple_spec(pa_type.value_type, nullable=nullable)
+
+    spec: Any
+    if pa.types.is_boolean(pa_type):
+        spec = "bool"
+    elif pa.types.is_int8(pa_type):
+        spec = "i8"
+    elif pa.types.is_uint8(pa_type):
+        spec = "u8"
+    elif pa.types.is_int16(pa_type):
+        spec = "i16"
+    elif pa.types.is_uint16(pa_type):
+        spec = "u16"
+    elif pa.types.is_int32(pa_type):
+        spec = "i32"
+    elif pa.types.is_uint32(pa_type):
+        spec = "u32"
+    elif pa.types.is_int64(pa_type):
+        spec = "i64"
+    elif pa.types.is_uint64(pa_type):
+        spec = "u64"
+    elif pa.types.is_float32(pa_type):
+        spec = "f32"
+    elif pa.types.is_float64(pa_type):
+        spec = "f64"
+    elif (
+        pa.types.is_string(pa_type)
+        or pa.types.is_large_string(pa_type)
+        or getattr(pa.types, "is_string_view", lambda _: False)(pa_type)
+    ):
+        spec = "string"
+    elif (
+        pa.types.is_list(pa_type)
+        or pa.types.is_large_list(pa_type)
+        or getattr(pa.types, "is_list_view", lambda _: False)(pa_type)
+        or getattr(pa.types, "is_large_list_view", lambda _: False)(pa_type)
+    ):
+        inner = _arrow_type_to_rntuple_spec(pa_type.value_type, nullable=False)
+        spec = ("vector", inner)
+    elif pa.types.is_fixed_size_list(pa_type):
+        inner = _arrow_type_to_rntuple_spec(pa_type.value_type, nullable=False)
+        spec = ("array", int(pa_type.list_size), inner)
+    elif pa.types.is_struct(pa_type):
+        sub_specs = [
+            (pa_type.field(i).name, _arrow_type_to_rntuple_spec(pa_type.field(i).type, nullable=False))
+            for i in range(pa_type.num_fields)
+        ]
+        spec = ("record", "", sub_specs)
+    else:
+        raise TypeError(f"unsupported Arrow/Parquet type for RNTuple: {pa_type}")
+
+    if nullable:
+        return ("optional", spec)
+    return spec
+
+
+def _pack_arrow_for_spec(col: Any, spec: Any) -> tuple[Any, ...]:
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    if isinstance(col, pa.ChunkedArray):
+        col = col.combine_chunks()
+    if pa.types.is_dictionary(col.type):
+        col = col.dictionary_decode()
+
+    if isinstance(spec, tuple) and spec[0] == "optional":
+        inner_spec = spec[1]
+        if col.null_count == 0:
+            valid = _np.ones(len(col), dtype=bool)
+            held = col
+        else:
+            valid_mask = pc.is_valid(col)
+            valid = _np.ascontiguousarray(valid_mask.to_numpy(zero_copy_only=False), dtype=bool)
+            held = col.filter(valid_mask)
+        return ("optional", valid, _pack_arrow_for_spec(held, inner_spec))
+
+    if isinstance(spec, tuple) and spec[0] == "vector":
+        inner_spec = spec[1]
+        t = col.type
+        if getattr(pa.types, "is_list_view", lambda _: False)(t) or getattr(
+            pa.types, "is_large_list_view", lambda _: False
+        )(t):
+            col = col.cast(pa.large_list(t.value_type))
+        offs = _np.ascontiguousarray(col.offsets.to_numpy(zero_copy_only=False), dtype=_np.int64)
+        base = int(offs[0]) if offs.size > 0 else 0
+        end = int(offs[-1]) if offs.size > 0 else 0
+        if base != 0:
+            offs = offs - base
+        vals = col.values.slice(base, end - base)
+        return ("collection", offs, _pack_arrow_for_spec(vals, inner_spec))
+
+    if isinstance(spec, tuple) and spec[0] == "array":
+        size = int(spec[1])
+        inner_spec = spec[2]
+        vals = col.values
+        if col.offset != 0 or len(vals) != len(col) * size:
+            vals = vals.slice(col.offset * size, len(col) * size)
+        return ("array", size, _pack_arrow_for_spec(vals, inner_spec))
+
+    if isinstance(spec, tuple) and spec[0] == "record":
+        sub_specs = spec[2]
+        sub_data = [
+            (fname, _pack_arrow_for_spec(col.field(idx), fspec))
+            for idx, (fname, fspec) in enumerate(sub_specs)
+        ]
+        return ("record", len(col), sub_data)
+
+    if spec == "string":
+        return ("strings", [str(s) for s in col.to_pylist()])
+
+    arr = _np.ascontiguousarray(col.to_numpy(zero_copy_only=False))
+    return ("values", arr)
+
+
+def parquet_to_rntuple(
+    input_parquet: str | _os.PathLike[str],
+    output_root: str | _os.PathLike[str],
+    ntuple_name: str = "Events",
+    *,
+    compression: str = "zstd",
+    level: int | None = None,
+    cluster_entries: int = 65536,
+    page_size: int | None = None,
+    checksums: bool = True,
+    description: str | None = None,
+) -> int:
+    """Streamingly import an Apache Parquet file into a Format 1.0 ``ROOT::RNTuple``.
+
+    Requires optional ``pyarrow`` (``pip install pyarrow``). Returns the number of entries written.
+    """
+    try:
+        import pyarrow.parquet as pq
+    except ImportError as exc:
+        raise ImportError("parquet_to_rntuple requires pyarrow: pip install pyarrow") from exc
+
+    pf = pq.ParquetFile(_os.fspath(input_parquet))
+    arrow_schema = pf.schema_arrow
+    meta = pf.metadata
+
+    # Determine which top-level columns actually have nulls across row groups (or are marked nullable on 0-row files).
+    col_has_nulls: dict[str, bool] = {}
+    for i in range(len(arrow_schema)):
+        f = arrow_schema.field(i)
+        if not f.nullable:
+            col_has_nulls[f.name] = False
+        elif meta.num_rows == 0:
+            col_has_nulls[f.name] = True
+        else:
+            found_null = False
+            stats_missing = False
+            for rg in range(meta.num_row_groups):
+                rg_meta = meta.row_group(rg)
+                for c_idx in range(rg_meta.num_columns):
+                    col_meta = rg_meta.column(c_idx)
+                    if col_meta.path_in_schema == f.name:
+                        st = col_meta.statistics
+                        if st is None or not st.has_null_count:
+                            stats_missing = True
+                        elif st.null_count > 0:
+                            found_null = True
+                        break
+            if not found_null and stats_missing:
+                # Fall back to scanning just this column's null count when Parquet statistics were omitted.
+                for rg in range(meta.num_row_groups):
+                    if pf.read_row_group(rg, columns=[f.name]).column(0).null_count > 0:
+                        found_null = True
+                        break
+            col_has_nulls[f.name] = found_null
+
+    field_specs: list[tuple[str, Any]] = [
+        (f.name, _arrow_type_to_rntuple_spec(f.type, nullable=col_has_nulls[f.name]))
+        for f in arrow_schema
+    ]
+
+    total = 0
+    writer = _ext._RNTupleWriter(
+        _os.fspath(output_root),
+        ntuple_name,
+        field_specs,
+        description,
+        compression,
+        level,
+        page_size,
+        cluster_entries,
+        checksums,
+    )
+    for rg in range(pf.num_row_groups):
+        tbl = pf.read_row_group(rg)
+        if tbl.num_rows == 0:
+            continue
+        packed = [_pack_arrow_for_spec(tbl.column(fname), fspec) for fname, fspec in field_specs]
+        writer.fill_batch(packed)
+        total += tbl.num_rows
+    writer.finish()
+    return total
 
 
 # ---------------------------------------------------------------------------
@@ -1122,7 +2636,11 @@ def tstring(data: Sequence[str]) -> _TStringCol:
 def _unpack_jagged(data: Any, dtype: Any = None) -> tuple[_np.ndarray, _np.ndarray]:
     if isinstance(data, JaggedArray):
         counts = _np.diff(data.offsets).astype(_np.int64, copy=False)
-        vals = _np.ascontiguousarray(data.values, dtype=dtype) if dtype is not None else _np.ascontiguousarray(data.values)
+        vals = (
+            _np.ascontiguousarray(data.values, dtype=dtype)
+            if dtype is not None
+            else _np.ascontiguousarray(data.values)
+        )
         return counts, vals
     # Support Awkward Array & PyArrow ListArray seamlessly without requiring them.
     mod = type(data).__module__
@@ -1134,8 +2652,11 @@ def _unpack_jagged(data: Any, dtype: Any = None) -> tuple[_np.ndarray, _np.ndarr
         return counts, flat
     if mod.startswith("pyarrow"):
         offs = _np.asarray(data.offsets.to_numpy(zero_copy_only=False), dtype=_np.int64)
+        base = int(offs[0]) if offs.size > 0 else 0
+        end = int(offs[-1]) if offs.size > 0 else 0
         counts = _np.diff(offs)
-        flat = _np.ascontiguousarray(data.values.to_numpy(zero_copy_only=False), dtype=dtype)
+        vals = data.values.slice(base, end - base) if base != 0 or end != len(data.values) else data.values
+        flat = _np.ascontiguousarray(vals.to_numpy(zero_copy_only=False), dtype=dtype)
         return counts, flat
     rows = list(data)
     counts = _np.array([len(r) for r in rows], dtype=_np.int64)
@@ -1249,10 +2770,18 @@ def _infer_and_pack_rntuple(col: Any) -> tuple[Any, tuple[Any, ...]]:
             return "string", ("strings", col.to_pylist())
         if pa.types.is_list(t) or pa.types.is_large_list(t):
             offs = _np.ascontiguousarray(col.offsets.to_numpy(zero_copy_only=False), dtype=_np.int64)
-            inner_spec, inner_data = _infer_and_pack_rntuple(col.values)
+            base = int(offs[0]) if offs.size > 0 else 0
+            end = int(offs[-1]) if offs.size > 0 else 0
+            if base != 0:
+                offs = offs - base
+            vals = col.values.slice(base, end - base) if base != 0 or end != len(col.values) else col.values
+            inner_spec, inner_data = _infer_and_pack_rntuple(vals)
             return ("vector", inner_spec), ("collection", offs, inner_data)
         if pa.types.is_fixed_size_list(t):
-            inner_spec, inner_data = _infer_and_pack_rntuple(col.values)
+            vals = col.values
+            if col.offset != 0 or len(vals) != len(col) * t.list_size:
+                vals = vals.slice(col.offset * t.list_size, len(col) * t.list_size)
+            inner_spec, inner_data = _infer_and_pack_rntuple(vals)
             return ("array", t.list_size, inner_spec), ("array", t.list_size, inner_data)
         if pa.types.is_struct(t):
             sub_specs = []
@@ -1350,6 +2879,38 @@ def _hist_to_eff_tuple(h: Histogram) -> tuple[Any, ...]:
     return (h.class_name, h.name, h.title, axes_specs, h.contents.tolist(), sumw2, h.entries, True)
 
 
+def _normalize_profile_axes(axes: Any) -> list[Any]:
+    # Single 1D fixed axis: (bins, min, max)
+    if (
+        isinstance(axes, tuple)
+        and len(axes) == 3
+        and isinstance(axes[0], int)
+        and not isinstance(axes[0], bool)
+        and isinstance(axes[1], (int, float))
+        and isinstance(axes[2], (int, float))
+    ):
+        return [axes]
+    # Single 1D variable axis: [e0, e1, ...]
+    if (
+        isinstance(axes, (list, _np.ndarray))
+        and len(axes) >= 2
+        and all(isinstance(x, (int, float, _np.number)) and not isinstance(x, bool) for x in axes)
+    ):
+        return [[float(x) for x in axes]]
+    return list(axes)
+
+
+def _flatten_grid_values(data: Any, dim: int) -> list[float]:
+    arr = _np.asarray(data, dtype=_np.float64)
+    if dim == 2 and arr.ndim == 2:
+        arr = arr.T.reshape(-1)
+    elif dim == 3 and arr.ndim == 3:
+        arr = arr.transpose(2, 1, 0).reshape(-1)
+    else:
+        arr = arr.reshape(-1)
+    return arr.tolist()
+
+
 class _BaseWriter:
     _inner: Any
 
@@ -1383,23 +2944,8 @@ class _BaseWriter:
         axes_list = list(axes)
         dim = len(axes_list)
         class_name = cls or f"TH{dim}D"
-        vals = _np.asarray(values, dtype=_np.float64)
-        if dim == 2 and vals.ndim == 2:
-            vals = vals.T.reshape(-1)
-        elif dim == 3 and vals.ndim == 3:
-            vals = vals.transpose(2, 1, 0).reshape(-1)
-        else:
-            vals = vals.reshape(-1)
-        sumw2 = None
-        if variances is not None:
-            v = _np.asarray(variances, dtype=_np.float64)
-            if dim == 2 and v.ndim == 2:
-                v = v.T.reshape(-1)
-            elif dim == 3 and v.ndim == 3:
-                v = v.transpose(2, 1, 0).reshape(-1)
-            else:
-                v = v.reshape(-1)
-            sumw2 = v.tolist()
+        vals = _flatten_grid_values(values, dim)
+        sumw2 = _flatten_grid_values(variances, dim) if variances is not None else None
         lbls: list[list[tuple[int, str]]] | None = None
         if labels is not None:
             lbls = [[], [], []]
@@ -1411,7 +2957,7 @@ class _BaseWriter:
             name,
             title,
             axes_list,
-            vals.tolist(),
+            vals,
             sumw2,
             entries,
             with_flows,
@@ -1419,6 +2965,82 @@ class _BaseWriter:
             y_title,
             z_title,
             lbls,
+        )
+
+    def write_profile(
+        self,
+        directory: str,
+        name: str,
+        axes: Any,
+        contents: Any,
+        sumw2: Any,
+        bin_entries: Any,
+        *,
+        title: str = "",
+        bin_sumw2: Any = None,
+        error_mode: str | None = None,
+        min: float | None = None,
+        max: float | None = None,
+        entries: float | None = None,
+        x_title: str | None = None,
+        y_title: str | None = None,
+        z_title: str | None = None,
+        labels: Sequence[Sequence[tuple[int, str]]] | None = None,
+    ) -> None:
+        """Write a 1D ``TProfile``, 2D ``TProfile2D``, or 3D ``TProfile3D``.
+
+        ``axes`` may be a single 1D axis spec (``(bins, min, max)`` or ``[e0, e1, ...]``)
+        or a sequence of 1, 2, or 3 axis specs.
+        """
+        axes_list = _normalize_profile_axes(axes)
+        dim = len(axes_list)
+        lbls: list[list[tuple[int, str]]] | None = None
+        if labels is not None:
+            lbls = [[], [], []]
+            for i, axis_labels in enumerate(labels[:3]):
+                lbls[i] = [(int(b), str(s)) for b, s in axis_labels]
+        self._inner.write_profile(
+            directory,
+            name,
+            title,
+            axes_list,
+            _flatten_grid_values(contents, dim),
+            _flatten_grid_values(sumw2, dim),
+            _flatten_grid_values(bin_entries, dim),
+            _flatten_grid_values(bin_sumw2, dim) if bin_sumw2 is not None else None,
+            error_mode,
+            min,
+            max,
+            entries,
+            x_title,
+            y_title,
+            z_title,
+            lbls,
+        )
+
+    def write_graph(
+        self,
+        directory: str,
+        name: str,
+        x: Sequence[float],
+        y: Sequence[float],
+        *,
+        title: str = "",
+        ex_low: Sequence[float] | None = None,
+        ex_high: Sequence[float] | None = None,
+        ey_low: Sequence[float] | None = None,
+        ey_high: Sequence[float] | None = None,
+    ) -> None:
+        self._inner.write_graph(
+            directory,
+            name,
+            title,
+            list(x),
+            list(y),
+            list(ex_low) if ex_low is not None else None,
+            list(ex_high) if ex_high is not None else None,
+            list(ey_low) if ey_low is not None else None,
+            list(ey_high) if ey_high is not None else None,
         )
 
     def write_efficiency(self, directory: str, efficiency: Efficiency, *, name: str | None = None) -> None:
@@ -1446,6 +3068,9 @@ class _BaseWriter:
 
     def write_obj_string(self, directory: str, name: str, value: str) -> None:
         self._inner.write_obj_string(directory, name, value)
+
+    def write_named(self, directory: str, name: str, title: str = "") -> None:
+        self._inner.write_named(directory, name, title)
 
     def write_tree(self, directory: str, name: str, columns: Mapping[str, Any], *, title: str = "") -> None:
         encoded = [(col_name, _encode_tree_column(col)) for col_name, col in columns.items()]
@@ -1528,54 +3153,6 @@ class FileWriter(_BaseWriter):
     ) -> None:
         self._inner = _ext._FileWriter(
             _os.fspath(path), compression, level, basket_size, large_file_threshold, time
-        )
-
-    def write_profile(
-        self,
-        directory: str,
-        name: str,
-        axis: Any,
-        contents: Sequence[float],
-        sumw2: Sequence[float],
-        bin_entries: Sequence[float],
-        *,
-        title: str = "",
-        bin_sumw2: Sequence[float] | None = None,
-    ) -> None:
-        self._inner.write_profile(
-            directory,
-            name,
-            title,
-            axis,
-            list(contents),
-            list(sumw2),
-            list(bin_entries),
-            list(bin_sumw2) if bin_sumw2 is not None else None,
-        )
-
-    def write_graph(
-        self,
-        directory: str,
-        name: str,
-        x: Sequence[float],
-        y: Sequence[float],
-        *,
-        title: str = "",
-        ex_low: Sequence[float] | None = None,
-        ex_high: Sequence[float] | None = None,
-        ey_low: Sequence[float] | None = None,
-        ey_high: Sequence[float] | None = None,
-    ) -> None:
-        self._inner.write_graph(
-            directory,
-            name,
-            title,
-            list(x),
-            list(y),
-            list(ex_low) if ex_low is not None else None,
-            list(ex_high) if ex_high is not None else None,
-            list(ey_low) if ey_low is not None else None,
-            list(ey_high) if ey_high is not None else None,
         )
 
 
@@ -1695,20 +3272,35 @@ __all__ = [
     "Axis",
     "BranchInfo",
     "Category",
+    "CategoryDiff",
+    "ConvertReport",
+    "DataColumn",
+    "DataHist",
+    "DataHistAxis",
+    "DataSetData",
     "Dataset",
+    "DatasetDiff",
     "Efficiency",
     "FileUpdater",
     "FileWriter",
     "FitResult",
+    "FormulaVar",
     "Graph",
+    "HistPdf",
     "Histogram",
+    "HypoTestInverterPoint",
+    "HypoTestInverterResult",
+    "HypoTestResult",
     "JaggedArray",
     "KeyInfo",
     "Matrix",
+    "MergeReport",
+    "ModelConfig",
     "NamedSet",
     "NdHistogram",
     "NestedArray",
     "Node",
+    "NodeDiff",
     "Parameter",
     "Profile",
     "RNTuple",
@@ -1716,15 +3308,23 @@ __all__ = [
     "RNTupleWriter",
     "ReadStats",
     "RootFile",
+    "SamplingDistribution",
+    "SnapshotDiff",
     "SparseHistogram",
     "Tree",
     "TreeChain",
     "Variable",
+    "VariableDiff",
     "Vector",
     "Workspace",
+    "WorkspaceDiff",
     "classify",
     "counted",
+    "merge",
     "open",
+    "parquet_to_rntuple",
+    "rntuple_to_parquet",
+    "tree_to_rntuple",
     "tstring",
     "vector",
     "write_rntuple",

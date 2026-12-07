@@ -86,3 +86,24 @@ path = "fuzz_targets/update.rs"
 test = false
 doc = false
 bench = false
+
+[[bin]]
+name = "merge"
+path = "fuzz_targets/merge.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "roofit_deep"
+path = "fuzz_targets/roofit_deep.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "convert"
+path = "fuzz_targets/convert.rs"
+test = false
+doc = false
+bench = false

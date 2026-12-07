@@ -7,6 +7,7 @@
 //! `header_bytes=10` for an unsplit `std::vector`), nested numeric `std::vector<...<T>...>`, and
 //! compressed floating-point leaves (`Float16_t` and `Double32_t`).
 
+use std::collections::HashMap;
 use std::iter::FusedIterator;
 use std::ops::Range;
 
@@ -711,6 +712,131 @@ impl<S: ByteSource> RootFile<S> {
             return Err(Error::format(0, format!("branch {}: its baskets do not hold entries {first} to {last}", branch.name)));
         }
         Ok(values)
+    }
+
+    /// Entries `first..last` of multiple numeric branches (including `Float16_t` and `Double32_t`)
+    /// in one coalesced pass.
+    ///
+    /// Validates every branch and range (`0 <= first <= last <= branch.entries`), selects all needed
+    /// baskets across all requested branches, deduplicates identical on-disk basket spans into a
+    /// single [`RootFile::read_baskets`] call (one coalesced I/O pass and one parallel decompression
+    /// wave across all branches), and unpacks each branch's [`Values`] in exact input order.
+    pub fn read_branches(&self, branches: &[&Branch], first: i64, last: i64) -> Result<Vec<Values>> {
+        if branches.is_empty() {
+            if first < 0 || first > last {
+                return Err(Error::Unsupported(format!("entries {first} to {last} are not a valid range")));
+            }
+            return Ok(Vec::new());
+        }
+
+        struct BranchPlan<'a> {
+            branch: &'a Branch,
+            kind: Kind,
+            pack: Option<FloatPack>,
+            is_scalar: bool,
+        }
+
+        let mut plans = Vec::with_capacity(branches.len());
+        for &branch in branches {
+            let kind = Kind::of(branch)?;
+            let pack = resolve_float_pack(self, branch)?;
+            if first < 0 || first > last || last > branch.entries {
+                return Err(Error::Unsupported(format!(
+                    "branch {}: entries {first} to {last} are not in the branch",
+                    branch.name
+                )));
+            }
+            plans.push(BranchPlan { branch, kind, pack, is_scalar: scalar(branch) });
+        }
+
+        if first == last {
+            return Ok(plans
+                .into_iter()
+                .map(|p| Values { kind: p.kind, bytes: Vec::new(), counts: (!p.is_scalar).then(Vec::new) })
+                .collect());
+        }
+
+        enum BasketRef<'a> {
+            Embedded(&'a Basket),
+            Disk(usize),
+        }
+
+        let mut seen_disk: HashMap<(&str, usize, i64, i32, i64), usize> = HashMap::new();
+        let mut unique_disk: Vec<(&Branch, usize)> = Vec::new();
+        let mut per_branch_refs: Vec<Vec<BasketRef<'_>>> = Vec::with_capacity(plans.len());
+
+        for plan in &plans {
+            let wanted = select_baskets(plan.branch, first, last)?;
+            let mut refs = Vec::with_capacity(wanted.len());
+            for (branch, basket_idx) in wanted {
+                if let Some(emb) = branch.embedded(basket_idx) {
+                    refs.push(BasketRef::Embedded(emb.as_ref()));
+                } else {
+                    let seek = *branch.basket_seek.get(basket_idx).unwrap_or(&0);
+                    let nbytes = *branch.basket_bytes.get(basket_idx).unwrap_or(&0);
+                    let first_entry = *branch.basket_entry.get(basket_idx).unwrap_or(&0);
+                    let slot = if seek > 0 && nbytes > 0 {
+                        let key = (branch.name.as_str(), basket_idx, seek, nbytes, first_entry);
+                        if let Some(&existing) = seen_disk.get(&key) {
+                            existing
+                        } else {
+                            let slot = unique_disk.len();
+                            seen_disk.insert(key, slot);
+                            unique_disk.push((branch, basket_idx));
+                            slot
+                        }
+                    } else {
+                        let slot = unique_disk.len();
+                        unique_disk.push((branch, basket_idx));
+                        slot
+                    };
+                    refs.push(BasketRef::Disk(slot));
+                }
+            }
+            per_branch_refs.push(refs);
+        }
+
+        let disk_baskets = if unique_disk.is_empty() { Vec::new() } else { self.read_baskets(&unique_disk)? };
+
+        let total_inflated: usize = per_branch_refs
+            .iter()
+            .flat_map(|refs| refs.iter())
+            .map(|r| match r {
+                BasketRef::Embedded(b) => b.data.len(),
+                BasketRef::Disk(slot) => disk_baskets[*slot].data.len(),
+            })
+            .fold(0usize, usize::saturating_add);
+
+        let work: Vec<(BranchPlan<'_>, Vec<BasketRef<'_>>)> = plans.into_iter().zip(per_branch_refs).collect();
+        crate::parallel::try_map_indexed(self.decompression_threads(), total_inflated, work, |_, (plan, refs)| {
+            let mut values = Values {
+                kind: plan.kind,
+                bytes: Vec::new(),
+                counts: (!plan.is_scalar).then(Vec::new),
+            };
+            for r in refs {
+                let basket = match r {
+                    BasketRef::Embedded(b) => b,
+                    BasketRef::Disk(slot) => &disk_baskets[slot],
+                };
+                let (from, to) = basket_slice(plan.branch, basket, first, last)?;
+                take(plan.branch, basket, from, to, plan.pack, &mut values)?;
+            }
+            let read = values.counts.as_ref().map_or(values.bytes.len() / plan.kind.size(), Vec::len);
+            if read as i64 != last - first {
+                if let Some(why) = &plan.branch.kept_unread {
+                    return Err(Error::Unsupported(format!(
+                        "branch {}: entries {first} to {last}: {why}",
+                        plan.branch.name
+                    )));
+                }
+                return Err(Error::format(
+                    0,
+                    format!("branch {}: its baskets do not hold entries {first} to {last}", plan.branch.name),
+                ));
+            }
+            Ok(values)
+        })
     }
 
     /// One entry of an unsplit nested numeric `std::vector<...<T>...>` branch (`depth >= 2`).

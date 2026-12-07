@@ -1,0 +1,153 @@
+w.data_obs.name data_obs
+w.data_obs.title observed binned data
+w.data_obs.numEntries 8
+w.data_obs.sumEntries 151.25
+w.data_obs.weights 14.5 30 22 41.5 11.25 19 4.75 8.25
+w.data_obs.sumw2 21.75 37.5 33 51.875 16.875 23.75 7.125 10.3125
+w.data_obs.bin_errors 4.6636895265444078 6.1237243569579451 5.7445626465380286 7.2024301454439668 4.1079191812887457 4.8733971724044816 2.6692695630078278 3.2113081446662823
+w.data_obs.bin_volumes 20 20 30 30 50 50 100 100
+w.asimov.name asimov
+w.asimov.title asimov expected dataset
+w.asimov.numEntries 12
+w.asimov.sumEntries 183.19999999999999
+w.asimov.weights 10.199999999999999 11 12.199999999999999 14.5 18.5 20.699999999999999 19 16.300000000000001 15.1 14.9 15.199999999999999 15.6
+w.asimov.sumw2 5.0999999999999996 5.5 6.0999999999999996 7.25 9.25 10.35 9.5 8.1500000000000004 7.5499999999999998 7.4500000000000002 7.5999999999999996 7.7999999999999998
+w.asimov.bin_errors 2.2583179581272428 2.3452078799117149 2.4698178070456938 2.6925824035672519 3.0413812651491097 3.2171415884290826 3.082207001484488 2.8548204847240397 2.7477263328068173 2.7294688127912363 2.7568097504180442 2.7928480087537881
+w.asimov.bin_volumes 5 5 5 5 5 5 5 5 5 5 5 5
+w.data_unw.name data_unw
+w.data_unw.title unweighted integer counts
+w.data_unw.numEntries 12
+w.data_unw.sumEntries 21
+w.data_unw.weights 1 0 3 2 5 4 2 1 0 2 1 0
+w.data_unw.sumw2
+w.data_unw.bin_errors 1 0 1.7320508075688772 1.4142135623730951 2.2360679774997898 2 1.4142135623730951 1 0 1.4142135623730951 1 0
+w.data_unw.bin_volumes 5 5 5 5 5 5 5 5 5 5 5 5
+w.ds_vec_unw.name ds_vec_unw
+w.ds_vec_unw.title unweighted vector dataset
+w.ds_vec_unw.numEntries 8
+w.ds_vec_unw.sumEntries 8
+w.ds_vec_unw.weighted 0
+w.ds_vec_unw.col.mass 105 111.5 118 124.5 131 137.5 144 150.5
+w.ds_vec_unw.col.channel 0 1 0 1 0 1 0 1
+w.ds_vec_wgt.name ds_vec_wgt
+w.ds_vec_wgt.title weighted vector dataset
+w.ds_vec_wgt.numEntries 6
+w.ds_vec_wgt.sumEntries 17.100000000000001
+w.ds_vec_wgt.weighted 1
+w.ds_vec_wgt.weightVar evt_w
+w.ds_vec_wgt.weights 1.5 2.3999999999999999 2.5 3.2000000000000002 3.5 4
+w.ds_vec_wgt.werr_lo 0.25 -0.25 0.34999999999999998 -0.35000000000000003 0.45000000000000001 -0.45000000000000001
+w.ds_vec_wgt.werr_hi 0.25 0.39999999999999997 0.34999999999999998 0.5 0.45000000000000001 0.59999999999999998
+w.ds_vec_wgt.col.mass 104 112 120 128 136 144
+w.ds_vec_wgt.col.channel 0 1 0 1 0 1
+w.ds_tree_unw.name ds_tree_unw
+w.ds_tree_unw.title unweighted tree dataset
+w.ds_tree_unw.numEntries 8
+w.ds_tree_unw.sumEntries 8
+w.ds_tree_unw.weighted 0
+w.ds_tree_unw.col.mass 106 112 118 124 130 136 142 148
+w.ds_tree_unw.col.channel 1 0 1 0 1 0 1 0
+w.ds_tree_wgt.name ds_tree_wgt
+w.ds_tree_wgt.title weighted tree dataset
+w.ds_tree_wgt.numEntries 6
+w.ds_tree_wgt.sumEntries 10.199999999999999
+w.ds_tree_wgt.weighted 1
+w.ds_tree_wgt.weightVar evt_w
+w.ds_tree_wgt.weights 0.75 1.55 1.25 2.1499999999999999 1.75 2.75
+w.ds_tree_wgt.werr_lo 0 0 0 0 0 0
+w.ds_tree_wgt.werr_hi 0 0 0 0 0 0
+w.ds_tree_wgt.col.mass 108 115.5 123 130.5 138 145.5
+w.ds_tree_wgt.col.channel 0 1 0 1 0 1
+standalone_dh.name standalone_dh
+standalone_dh.title variable binned standalone hist
+standalone_dh.numEntries 4
+standalone_dh.sumEntries 43.5
+standalone_dh.weights 5.5 10.5 15.5 12
+standalone_dh.sumw2 4 8 12 0
+standalone_dh.bin_errors 2 2.8284271247461903 3.4641016151377544 0
+standalone_dh.bin_volumes 20 30 50 100
+standalone_dh_range.name standalone_dh_range
+standalone_dh_range.title range-binned hist
+standalone_dh_range.numEntries 1
+standalone_dh_range.sumEntries 7.5
+standalone_dh_range.weights 7.5
+standalone_dh_range.sumw2 2.25
+standalone_dh_range.bin_errors 1.5
+standalone_dh_range.bin_volumes 6
+standalone_ds_vec.name standalone_ds_vec
+standalone_ds_vec.title weighted vector dataset
+standalone_ds_vec.numEntries 6
+standalone_ds_vec.sumEntries 17.100000000000001
+standalone_ds_vec.weighted 1
+standalone_ds_vec.weightVar evt_w
+standalone_ds_vec.weights 1.5 2.3999999999999999 2.5 3.2000000000000002 3.5 4
+standalone_ds_vec.werr_lo 0.25 -0.25 0.34999999999999998 -0.35000000000000003 0.45000000000000001 -0.45000000000000001
+standalone_ds_vec.werr_hi 0.25 0.39999999999999997 0.34999999999999998 0.5 0.45000000000000001 0.59999999999999998
+standalone_ds_vec.col.mass 104 112 120 128 136 144
+standalone_ds_vec.col.channel 0 1 0 1 0 1
+standalone_ds_tree.name standalone_ds_tree
+standalone_ds_tree.title standalone tree dataset
+standalone_ds_tree.numEntries 5
+standalone_ds_tree.sumEntries 10
+standalone_ds_tree.weighted 1
+standalone_ds_tree.weightVar evt_w
+standalone_ds_tree.weights 1 1.5 2 2.5 3
+standalone_ds_tree.werr_lo 0.20000000000000001 0.40000000000000002 0.60000000000000009 0.80000000000000004 1
+standalone_ds_tree.werr_hi 0.20000000000000001 0.40000000000000002 0.60000000000000009 0.80000000000000004 1
+standalone_ds_tree.col.mass 105 115 125 135 145
+standalone_ds_tree.col.channel 0 1 0 1 0
+standalone_formula.expr x[0]*x[1]+x[2]
+w.sig_yield.expr @0*@1*@2
+w.bkg_yield.expr @0*(1.0+0.1*@1)
+standalone_histpdf.intOrder 2
+standalone_histpdf.unitNorm 0
+standalone_histpdf.cdfBoundaries 1
+standalone_histpdf.dhSumEntries 30.199999999999999
+standalone_htr.name standalone_htr
+standalone_htr.nullP 0.29999999999999999
+standalone_htr.altP 0.59090909090909094
+standalone_htr.nullPErr 0.14491376746189438
+standalone_htr.altPErr 0.16297449415632245
+standalone_htr.tsData 1.8999999999999999
+standalone_htr.CLb 0.59090909090909094
+standalone_htr.CLsb 0.29999999999999999
+standalone_htr.CLs 0.50769230769230766
+standalone_htr.flags 1 1
+standalone_htr_alt.name standalone_htr_alt
+standalone_htr_alt.nullP 0.62
+standalone_htr_alt.altP 0.031
+standalone_htr_alt.nullPErr 0.014999999999999999
+standalone_htr_alt.altPErr 0.0040000000000000001
+standalone_htr_alt.tsData -1.8500000000000001
+standalone_htr_alt.CLb 0.62
+standalone_htr_alt.CLsb 0.031
+standalone_htr_alt.CLs 0.050000000000000003
+standalone_htr_alt.flags 0 0
+standalone_htir_asym.name standalone_htir_asym
+standalone_htir_asym.CL 0.94999999999999996
+standalone_htir_asym.nPoints 10
+standalone_htir_asym.upperLimit 7.0145290457202947
+standalone_htir_asym.upperLimitErr 0
+standalone_htir_asym.lowerLimit 0
+standalone_htir_asym.lowerLimitErr 0
+standalone_htir_asym.expM2 2.3329409399133221
+standalone_htir_asym.expM1 3.4061136796189966
+standalone_htir_asym.exp0 4.9642469182510132
+standalone_htir_asym.expP1 7.6195290982399442
+standalone_htir_asym.expP2 11.473748033787921
+standalone_htir_asym.x 0.5 2.1111111111111112 3.7222222222222223 5.333333333333333 6.9444444444444446 8.5555555555555554 10.166666666666666 11.777777777777779 13.388888888888889 15
+standalone_htir_asym.y 0.82240675991738299 0.57711137098040755 0.29634881850424716 0.13063930334118715 0.05142906504827556 0.018576329958646928 0.0062733280291447924 0.0020075010237958521 0.000614771403225036 0.00018150692426081801
+standalone_htir_toy.name standalone_htir_toy
+standalone_htir_toy.CL 0.94999999999999996
+standalone_htir_toy.nPoints 6
+standalone_htir_toy.upperLimit 3.3600014408878836
+standalone_htir_toy.upperLimitErr 0
+standalone_htir_toy.lowerLimit 0
+standalone_htir_toy.lowerLimitErr 0
+standalone_htir_toy.expM2 1.0595480619135589
+standalone_htir_toy.expM1 2.1839709705823385
+standalone_htir_toy.exp0 3.2467340160528204
+standalone_htir_toy.expP1 3.7718858726313162
+standalone_htir_toy.expP2 3.9609547821328102
+standalone_htir_toy.x 0.5 1.5 2.5 3.5 4.5 5.5
+standalone_htir_toy.y 1 0.64285714285714279 0.35714285714285715 0 0 0

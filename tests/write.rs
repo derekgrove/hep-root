@@ -521,7 +521,7 @@ fn inconsistent_graphs_and_profiles_are_refused() {
     let p = || Profile::new("p", "", Axis::Fixed { bins: 2, min: 0.0, max: 2.0 });
     let mut wrong = p();
     wrong.histogram.class = HistogramClass::TH1F;
-    assert!(add(wrong).contains("the base of a profile is a TH1D or a TH2D, not a TH1F"));
+    assert!(add(wrong).contains("the base of a profile is a TH1D, TH2D, or TH3D, not a TH1F"));
     let mut wrong = p();
     wrong.histogram.sumw2.clear();
     assert!(add(wrong).contains("0 sums of weight times y squared (the base's sumw2) for 4 cells"));

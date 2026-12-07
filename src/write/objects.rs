@@ -1,5 +1,5 @@
-//! Additional ROOT object writers: `TEfficiency` (version 2), `TParameter<T>` (version 2), and `TObjString`
-//! (version 1), streamed as ROOT 6.38 writes them.
+//! Additional ROOT object writers: `TEfficiency` (version 2), `TParameter<T>` (version 2), `TObjString`
+//! (version 1), and `TNamed` (version 1), streamed as ROOT 6.38 writes them.
 
 use super::buf::{Buf, Classes, MUST_CLEANUP};
 use super::histogram::Histogram;
@@ -362,6 +362,52 @@ impl ObjString {
 impl From<&crate::analysis::ObjString> for ObjString {
     fn from(s: &crate::analysis::ObjString) -> Self {
         ObjString { value: s.value.clone(), unique_id: s.unique_id }
+    }
+}
+
+/// A `TNamed` (version 1): `TObject` followed by `fName` and `fTitle`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Named {
+    /// Key name and `TNamed::fName`: not empty, without `/`.
+    pub name: String,
+    /// `TNamed::fTitle`.
+    pub title: String,
+}
+
+impl Named {
+    pub fn new(name: impl Into<String>, title: impl Into<String>) -> Self {
+        Named { name: name.into(), title: title.into() }
+    }
+
+    pub(crate) fn check(&self) -> Result<(), WriteError> {
+        self.check_with_key_name(&self.name)
+    }
+
+    pub(crate) fn check_with_key_name(&self, key_name: &str) -> Result<(), WriteError> {
+        check_name(key_name, "Named")?;
+        check_key("TNamed", key_name, &self.title)?;
+        let size = 16u64
+            .saturating_add(super::buf::string_len(&self.name) as u64)
+            .saturating_add(super::buf::string_len(&self.title) as u64);
+        if size > MAX_OBJECT_SIZE as u64 {
+            return Err(WriteError::Invalid(format!(
+                "Named {key_name:?}: its record takes {size} bytes; an object holds at most {MAX_OBJECT_SIZE}"
+            )));
+        }
+        Ok(())
+    }
+
+    /// The `TNamed` record (version 1).
+    pub(crate) fn record(&self) -> Vec<u8> {
+        let mut b = Buf::default();
+        b.tnamed(&self.name, &self.title, 0);
+        b.0
+    }
+}
+
+impl From<&crate::analysis::Named> for Named {
+    fn from(n: &crate::analysis::Named) -> Self {
+        Named { name: n.name.clone(), title: n.title.clone() }
     }
 }
 

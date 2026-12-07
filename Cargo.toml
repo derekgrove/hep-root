@@ -1,7 +1,7 @@
 [package]
 name = "hep-root"
-version = "0.5.0"
-description = "ROOT files in pure Rust: read and write trees, RNTuples, histograms, profiles, efficiencies, graphs, analysis objects and RooFit fit results and workspaces, locally or by byte range from anywhere"
+version = "0.6.0"
+description = "ROOT files in pure Rust: read, write, merge (hadd-style), and convert TTrees, Format 1.0 RNTuples, histograms, profiles, efficiencies, graphs, analysis objects, and RooFit/RooStats workspaces without ROOT"
 keywords = ["root", "cern", "hep", "ttree", "physics"]
 categories = ["science", "parser-implementations", "encoding"]
 readme = "README.md"
@@ -13,6 +13,14 @@ rust-version = "1.87"
 license = "MIT"
 # The fuzz crate (cargo-fuzz, nightly), Python bindings (maturin), GitHub workflows, and local avatar assets are not part of the crates.io package.
 exclude = ["fuzz", ".avatar", "python", ".github"]
+
+[features]
+cli = []
+
+[[bin]]
+name = "hep-root"
+path = "src/bin/hep-root.rs"
+required-features = ["cli"]
 
 [dependencies]
 thiserror = "2"

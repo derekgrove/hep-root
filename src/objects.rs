@@ -39,6 +39,20 @@ pub enum ObjectKind {
     Variables,
     /// A `RooWorkspace` (`RootFile::workspace_at`).
     Workspace,
+    /// A `RooDataHist` (`RootFile::data_hist_at`).
+    DataHist,
+    /// A `RooDataSet` (`RootFile::data_set_at`).
+    DataSet,
+    /// A `RooHistPdf` (`RootFile::hist_pdf_at`).
+    HistPdf,
+    /// A `RooFormulaVar` (`RootFile::formula_var_at`).
+    FormulaVar,
+    /// A `RooStats::ModelConfig` (`RootFile::model_config_at`).
+    ModelConfig,
+    /// A `RooStats::HypoTestResult` (`RootFile::hypo_test_result_at`).
+    HypoTestResult,
+    /// A `RooStats::HypoTestInverterResult` (`RootFile::hypo_test_inverter_result_at`).
+    HypoTestInverterResult,
     /// A `TParameter<T>` (`RootFile::parameter_at`).
     Parameter,
     /// A `TObjString` (`RootFile::obj_string_at`).
@@ -100,6 +114,20 @@ pub fn classify(class: &str) -> ObjectKind {
         ObjectKind::Variables
     } else if class == "RooWorkspace" {
         ObjectKind::Workspace
+    } else if class == "RooDataHist" {
+        ObjectKind::DataHist
+    } else if class == "RooDataSet" {
+        ObjectKind::DataSet
+    } else if class == "RooHistPdf" {
+        ObjectKind::HistPdf
+    } else if class == "RooFormulaVar" {
+        ObjectKind::FormulaVar
+    } else if class == "RooStats::ModelConfig" {
+        ObjectKind::ModelConfig
+    } else if class == "RooStats::HypoTestResult" {
+        ObjectKind::HypoTestResult
+    } else if class == "RooStats::HypoTestInverterResult" {
+        ObjectKind::HypoTestInverterResult
     } else if is_parameter(class) {
         ObjectKind::Parameter
     } else if class == "TObjString" {
@@ -252,6 +280,13 @@ mod tests {
         assert_eq!(classify("RooArgSet"), ObjectKind::Variables);
         assert_eq!(classify("RooArgList"), ObjectKind::Variables);
         assert_eq!(classify("RooWorkspace"), ObjectKind::Workspace);
+        assert_eq!(classify("RooDataHist"), ObjectKind::DataHist);
+        assert_eq!(classify("RooDataSet"), ObjectKind::DataSet);
+        assert_eq!(classify("RooHistPdf"), ObjectKind::HistPdf);
+        assert_eq!(classify("RooFormulaVar"), ObjectKind::FormulaVar);
+        assert_eq!(classify("RooStats::ModelConfig"), ObjectKind::ModelConfig);
+        assert_eq!(classify("RooStats::HypoTestResult"), ObjectKind::HypoTestResult);
+        assert_eq!(classify("RooStats::HypoTestInverterResult"), ObjectKind::HypoTestInverterResult);
         assert_eq!(classify("TParameter<double>"), ObjectKind::Parameter);
         assert_eq!(classify("TParameter<Long64_t>"), ObjectKind::Parameter);
         assert_eq!(classify("TParameter<bool>"), ObjectKind::Parameter);
@@ -269,7 +304,7 @@ mod tests {
         assert_eq!(classify("THnSparseD"), ObjectKind::SparseHistogram);
         assert_eq!(classify("THnT<double>"), ObjectKind::NdHistogram);
         assert_eq!(classify("THnD"), ObjectKind::NdHistogram);
-        for class in ["RooRealVar", "RooDataSet", "TCanvas", "TF1", "TH2Poly", "TH1K"] {
+        for class in ["RooRealVar", "RooGaussian", "TCanvas", "TF1", "TH2Poly", "TH1K"] {
             assert_eq!(classify(class), ObjectKind::NotRead, "{class}");
         }
         for class in ["TH1", "TH4D", "TH1X", "TH12D", "", "MyClass", "TGraph2", "TProfile1D"] {
