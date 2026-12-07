@@ -22,6 +22,7 @@ import io
 import math
 import os
 import re
+import shutil
 import socketserver
 import tempfile
 import threading
@@ -90,7 +91,10 @@ class _RangeHTTPRequestHandler(http.server.BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header("Content-Length", str(total))
         self.end_headers()
-        self.wfile.write(self.file_bytes)
+        try:
+            self.wfile.write(self.file_bytes)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
 
 
 class _ReusableTCPServer(socketserver.ThreadingTCPServer):
@@ -590,12 +594,20 @@ class TestMergeConvertParquetThreadsAndUpdater(unittest.TestCase):
             tc.decompression_threads = 1
             self.assertEqual(tc.decompression_threads, 1)
             np.testing.assert_array_equal(tc.array("x"), np.concatenate([x, x]))
+            tc_multi = tc.arrays(["x", "y", "z"], start=10, stop=n + 25)
+            np.testing.assert_array_equal(tc_multi["x"], np.concatenate([x, x])[10 : n + 25])
+            np.testing.assert_array_equal(tc_multi["y"], np.concatenate([y, y])[10 : n + 25])
+            np.testing.assert_array_equal(tc_multi["z"], np.concatenate([z, z])[10 : n + 25])
 
             nc = hep_root.RNTupleChain([p, p], "NT", threads=4)
             self.assertEqual(nc.decompression_threads, 4)
             nc.decompression_threads = 2
             self.assertEqual(nc.decompression_threads, 2)
             np.testing.assert_array_equal(nc.array("x"), np.concatenate([x, x]))
+            nc_multi = nc.arrays(["x", "y", "z"], start=10, stop=n + 25)
+            np.testing.assert_array_equal(nc_multi["x"], np.concatenate([x, x])[10 : n + 25])
+            np.testing.assert_array_equal(nc_multi["y"], np.concatenate([y, y])[10 : n + 25])
+            np.testing.assert_array_equal(nc_multi["z"], np.concatenate([z, z])[10 : n + 25])
 
     def test_file_updater_parity_profiles_1d_2d_3d_graph_named(self) -> None:
         with tempfile.TemporaryDirectory() as tmp:
@@ -729,6 +741,36 @@ class TestCli(unittest.TestCase):
 
             rc, out, _ = self._run_cli(["diff", str(fa), str(fb), "--exit-code"])
             self.assertEqual(rc, 1)
+
+            # --tol suppresses small histogram/parameter differences
+            fc = Path(tmp) / "c.root"
+            with hep_root.FileWriter(fc) as fw:
+                fw.write_histogram("", "h", [(2, 0.0, 2.0)], [1.0, 2.0 + 1e-6])
+                fw.write_parameter("", "p", 1)
+            rc, out, _ = self._run_cli(["diff", str(fa), str(fc), "--tol", "1e-4", "--exit-code"])
+            self.assertEqual(rc, 0)
+            self.assertIn("No differences found.", out)
+
+            # ls --max-depth and eff --all-bins
+            rc, out, _ = self._run_cli(["ls", str(VECTORS / "objects.root"), "--max-depth", "0"])
+            self.assertEqual(rc, 0)
+            self.assertNotIn("eff/e1", out)
+            rc, out, _ = self._run_cli(["eff", str(VECTORS / "objects.root"), "eff/e1", "--all-bins"])
+            self.assertEqual(rc, 0)
+            self.assertIn("underflow", out)
+            self.assertIn("overflow", out)
+
+            # merge --skip-unsupported on a file containing RooFit keys + a histogram
+            mixed = Path(tmp) / "mixed.root"
+            shutil.copy2(VECTORS / "roofit-6.38.root", mixed)
+            with hep_root.FileUpdater(mixed) as upd:
+                upd.write_histogram("", "h_yield", [(2, 0.0, 2.0)], [3.0, 5.0])
+            merged_skip = Path(tmp) / "merged_skip.root"
+            rc, out, _ = self._run_cli(["merge", str(merged_skip), str(mixed), str(mixed), "--skip-unsupported"])
+            self.assertEqual(rc, 0)
+            self.assertIn("skipped", out)
+            with hep_root.open(merged_skip) as f:
+                np.testing.assert_allclose(f.histogram("h_yield").values(), [6.0, 10.0])
 
             # diff workspaces (w vs w_alt via two files, or roofit-6.38 vs roofit-6.34)
             rc, out, _ = self._run_cli(["diff", str(VECTORS / "roofit-6.38.root"), str(VECTORS / "roofit-6.34.root")])

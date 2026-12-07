@@ -29,10 +29,13 @@ jobs:
       - run: rustup toolchain install $RUST --profile minimal --component clippy && rustup default $RUST
       - run: cargo test --all-targets --locked
       - run: cargo test --all-targets --features cli --locked
+      - run: cargo test --all-targets --features cli,remote --locked
       - run: cargo test --doc --locked
+      - run: cargo test --doc --features remote --locked
       - run: cargo clippy --all-targets --features cli --locked -- -D warnings
-      - run: RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
-      - run: cargo build --release --examples --features cli --bins --locked
+      - run: cargo clippy --all-targets --features cli,remote --locked -- -D warnings
+      - run: RUSTDOCFLAGS="-D warnings" cargo doc --features remote --no-deps --locked
+      - run: cargo build --release --examples --features cli,remote --bins --locked
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: oracle-examples
@@ -97,7 +100,7 @@ jobs:
       - run: python -m unittest discover -v tests
         working-directory: python
       # Then install optional ecosystem packages and run the full interop suite.
-      - run: pip install awkward pyarrow fsspec
+      - run: pip install awkward pyarrow polars fsspec
       - run: python -m unittest discover -v tests
         working-directory: python
 

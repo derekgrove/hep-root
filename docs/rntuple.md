@@ -2,47 +2,50 @@
 
 ## Reading Format 1.0 RNTuples
 
-`rntuple_at` opens any Format 1.0 `ROOT::RNTuple` (ROOT 6.34+): its name, description, entry count, clusters, embedded streamer infos, and field tree. `read_field` and `read_fields` read any field (or subfield by dotted name) over an entry range, fetching only needed pages in one coalesced read per level of nesting and decompressing/decoding pages in parallel across threads.
+`rntuple_at` opens a Format 1.0 `ROOT::RNTuple` (written by ROOT 6.34 and later), returning its name, description, entry count, clusters, embedded streamer infos, and field tree. `read_field` and `read_fields` read top-level or dotted-path subfields over an entry range, fetching only the required pages in one coalesced read per level of collection nesting (two when pages span chunked multi-key blobs) and decompressing pages in parallel.
 
-Values return as `FieldData`:
+Decoded values are returned as `FieldData`:
 
 - Numbers (`Values`), strings (`Strings`), collections (`Collection`), records (`Record`), optionals (`Optional`), fixed-size arrays (`Array`), variants (`Variant`), and `Structure::Streamer` objects (`Streamed`, decoded via `members::StreamerTable`).
-- Every XXH3-64 checksum is verified, every Format 1.0 column encoding is decoded (plain, split, zigzag, delta, half-precision, truncated and quantized reals, bits), multi-key chunked blobs exceeding `max_key_size` are reassembled transparently, and schema extensions, projected fields, and multiple column representations read identically to ROOT 6.38.
+- Every XXH3-64 checksum carried by the format (anchor, header/footer envelopes, and per-page checksums when present) is verified.
+- All Format 1.0 column encodings are decoded (plain, split, zigzag, delta, half-precision, truncated and quantized reals, bits), multi-key chunked blobs exceeding `fMaxKeySize` are reassembled transparently, and schema extensions, projected fields, and multiple column representations match ROOT 6.38.
 
-```rust
+```rust,no_run
 use hep_root::{FieldData, LocalFile, RootFile};
 
 fn main() -> Result<(), hep_root::Error> {
-    let file = RootFile::open(LocalFile::open("tests/vectors/rntuple_projected.root")?)?;
-    let ntuple = file.rntuple_at("projected")?;
-    let jet_pt = file.read_field(&ntuple, "jet_pt", 0, ntuple.entries)?.into_values().expect("numbers");
-    assert_eq!(jet_pt.counts.as_deref(), Some(&[0, 1, 2, 3, 0, 1, 2, 3, 0, 1, 2, 3][..]));
-    let FieldData::Collection { offsets, items } = file.read_field(&ntuple, "jets", 4, 8)? else { unreachable!() };
-    assert_eq!(offsets, [0, 0, 1, 3, 6]);
-    assert!(matches!(*items, FieldData::Record { len: 6, .. }));
+    let file = RootFile::open(LocalFile::open("events_rntuple.root")?)?;
+    let ntuple = file.rntuple_at("Events")?;
+
+    let cols = file.read_fields(&ntuple, &["event", "Jet_pt"], 0, ntuple.entries.min(1000))?;
+    if let FieldData::Collection { offsets, items } = &cols[1] {
+        println!("{} events, {} jets", offsets.len() - 1, items.len());
+    }
     Ok(())
 }
 ```
 
-Refused cleanly with `Error::Unsupported` naming the feature: the pre-release format (`ROOT::Experimental::RNTuple`), format epoch above 1, unknown feature flags, sharded clusters, and non-file-range locators (DAOS).
+The pre-release `ROOT::Experimental::RNTuple` format (0.x), format epochs above 1, unknown feature flags, sharded clusters, and non-file-range locators (such as DAOS) are refused with `Error::Unsupported`.
 
 ## Writing Format 1.0 RNTuples
 
-Pure-Rust Format 1.0 writing is provided by:
+Format 1.0 writing is available through:
 
 - `rntuple::RNTupleFileWriter` for standalone files, and
 - `FileWriter::create_rntuple` / `FileUpdater::create_rntuple` for writing RNTuples alongside `TTree`s and histograms in the same `TFile`.
 
-Supported schemas include scalars, strings, `std::vector` / `ROOT::RVec` (including nested collections), records/structs, `std::pair`/`std::tuple`, fixed arrays, optionals, multi-cluster and multi-cluster-group streaming writes, standard column encodings (plain, split, zigzag, delta, index32/64), XXH3-64 checksums, and `None`/`Zlib`/`Lz4`/`Zstd` compression.
+Supported writable schemas cover fundamental scalar types (`bool`, `char`, `std::byte`, 8–64-bit signed/unsigned integers, `float`, `double`), `std::string`, `std::vector<T>`, `ROOT::VecOps::RVec<T>` (including nested collections), records/structs (`std::pair`, `std::tuple`, named or untyped records), fixed-size arrays (`std::array<T, N>`), and `std::optional<T>`, with plain or split/zigzag/delta encodings, multi-cluster and multi-cluster-group streaming writes, per-page XXH3-64 checksums, and `None`/`Zlib`/`Lz4`/`Zstd` compression.
 
-## Streaming `TTree` / `TreeChain` → Format 1.0 `ROOT::RNTuple`
+`std::variant`, `std::bitset`, projected fields, schema extensions, `Structure::Streamer`, and truncated/quantized/half-precision real column encodings are currently read-only.
 
-`tree_to_rntuple`, `tree_to_rntuple_file`, `chain_to_rntuple`, and `chain_to_rntuple_file` stream `TTree`s (or multi-file `TreeChain`s) directly into Format 1.0 `ROOT::RNTuple`s in bounded entry batches (`ConvertOptions`):
+## Streaming `TTree` / `TreeChain` to Format 1.0 `ROOT::RNTuple`
 
-- Converts all 11 scalar numeric/boolean types (including `Float16_t` → `F32` and `Double32_t` → `F64`), fixed arrays, counted jagged arrays, `std::vector<T>`, nested numeric vectors, strings (`std::string`, `TString`, `TLeafC`), and `std::vector<std::string>` / `std::vector<TString>`.
-- Configurable compression (`None`, `Zlib`, `Lz4`, `Zstd`), `cluster_entries`, `page_size`, `batch_entries`, branch subset filtering, jagged container (`JaggedContainer::StdVector` or `JaggedContainer::RVec`), and `UnsupportedBranchPolicy::{Error, Skip}`.
+`tree_to_rntuple`, `tree_to_rntuple_file`, `chain_to_rntuple`, and `chain_to_rntuple_file` convert `TTree`s or multi-file `TreeChain`s into Format 1.0 `ROOT::RNTuple`s in bounded entry batches (`ConvertOptions`):
 
-```rust
+- Converts all 11 scalar numeric and boolean types (unpacking `Float16_t` to `f32` and `Double32_t` to `f64`), fixed-size arrays, counted jagged arrays, `std::vector<T>`, nested numeric vectors, strings (`std::string`, `TString`, `TLeafC`), and string vectors (`std::vector<std::string>`, `std::vector<TString>`).
+- Configurable options include `compression` (`None`, `Zlib`, `Lz4`, `Zstd`), `cluster_entries`, `page_size`, `batch_entries`, branch subset selection, jagged container type (`JaggedContainer::StdVector` or `JaggedContainer::RVec`), and `UnsupportedBranchPolicy::{Error, Skip}`.
+
+```rust,no_run
 use hep_root::write::Compression;
 use hep_root::{tree_to_rntuple_file, ConvertOptions};
 
@@ -56,9 +59,9 @@ fn main() -> Result<(), hep_root::Error> {
 }
 ```
 
-## Parquet / Arrow interop (Python)
+## Parquet and Arrow interop (Python)
 
-With optional `pyarrow`, the Python package adds streaming Parquet conversion alongside `tree_to_rntuple`:
+With optional `pyarrow`, the Python package provides streaming conversion between Format 1.0 `ROOT::RNTuple` and Apache Parquet:
 
 ```python
 import hep_root

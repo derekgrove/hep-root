@@ -96,6 +96,20 @@ pub struct TreeChain<S: ByteSource> {
     decompression_threads: AtomicUsize,
 }
 
+#[cfg(feature = "remote")]
+impl TreeChain<crate::remote::AnySource> {
+    /// Open a chain over local paths and/or remote URLs (`root://`, `davs://`, `https://`,
+    /// `http://`), sharing one [`crate::remote::RemoteClient`] across all remote files.
+    pub fn open_any<L: AsRef<str>>(
+        locations: &[L],
+        tree_path: impl Into<String>,
+        options: &crate::remote::RemoteOptions,
+    ) -> Result<Self> {
+        let sources = crate::remote::AnySource::open_many(locations, options)?;
+        Self::open(sources, tree_path)
+    }
+}
+
 impl<S: ByteSource> TreeChain<S> {
     /// Open `sources` in order as a chain of trees at `tree_path` (top-level name or `dir/sub/name`).
     pub fn open(sources: Vec<S>, tree_path: impl Into<String>) -> Result<Self> {
@@ -245,6 +259,44 @@ impl<S: ByteSource> TreeChain<S> {
         Ok(acc.expect("non-empty slices"))
     }
 
+    /// Read multiple numeric branches across global entries `first..last`, coalescing I/O and
+    /// decompressing baskets in parallel across all requested branches within each file.
+    pub fn read_branches(&self, branch_paths: &[&str], first: i64, last: i64) -> Result<Vec<Values>> {
+        let slices = self.slices(first, last)?;
+        if branch_paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        if slices.is_empty() {
+            if !self.files.is_empty() {
+                let tree = self.tree(0)?;
+                let branches = branch_paths
+                    .iter()
+                    .map(|&p| tree.branch(p).ok_or_else(|| Error::BranchNotFound(p.to_string())))
+                    .collect::<Result<Vec<_>>>()?;
+                return self.files[0].read_branches(&branches, 0, 0);
+            }
+            return Err(Error::BranchNotFound(branch_paths[0].to_string()));
+        }
+        let mut acc: Option<Vec<Values>> = None;
+        for (idx, lo, hi) in slices {
+            let tree = self.tree(idx)?;
+            let branches = branch_paths
+                .iter()
+                .map(|&p| tree.branch(p).ok_or_else(|| Error::BranchNotFound(p.to_string())))
+                .collect::<Result<Vec<_>>>()?;
+            let chunks = self.files[idx].read_branches(&branches, lo, hi)?;
+            match &mut acc {
+                Some(dsts) => {
+                    for ((dst, chunk), &path) in dsts.iter_mut().zip(chunks).zip(branch_paths) {
+                        extend_values(dst, chunk, path)?;
+                    }
+                }
+                None => acc = Some(chunks),
+            }
+        }
+        Ok(acc.expect("non-empty slices"))
+    }
+
     /// Read nested numeric vector branch `branch_path` across global entries `first..last`.
     pub fn read_nested_range(&self, branch_path: &str, first: i64, last: i64) -> Result<NestedValues> {
         let slices = self.slices(first, last)?;
@@ -351,6 +403,20 @@ pub struct RNTupleChain<S: ByteSource> {
     file_entries: Vec<u64>,
     starts: Vec<u64>,
     decompression_threads: AtomicUsize,
+}
+
+#[cfg(feature = "remote")]
+impl RNTupleChain<crate::remote::AnySource> {
+    /// Open a Format 1.0 `ROOT::RNTuple` chain over local paths and/or remote URLs (`root://`,
+    /// `davs://`, `https://`, `http://`), sharing one [`crate::remote::RemoteClient`].
+    pub fn open_any<L: AsRef<str>>(
+        locations: &[L],
+        ntuple_path: impl Into<String>,
+        options: &crate::remote::RemoteOptions,
+    ) -> Result<Self> {
+        let sources = crate::remote::AnySource::open_many(locations, options)?;
+        Self::open(sources, ntuple_path)
+    }
 }
 
 impl<S: ByteSource> RNTupleChain<S> {
@@ -485,6 +551,34 @@ impl<S: ByteSource> RNTupleChain<S> {
             match &mut acc {
                 Some(dst) => dst.extend_checked(chunk)?,
                 None => acc = Some(chunk),
+            }
+        }
+        Ok(acc.expect("non-empty slices"))
+    }
+
+    /// Read multiple fields across global entries `first..last`, coalescing page I/O and
+    /// decompressing pages in parallel across all requested fields within each file.
+    pub fn read_fields(&self, field_paths: &[&str], first: u64, last: u64) -> Result<Vec<FieldData>> {
+        let slices = self.slices(first, last)?;
+        if field_paths.is_empty() {
+            return Ok(Vec::new());
+        }
+        if slices.is_empty() {
+            if !self.files.is_empty() {
+                return self.files[0].read_fields(&self.ntuples[0], field_paths, 0, 0);
+            }
+            return Err(Error::KeyNotFound(format!("empty RNTupleChain has no field {}", field_paths[0])));
+        }
+        let mut acc: Option<Vec<FieldData>> = None;
+        for (idx, lo, hi) in slices {
+            let chunks = self.files[idx].read_fields(&self.ntuples[idx], field_paths, lo, hi)?;
+            match &mut acc {
+                Some(dsts) => {
+                    for (dst, chunk) in dsts.iter_mut().zip(chunks) {
+                        dst.extend_checked(chunk)?;
+                    }
+                }
+                None => acc = Some(chunks),
             }
         }
         Ok(acc.expect("non-empty slices"))

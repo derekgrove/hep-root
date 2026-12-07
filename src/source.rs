@@ -193,6 +193,45 @@ pub fn joined(ranges: &[(u64, usize)], gap: u64) -> Vec<(u64, usize)> {
     out.into_iter().map(|(first, last)| (first, (last - first) as usize)).collect()
 }
 
+/// Returns `true` if `location` is a remote storage URL (`root://`, `davs://`, `https://`, or `http://`).
+pub fn is_remote_url(location: &str) -> bool {
+    let Some((scheme, _)) = location.split_once("://") else {
+        return false;
+    };
+    scheme.eq_ignore_ascii_case("root")
+        || scheme.eq_ignore_ascii_case("davs")
+        || scheme.eq_ignore_ascii_case("https")
+        || scheme.eq_ignore_ascii_case("http")
+}
+
+/// If `location` is a `file://` URL, returns its local filesystem path (percent-decoded); otherwise `None`.
+pub fn strip_file_url(location: &str) -> Option<String> {
+    let (scheme, rest) = location.split_once("://")?;
+    if !scheme.eq_ignore_ascii_case("file") {
+        return None;
+    }
+    let path_raw = rest
+        .strip_prefix("localhost")
+        .filter(|r| r.is_empty() || r.starts_with('/'))
+        .unwrap_or(rest);
+    let mut bytes = Vec::with_capacity(path_raw.len());
+    let mut slice = path_raw.as_bytes();
+    while let Some((&b, tail)) = slice.split_first() {
+        slice = tail;
+        if b == b'%' && slice.len() >= 2 {
+            if let Ok(hex) = std::str::from_utf8(&slice[..2]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    bytes.push(val);
+                    slice = &slice[2..];
+                    continue;
+                }
+            }
+        }
+        bytes.push(b);
+    }
+    String::from_utf8(bytes).ok()
+}
+
 /// In-memory source for unit tests.
 pub struct MemorySource(pub Vec<u8>);
 

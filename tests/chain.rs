@@ -250,7 +250,43 @@ fn rntuple_chain_and_file_writer_and_updater_integration() {
     assert_eq!(extra.entries, 4);
     assert_eq!(rf2.read_field(&extra, "id", 0, 4).unwrap().into_values().unwrap().to_i32_vec().unwrap(), vec![10, 11, 12, 13]);
 
+    // Multi-field coalesced read matches individual read_field calls across files
+    let multi = chain.read_fields(&["id", "pts", "name"], 2, 8).unwrap();
+    assert_eq!(multi.len(), 3);
+    assert_eq!(multi[0], chain.read_field("id", 2, 8).unwrap());
+    assert_eq!(multi[1], chain.read_field("pts", 2, 8).unwrap());
+    assert_eq!(multi[2], chain.read_field("name", 2, 8).unwrap());
+    assert!(chain.read_fields(&[], 0, 5).unwrap().is_empty());
+    let empty_multi = chain.read_fields(&["id", "pts"], 3, 3).unwrap();
+    assert_eq!(empty_multi[0].clone().into_values().unwrap().to_i32_vec().unwrap().len(), 0);
+
     // Stats aggregation
     let stats = chain.stats();
     assert_eq!(stats.bytes, chain.file_stats().iter().map(|(_, s)| s.bytes).sum::<u64>());
+}
+
+#[test]
+fn tree_chain_read_branches_matches_single_reads() {
+    let f0 = make_tree_file(4, 0);
+    let f1 = make_tree_file(0, 4); // empty middle file
+    let f2 = make_tree_file(5, 10);
+    let f3 = make_tree_file(3, 100);
+    let chain = TreeChain::open(
+        vec![MemorySource(f0), MemorySource(f1), MemorySource(f2), MemorySource(f3)],
+        "sub/Events",
+    )
+    .unwrap();
+    let n = chain.entries();
+    assert_eq!(n, 12);
+
+    let cols = chain.read_branches(&["id", "jet_pt"], 2, 11).unwrap();
+    assert_eq!(cols.len(), 2);
+    assert_eq!(cols[0], chain.read_range("id", 2, 11).unwrap());
+    assert_eq!(cols[1], chain.read_range("jet_pt", 2, 11).unwrap());
+
+    assert!(chain.read_branches(&[], 0, n).unwrap().is_empty());
+    let empty = chain.read_branches(&["id", "jet_pt"], 5, 5).unwrap();
+    assert_eq!(empty.len(), 2);
+    assert!(empty[0].bytes.is_empty());
+    assert!(empty[1].bytes.is_empty());
 }

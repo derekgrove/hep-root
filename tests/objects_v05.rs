@@ -478,7 +478,12 @@ fn unsplit_tree_objects_and_vectors_match_root() {
         let p = obj.get_object("fP").unwrap();
         assert_eq!(
             [p.get_f64("fX").unwrap(), p.get_f64("fY").unwrap(), p.get_f64("fZ").unwrap(), obj.get_f64("fE").unwrap()],
-            [row[1].parse().unwrap(), row[2].parse().unwrap(), row[3].parse().unwrap(), row[4].parse().unwrap()],
+            [
+                row[1].parse::<f64>().unwrap(),
+                row[2].parse::<f64>().unwrap(),
+                row[3].parse::<f64>().unwrap(),
+                row[4].parse::<f64>().unwrap(),
+            ],
             "lv entry {i}"
         );
     }
@@ -492,7 +497,11 @@ fn unsplit_tree_objects_and_vectors_match_root() {
         let obj = all_v3[i].root();
         assert_eq!(
             [obj.get_f64("fX").unwrap(), obj.get_f64("fY").unwrap(), obj.get_f64("fZ").unwrap()],
-            [row[1].parse().unwrap(), row[2].parse().unwrap(), row[3].parse().unwrap()],
+            [
+                row[1].parse::<f64>().unwrap(),
+                row[2].parse::<f64>().unwrap(),
+                row[3].parse::<f64>().unwrap(),
+            ],
             "v3 entry {i}"
         );
     }
@@ -549,7 +558,12 @@ fn unsplit_tree_objects_and_vectors_match_root() {
             let base = 2 + j * 4;
             assert_eq!(
                 [p.get_f64("fX").unwrap(), p.get_f64("fY").unwrap(), p.get_f64("fZ").unwrap(), lv.get_f64("fE").unwrap()],
-                [row[base].parse().unwrap(), row[base + 1].parse().unwrap(), row[base + 2].parse().unwrap(), row[base + 3].parse().unwrap()],
+                [
+                    row[base].parse::<f64>().unwrap(),
+                    row[base + 1].parse::<f64>().unwrap(),
+                    row[base + 2].parse::<f64>().unwrap(),
+                    row[base + 3].parse::<f64>().unwrap(),
+                ],
                 "vlv[{i}][{j}]"
             );
         }
@@ -572,7 +586,11 @@ fn unsplit_tree_objects_and_vectors_match_root() {
             let base = 2 + j * 3;
             assert_eq!(
                 [v.get_f64("fX").unwrap(), v.get_f64("fY").unwrap(), v.get_f64("fZ").unwrap()],
-                [row[base].parse().unwrap(), row[base + 1].parse().unwrap(), row[base + 2].parse().unwrap()],
+                [
+                    row[base].parse::<f64>().unwrap(),
+                    row[base + 1].parse::<f64>().unwrap(),
+                    row[base + 2].parse::<f64>().unwrap(),
+                ],
                 "vv3[{i}][{j}]"
             );
         }

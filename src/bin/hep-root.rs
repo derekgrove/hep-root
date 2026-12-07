@@ -5,6 +5,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::env;
 use std::fmt;
 use std::io::{self, BufWriter, Write};
+#[cfg(not(feature = "remote"))]
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -14,9 +15,14 @@ use hep_root::write::Compression;
 use hep_root::{
     chain_to_rntuple_file, classify, merge_files, tree_to_rntuple_file, AnyHistogram, Axis,
     ByteSource, ConvertOptions, Efficiency, EfficiencyStatistic, FitResult, JaggedContainer,
-    LocalFile, MergeOptions, MetadataConflictPolicy, ObjectKind, ParameterValue, ProfileBins,
-    RootFile, UnsupportedBranchPolicy, Variable, WorkspaceDiff,
+    MergeOptions, MetadataConflictPolicy, ObjectKind, ParameterValue, ProfileBins, RootFile,
+    UnsupportedBranchPolicy, UnsupportedObjectPolicy, Variable, WorkspaceDiff,
 };
+
+#[cfg(feature = "remote")]
+type CliSource = hep_root::AnySource;
+#[cfg(not(feature = "remote"))]
+type CliSource = hep_root::LocalFile;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 const DEFAULT_MAX_DEPTH: usize = 32;
@@ -127,6 +133,7 @@ fn dispatch(args: &[String], out: &mut impl Write, diff_exit_mode: &mut bool) ->
         "diff" => cmd_diff(&args[1..], out, diff_exit_mode),
         "merge" => cmd_merge(&args[1..], out),
         "to-rntuple" => cmd_to_rntuple(&args[1..], out),
+        "proxy" => cmd_proxy(&args[1..], out),
         other => Err(CliError::Usage(format!(
             "unknown subcommand '{other}' (run 'hep-root --help' for usage)"
         ))),
@@ -149,6 +156,7 @@ COMMANDS:
     diff        Compare two ROOT files (keys, histograms, profiles, efficiencies, workspaces)
     merge       Merge multiple ROOT files (pure-Rust hadd with fast basket copy)
     to-rntuple  Convert TTree(s) to Format 1.0 ROOT::RNTuple
+    proxy       Inspect the local RFC 3820 VOMS grid proxy certificate (--features remote)
 
 Run 'hep-root <COMMAND> --help' for command-specific options.
 "
@@ -162,9 +170,20 @@ fn subcommand_usage(cmd: &str) -> Option<&'static str> {
         "diff" => DIFF_USAGE,
         "merge" => MERGE_USAGE,
         "to-rntuple" => TO_RNTUPLE_USAGE,
+        "proxy" => PROXY_USAGE,
         _ => return None,
     })
 }
+
+const PROXY_USAGE: &str = "\
+Inspect the local RFC 3820 VOMS grid proxy certificate
+
+USAGE:
+    hep-root proxy [PATH]
+
+OPTIONS:
+    -h, --help           Print help
+";
 
 const LS_USAGE: &str = "\
 List keys in a ROOT file
@@ -233,6 +252,7 @@ OPTIONS:
     --compression <codec>         Output codec: none | zlib | lz4 | zstd
     --level <N>                   Compression level (zlib/lz4: 1..=9, zstd: 1..=22)
     --on-conflict <policy>        Metadata conflict policy: keep-first | error (default: keep-first)
+    --skip-unsupported            Skip unsupported object classes instead of failing
     --no-fast-copy                Disable fast raw compressed-basket copying for TTrees
     --large-file-threshold <B>    Byte offset for automatic 64-bit TFile upgrade
     -h, --help                    Print help
@@ -357,10 +377,73 @@ fn parse_compression_spec(
     Ok(Some(comp))
 }
 
-fn open_root(path: &str) -> CliResult<RootFile<LocalFile>> {
-    let local = LocalFile::open(Path::new(path))
-        .map_err(|e| CliError::Runtime(format!("cannot open '{path}': {e}")))?;
-    RootFile::open(local).map_err(|e| CliError::Runtime(format!("cannot read '{path}': {e}")))
+fn open_root(path: &str) -> CliResult<RootFile<CliSource>> {
+    #[cfg(feature = "remote")]
+    {
+        let src = hep_root::AnySource::open(path)
+            .map_err(|e| CliError::Runtime(format!("cannot open '{path}': {e}")))?;
+        RootFile::open(src).map_err(|e| CliError::Runtime(format!("cannot read '{path}': {e}")))
+    }
+    #[cfg(not(feature = "remote"))]
+    {
+        if hep_root::source::is_remote_url(path) {
+            return Err(CliError::Runtime(format!(
+                "cannot open remote URL '{path}': rebuild with `--features cli,remote` (or use `pip install hep-root`)"
+            )));
+        }
+        let local = hep_root::LocalFile::open(Path::new(path))
+            .map_err(|e| CliError::Runtime(format!("cannot open '{path}': {e}")))?;
+        RootFile::open(local).map_err(|e| CliError::Runtime(format!("cannot read '{path}': {e}")))
+    }
+}
+
+fn cmd_proxy(args: &[String], out: &mut impl Write) -> CliResult<ExitCode> {
+    if args.iter().any(|a| a == "-h" || a == "--help") {
+        writeln!(
+            out,
+            "USAGE:\n    hep-root proxy [PATH]\n\nInspect the local (or specified) RFC 3820 VOMS grid proxy certificate."
+        )?;
+        return Ok(ExitCode::SUCCESS);
+    }
+    if args.len() > 1 {
+        return Err(CliError::Usage(
+            "expected at most one optional proxy path for 'proxy'".into(),
+        ));
+    }
+    #[cfg(feature = "remote")]
+    {
+        let st = hep_root::remote::inspect_proxy(args.first().map(String::as_str));
+        writeln!(out, "state:    {}", st.state)?;
+        writeln!(out, "usable:   {}", st.usable())?;
+        if let Some(p) = &st.path {
+            writeln!(out, "path:     {p}")?;
+        }
+        if let Some(id) = &st.identity {
+            writeln!(out, "identity: {id}")?;
+        }
+        if let Some(vo) = &st.organisation {
+            writeln!(out, "vo:       {vo}")?;
+        }
+        if let Some(exp) = &st.expires {
+            writeln!(out, "expires:  {exp}")?;
+        }
+        if let Some(w) = &st.warning {
+            writeln!(out, "warning:  {w}")?;
+        }
+        writeln!(out, "message:  {}", st.message)?;
+        Ok(if st.usable() {
+            ExitCode::SUCCESS
+        } else {
+            ExitCode::from(1)
+        })
+    }
+    #[cfg(not(feature = "remote"))]
+    {
+        let _ = (args, out);
+        Err(CliError::Runtime(
+            "'hep-root proxy' requires building with `--features cli,remote`".into(),
+        ))
+    }
 }
 
 fn format_bytes(bytes: u64) -> String {
@@ -516,7 +599,7 @@ fn is_dir_class(class: &str) -> bool {
 
 /// Discover all latest-cycle keys in the file matching `predicate` in deterministic depth-first order.
 fn discover_keys(
-    file: &RootFile<LocalFile>,
+    file: &RootFile<CliSource>,
     predicate: impl Fn(&Key) -> bool,
 ) -> CliResult<Vec<(String, Key)>> {
     let mut out = Vec::new();
@@ -525,7 +608,7 @@ fn discover_keys(
 
     #[allow(clippy::too_many_arguments)]
     fn walk(
-        file: &RootFile<LocalFile>,
+        file: &RootFile<CliSource>,
         prefix: &str,
         keys: &[Key],
         depth: usize,
@@ -680,7 +763,7 @@ fn cmd_ls(args: &[String], out: &mut impl Write) -> CliResult<ExitCode> {
 
     #[allow(clippy::too_many_arguments)]
     fn collect_ls(
-        file: &RootFile<LocalFile>,
+        file: &RootFile<CliSource>,
         prefix: &str,
         keys: &[Key],
         all_cycles: bool,
@@ -861,7 +944,7 @@ fn cmd_ls(args: &[String], out: &mut impl Write) -> CliResult<ExitCode> {
     Ok(ExitCode::SUCCESS)
 }
 
-fn tree_entries_for_key(file: &RootFile<LocalFile>, key: &Key) -> hep_root::Result<i64> {
+fn tree_entries_for_key(file: &RootFile<CliSource>, key: &Key) -> hep_root::Result<i64> {
     let (object, origin) = file.read_object(key)?;
     if key.class_name == "TTree" {
         if let Some(entries) = hep_root::tree::entries_from_start(&object) {
@@ -1632,13 +1715,13 @@ fn cmd_diff(
     }
 }
 
-fn collect_all_latest_keys(file: &RootFile<LocalFile>) -> CliResult<BTreeMap<String, Key>> {
+fn collect_all_latest_keys(file: &RootFile<CliSource>) -> CliResult<BTreeMap<String, Key>> {
     let mut map = BTreeMap::new();
     let mut visited: HashSet<u64> = HashSet::new();
     let mut dirs_opened = 0usize;
 
     fn walk(
-        file: &RootFile<LocalFile>,
+        file: &RootFile<CliSource>,
         prefix: &str,
         keys: &[Key],
         depth: usize,
@@ -2178,8 +2261,8 @@ fn format_workspace_diff(diff: &WorkspaceDiff, out: &mut Vec<String>) {
 }
 
 fn diff_matching_object(
-    file_a: &RootFile<LocalFile>,
-    file_b: &RootFile<LocalFile>,
+    file_a: &RootFile<CliSource>,
+    file_b: &RootFile<CliSource>,
     path: &str,
     ka: &Key,
     kb: &Key,
@@ -2431,6 +2514,7 @@ fn cmd_merge(args: &[String], out: &mut impl Write) -> CliResult<ExitCode> {
     let mut codec: Option<String> = None;
     let mut level: Option<u32> = None;
     let mut on_conflict = MetadataConflictPolicy::KeepFirst;
+    let mut unsupported_policy = UnsupportedObjectPolicy::Error;
     let mut fast_copy = true;
     let mut large_file_threshold: Option<u64> = None;
     let mut after_dd = false;
@@ -2450,6 +2534,11 @@ fn cmd_merge(args: &[String], out: &mut impl Write) -> CliResult<ExitCode> {
             }
             if arg == "--no-fast-copy" {
                 fast_copy = false;
+                i += 1;
+                continue;
+            }
+            if arg == "--skip-unsupported" {
+                unsupported_policy = UnsupportedObjectPolicy::Skip;
                 i += 1;
                 continue;
             }
@@ -2515,6 +2604,7 @@ fn cmd_merge(args: &[String], out: &mut impl Write) -> CliResult<ExitCode> {
 
     let mut opts = MergeOptions::default()
         .with_metadata_conflict(on_conflict)
+        .with_unsupported_policy(unsupported_policy)
         .with_fast_tree_copy(fast_copy);
 
     if let Some(comp) = parse_compression_spec(codec.as_deref(), level, None)? {
@@ -2542,6 +2632,9 @@ fn cmd_merge(args: &[String], out: &mut impl Write) -> CliResult<ExitCode> {
         report.trees_merged, report.trees_fast_copied, report.trees_reencoded
     )?;
     writeln!(out, "  rntuples:    {}", report.rntuples_merged)?;
+    if !report.objects_skipped.is_empty() {
+        writeln!(out, "  skipped:     {}", report.objects_skipped.len())?;
+    }
 
     Ok(ExitCode::SUCCESS)
 }
@@ -2557,12 +2650,29 @@ fn is_windows_drive_split(left: &str, right: &str) -> bool {
 }
 
 fn parse_input_tree_spec(spec: &str) -> Result<(String, String), String> {
-    let Some((file, tree)) = spec.rsplit_once(':') else {
+    // For URLs (scheme://authority/path:tree), ignore colons inside `scheme://authority`.
+    let search_start = if let Some(scheme_pos) = spec.find("://") {
+        let after_scheme = scheme_pos + 3;
+        match spec[after_scheme..].find('/') {
+            Some(rel) => after_scheme + rel,
+            None => {
+                return Err(format!(
+                    "invalid input '{spec}': missing :<tree> after remote URL"
+                ));
+            }
+        }
+    } else {
+        0
+    };
+    let tail = &spec[search_start..];
+    let Some((tail_left, tree)) = tail.rsplit_once(':') else {
         return Err(format!(
             "invalid input '{spec}': expected <in.root>:<tree>"
         ));
     };
-    if is_windows_drive_split(file, tree) {
+    let split_idx = search_start + tail_left.len();
+    let file = &spec[..split_idx];
+    if search_start == 0 && is_windows_drive_split(file, tree) {
         return Err(format!(
             "invalid input '{spec}': missing :<tree> after file path"
         ));
@@ -2821,6 +2931,20 @@ mod tests {
             parse_input_tree_spec("/tmp/run:1/data.root:dir/Events").unwrap(),
             ("/tmp/run:1/data.root".into(), "dir/Events".into())
         );
+        assert_eq!(
+            parse_input_tree_spec("root://cmseos.fnal.gov//store/data.root:Events").unwrap(),
+            ("root://cmseos.fnal.gov//store/data.root".into(), "Events".into())
+        );
+        assert_eq!(
+            parse_input_tree_spec("root://cmseos.fnal.gov:1094//store/data.root:dir/Events").unwrap(),
+            ("root://cmseos.fnal.gov:1094//store/data.root".into(), "dir/Events".into())
+        );
+        assert_eq!(
+            parse_input_tree_spec("https://eoscms.cern.ch:443/eos/data.root:Events").unwrap(),
+            ("https://eoscms.cern.ch:443/eos/data.root".into(), "Events".into())
+        );
+        assert!(parse_input_tree_spec("root://cmseos.fnal.gov:1094//store/data.root").is_err());
+        assert!(parse_input_tree_spec("https://eoscms.cern.ch:443/eos/data.root").is_err());
         assert!(parse_input_tree_spec("data.root").is_err());
         assert!(parse_input_tree_spec(r"C:\data\run.root").is_err());
         assert!(parse_input_tree_spec(":Events").is_err());

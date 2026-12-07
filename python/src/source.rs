@@ -6,12 +6,123 @@
 //! actual Python callback inside [`PyFileLikeSource`] briefly re-attaches via [`Python::attach`].
 
 use std::sync::Mutex;
+use std::time::Duration;
 
 use hep_root::source::MemorySource;
-use hep_root::{ByteSource, Error, LocalFile, Result};
-use pyo3::exceptions::{PyBaseException, PyOSError, PyTypeError};
+use hep_root::{ByteSource, Error, LocalFile, RemoteFile, RemoteOptions, Result};
+use pyo3::exceptions::{PyBaseException, PyOSError, PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyByteArray, PyBytes, PyList, PyMemoryView, PyTuple};
+use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList, PyMemoryView, PyTuple};
+
+/// Parse optional Python `storage_options` mapping into [`hep_root::RemoteOptions`].
+pub(crate) fn parse_remote_options(opts: Option<&Bound<'_, PyDict>>) -> PyResult<RemoteOptions> {
+    let mut out = RemoteOptions::default();
+    let Some(dict) = opts else {
+        return Ok(out);
+    };
+    if let Some(v) = dict.get_item("proxy")? {
+        if !v.is_none() {
+            out = out.with_proxy(v.extract::<String>()?);
+        }
+    }
+    if let Some(v) = dict.get_item("use_proxy")? {
+        if !v.is_none() && !v.extract::<bool>()? {
+            out = out.without_proxy();
+        }
+    }
+    if let Some(v) = dict.get_item("ca_dir")? {
+        if !v.is_none() {
+            out = out.with_ca_dir(v.extract::<String>()?);
+        }
+    }
+    for key in ["door", "door_override"] {
+        if let Some(v) = dict.get_item(key)? {
+            if !v.is_none() {
+                out = out.with_door_override(v.extract::<String>()?);
+            }
+        }
+    }
+    if let Some(v) = dict.get_item("headers")? {
+        if !v.is_none() {
+            let hdr_dict = v.cast::<PyDict>()?;
+            let mut headers = Vec::with_capacity(hdr_dict.len());
+            for (k, val) in hdr_dict.iter() {
+                headers.push((k.extract::<String>()?, val.extract::<String>()?));
+            }
+            out = out.with_headers(headers);
+        }
+    }
+    let mut connect_t = out.connect_timeout;
+    let mut read_t = out.read_timeout;
+    if let Some(v) = dict.get_item("timeout")? {
+        if !v.is_none() {
+            let secs = v.extract::<f64>()?;
+            if !secs.is_finite() || secs <= 0.0 {
+                return Err(PyValueError::new_err("storage_options['timeout'] must be > 0"));
+            }
+            let dur = Duration::from_secs_f64(secs);
+            read_t = dur;
+            connect_t = connect_t.min(dur);
+        }
+    }
+    if let Some(v) = dict.get_item("connect_timeout")? {
+        if !v.is_none() {
+            let secs = v.extract::<f64>()?;
+            if !secs.is_finite() || secs <= 0.0 {
+                return Err(PyValueError::new_err("storage_options['connect_timeout'] must be > 0"));
+            }
+            connect_t = Duration::from_secs_f64(secs);
+        }
+    }
+    if let Some(v) = dict.get_item("read_timeout")? {
+        if !v.is_none() {
+            let secs = v.extract::<f64>()?;
+            if !secs.is_finite() || secs <= 0.0 {
+                return Err(PyValueError::new_err("storage_options['read_timeout'] must be > 0"));
+            }
+            read_t = Duration::from_secs_f64(secs);
+        }
+    }
+    out = out.with_timeouts(connect_t, read_t);
+
+    if let Some(v) = dict.get_item("retry_delays")? {
+        if !v.is_none() {
+            let secs: Vec<f64> = v.extract()?;
+            let mut delays = Vec::with_capacity(secs.len());
+            for s in secs {
+                if !s.is_finite() || s < 0.0 {
+                    return Err(PyValueError::new_err("retry_delays entries must be >= 0"));
+                }
+                delays.push(Duration::from_secs_f64(s));
+            }
+            out = out.with_retry_delays(delays);
+        }
+    } else if let Some(v) = dict.get_item("retries")? {
+        if !v.is_none() {
+            let n = v.extract::<usize>()?;
+            let delays: Vec<Duration> = (0..n)
+                .map(|i| Duration::from_secs(1u64 << i.min(5)))
+                .collect();
+            out = out.with_retry_delays(delays);
+        }
+    }
+    if let Some(v) = dict.get_item("max_ranges")? {
+        if !v.is_none() {
+            out = out.with_max_ranges_per_request(v.extract::<usize>()?);
+        }
+    }
+    if let Some(v) = dict.get_item("concurrency")? {
+        if !v.is_none() {
+            out = out.with_max_concurrency(v.extract::<usize>()?);
+        }
+    }
+    if let Some(v) = dict.get_item("join_gap")? {
+        if !v.is_none() {
+            out = out.with_join_gap(v.extract::<u64>()?);
+        }
+    }
+    Ok(out)
+}
 
 /// Extract an owned `Vec<u8>` from any Python `bytes`, `bytearray`, or buffer-protocol object
 /// (such as `memoryview`) using safe PyO3 APIs (`#![forbid(unsafe_code)]`).
@@ -338,6 +449,8 @@ impl ByteSource for PyFileLikeSource {
 pub enum PySource {
     /// Zero-overhead positioned local file fast path.
     Local(LocalFile),
+    /// Native GIL-free remote HTTPS/WebDAV/WLCG (`root://`, `davs://`, `https://`, `http://`) source.
+    Remote(RemoteFile),
     /// In-memory byte buffer (`bytes` / `bytearray` / `memoryview`).
     Memory(NamedMemorySource),
     /// Arbitrary Python file-like, `fsspec`, or HTTP range-readable object.
@@ -348,6 +461,7 @@ impl ByteSource for PySource {
     fn len(&self) -> u64 {
         match self {
             PySource::Local(f) => f.len(),
+            PySource::Remote(r) => r.len(),
             PySource::Memory(m) => m.len(),
             PySource::PyFile(p) => p.len(),
         }
@@ -356,6 +470,7 @@ impl ByteSource for PySource {
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
         match self {
             PySource::Local(f) => f.read_at(offset, buf),
+            PySource::Remote(r) => r.read_at(offset, buf),
             PySource::Memory(m) => m.read_at(offset, buf),
             PySource::PyFile(p) => p.read_at(offset, buf),
         }
@@ -364,6 +479,7 @@ impl ByteSource for PySource {
     fn describe(&self) -> String {
         match self {
             PySource::Local(f) => f.describe(),
+            PySource::Remote(r) => r.describe(),
             PySource::Memory(m) => m.describe(),
             PySource::PyFile(p) => p.describe(),
         }
@@ -372,6 +488,7 @@ impl ByteSource for PySource {
     fn read_ranges(&self, ranges: &[(u64, usize)]) -> Result<Vec<Vec<u8>>> {
         match self {
             PySource::Local(f) => f.read_ranges(ranges),
+            PySource::Remote(r) => r.read_ranges(ranges),
             PySource::Memory(m) => m.read_ranges(ranges),
             PySource::PyFile(p) => p.read_ranges(ranges),
         }

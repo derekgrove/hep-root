@@ -10,10 +10,13 @@ test:
     - rustup component add clippy
     - cargo test --all-targets --locked
     - cargo test --all-targets --features cli --locked
+    - cargo test --all-targets --features cli,remote --locked
     - cargo test --doc --locked
+    - cargo test --doc --features remote --locked
     - cargo clippy --all-targets --features cli --locked -- -D warnings
-    - RUSTDOCFLAGS="-D warnings" cargo doc --no-deps --locked
-    - cargo build --release --examples --features cli --bins --locked
+    - cargo clippy --all-targets --features cli,remote --locked -- -D warnings
+    - RUSTDOCFLAGS="-D warnings" cargo doc --features remote --no-deps --locked
+    - cargo build --release --examples --features cli,remote --bins --locked
   artifacts:
     expire_in: 1 day
     paths:
@@ -42,7 +45,7 @@ python:
     - pip install --quiet python/dist/*.whl
     - hep-root --version
     - python3 -m unittest discover -v python/tests
-    - pip install --quiet awkward pyarrow fsspec
+    - pip install --quiet awkward pyarrow polars fsspec
     - python3 -m unittest discover -v python/tests
 
 oracle-root:

@@ -1,23 +1,23 @@
-"""Pure-Rust ROOT file I/O for Python — complementing ``uproot`` and ``awkward``.
+"""Pure-Rust ROOT file I/O for Python without a ROOT installation.
 
-``hep-root`` is not intended to replace ``uproot``, ``awkward``, ``hist``, or ``coffea``;
-instead it fills concrete gaps in the Python HEP ecosystem without requiring a ROOT
-installation:
+Provides reading, writing, updating, merging, and format conversion for CERN ROOT files,
+designed to interoperate with NumPy, PyArrow, Awkward Array, Polars, and Scikit-HEP:
 
-- Reading ``RooWorkspace`` (with structural & numerical ``Workspace.diff``), ``RooFitResult``,
-  ``RooArgSet``/``RooArgList``, ``RooDataHist``, ``RooDataSet``, ``RooHistPdf``,
-  ``RooFormulaVar``, and RooStats (``ModelConfig``, ``HypoTestResult``,
-  ``HypoTestInverterResult``) with no PyROOT dependency;
-- Reading & writing ``TEfficiency`` (with exact ROOT confidence intervals for all 9 statistic
-  options), ``TProfile``/``TProfile2D``/``TProfile3D``, ``TGraph*``, and ``TNamed``;
-- Pure-Rust ``hadd``-style file merging (:func:`merge`), streaming ``TTree`` → Format 1.0
-  ``ROOT::RNTuple`` conversion (:func:`tree_to_rntuple`), and Parquet ↔ RNTuple interop
+- RooFit, CMS Combine, and RooStats reading (``RooWorkspace`` and ``Workspace.diff``,
+  ``RooFitResult``, ``RooArgSet``/``RooArgList``, ``RooDataHist``, ``RooDataSet``,
+  ``RooHistPdf``, ``RooFormulaVar``, ``ModelConfig``, ``HypoTestResult``,
+  ``HypoTestInverterResult``);
+- Reading and writing ``TH1``-``TH3``, ``TProfile``-``TProfile3D``, ``TEfficiency`` (with
+  ROOT-compatible intervals across all 9 statistic options), ``TGraph*``, and metadata keys;
+- ``hadd``-style merging (:func:`merge`), streaming ``TTree`` to Format 1.0
+  ``ROOT::RNTuple`` conversion (:func:`tree_to_rntuple`), and Parquet/RNTuple conversion
   (:func:`rntuple_to_parquet`, :func:`parquet_to_rntuple`);
-- Writing Format 1.0 ``ROOT::RNTuple`` files, safe in-place ``UPDATE`` mode, and streaming
-  multi-basket ``TTree`` / 64-bit ``TFile`` writing, plus reading from local paths, in-memory
-  bytes, file-like objects, HTTP/HTTPS range URLs, and ``fsspec`` filesystems;
-- GIL-free parallel-decompression bulk reading straight into NumPy, PyArrow, Awkward Array,
-  and Polars via zero-copy buffer handoff from contiguous Rust buffers.
+- Format 1.0 ``ROOT::RNTuple`` reading and writing, streaming 64-bit ``FileWriter``,
+  append-only ``FileUpdater``, and ``open(...)`` / chains / merge / conversion over local paths,
+  native WLCG/EOS ``root://``, ``davs://``, and ``https://`` URLs (with automatic local VOMS
+  proxy discovery and ``multipart/byteranges`` coalescing), bytes, and file-like/``fsspec``
+  objects;
+- GIL-free multi-threaded decompression and bulk columnar decoding.
 """
 
 from __future__ import annotations
@@ -89,6 +89,7 @@ class MergeReport:
     trees_reencoded: int
     rntuples_merged: int
     directories_created: int
+    objects_skipped: list[tuple[str, str]] = field(default_factory=list)
 
 
 @dataclass(frozen=True)
@@ -99,6 +100,36 @@ class ConvertReport:
     fields_converted: list[str]
     branches_skipped: list[tuple[str, str]]
     clusters: int
+
+
+@dataclass(frozen=True)
+class ProxyStatus:
+    """Diagnostic status of an RFC 3820 VOMS grid proxy certificate."""
+
+    state: str
+    usable: bool
+    path: str | None
+    rule: str | None
+    tried: list[str]
+    identity: str | None
+    expires: str | None
+    seconds_left: int | None
+    organisation: str | None
+    attributes_expire: str | None
+    attributes_left: int | None
+    warning: str | None
+    message: str
+    renew: bool
+
+
+def proxy_status(proxy: str | None = None) -> ProxyStatus:
+    """Inspect the local (or explicitly specified) RFC 3820 VOMS grid proxy certificate."""
+    return ProxyStatus(**_ext.proxy_status(proxy))
+
+
+def resolve_url(url: str, *, door: str | None = None) -> dict[str, Any]:
+    """Resolve a ``root://``, ``davs://``, ``https://``, or ``http://`` URL via WLCG CRIC doors."""
+    return dict(_ext.resolve_url(url, door))
 
 
 class JaggedArray(NamedTuple):
@@ -1852,14 +1883,44 @@ class RootFile:
             self._inner = _ext._RootFile(_os.fspath(source), threads)
             return
         if isinstance(source, str):
-            if source.startswith(("http://", "https://")):
-                http_file = _HttpRangeFile(source, storage_options=storage_options)
-                self._owned_handle = http_file
-                self._inner = _ext._RootFile.from_file_like(
-                    http_file, http_file.size, http_file.description, threads
-                )
-                return
-            if source.startswith("file://"):
+            lower = source.lower()
+            opts_dict = dict(storage_options) if storage_options else None
+            if lower.startswith(("root://", "davs://", "https://", "http://")):
+                if lower.startswith(("http://", "https://")) and opts_dict and (
+                    "ssl_context" in opts_dict or "proxies" in opts_dict
+                ):
+                    http_file = _HttpRangeFile(source, storage_options=opts_dict)
+                    self._owned_handle = http_file
+                    self._inner = _ext._RootFile.from_file_like(
+                        http_file, http_file.size, http_file.description, threads
+                    )
+                    return
+                try:
+                    self._inner = _ext._RootFile.from_url(source, threads, opts_dict)
+                    return
+                except NotImplementedError as native_err:
+                    # For binary-only XRootD redirectors not in WLCG CRIC WebDAV doors
+                    # (e.g. root://cms-xrd-global.cern.ch//...), fall back to fsspec-xrootd if installed.
+                    if not lower.startswith("root://"):
+                        raise
+                    try:
+                        import fsspec
+                    except ImportError:
+                        raise native_err from None
+                    try:
+                        of = fsspec.open(source, "rb", **(opts_dict or {}))
+                        handle = of.open()
+                    except Exception:
+                        raise native_err from None
+                    try:
+                        size = _detect_file_like_size(handle)
+                        self._inner = _ext._RootFile.from_file_like(handle, size, _sanitize_url(source), threads)
+                    except Exception:
+                        handle.close()
+                        raise
+                    self._owned_handle = handle
+                    return
+            if lower.startswith("file://"):
                 parsed = _urlparse.urlparse(source)
                 local_path = _urlrequest.url2pathname(parsed.path)
                 self._inner = _ext._RootFile(local_path, threads)
@@ -2148,12 +2209,14 @@ def open(
     threads: int = 0,
     storage_options: Mapping[str, Any] | None = None,
 ) -> RootFile:
-    """Open a ROOT file from a local path, bytes/memoryview, file-like object, HTTP(S) URL, or ``fsspec`` URL."""
+    """Open a ROOT file from a local path, ``root://``/``davs://``/``https://``/``http://`` URL
+    (natively in Rust with automatic local VOMS proxy auth), bytes/memoryview, file-like object,
+    or ``fsspec`` URL."""
     return RootFile(source, threads=threads, storage_options=storage_options)
 
 
 class TreeChain:
-    """Multi-file ``TTree`` chain over an ordered sequence of ROOT files."""
+    """Multi-file ``TTree`` chain over an ordered sequence of local paths and/or remote URLs."""
 
     def __init__(
         self,
@@ -2161,8 +2224,10 @@ class TreeChain:
         tree_path: str,
         *,
         threads: int = 0,
+        storage_options: Mapping[str, Any] | None = None,
     ) -> None:
-        self._inner = _ext._TreeChain([_os.fspath(p) for p in paths], tree_path, threads)
+        opts = dict(storage_options) if storage_options else None
+        self._inner = _ext._TreeChain([_os.fspath(p) for p in paths], tree_path, threads, opts)
 
     @property
     def entries(self) -> int:
@@ -2194,12 +2259,14 @@ class TreeChain:
         stop: int | None = None,
         library: str = "np",
     ) -> Any:
-        cols = {b: self.array(b, start=start, stop=stop, library=library) for b in branches}
+        names = list(branches)
+        raw = self._inner.read_branches(names, start, stop)
+        cols = {b: _convert_tree_branch(raw[b], library) for b in names}
         return _wrap_table(cols, library)
 
 
 class RNTupleChain:
-    """Multi-file Format 1.0 ``ROOT::RNTuple`` chain over an ordered sequence of ROOT files."""
+    """Multi-file Format 1.0 ``ROOT::RNTuple`` chain over local paths and/or remote URLs."""
 
     def __init__(
         self,
@@ -2207,8 +2274,10 @@ class RNTupleChain:
         ntuple_path: str,
         *,
         threads: int = 0,
+        storage_options: Mapping[str, Any] | None = None,
     ) -> None:
-        self._inner = _ext._RNTupleChain([_os.fspath(p) for p in paths], ntuple_path, threads)
+        opts = dict(storage_options) if storage_options else None
+        self._inner = _ext._RNTupleChain([_os.fspath(p) for p in paths], ntuple_path, threads, opts)
 
     @property
     def entries(self) -> int:
@@ -2240,7 +2309,9 @@ class RNTupleChain:
         stop: int | None = None,
         library: str = "np",
     ) -> Any:
-        cols = {f: self.array(f, start=start, stop=stop, library=library) for f in fields}
+        names = list(fields)
+        raw = self._inner.read_fields(names, start, stop)
+        cols = {f: _convert_rntuple_field(raw[f], library) for f in names}
         return _wrap_table(cols, library)
 
 
@@ -2260,8 +2331,11 @@ def merge(
     large_file_threshold: int | None = None,
     tree_batch_entries: int | None = None,
     time: int | None = None,
+    unsupported_policy: str = "error",
+    storage_options: Mapping[str, Any] | None = None,
 ) -> MergeReport:
-    """Merge multiple ROOT files (``hadd``-style) in pure Rust with the GIL released."""
+    """Merge multiple ROOT files (local paths and/or remote URLs, ``hadd``-style) with the GIL released."""
+    opts = dict(storage_options) if storage_options else None
     d = _ext.merge_files(
         [_os.fspath(p) for p in inputs],
         _os.fspath(output),
@@ -2273,6 +2347,8 @@ def merge(
         large_file_threshold,
         tree_batch_entries,
         time,
+        unsupported_policy,
+        opts,
     )
     return MergeReport(**d)
 
@@ -2293,10 +2369,12 @@ def tree_to_rntuple(
     jagged_container: str = "vector",
     unsupported_policy: str = "error",
     description: str | None = None,
+    storage_options: Mapping[str, Any] | None = None,
 ) -> ConvertReport:
-    """Streamingly convert a ``TTree`` (single file or multi-file sequence) into a Format 1.0 ``ROOT::RNTuple``."""
+    """Streamingly convert a ``TTree`` (local path(s) or remote URL(s)) into a Format 1.0 ``ROOT::RNTuple``."""
     branch_list = list(branches) if branches is not None else None
     out_path = _os.fspath(output)
+    opts = dict(storage_options) if storage_options else None
     if isinstance(inputs, (str, _os.PathLike)):
         d = _ext.tree_to_rntuple_file(
             _os.fspath(inputs),
@@ -2313,6 +2391,7 @@ def tree_to_rntuple(
             jagged_container,
             unsupported_policy,
             description,
+            opts,
         )
     else:
         d = _ext.chain_to_rntuple_file(
@@ -2330,6 +2409,7 @@ def tree_to_rntuple(
             jagged_container,
             unsupported_policy,
             description,
+            opts,
         )
     return ConvertReport(**d)
 
@@ -2343,6 +2423,7 @@ def rntuple_to_parquet(
     batch_size: int = 65536,
     compression: str = "zstd",
     threads: int = 0,
+    storage_options: Mapping[str, Any] | None = None,
 ) -> int:
     """Streamingly export a Format 1.0 ``ROOT::RNTuple`` to an Apache Parquet file.
 
@@ -2356,7 +2437,7 @@ def rntuple_to_parquet(
 
     out_path = _os.fspath(output_parquet)
     step = max(1, int(batch_size))
-    with open(input_path, threads=threads) as rf:
+    with open(input_path, threads=threads, storage_options=storage_options) as rf:
         nt = rf.rntuple(ntuple_path)
         names = list(fields) if fields is not None else nt.top_fields
 
@@ -3303,6 +3384,7 @@ __all__ = [
     "NodeDiff",
     "Parameter",
     "Profile",
+    "ProxyStatus",
     "RNTuple",
     "RNTupleChain",
     "RNTupleWriter",
@@ -3323,6 +3405,8 @@ __all__ = [
     "merge",
     "open",
     "parquet_to_rntuple",
+    "proxy_status",
+    "resolve_url",
     "rntuple_to_parquet",
     "tree_to_rntuple",
     "tstring",

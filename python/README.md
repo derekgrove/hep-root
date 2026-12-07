@@ -4,62 +4,29 @@
 [![CERN GitLab CI](https://gitlab.cern.ch/dgrove/hep-root/badges/main/pipeline.svg)](https://gitlab.cern.ch/dgrove/hep-root/-/pipelines)
 [![PyPI](https://img.shields.io/pypi/v/hep-root.svg)](https://pypi.org/project/hep-root/)
 
-Pure-Rust ROOT file I/O for Python (`#![forbid(unsafe_code)]`, zero ROOT installation, zero C/C++ build dependencies).
+Python bindings and CLI for [`hep-root`](https://gitlab.cern.ch/dgrove/hep-root), a pure-Rust (`#![forbid(unsafe_code)]`, zero C/C++ build dependencies) library for reading, writing, updating, merging, and converting CERN ROOT files without a ROOT installation.
 
-> **Scope & relationship to the Scikit-HEP ecosystem:** `hep-root` is **not** intended to replace
-> [`uproot`](https://uproot.readthedocs.io/), [`awkward`](https://awkward-array.org/),
-> [`hist`](https://hist.readthedocs.io/), or [`coffea`](https://coffeateam.github.io/coffea/), which remain the
-> standard general-purpose Python HEP analysis stack. Instead, `hep-root` is designed to **complement** them by
-> filling specific, practical gaps in Python where users would otherwise need a full ROOT/PyROOT installation or hit
-> unsupported layouts.
+In Python, `hep-root` is intended to sit alongside the Scikit-HEP stack ([`uproot`](https://uproot.readthedocs.io/), [`awkward`](https://awkward-array.org/), [`hist`](https://hist.readthedocs.io/), [`coffea`](https://coffeateam.github.io/coffea/)). Alongside general `TTree` and histogram I/O, it covers several operations that otherwise require a local ROOT or PyROOT environment:
 
-## Where `hep-root` fills real gaps in Python
-
-| Capability (zero ROOT / C++ installation) | `hep-root` 0.6 | `uproot` 5.7 |
-| :--- | :---: | :---: |
-| **Pure-Rust `hadd`-style file merging** (`hep_root.merge`, fast raw-basket `TTree` copy, `TH1`–`TH3`, `TProfile`–`3D`, `TEfficiency`, Format 1.0 `RNTuple`, auto 64-bit) | Yes *(0 diffs vs `hadd`)* | No |
-| **Deeper RooFit / CMS Combine & RooStats reading** (`RooFitResult`, `RooWorkspace`, `RooDataHist`, `RooDataSet`, `RooHistPdf`, `RooFormulaVar`, `ModelConfig`, `HypoTestResult`, `HypoTestInverterResult`, `Workspace.diff`) | Yes *(0 diffs vs PyROOT 6.38)* | No |
-| **`TTree` → Format 1.0 `ROOT::RNTuple` streaming conversion** + RNTuple ↔ Parquet interop (`pyarrow`) | Yes *(0 diffs vs ROOT 6.38)* | No |
-| **Format 1.0 `ROOT::RNTuple` writing & full-spec reading** (chunked blobs, `Structure::Streamer`, quantized reals, representation switches, multi-cluster, `UPDATE` mode) | Yes *(0 diffs vs ROOT 6.38)* | Partial read / No write |
-| **`TEfficiency` (1D–3D)** read & write, with exact ROOT intervals for all 9 statistic options | Yes | No *(fails to deserialize)* |
-| **Zero-ROOT CLI (`hep-root`)** + multi-threaded GIL-free Rust core + remote/in-memory `open(...)` | Rust + Python + CLI | Python only |
-
-*Every claim above is checked automatically against official CERN ROOT 6.38 (`hadd`, `TFile::Map`, PyROOT, `RDataFrame`, `RNTupleReader`) and `uproot` 5.7 via [`tests/vectors/verify_all.sh`](https://github.com/derekgrove/hep-root/blob/main/tests/vectors/verify_all.sh) ([GitHub CI](https://github.com/derekgrove/hep-root/actions/workflows/ci.yml) · [CERN GitLab CI](https://gitlab.cern.ch/dgrove/hep-root/-/pipelines)).*
-
-- **Pure-Rust `hadd`-style merging (`hep_root.merge`)**: merge directories, `TH1`–`TH3`, `TProfile`–`TProfile3D`,
-  `TEfficiency`, `TGraph*`, `TTree`s (with zero-decompress raw compressed-basket copying when codecs/schemas match),
-  Format 1.0 `ROOT::RNTuple`s, and metadata keys (`TParameter`, `TObjString`, `TNamed`) without installing ROOT.
-- **Deeper RooFit / CMS Combine & RooStats reading without ROOT**: extract `RooFitResult` (matrices, pulls,
-  parameters), `RooArgSet`/`RooArgList`, `RooDataHist` (axes, bin weights, `sumw2`), `RooDataSet` (columns & event
-  weights from both `RooVectorDataStore` and `RooTreeDataStore`), `RooHistPdf`, `RooFormulaVar`, `ModelConfig`,
-  `HypoTestResult` (`CLs`, `CLb`, `CLs+b`), `HypoTestInverterResult` (observed/expected limits & ±1σ/±2σ bands), and
-  `Workspace.diff(other)` directly from the file's `TStreamerInfo` records with bounded memory.
-- **Zero-ROOT `TTree` → Format 1.0 `ROOT::RNTuple` & Parquet interop**: stream `TTree`s or multi-file lists straight
-  to Format 1.0 `RNTuple`s (`hep_root.tree_to_rntuple`), and convert between Format 1.0 `RNTuple` and Apache Parquet
-  (`hep_root.rntuple_to_parquet`, `hep_root.parquet_to_rntuple` with optional `pyarrow`).
-- **Reading `TEfficiency` with exact ROOT intervals**: `uproot 5.7` fails to deserialize `TEfficiency`. `hep-root`
-  reads and writes 1D–3D `TEfficiency` objects and reproduces `GetEfficiency`, `GetEfficiencyErrorLow`, and
-  `GetEfficiencyErrorUp` across all 9 statistic options.
-- **Multi-threaded GIL-free bulk reads + remote/in-memory `open(...)`**: `hep_root.open(...)` accepts local paths,
-  `bytes`/`memoryview`, Python file-like / `fsspec` range-readable objects, and `http://`/`https://` URLs. All I/O,
-  multi-threaded decompression (`threads=...`), and decoding release the Python GIL and hand contiguous Rust buffers
-  to NumPy, PyArrow, Awkward Array, and Polars.
-- **Instant zero-ROOT CLI (`hep-root`)**: installed automatically as a console script (`hep-root ls`, `fit`, `eff`,
-  `diff`, `merge`, `to-rntuple`).
+- `hadd`-style file merging (`hep_root.merge`) across directories, `TH1`–`TH3`, `TProfile`–`TProfile3D`, `TEfficiency`, 1D `TGraph*`, `TTree` (using raw compressed-basket copying when schemas and codecs match), Format 1.0 `ROOT::RNTuple`, and metadata keys (`TParameter`, `TObjString`, `TNamed`).
+- Inspection of RooFit, CMS Combine, and RooStats objects (`RooFitResult`, `RooArgSet`/`RooArgList`, `RooDataHist`, `RooDataSet`, `RooHistPdf`, `RooFormulaVar`, `ModelConfig`, `HypoTestResult`, `HypoTestInverterResult`, `RooWorkspace`, and `Workspace.diff`).
+- Format 1.0 `ROOT::RNTuple` reading and writing, streaming `TTree` to `RNTuple` conversion (`hep_root.tree_to_rntuple`), and streaming `RNTuple`/Parquet conversion (`hep_root.rntuple_to_parquet`, `hep_root.parquet_to_rntuple` with optional `pyarrow`).
+- 1D–3D `TEfficiency` reading and writing, reproducing ROOT's `GetEfficiency`, `GetEfficiencyErrorLow`, and `GetEfficiencyErrorUp` across all 9 statistic options.
+- GIL-free multi-threaded decompression and decoding into NumPy, PyArrow, Awkward Array, or Polars, from local paths, native WLCG/EOS `root://` / `davs://` / `https://` / `http://` URLs (with automatic local VOMS proxy discovery, embedded CERN/IGTF CAs, and `multipart/byteranges` coalescing — no C++ `xrootd` library required), `bytes`/`memoryview`, or Python file-like / `fsspec` objects.
+- A command-line tool (`hep-root`) installed as a console script (`ls`, `fit`, `eff`, `diff`, `merge`, `to-rntuple`, `proxy`), working seamlessly on both local paths and remote URLs.
 
 ## Installation
 
 ```bash
-pip install hep-root         # NumPy only (no ROOT, no Rust compiler required)
-pip install "hep-root[all]"  # With optional Awkward Array, PyArrow, and Polars interop
+pip install hep-root         # NumPy only (no ROOT or Rust toolchain required)
+pip install "hep-root[all]"  # Adds optional awkward, pyarrow, polars, and fsspec support
 ```
 
-Requires Python 3.11 or later. Prebuilt `abi3` wheels cover Linux (`manylinux_2_28` `x86_64` and `aarch64`) and
-macOS (`universal2`).
+Requires Python 3.11 or later. Prebuilt `abi3` wheels are published for Linux (`manylinux_2_28` `x86_64` and `aarch64`) and macOS (`universal2`); other platforms build from the source distribution.
 
-## Quick Start
+## Usage
 
-### 1. Inspect RooFit `FitResult`s and `RooWorkspace`s without ROOT
+### 1. RooFit, CMS Combine, and RooStats objects
 
 ```python
 import hep_root
@@ -77,43 +44,13 @@ with hep_root.open("fitDiagnostics.root") as f:
 with hep_root.open("workspace.root") as f:
     ws = f.workspace("w")
     data_obs = ws.data_hist("data_obs")
-    print(f"{len(ws.nodes)} nodes, {len(ws.variables)} variables, data_obs sum={data_obs.sum_entries}")
-    inv = f.hypo_test_inverter_result("standalone_htir_asym")
-    print(f"obs limit={inv.upper_limit:.3f}, exp median={inv.expected_limit:.3f}")
+    print(f"{len(ws.nodes)} nodes, {len(ws.variables)} variables, sumEntries={data_obs.sum_entries}")
+
+    inv = f.hypo_test_inverter_result("limit_scan")
+    print(f"observed={inv.upper_limit:.3f}, expected median={inv.expected_limit:.3f}")
 ```
 
-### 1b. Merge files (`hadd`-style), convert `TTree` → `RNTuple` / Parquet, and read remote/in-memory files
-
-```python
-import hep_root
-
-# Pure-Rust hadd-style merge (fast raw compressed-basket copy when schemas/codecs match)
-report = hep_root.merge(["part1.root", "part2.root"], "merged.root", compression="zstd")
-print(report)
-
-# Streaming TTree -> Format 1.0 RNTuple, and RNTuple <-> Parquet (requires optional pyarrow)
-hep_root.tree_to_rntuple("events.root", "Events", "events_rntuple.root", compression="zstd")
-hep_root.rntuple_to_parquet("events_rntuple.root", "Events", "events.parquet")
-hep_root.parquet_to_rntuple("events.parquet", "roundtrip_rntuple.root", ntuple_name="Events")
-
-# Open directly from in-memory bytes, file-like / fsspec objects, or HTTPS range URLs
-with hep_root.open("https://example.org/fitDiagnostics.root", threads=4) as remote:
-    fit = remote.fit_result("fit_s")
-    print(fit.status, remote.stats())  # Only the byte ranges needed were fetched
-```
-
-### 1c. Instant zero-ROOT CLI
-
-```bash
-hep-root ls events.root
-hep-root fit fitDiagnostics.root fit_s
-hep-root eff trigger_eff.root eff/e1
-hep-root diff workspace_a.root workspace_b.root
-hep-root merge merged.root part1.root part2.root --compression zstd
-hep-root to-rntuple events.root:Events events_rntuple.root:Events
-```
-
-### 2. Read `TEfficiency`, histograms, profiles (1D–3D), graphs (1D–2D), and analysis objects
+### 2. Histograms, profiles, efficiencies, graphs, and streamed objects
 
 ```python
 import hep_root
@@ -122,21 +59,53 @@ with hep_root.open("objects.root") as f:
     eff = f.efficiency("eff/e1")
     print(eff.statistic, eff.values(), eff.errors_low(), eff.errors_high())
 
-    h2 = f.histogram("h2/f")          # TH1/TH2/TH3 (values() shaped (nx,), (nx, ny), (nx, ny, nz))
+    h2 = f.histogram("h2/f")          # TH1/TH2/TH3; values() shaped (nx,), (nx, ny), or (nx, ny, nz)
     p3 = f.profile("profiles3d/mean") # TProfile / TProfile2D / TProfile3D
     g2 = f.graph("graphs2d/asymm")    # TGraph* / TGraph2D*
     param = f.parameter("params/p_double")
-    mat = f.matrix("linalg/sym_f")    # TMatrixT / TMatrixTSym (including float)
-    raw = f.streamed("track_bundle")  # Any TStreamerInfo-described object
+    mat = f.matrix("linalg/sym_f")    # TMatrixT / TMatrixTSym (float or double)
+    raw = f.streamed("track_bundle")  # Arbitrary TStreamerInfo-described object
 ```
 
-### 3. Write Format 1.0 `ROOT::RNTuple`s, multi-basket `TTree`s, and safe `UPDATE` mode
+### 3. Bulk columnar reads, chains, and remote/in-memory sources
+
+```python
+import hep_root
+
+with hep_root.open("nano.root", threads=4) as f:
+    events = f.tree("Events")
+    pt_np = events.array("Jet_pt", library="np")                 # JaggedArray(offsets, values)
+    tbl = events.arrays(["Jet_pt", "Muon_pt"], library="arrow")  # pyarrow.Table
+    df = events.arrays(["Jet_pt", "Muon_pt"], library="polars")  # polars.DataFrame
+    ak_arr = events.array("Jet_pt", library="ak")                # awkward.Array
+
+# Multi-file chain with coalesced per-file reads and aggregated I/O statistics
+chain = hep_root.TreeChain(["part1.root", "part2.root"], "Events", threads=4)
+cols = chain.arrays(["Jet_pt", "Muon_pt"], library="arrow")
+print(chain.stats())  # ReadStats(requests=..., ranges=..., bytes=...)
+
+# Remote WLCG / EOS / HTTPS range reads (zero C++ XRootD install; auto-discovers $X509_USER_PROXY
+# or /tmp/x509up_u<uid> and translates root:// doors via WLCG CRIC with multipart/byteranges)
+with hep_root.open("root://cmseos.fnal.gov//store/user/alice/fitDiagnostics.root", threads=4) as remote:
+    fit = remote.fit_result("fit_s")
+    print(fit.status, remote.stats())
+
+# Remote URLs also work directly in TreeChain, RNTupleChain, merge, tree_to_rntuple, and CLI:
+rchain = hep_root.TreeChain(
+    ["root://eoscms.cern.ch//eos/cms/.../part1.root", "root://eoscms.cern.ch//eos/cms/.../part2.root"],
+    "Events",
+    threads=4,
+)
+print(hep_root.proxy_status())  # Inspect local VOMS proxy DN, VO, and expiry
+```
+
+### 4. Writing, updating, merging, and format conversion
 
 ```python
 import numpy as np
 import hep_root
 
-# One-liner Format 1.0 RNTuple from a dict, pyarrow.Table, or polars.DataFrame
+# Write a Format 1.0 RNTuple from a dict, pyarrow.Table, or polars.DataFrame
 hep_root.write_rntuple(
     "events_rntuple.root",
     "Events",
@@ -148,7 +117,7 @@ hep_root.write_rntuple(
     compression="zstd",
 )
 
-# Streaming multi-basket TTree + objects + RNTuple inside one TFile (auto 64-bit past 2 GiB)
+# Streaming multi-basket TTree + objects inside one TFile (auto-upgrades to 64-bit past 2 GiB)
 with hep_root.FileWriter("analysis.root", compression="lz4") as fw:
     fw.write_tree(
         "",
@@ -162,38 +131,38 @@ with hep_root.FileWriter("analysis.root", compression="lz4") as fw:
     )
     fw.write_parameter("meta", "lumi", 138.25)
 
-# Safe in-place UPDATE mode (validates first, preserves untouched records verbatim)
+# Append-only in-place UPDATE mode (validates first, leaves untouched records verbatim)
 with hep_root.FileUpdater("analysis.root", compression="lz4") as upd:
     upd.mkdir("extra")
     upd.write_parameter("extra", "era", 2024)
     upd.write_rntuple("extra", "summary", {"x": np.array([1.0, 2.0])})
+
+# Merge ROOT files (pass unsupported_policy="skip" to skip non-mergeable auxiliary keys)
+report = hep_root.merge(["part1.root", "part2.root"], "merged.root", compression="zstd")
+print(report)
+
+# Streaming TTree -> Format 1.0 RNTuple, and RNTuple <-> Parquet (requires optional pyarrow)
+hep_root.tree_to_rntuple("events.root", "Events", "events_rntuple.root", compression="zstd")
+hep_root.rntuple_to_parquet("events_rntuple.root", "Events", "events.parquet")
+hep_root.parquet_to_rntuple("events.parquet", "roundtrip_rntuple.root", ntuple_name="Events")
 ```
 
-### 4. GIL-free bulk reads into NumPy, PyArrow, Awkward Array, or Polars
+### 5. Command-line interface
 
-```python
-import hep_root
-
-with hep_root.open("nano.root") as f:
-    events = f.tree("Events")
-    # Zero-copy NumPy / PyArrow / Awkward / Polars
-    pt_np = events.array("Jet_pt", library="np")           # JaggedArray(offsets, values)
-    tbl = events.arrays(["Jet_pt", "Muon_pt"], library="arrow")   # pyarrow.Table
-    df = events.arrays(["Jet_pt", "Muon_pt"], library="polars")   # polars.DataFrame
-    ak_arr = events.array("Jet_pt", library="ak")                 # awkward.Array
-
-# Multi-file chain with aggregated I/O statistics
-chain = hep_root.TreeChain(["part1.root", "part2.root"], "Events")
-pts = chain.array("Jet_pt", library="arrow")
-print(chain.stats())  # ReadStats(requests=..., ranges=..., bytes=...)
+```bash
+hep-root ls events.root
+hep-root fit fitDiagnostics.root fit_s
+hep-root eff trigger_eff.root eff/e1 --all-bins
+hep-root diff workspace_a.root workspace_b.root --tol 1e-6 --exit-code
+hep-root merge merged.root part1.root part2.root --compression zstd --skip-unsupported
+hep-root to-rntuple events.root:Events events_rntuple.root:Events --compression zstd
 ```
 
-## Verification & benchmarks
+The Python CLI accepts local paths and remote HTTP(S)/`fsspec` URLs for inspection commands (`ls`, `fit`, `eff`, `diff`). `TreeChain`, `RNTupleChain`, `merge`, and `tree_to_rntuple` operate on local filesystem paths.
 
-The Python package shares the same Rust core and test vectors verified against CERN ROOT 6.38, ROOT 6.34, `hadd`,
-`TFile::Map`, and `uproot` 5.7 on every commit via [GitHub Actions](https://github.com/derekgrove/hep-root/actions/workflows/ci.yml)
-and [CERN GitLab CI](https://gitlab.cern.ch/dgrove/hep-root/-/pipelines) (see `tests/vectors/verify_all.sh`). Run the
-Python test suite and reproducible `uproot` benchmark locally with:
+## Verification and benchmarks
+
+The Python package shares the Rust core and test vectors checked against CERN ROOT 6.38, ROOT 6.34, `hadd`, `TFile::Map`, and `uproot` 5.7 in CI ([GitHub Actions](https://github.com/derekgrove/hep-root/actions/workflows/ci.yml) and [CERN GitLab CI](https://gitlab.cern.ch/dgrove/hep-root/-/pipelines); see [`tests/vectors/verify_all.sh`](https://gitlab.cern.ch/dgrove/hep-root/-/blob/main/tests/vectors/verify_all.sh)). Run the Python tests and `uproot` benchmark locally from a repository checkout:
 
 ```bash
 python3 -m unittest discover -v python/tests

@@ -15,14 +15,15 @@ use hep_root::rntuple::RNTuple;
 use hep_root::strings::{is_string, is_string_vector};
 use hep_root::tree::{Branch, Tree};
 use hep_root::tree_objects::{is_object_branch, is_object_vector_branch};
-use hep_root::{Error, LocalFile, RootFile};
+use hep_root::remote::{self, RemoteScheme};
+use hep_root::{AnySource, ByteSource, Error, LocalFile, RemoteFile, RootFile};
 use pyo3::exceptions::{PyKeyError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyDict, PyList, PyTuple};
 
 use crate::convert;
 use crate::map_err;
-use crate::source::{extract_bytes_like, NamedMemorySource, PyFileLikeSource, PySource};
+use crate::source::{extract_bytes_like, parse_remote_options, NamedMemorySource, PyFileLikeSource, PySource};
 
 enum BranchReadResult {
     Numeric(Values),
@@ -165,6 +166,30 @@ impl PyRootFile {
             .detach(move || LocalFile::open(&p).map(PySource::Local).and_then(RootFile::open))
             .map_err(map_err)?;
         rf.set_decompression_threads(threads);
+        Ok(PyRootFile {
+            path,
+            inner: Arc::new(rf),
+        })
+    }
+
+    #[staticmethod]
+    #[pyo3(signature = (url, threads=0, storage_options=None))]
+    fn from_url(
+        py: Python<'_>,
+        url: String,
+        threads: usize,
+        storage_options: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Self> {
+        let opts = parse_remote_options(storage_options)?;
+        let rf = py
+            .detach(move || {
+                RemoteFile::open_with(&url, opts)
+                    .map(PySource::Remote)
+                    .and_then(RootFile::open)
+            })
+            .map_err(map_err)?;
+        rf.set_decompression_threads(threads);
+        let path = rf.source().describe();
         Ok(PyRootFile {
             path,
             inner: Arc::new(rf),
@@ -742,22 +767,23 @@ impl PyRNTuple {
 
 #[pyclass(name = "_TreeChain")]
 pub struct PyTreeChain {
-    inner: Arc<TreeChain<LocalFile>>,
+    inner: Arc<TreeChain<AnySource>>,
 }
 
 #[pymethods]
 impl PyTreeChain {
     #[new]
-    #[pyo3(signature = (paths, tree_path, threads=0))]
-    fn open(py: Python<'_>, paths: Vec<String>, tree_path: String, threads: usize) -> PyResult<Self> {
+    #[pyo3(signature = (paths, tree_path, threads=0, storage_options=None))]
+    fn open(
+        py: Python<'_>,
+        paths: Vec<String>,
+        tree_path: String,
+        threads: usize,
+        storage_options: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Self> {
+        let opts = parse_remote_options(storage_options)?;
         let chain = py
-            .detach(move || {
-                let sources: Vec<LocalFile> = paths
-                    .iter()
-                    .map(LocalFile::open)
-                    .collect::<hep_root::Result<_>>()?;
-                TreeChain::open(sources, tree_path)
-            })
+            .detach(move || TreeChain::open_any(&paths, tree_path, &opts))
             .map_err(map_err)?;
         chain.set_decompression_threads(threads);
         Ok(PyTreeChain { inner: Arc::new(chain) })
@@ -819,26 +845,104 @@ impl PyTreeChain {
             .map_err(map_err)?;
         branch_result_to_py(py, res)
     }
+
+    #[pyo3(signature = (branches, start=0, stop=None))]
+    fn read_branches<'py>(
+        &self,
+        py: Python<'py>,
+        branches: Vec<String>,
+        start: i64,
+        stop: Option<i64>,
+    ) -> PyResult<Py<PyAny>> {
+        let chain = Arc::clone(&self.inner);
+        let last = stop.unwrap_or(chain.entries());
+        let results = py
+            .detach(move || {
+                if branches.is_empty() {
+                    let _ = chain.read_branches(&[], start, last)?;
+                    return Ok::<_, Error>(Vec::new());
+                }
+                if chain.files().is_empty() {
+                    return Err(Error::BranchNotFound(branches[0].clone()));
+                }
+                let tree = chain.tree(0)?;
+                let mut resolved = Vec::with_capacity(branches.len());
+                for name in &branches {
+                    let b = tree
+                        .branch(name)
+                        .ok_or_else(|| Error::BranchNotFound(name.clone()))?;
+                    resolved.push(b);
+                }
+
+                let mut numeric_indices = Vec::new();
+                let mut numeric_names = Vec::new();
+                for (i, &b) in resolved.iter().enumerate() {
+                    if is_numeric_branch(b) {
+                        numeric_indices.push(i);
+                        numeric_names.push(branches[i].as_str());
+                    }
+                }
+
+                let mut slots: Vec<Option<BranchReadResult>> = (0..branches.len()).map(|_| None).collect();
+                if !numeric_names.is_empty() {
+                    let numeric_vals = chain.read_branches(&numeric_names, start, last)?;
+                    for (idx, val) in numeric_indices.into_iter().zip(numeric_vals) {
+                        slots[idx] = Some(BranchReadResult::Numeric(val));
+                    }
+                }
+                for (i, &b) in resolved.iter().enumerate() {
+                    if slots[i].is_none() {
+                        let name = &branches[i];
+                        let val = if is_string(b) {
+                            BranchReadResult::Strings(chain.read_strings(name, start, last)?)
+                        } else if is_string_vector(b) {
+                            BranchReadResult::StringVectors(chain.read_string_vectors(name, start, last)?)
+                        } else if nested_vector_info(b).is_some() {
+                            BranchReadResult::Nested(chain.read_nested_range(name, start, last)?)
+                        } else if is_object_branch(b) || is_object_vector_branch(b) {
+                            BranchReadResult::Objects(chain.read_object_range(name, start, last)?)
+                        } else {
+                            BranchReadResult::Numeric(chain.read_range(name, start, last)?)
+                        };
+                        slots[i] = Some(val);
+                    }
+                }
+
+                let out = branches
+                    .into_iter()
+                    .zip(slots)
+                    .map(|(name, slot)| (name, slot.expect("every requested branch filled")))
+                    .collect();
+                Ok::<_, Error>(out)
+            })
+            .map_err(map_err)?;
+        let d = PyDict::new(py);
+        for (name, res) in results {
+            d.set_item(name, branch_result_to_py(py, res)?)?;
+        }
+        Ok(d.into_any().unbind())
+    }
 }
 
 #[pyclass(name = "_RNTupleChain")]
 pub struct PyRNTupleChain {
-    inner: Arc<RNTupleChain<LocalFile>>,
+    inner: Arc<RNTupleChain<AnySource>>,
 }
 
 #[pymethods]
 impl PyRNTupleChain {
     #[new]
-    #[pyo3(signature = (paths, ntuple_path, threads=0))]
-    fn open(py: Python<'_>, paths: Vec<String>, ntuple_path: String, threads: usize) -> PyResult<Self> {
+    #[pyo3(signature = (paths, ntuple_path, threads=0, storage_options=None))]
+    fn open(
+        py: Python<'_>,
+        paths: Vec<String>,
+        ntuple_path: String,
+        threads: usize,
+        storage_options: Option<&Bound<'_, PyDict>>,
+    ) -> PyResult<Self> {
+        let opts = parse_remote_options(storage_options)?;
         let chain = py
-            .detach(move || {
-                let sources: Vec<LocalFile> = paths
-                    .iter()
-                    .map(LocalFile::open)
-                    .collect::<hep_root::Result<_>>()?;
-                RNTupleChain::open(sources, ntuple_path)
-            })
+            .detach(move || RNTupleChain::open_any(&paths, ntuple_path, &opts))
             .map_err(map_err)?;
         chain.set_decompression_threads(threads);
         Ok(PyRNTupleChain { inner: Arc::new(chain) })
@@ -879,6 +983,73 @@ impl PyRNTupleChain {
             .map_err(map_err)?;
         convert::field_data_to_py(py, data)
     }
+
+    #[pyo3(signature = (fields, start=0, stop=None))]
+    fn read_fields<'py>(
+        &self,
+        py: Python<'py>,
+        fields: Vec<String>,
+        start: u64,
+        stop: Option<u64>,
+    ) -> PyResult<Py<PyAny>> {
+        let chain = Arc::clone(&self.inner);
+        let last = stop.unwrap_or(chain.entries());
+        let results = py
+            .detach(move || {
+                let refs: Vec<&str> = fields.iter().map(String::as_str).collect();
+                let datas = chain.read_fields(&refs, start, last)?;
+                Ok::<_, Error>(fields.into_iter().zip(datas).collect::<Vec<_>>())
+            })
+            .map_err(map_err)?;
+        let d = PyDict::new(py);
+        for (name, data) in results {
+            d.set_item(name, convert::field_data_to_py(py, data)?)?;
+        }
+        Ok(d.into_any().unbind())
+    }
+}
+
+#[pyfunction]
+#[pyo3(signature = (proxy=None))]
+fn proxy_status<'py>(py: Python<'py>, proxy: Option<&str>) -> PyResult<Py<PyAny>> {
+    let st = remote::inspect_proxy(proxy);
+    let d = PyDict::new(py);
+    d.set_item("state", st.state)?;
+    d.set_item("usable", st.usable())?;
+    d.set_item("path", st.path)?;
+    d.set_item("rule", st.rule)?;
+    d.set_item("tried", st.tried)?;
+    d.set_item("identity", st.identity)?;
+    d.set_item("expires", st.expires)?;
+    d.set_item("seconds_left", st.seconds_left)?;
+    d.set_item("organisation", st.organisation)?;
+    d.set_item("attributes_expire", st.attributes_expire)?;
+    d.set_item("attributes_left", st.attributes_left)?;
+    d.set_item("warning", st.warning)?;
+    d.set_item("message", st.message)?;
+    d.set_item("renew", st.renew)?;
+    Ok(d.into_any().unbind())
+}
+
+#[pyfunction]
+#[pyo3(signature = (url, door=None))]
+fn resolve_url<'py>(py: Python<'py>, url: &str, door: Option<&str>) -> PyResult<Py<PyAny>> {
+    let res = remote::resolve_url(url, door).map_err(map_err)?;
+    let scheme = match res.scheme {
+        RemoteScheme::Root => "root",
+        RemoteScheme::Davs => "davs",
+        RemoteScheme::Https => "https",
+        RemoteScheme::Http => "http",
+    };
+    let d = PyDict::new(py);
+    d.set_item("original", res.original)?;
+    d.set_item("url", res.url)?;
+    d.set_item("scheme", scheme)?;
+    d.set_item("host", res.host)?;
+    d.set_item("port", res.port)?;
+    d.set_item("site", res.site)?;
+    d.set_item("is_wlcg_door", res.is_wlcg_door)?;
+    Ok(d.into_any().unbind())
 }
 
 pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
@@ -888,5 +1059,7 @@ pub fn register(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyRNTuple>()?;
     m.add_class::<PyTreeChain>()?;
     m.add_class::<PyRNTupleChain>()?;
+    m.add_function(wrap_pyfunction!(proxy_status, m)?)?;
+    m.add_function(wrap_pyfunction!(resolve_url, m)?)?;
     Ok(())
 }

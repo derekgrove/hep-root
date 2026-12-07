@@ -2,12 +2,12 @@
 
 [package]
 name = "hep-root-py"
-version = "0.6.0"
-description = "Python bindings for hep-root: pure-Rust ROOT I/O complementing uproot with hadd-style merging, deeper RooFit/RooStats reading without ROOT, TTree-to-RNTuple/Parquet conversion, TEfficiency, Format 1.0 RNTuple I/O, remote/in-memory open, and multi-threaded GIL-free bulk reads."
+version = "0.7.0"
+description = "Python bindings for hep-root: pure-Rust ROOT file I/O, native WLCG/EOS remote root:// & davs:// with VOMS proxy auth, hadd-style merging, Format 1.0 RNTuple reading/writing, TTree-to-RNTuple and Parquet conversion, TEfficiency intervals, and RooFit/RooStats workspace extraction without ROOT"
 authors = ["Derek Grove <derek.william.grove@cern.ch>"]
 repository = "https://gitlab.cern.ch/dgrove/hep-root"
 edition = "2021"
-rust-version = "1.87"
+rust-version = "1.91"
 license = "MIT"
 # Published on PyPI as `hep-root` (maturin), not on crates.io.
 publish = false
@@ -17,6 +17,6 @@ name = "_hep_root"
 crate-type = ["cdylib"]
 
 [dependencies]
-hep-root = { path = ".." }
+hep-root = { path = "..", features = ["remote"] }
 pyo3 = { version = "0.30.1", features = ["abi3-py311"] }
 numpy = "0.30.0"

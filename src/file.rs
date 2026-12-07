@@ -194,6 +194,34 @@ const FIRST_READ: u64 = 2048;
 /// Baskets kept per file across all branches (a RAW basket is up to ~10 MB inflated).
 pub const DEFAULT_BASKET_CACHE: usize = 6;
 
+#[cfg(feature = "remote")]
+impl RootFile<crate::remote::RemoteFile> {
+    /// Open a remote ROOT file at a `root://`, `davs://`, `https://`, or `http://` URL using
+    /// default [`crate::remote::RemoteOptions`] (auto-discovering the local VOMS proxy).
+    pub fn open_url(url: &str) -> Result<Self> {
+        Self::open(crate::remote::RemoteFile::open(url)?)
+    }
+
+    /// Open a remote ROOT file with custom [`crate::remote::RemoteOptions`].
+    pub fn open_url_with(url: &str, options: crate::remote::RemoteOptions) -> Result<Self> {
+        Self::open(crate::remote::RemoteFile::open_with(url, options)?)
+    }
+}
+
+#[cfg(feature = "remote")]
+impl RootFile<crate::remote::AnySource> {
+    /// Open either a local filesystem path (`file://` or plain path) or a remote URL (`root://`,
+    /// `davs://`, `https://`, `http://`).
+    pub fn open_any(location: &str) -> Result<Self> {
+        Self::open(crate::remote::AnySource::open(location)?)
+    }
+
+    /// Open a local path or remote URL, reusing `client` for remote transfers.
+    pub fn open_any_with(location: &str, client: &crate::remote::RemoteClient) -> Result<Self> {
+        Self::open(crate::remote::AnySource::open_with(location, client)?)
+    }
+}
+
 impl<S: ByteSource> RootFile<S> {
     pub fn open(source: S) -> Result<Self> {
         let source = Counting::new(source);

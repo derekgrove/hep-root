@@ -44,17 +44,18 @@ def _walk_keys(
     *,
     latest: bool = True,
     recursive: bool = True,
+    max_depth: int = _MAX_DIR_DEPTH,
     _depth: int = 0,
     _visited: set[int] | None = None,
 ) -> list[tuple[str, hep_root.KeyInfo]]:
-    if _depth > _MAX_DIR_DEPTH:
+    if _depth > max_depth:
         return []
     visited = set() if _visited is None else _visited
     entries: list[tuple[str, hep_root.KeyInfo]] = []
     for key in rf.keys(directory, latest=latest):
         full = _join_path(directory, key.name)
         entries.append((full, key))
-        if recursive and key.kind == "Directory" and key.seek_key not in visited:
+        if recursive and key.kind == "Directory" and key.seek_key not in visited and _depth < max_depth:
             visited.add(key.seek_key)
             entries.extend(
                 _walk_keys(
@@ -62,6 +63,7 @@ def _walk_keys(
                     full,
                     latest=latest,
                     recursive=True,
+                    max_depth=max_depth,
                     _depth=_depth + 1,
                     _visited=visited,
                 )
@@ -70,9 +72,20 @@ def _walk_keys(
 
 
 def _split_spec(spec: str, *, require_key: bool) -> tuple[str, str | None]:
-    # Split on the last ':' while respecting Windows drive prefixes like "C:\foo.root".
-    idx = spec.rfind(":")
-    if idx == -1 or (idx == 1 and len(spec) > 2 and spec[0].isalpha() and spec[2] in ("\\", "/")):
+    # For URLs (scheme://authority/path:tree), ignore colons inside `scheme://authority`.
+    search_start = 0
+    scheme_pos = spec.find("://")
+    if scheme_pos != -1:
+        after_scheme = scheme_pos + 3
+        slash = spec.find("/", after_scheme)
+        if slash == -1:
+            if require_key:
+                raise ValueError(f"expected <file.root>:<path>, got {spec!r}")
+            return spec, None
+        search_start = slash
+    rel = spec[search_start:].rfind(":")
+    idx = (search_start + rel) if rel != -1 else -1
+    if idx == -1 or (search_start == 0 and idx == 1 and len(spec) > 2 and spec[0].isalpha() and spec[2] in ("\\", "/")):
         if require_key:
             raise ValueError(f"expected <file.root>:<path>, got {spec!r}")
         return spec, None
@@ -84,9 +97,17 @@ def _split_spec(spec: str, *, require_key: bool) -> tuple[str, str | None]:
 
 
 def _cmd_ls(args: argparse.Namespace) -> int:
+    if args.max_depth < 0:
+        raise ValueError(f"--max-depth must be non-negative, got {args.max_depth}")
     with hep_root.open(args.file) as rf:
         start_dir = (args.dir or "").strip("/")
-        rows = _walk_keys(rf, start_dir, latest=not args.all_cycles, recursive=not args.no_recursive)
+        rows = _walk_keys(
+            rf,
+            start_dir,
+            latest=not args.all_cycles,
+            recursive=not args.no_recursive,
+            max_depth=args.max_depth,
+        )
         if not rows:
             print("(empty)")
             return 0
@@ -201,25 +222,33 @@ def _cmd_fit(args: argparse.Namespace) -> int:
     return 0
 
 
-def _print_efficiency(path: str, eff: hep_root.Efficiency) -> None:
+def _print_efficiency(path: str, eff: hep_root.Efficiency, *, all_bins: bool = False) -> None:
     print(f"TEfficiency {path} ({eff.name})")
     print(
         f"  dim={eff.dimension}D  statistic={eff.statistic}  "
         f"CL={eff.confidence_level:.6g}  weighted={eff.uses_weights}"
     )
-    vals = eff.values()
-    lo = eff.errors_low()
-    hi = eff.errors_high()
-    passed = eff.passed.values()
-    total = eff.total.values()
+    vals = eff.values(flow=all_bins)
+    lo = eff.errors_low(flow=all_bins)
+    hi = eff.errors_high(flow=all_bins)
+    passed = eff.passed.values(flow=all_bins)
+    total = eff.total.values(flow=all_bins)
+    offset = 0 if all_bins else 1
 
     if eff.dimension == 1:
         edges = eff.total.axes[0].edges
+        nbins = eff.total.axes[0].bins
         print(f"  {'BIN':>4}  {'RANGE':>22}  {'PASSED':>10}  {'TOTAL':>10}  {'EFF':>10}  {'-ERR':>10}  {'+ERR':>10}")
         for i in range(vals.shape[0]):
-            rng = f"[{edges[i]:.4g}, {edges[i + 1]:.4g})"
+            b = i + offset
+            if b == 0:
+                rng = "underflow"
+            elif b == nbins + 1:
+                rng = "overflow"
+            else:
+                rng = f"[{edges[b - 1]:.4g}, {edges[b]:.4g})"
             print(
-                f"  {i + 1:>4}  {rng:>22}  {passed[i]:>10.4g}  {total[i]:>10.4g}  "
+                f"  {b:>4}  {rng:>22}  {passed[i]:>10.4g}  {total[i]:>10.4g}  "
                 f"{vals[i]:>10.6f}  {-lo[i]:>+10.6f}  {hi[i]:>+10.6f}"
             )
     elif eff.dimension == 2:
@@ -227,7 +256,7 @@ def _print_efficiency(path: str, eff: hep_root.Efficiency) -> None:
         for ix in range(vals.shape[0]):
             for iy in range(vals.shape[1]):
                 print(
-                    f"  ({ix + 1},{iy + 1})".rjust(12)
+                    f"  ({ix + offset},{iy + offset})".rjust(12)
                     + f"  {passed[ix, iy]:>10.4g}  {total[ix, iy]:>10.4g}  "
                     + f"{vals[ix, iy]:>10.6f}  {-lo[ix, iy]:>+10.6f}  {hi[ix, iy]:>+10.6f}"
                 )
@@ -237,7 +266,7 @@ def _print_efficiency(path: str, eff: hep_root.Efficiency) -> None:
             for iy in range(vals.shape[1]):
                 for iz in range(vals.shape[2]):
                     print(
-                        f"  ({ix + 1},{iy + 1},{iz + 1})".rjust(14)
+                        f"  ({ix + offset},{iy + offset},{iz + offset})".rjust(14)
                         + f"  {passed[ix, iy, iz]:>10.4g}  {total[ix, iy, iz]:>10.4g}  "
                         + f"{vals[ix, iy, iz]:>10.6f}  {-lo[ix, iy, iz]:>+10.6f}  {hi[ix, iy, iz]:>+10.6f}"
                     )
@@ -256,7 +285,7 @@ def _cmd_eff(args: argparse.Namespace) -> int:
             if i > 0:
                 print()
             eff = rf.efficiency(key_path)
-            _print_efficiency(key_path, eff)
+            _print_efficiency(key_path, eff, all_bins=args.all_bins)
     return 0
 
 
@@ -337,6 +366,9 @@ def _diff_workspace_lines(path: str, wd: hep_root.WorkspaceDiff) -> list[str]:
 
 
 def _cmd_diff(args: argparse.Namespace) -> int:
+    tol = float(args.tol)
+    if not math.isfinite(tol) or tol < 0.0:
+        raise ValueError(f"--tol must be a finite non-negative number, got {args.tol!r}")
     diffs: list[str] = []
     with hep_root.open(args.file_a) as fa, hep_root.open(args.file_b) as fb:
         keys_a = dict(_walk_keys(fa))
@@ -366,7 +398,10 @@ def _cmd_diff(args: argparse.Namespace) -> int:
                     else:
                         md = _array_max_diff(ha.contents, hb.contents)
                         sd = float(np.sum(hb.contents) - np.sum(ha.contents))
-                        if ha.entries != hb.entries or (md is not None and (math.isnan(md) or md > 0.0)):
+                        entries_diff = abs(ha.entries - hb.entries) > tol or (
+                            math.isnan(ha.entries) != math.isnan(hb.entries)
+                        )
+                        if entries_diff or (md is not None and (math.isnan(md) or md > tol)):
                             diffs.append(
                                 f"~ {p} ({ka.class_name}): entries {ha.entries:g} -> {hb.entries:g}, "
                                 f"max_abs_diff={md:.6g}, sum_diff={sd:+.6g}"
@@ -378,8 +413,8 @@ def _cmd_diff(args: argparse.Namespace) -> int:
                     else:
                         md = _array_max_diff(pa_.values(flow=True), pb_.values(flow=True))
                         me = _array_max_diff(pa_.bin_entries, pb_.bin_entries)
-                        if (md is not None and (math.isnan(md) or md > 0.0)) or (
-                            me is not None and (math.isnan(me) or me > 0.0)
+                        if (md is not None and (math.isnan(md) or md > tol)) or (
+                            me is not None and (math.isnan(me) or me > tol)
                         ):
                             diffs.append(
                                 f"~ {p} ({ka.class_name}): max_val_diff={md:.6g}, max_entries_diff={me:.6g}"
@@ -389,15 +424,18 @@ def _cmd_diff(args: argparse.Namespace) -> int:
                     md = _array_max_diff(ea.values(flow=True), eb.values(flow=True))
                     if (
                         ea.statistic != eb.statistic
-                        or ea.confidence_level != eb.confidence_level
-                        or (md is not None and (math.isnan(md) or md > 0.0))
+                        or abs(ea.confidence_level - eb.confidence_level) > tol
+                        or (md is not None and (math.isnan(md) or md > tol))
                     ):
                         diffs.append(
                             f"~ {p} (TEfficiency): stat={ea.statistic}->{eb.statistic}, max_eff_diff={md:.6g}"
                         )
                 elif kind == "Parameter":
                     va, vb = fa.parameter(p).value, fb.parameter(p).value
-                    if va != vb:
+                    if isinstance(va, float) and isinstance(vb, float):
+                        if math.isnan(va) != math.isnan(vb) or (not math.isnan(va) and abs(va - vb) > tol):
+                            diffs.append(f"~ {p} ({ka.class_name}): {va!r} -> {vb!r}")
+                    elif va != vb:
                         diffs.append(f"~ {p} ({ka.class_name}): {va!r} -> {vb!r}")
                 elif kind == "ObjString":
                     sa, sb = fa.obj_string(p), fb.obj_string(p)
@@ -435,12 +473,14 @@ def _cmd_merge(args: argparse.Namespace) -> int:
         metadata_conflict=conflict,
         fast_tree_copy=not args.no_fast_copy,
         large_file_threshold=args.large_file_threshold,
+        unsupported_policy="skip" if args.skip_unsupported else "error",
     )
+    skipped_note = f", {len(report.objects_skipped)} skipped" if report.objects_skipped else ""
     print(
         f"Merged {report.files_merged} file(s) -> {args.output}: "
         f"{report.directories_created} dirs, {report.objects_merged} objects, "
         f"{report.trees_merged} trees ({report.trees_fast_copied} fast-copied, {report.trees_reencoded} re-encoded), "
-        f"{report.rntuples_merged} RNTuples"
+        f"{report.rntuples_merged} RNTuples{skipped_note}"
     )
     return 0
 
@@ -489,6 +529,24 @@ def _cmd_to_rntuple(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_proxy(args: argparse.Namespace) -> int:
+    st = hep_root.proxy_status(args.path)
+    print(f"state:    {st.state}")
+    print(f"usable:   {str(st.usable).lower()}")
+    if st.path:
+        print(f"path:     {st.path}")
+    if st.identity:
+        print(f"identity: {st.identity}")
+    if st.organisation:
+        print(f"vo:       {st.organisation}")
+    if st.expires:
+        print(f"expires:  {st.expires}")
+    if st.warning:
+        print(f"warning:  {st.warning}")
+    print(f"message:  {st.message}")
+    return 0 if st.usable else 1
+
+
 def _build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="hep-root",
@@ -508,6 +566,7 @@ def _build_parser() -> argparse.ArgumentParser:
     p_ls.add_argument("--all-cycles", action="store_true", help="Show all key cycles instead of latest only")
     p_ls.add_argument("-r", "--recursive", action="store_true", default=True, help="Recurse into subdirectories (default)")
     p_ls.add_argument("--no-recursive", action="store_true", help="List only the requested directory")
+    p_ls.add_argument("--max-depth", type=int, default=_MAX_DIR_DEPTH, help="Maximum subdirectory depth to descend (default: 32)")
     p_ls.set_defaults(func=_cmd_ls)
 
     p_fit = sub.add_parser("fit", help="Inspect RooFitResult status, parameters, pulls, and correlations")
@@ -519,12 +578,14 @@ def _build_parser() -> argparse.ArgumentParser:
     p_eff = sub.add_parser("eff", help="Display TEfficiency table with exact ROOT confidence intervals")
     p_eff.add_argument("file", help="Input ROOT file path or URL")
     p_eff.add_argument("key", nargs="?", default=None, help="Key path of TEfficiency (auto-discovered if omitted)")
+    p_eff.add_argument("--all-bins", action="store_true", help="Include underflow and overflow bins")
     p_eff.set_defaults(func=_cmd_eff)
 
     p_diff = sub.add_parser("diff", help="Diff two ROOT files (keys, histograms, profiles, efficiencies, workspaces)")
     p_diff.add_argument("file_a", help="Baseline ROOT file")
     p_diff.add_argument("file_b", help="Comparison ROOT file")
     p_diff.add_argument("--exit-code", action="store_true", help="Exit with code 1 if differences exist")
+    p_diff.add_argument("--tol", type=float, default=0.0, help="Absolute floating-point tolerance (default: 0)")
     p_diff.set_defaults(func=_cmd_diff)
 
     p_merge = sub.add_parser("merge", help="Merge multiple ROOT files (hadd-style) in pure Rust")
@@ -542,6 +603,11 @@ def _build_parser() -> argparse.ArgumentParser:
         default="keep-first",
         choices=["keep-first", "keep_first", "error"],
         help="Metadata key conflict policy (default: keep-first)",
+    )
+    p_merge.add_argument(
+        "--skip-unsupported",
+        action="store_true",
+        help="Skip unsupported object classes instead of failing",
     )
     p_merge.add_argument("--no-fast-copy", action="store_true", help="Disable fast raw compressed TBasket copy")
     p_merge.add_argument(
@@ -584,6 +650,10 @@ def _build_parser() -> argparse.ArgumentParser:
         help="Emit ROOT::VecOps::RVec<T> instead of std::vector<T> for jagged branches",
     )
     p_rnt.set_defaults(func=_cmd_to_rntuple)
+
+    p_proxy = sub.add_parser("proxy", help="Inspect the local RFC 3820 VOMS grid proxy certificate")
+    p_proxy.add_argument("path", nargs="?", default=None, help="Optional proxy file path")
+    p_proxy.set_defaults(func=_cmd_proxy)
 
     return parser
 

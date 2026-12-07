@@ -716,3 +716,31 @@ fn error_handling_missing_files_and_bad_args() {
     let out_diff_err = run_cli(&["diff", &missing, &hist, "--exit-code"]);
     assert_eq!(out_diff_err.status.code(), Some(2));
 }
+
+#[test]
+fn merge_skip_unsupported_flag() {
+    let tmp = TempDir::new("merge_skip");
+    let mixed = tmp.str_path("mixed.root");
+    let out_err = tmp.str_path("out_err.root");
+    let out_skip = tmp.str_path("out_skip.root");
+
+    // Copy roofit-6.38.root (contains non-mergeable RooFit objects) and add a TH1D.
+    std::fs::copy(fixture("roofit-6.38.root"), &mixed).unwrap();
+    let mut upd = hep_root::write::FileUpdater::open(&mixed, &write_opts(Compression::None)).unwrap();
+    let h = Histogram::new(HistogramClass::TH1D, "h_yield", "yield", Axis::Fixed { bins: 2, min: 0.0, max: 2.0 })
+        .with_values(&[3.0, 5.0]);
+    upd.add_histogram("", &h).unwrap();
+    upd.finish().unwrap();
+
+    // Without --skip-unsupported, merge fails.
+    let res_fail = run_cli(&["merge", &out_err, &mixed, &mixed]);
+    assert!(!res_fail.status.success());
+
+    // With --skip-unsupported, merge succeeds and reports skipped count.
+    let res_ok = run_cli(&["merge", &out_skip, &mixed, &mixed, "--skip-unsupported"]);
+    assert!(res_ok.status.success(), "stderr: {}", stderr_str(&res_ok));
+    let s = stdout_str(&res_ok);
+    assert!(s.contains("skipped:     5"), "expected skipped count in output:\n{s}");
+    let rf = RootFile::open(LocalFile::open(&out_skip).unwrap()).unwrap();
+    assert_eq!(rf.histogram_at("h_yield").unwrap().values(), &[6.0, 10.0]);
+}

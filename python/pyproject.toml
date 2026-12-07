@@ -5,12 +5,12 @@ build-backend = "maturin"
 [project]
 name = "hep-root"
 dynamic = ["version"]
-description = "Pure-Rust ROOT file I/O and CLI for Python complementing uproot: hadd-style merging, deeper RooFit/RooStats without ROOT, TTree-to-RNTuple & Parquet conversion, TEfficiency, Format 1.0 RNTuple reading/writing, remote/in-memory open, and multi-threaded GIL-free bulk reads."
+description = "Pure-Rust ROOT file I/O and CLI for Python: read, write, update, merge, and convert TTrees, Format 1.0 RNTuples, histograms, profiles, efficiencies, graphs, analysis objects, and RooFit/RooStats workspaces without ROOT — including native WLCG/EOS remote root://, davs://, and https:// I/O with local VOMS proxy auth."
 readme = "README.md"
 license = "MIT"
 # PEP 639 auto-discovers `LICENSE` for wheels without colliding with the parent crate's `LICENSE` in `maturin sdist`.
 authors = [{ name = "Derek Grove", email = "derek.william.grove@cern.ch" }]
-keywords = ["root", "cern", "hep", "ttree", "rntuple", "roofit", "physics", "numpy", "pyarrow"]
+keywords = ["root", "cern", "hep", "ttree", "rntuple", "roofit", "wlcg", "xrootd", "physics", "numpy", "pyarrow"]
 classifiers = [
     "Intended Audience :: Science/Research",
     "Programming Language :: Python :: 3",

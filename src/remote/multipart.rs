@@ -1,0 +1,265 @@
+//! Bounded RFC 7233 `multipart/byteranges` and `Content-Range` parsing for HTTP range reads.
+//!
+//! Hostile-server defenses:
+//! - Header lines are capped at [`MAX_LINE_BYTES`] (1 KiB).
+//! - At most [`MAX_PARTS`] (8,192) parts are accepted per response.
+//! - Total payload bytes across all parts are bounded to `2 * asked + 1 MiB` and the underlying
+//!   stream is wrapped in `Read::take` so unbounded whitespace/headers cannot cause OOM or hangs.
+
+use std::io::{BufRead, BufReader, Read};
+
+/// One byte range part decoded from a `multipart/byteranges` response.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Part {
+    /// Starting byte offset within the remote file.
+    pub offset: u64,
+    /// Exact payload bytes starting at `offset`.
+    pub bytes: Vec<u8>,
+}
+
+/// Reader adapter that records total bytes pulled off the wire and captures the first
+/// non-`Interrupted` I/O error for retry classification.
+pub struct NotedReader<R> {
+    pub inner: R,
+    pub failed: Option<std::io::Error>,
+    pub bytes_read: u64,
+}
+
+impl<R> NotedReader<R> {
+    pub fn new(inner: R) -> Self {
+        Self { inner, failed: None, bytes_read: 0 }
+    }
+}
+
+impl<R: Read> Read for NotedReader<R> {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self.inner.read(buf) {
+            Ok(n) => {
+                self.bytes_read = self.bytes_read.saturating_add(n as u64);
+                Ok(n)
+            }
+            Err(err) if err.kind() != std::io::ErrorKind::Interrupted => {
+                let kind = err.kind();
+                self.failed = Some(err);
+                Err(kind.into())
+            }
+            other => other,
+        }
+    }
+}
+
+/// Maximum length of a single header or boundary line inside a multipart body.
+pub const MAX_LINE_BYTES: u64 = 1024;
+/// Maximum number of parts accepted in one `multipart/byteranges` response.
+pub const MAX_PARTS: usize = 8192;
+/// Fixed extra overhead margin allowed above `2 * asked` when a server coalesces adjacent ranges.
+pub const MAX_OVERHEAD_BYTES: u64 = 1 << 20;
+
+/// Extract the `boundary` parameter from a `Content-Type: multipart/byteranges; boundary=...` header.
+pub fn parse_boundary(content_type: &str) -> Option<String> {
+    let media = content_type.split(';').next()?.trim();
+    if !media.eq_ignore_ascii_case("multipart/byteranges") {
+        return None;
+    }
+    let raw = content_type.split(';').skip(1).find_map(|piece| {
+        let (key, value) = piece.trim().split_once('=')?;
+        key.trim().eq_ignore_ascii_case("boundary").then_some(value)
+    })?;
+    let trimmed = raw.trim();
+    let plain = if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
+        &trimmed[1..trimmed.len() - 1]
+    } else {
+        trimmed
+    };
+    if plain.is_empty() || plain.len() > 200 || plain.bytes().any(|b| b == b'\r' || b == b'\n') {
+        return None;
+    }
+    Some(plain.to_owned())
+}
+
+/// Parsed `Content-Range` header: `bytes <start>-<end>/<total_or_star>` or `bytes */<total>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ContentRange {
+    /// `bytes first-last/total` (with `length = last - first + 1`).
+    Span { offset: u64, length: u64, total: Option<u64> },
+    /// `bytes */total` (typically returned on `416 Range Not Satisfiable`).
+    Unsatisfied { total: Option<u64> },
+}
+
+/// Parse an HTTP `Content-Range` header value.
+pub fn parse_content_range(value: &str) -> Option<ContentRange> {
+    let rest = value.trim().strip_prefix("bytes")?;
+    if !rest.starts_with(|c: char| c.is_ascii_whitespace()) {
+        return None;
+    }
+    let (span, total_str) = rest.trim().split_once('/')?;
+    let total_str = total_str.trim();
+    let total = if total_str == "*" {
+        None
+    } else {
+        Some(total_str.parse::<u64>().ok()?)
+    };
+    let span = span.trim();
+    if span == "*" {
+        return Some(ContentRange::Unsatisfied { total });
+    }
+    let (first_s, last_s) = span.split_once('-')?;
+    let first = first_s.trim().parse::<u64>().ok()?;
+    let last = last_s.trim().parse::<u64>().ok()?;
+    let length = last.checked_sub(first)?.checked_add(1)?;
+    if let Some(t) = total {
+        if first.checked_add(length)? > t {
+            return None;
+        }
+    }
+    Some(ContentRange::Span { offset: first, length, total })
+}
+
+/// Read one LF-terminated line bounded to [`MAX_LINE_BYTES`], returning `None` at EOF.
+fn read_bounded_line(reader: &mut impl BufRead) -> Result<Option<String>, String> {
+    let mut buf = Vec::new();
+    let n = reader
+        .take(MAX_LINE_BYTES)
+        .read_until(b'\n', &mut buf)
+        .map_err(|e| e.to_string())?;
+    if n == 0 {
+        return Ok(None);
+    }
+    if !buf.ends_with(b"\n") && buf.len() as u64 == MAX_LINE_BYTES {
+        return Err("server sent a multipart header line exceeding 1024 bytes".into());
+    }
+    Ok(Some(String::from_utf8_lossy(&buf).trim_end().to_owned()))
+}
+
+/// Decode all [`Part`]s of a `multipart/byteranges` response for a request totaling `asked_bytes`.
+///
+/// Refuses responses whose cumulative payload exceeds `2 * asked_bytes + 1 MiB` or [`MAX_PARTS`].
+pub fn parse_parts(reader: impl Read, boundary: &str, asked_bytes: u64) -> Result<Vec<Part>, String> {
+    let max_payload = asked_bytes.saturating_mul(2).saturating_add(MAX_OVERHEAD_BYTES);
+    let max_wire = max_payload.saturating_add((MAX_PARTS as u64).saturating_mul(4 * MAX_LINE_BYTES));
+    let mut reader = BufReader::new(reader.take(max_wire));
+    let open = format!("--{boundary}");
+    let close = format!("--{boundary}--");
+    let mut parts = Vec::new();
+    let mut payload_total = 0u64;
+
+    loop {
+        let marker = loop {
+            match read_bounded_line(&mut reader)? {
+                None => break None,
+                Some(line) if line.is_empty() => continue,
+                Some(line) => break Some(line),
+            }
+        };
+        match marker {
+            None => return Ok(parts),
+            Some(line) if line == close => return Ok(parts),
+            Some(line) if line == open => {}
+            Some(_) => return Err("response body is not valid multipart/byteranges".into()),
+        }
+
+        let mut span: Option<(u64, u64)> = None;
+        let mut header_lines = 0usize;
+        while let Some(header) = read_bounded_line(&mut reader)?.filter(|h| !h.is_empty()) {
+            header_lines += 1;
+            if header_lines > 64 {
+                return Err("multipart part contains too many header lines".into());
+            }
+            if let Some((name, value)) = header.split_once(':') {
+                if name.trim().eq_ignore_ascii_case("content-range") {
+                    if let Some(ContentRange::Span { offset, length, .. }) = parse_content_range(value) {
+                        span = Some((offset, length));
+                    }
+                }
+            }
+        }
+
+        let (offset, length) = span.ok_or_else(|| "multipart part is missing a valid Content-Range header".to_string())?;
+        payload_total = payload_total.saturating_add(length);
+        if payload_total > max_payload || parts.len() >= MAX_PARTS {
+            return Err("multipart response exceeds allowed byte or part budget".into());
+        }
+        let len_usize = usize::try_from(length).map_err(|_| "multipart part length overflows usize".to_string())?;
+        let mut bytes = vec![0u8; len_usize];
+        reader
+            .read_exact(&mut bytes)
+            .map_err(|e| format!("multipart part body truncated ({})", e.kind()))?;
+        parts.push(Part { offset, bytes });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn build_multipart(parts: &[(u64, &[u8])], closing: bool) -> Vec<u8> {
+        let mut out = Vec::new();
+        for &(offset, data) in parts {
+            let last = offset + data.len() as u64 - 1;
+            let total = (last + 1).max(10_000);
+            let hdr = format!(
+                "\r\n--BOUND\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes {offset}-{last}/{total}\r\n\r\n"
+            );
+            out.extend_from_slice(hdr.as_bytes());
+            out.extend_from_slice(data);
+        }
+        if closing {
+            out.extend_from_slice(b"\r\n--BOUND--\r\n");
+        }
+        out
+    }
+
+    #[test]
+    fn boundary_and_content_range_parsing() {
+        assert_eq!(parse_boundary("multipart/byteranges; boundary=EOS").as_deref(), Some("EOS"));
+        assert_eq!(
+            parse_boundary("Multipart/Byteranges; charset=utf-8; Boundary=\"a b\"").as_deref(),
+            Some("a b")
+        );
+        assert_eq!(parse_boundary("application/octet-stream; boundary=X"), None);
+        assert_eq!(parse_boundary("multipart/byteranges; boundary="), None);
+
+        assert_eq!(
+            parse_content_range("bytes 10-19/100"),
+            Some(ContentRange::Span { offset: 10, length: 10, total: Some(100) })
+        );
+        assert_eq!(
+            parse_content_range("bytes 0-0/*"),
+            Some(ContentRange::Span { offset: 0, length: 1, total: None })
+        );
+        assert_eq!(
+            parse_content_range("bytes */0"),
+            Some(ContentRange::Unsatisfied { total: Some(0) })
+        );
+        assert_eq!(parse_content_range("bytes 9-3/10"), None);
+        assert_eq!(parse_content_range("bytes 5-15/10"), None);
+    }
+
+    #[test]
+    fn parses_binary_parts_containing_boundary_sequences() {
+        let tricky = b"\r\n--BOUND\r\n\n\n--BOUND--";
+        let wire = build_multipart(&[(10, b"hello"), (500, tricky), (0, &[0, 255, 10, 13])], true);
+        let decoded = parse_parts(&wire[..], "BOUND", 64).unwrap();
+        assert_eq!(decoded.len(), 3);
+        assert_eq!(decoded[0], Part { offset: 10, bytes: b"hello".to_vec() });
+        assert_eq!(decoded[1], Part { offset: 500, bytes: tricky.to_vec() });
+        assert_eq!(decoded[2], Part { offset: 0, bytes: vec![0, 255, 10, 13] });
+    }
+
+    #[test]
+    fn rejects_hostile_or_malformed_multipart_bodies() {
+        let valid = build_multipart(&[(10, b"abcdef")], true);
+        assert!(parse_parts(&valid[..valid.len() - 15], "BOUND", 6).unwrap_err().contains("truncated"));
+        assert!(parse_parts(&valid[..], "WRONG", 6).unwrap_err().contains("not valid"));
+
+        let missing_cr = b"--BOUND\r\nContent-Type: text/plain\r\n\r\nabc\r\n--BOUND--\r\n";
+        assert!(parse_parts(&missing_cr[..], "BOUND", 3).unwrap_err().contains("Content-Range"));
+
+        let oversized = vec![0xABu8; (MAX_OVERHEAD_BYTES as usize) * 2 + 128];
+        let wire = build_multipart(&[(0, &oversized)], true);
+        assert!(parse_parts(&wire[..], "BOUND", 4).unwrap_err().contains("budget"));
+
+        let long_hdr = format!("--BOUND\r\nX-Pad: {}\r\n\r\n", "a".repeat(2048));
+        assert!(parse_parts(long_hdr.as_bytes(), "BOUND", 4).unwrap_err().contains("1024"));
+    }
+}

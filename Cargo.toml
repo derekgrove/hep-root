@@ -1,14 +1,14 @@
 [package]
 name = "hep-root"
-version = "0.6.0"
-description = "ROOT files in pure Rust: read, write, merge (hadd-style), and convert TTrees, Format 1.0 RNTuples, histograms, profiles, efficiencies, graphs, analysis objects, and RooFit/RooStats workspaces without ROOT"
+version = "0.7.0"
+description = "ROOT files in pure Rust: read, write, merge (hadd-style), and convert TTrees, Format 1.0 RNTuples, histograms, profiles, efficiencies, graphs, analysis objects, and RooFit/RooStats workspaces without ROOT (with optional WLCG/EOS remote HTTPS/WebDAV/root:// I/O)"
 keywords = ["root", "cern", "hep", "ttree", "physics"]
 categories = ["science", "parser-implementations", "encoding"]
 readme = "README.md"
 authors = ["Derek Grove <derek.william.grove@cern.ch>"]
 repository = "https://gitlab.cern.ch/dgrove/hep-root"
 edition = "2021"
-# ruzstd 0.8.3 needs 1.87 (checked with cargo +1.87 test on 2026-10-19).
+# Default & `cli` features keep MSRV 1.87 (ruzstd 0.8.3). The optional `remote` feature requires Rust 1.91+ (grid-trust/voms-proxy/wlcg-doors).
 rust-version = "1.87"
 license = "MIT"
 # The fuzz crate (cargo-fuzz, nightly), Python bindings (maturin), GitHub workflows, and local avatar assets are not part of the crates.io package.
@@ -16,6 +16,13 @@ exclude = ["fuzz", ".avatar", "python", ".github"]
 
 [features]
 cli = []
+remote = [
+    "dep:grid-trust",
+    "dep:voms-proxy",
+    "dep:wlcg-doors",
+    "dep:ureq",
+    "dep:rustls",
+]
 
 [[bin]]
 name = "hep-root"
@@ -32,6 +39,13 @@ xxhash-rust = { version = "0.8", features = ["xxh64", "xxh3"] }
 xz4rust = { version = "0.2.3", default-features = false, features = ["alloc", "crc64", "sha256", "no_unsafe"] }
 serde_json = "1"
 sha2 = "0.10"
+
+# Optional WLCG/EOS remote I/O (`features = ["remote"]`, requires Rust 1.91+).
+grid-trust = { version = "0.1.4", optional = true }
+voms-proxy = { version = "0.2.1", optional = true }
+wlcg-doors = { version = "0.1.2", optional = true }
+ureq = { version = "2", default-features = false, features = ["tls"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 
 [profile.release]
 debug = 1

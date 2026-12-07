@@ -31,8 +31,8 @@ use crate::histogram::{AnyHistogram, Axis as ReadAxis, Histogram1D, Histogram2D,
 use crate::objects::{classify, ObjectKind};
 use crate::profile::{Profile as ReadProfile, Profile2D as ReadProfile2D, Profile3D as ReadProfile3D};
 use crate::rntuple::{
-    ColumnEncoding, ColumnType, Field as RNTupleField, FieldData, FieldSpec, RNTuple, RNTupleSchema,
-    RNTupleWriteOptions, Structure, MAX_FIELD_DEPTH,
+    ColumnEncoding, ColumnType, Field as RNTupleField, FieldSpec, RNTuple, RNTupleSchema, RNTupleWriteOptions,
+    Structure, MAX_FIELD_DEPTH,
 };
 use crate::source::{ByteSource, LocalFile};
 use crate::tree::{Branch, Tree as ReadTree};
@@ -68,6 +68,17 @@ pub enum MetadataConflictPolicy {
     ErrorOnMismatch,
 }
 
+/// Policy when encountering a ROOT object whose class cannot be merged by [`merge_files`] or [`merge_sources`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum UnsupportedObjectPolicy {
+    /// Fail the merge with [`Error::Unsupported`] naming the object path and class (default).
+    #[default]
+    Error,
+    /// Skip unsupported object classes (for example `TProcessID`, `TList`, `TCanvas`, `THnSparse`,
+    /// `RooWorkspace`) and record each skipped `(path, class_name)` in [`MergeReport::objects_skipped`].
+    Skip,
+}
+
 /// Configuration for [`merge_files`] and [`merge_sources`].
 #[derive(Debug, Clone)]
 #[non_exhaustive]
@@ -79,6 +90,9 @@ pub struct MergeOptions {
     /// Policy when two input files carry different values for the same metadata key (`TParameter<T>`,
     /// `TObjString`, `TNamed`).
     pub metadata_conflict: MetadataConflictPolicy,
+    /// Policy when an input file contains an object whose class cannot be merged (default:
+    /// [`UnsupportedObjectPolicy::Error`]).
+    pub unsupported_policy: UnsupportedObjectPolicy,
     /// Whether to copy raw compressed `TBasket` payloads verbatim without decompressing/recompressing when
     /// schemas, compression codecs, and basket key-length invariants allow (default: `true`).
     pub fast_tree_copy: bool,
@@ -92,6 +106,7 @@ impl Default for MergeOptions {
             write: WriteOptions::default(),
             rntuple: RNTupleWriteOptions::default(),
             metadata_conflict: MetadataConflictPolicy::KeepFirst,
+            unsupported_policy: UnsupportedObjectPolicy::Error,
             fast_tree_copy: true,
             tree_batch_entries: DEFAULT_TREE_BATCH_ENTRIES,
         }
@@ -113,6 +128,12 @@ impl MergeOptions {
     /// Set the conflict policy for metadata keys (`TParameter<T>`, `TObjString`, `TNamed`).
     pub fn with_metadata_conflict(mut self, policy: MetadataConflictPolicy) -> Self {
         self.metadata_conflict = policy;
+        self
+    }
+
+    /// Set how unsupported object classes encountered in input files are handled.
+    pub fn with_unsupported_policy(mut self, policy: UnsupportedObjectPolicy) -> Self {
+        self.unsupported_policy = policy;
         self
     }
 
@@ -184,9 +205,15 @@ pub struct MergeReport {
     pub rntuples_merged: usize,
     /// Number of non-root subdirectories created in the output file.
     pub directories_created: usize,
+    /// Unsupported objects skipped under [`UnsupportedObjectPolicy::Skip`], as `(path, class_name)`.
+    pub objects_skipped: Vec<(String, String)>,
 }
 
-/// Merge local ROOT files `inputs` into `output` (created or replaced).
+/// Merge ROOT files `inputs` into `output` (created or replaced).
+///
+/// When the `remote` Cargo feature is enabled, elements of `inputs` may be local paths or remote
+/// URLs (`root://`, `davs://`, `https://`, `http://`); all remote inputs share one
+/// [`crate::remote::RemoteClient`].
 pub fn merge_files<P: AsRef<Path>>(
     inputs: &[P],
     output: impl AsRef<Path>,
@@ -195,10 +222,48 @@ pub fn merge_files<P: AsRef<Path>>(
     if inputs.is_empty() {
         return Err(Error::Unsupported("merge requires at least one input ROOT file".into()));
     }
+    #[cfg(feature = "remote")]
+    {
+        if inputs.iter().any(|p| p.as_ref().to_str().is_some_and(crate::source::is_remote_url)) {
+            let locs: Vec<String> = inputs
+                .iter()
+                .map(|p| p.as_ref().to_string_lossy().into_owned())
+                .collect();
+            return merge_files_with_remote(&locs, output, options, &crate::remote::RemoteOptions::default());
+        }
+    }
     let mut opened = Vec::with_capacity(inputs.len());
     for path in inputs {
         opened.push(RootFile::open(LocalFile::open(path.as_ref())?)?);
     }
+    let out_path = output.as_ref();
+    let file_name = out_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let file = std::fs::File::create(out_path)
+        .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", out_path.display())))?;
+    let (mut writer, report) = merge_sources(&opened, BufWriter::new(file), &file_name, options)?;
+    writer
+        .flush()
+        .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", out_path.display())))?;
+    Ok(report)
+}
+
+/// Merge local paths and/or remote URLs (`root://`, `davs://`, `https://`, `http://`) into local
+/// `output`, sharing one [`crate::remote::RemoteClient`] configured by `remote`.
+#[cfg(feature = "remote")]
+pub fn merge_files_with_remote<S: AsRef<str>>(
+    inputs: &[S],
+    output: impl AsRef<Path>,
+    options: &MergeOptions,
+    remote: &crate::remote::RemoteOptions,
+) -> Result<MergeReport> {
+    if inputs.is_empty() {
+        return Err(Error::Unsupported("merge requires at least one input ROOT file".into()));
+    }
+    let sources = crate::remote::AnySource::open_many(inputs, remote)?;
+    let opened = sources
+        .into_iter()
+        .map(RootFile::open)
+        .collect::<Result<Vec<_>>>()?;
     let out_path = output.as_ref();
     let file_name = out_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let file = std::fs::File::create(out_path)
@@ -224,9 +289,9 @@ pub fn merge_sources<S: ByteSource, W: Write + Seek>(
     let _ = options.write.compression.setting().map_err(map_write_err)?;
     let _ = options.rntuple.compression.setting().map_err(map_write_err)?;
 
-    let plan = build_merge_plan(inputs)?;
+    let (plan, objects_skipped) = build_merge_plan(inputs, options.unsupported_policy)?;
     let mut fw = FileWriter::new(writer, file_name, &options.write).map_err(map_write_err)?;
-    let mut report = MergeReport { files_merged: inputs.len(), ..MergeReport::default() };
+    let mut report = MergeReport { files_merged: inputs.len(), objects_skipped, ..MergeReport::default() };
 
     execute_dir_plan(inputs, &plan, "", &mut fw, options, &mut report)?;
 
@@ -276,15 +341,32 @@ impl DirPlan {
     }
 }
 
-fn build_merge_plan<S: ByteSource>(inputs: &[RootFile<S>]) -> Result<DirPlan> {
+fn build_merge_plan<S: ByteSource>(
+    inputs: &[RootFile<S>],
+    unsupported_policy: UnsupportedObjectPolicy,
+) -> Result<(DirPlan, Vec<(String, String)>)> {
     let mut root = DirPlan::new(String::new());
     let mut total_dirs = 0usize;
+    let mut skipped = Vec::new();
+    let mut skipped_paths: HashMap<String, String> = HashMap::new();
     for (file_idx, file) in inputs.iter().enumerate() {
         let mut active_seeks = HashSet::new();
         active_seeks.insert(file.header().begin);
-        collect_dir_keys(file, file_idx, file.keys(), "", 0, &mut active_seeks, &mut total_dirs, &mut root)?;
+        collect_dir_keys(
+            file,
+            file_idx,
+            file.keys(),
+            "",
+            0,
+            unsupported_policy,
+            &mut active_seeks,
+            &mut total_dirs,
+            &mut skipped,
+            &mut skipped_paths,
+            &mut root,
+        )?;
     }
-    Ok(root)
+    Ok((root, skipped))
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -294,8 +376,11 @@ fn collect_dir_keys<S: ByteSource>(
     raw_keys: &[Key],
     dir_path: &str,
     depth: usize,
+    unsupported_policy: UnsupportedObjectPolicy,
     active_seeks: &mut HashSet<u64>,
     total_dirs: &mut usize,
+    skipped: &mut Vec<(String, String)>,
+    skipped_paths: &mut HashMap<String, String>,
     plan: &mut DirPlan,
 ) -> Result<()> {
     for key in latest_cycles(raw_keys) {
@@ -308,6 +393,11 @@ fn collect_dir_keys<S: ByteSource>(
         let full_path = join_path(dir_path, &key.name);
         let kind = classify(&key.class_name);
         if kind == ObjectKind::Directory {
+            if let Some(prev_class) = skipped_paths.get(&full_path) {
+                return Err(Error::Unsupported(format!(
+                    "path {full_path:?}: TDirectory in input file {file_idx} conflicts with {prev_class} in an earlier file"
+                )));
+            }
             let next_depth = depth + 1;
             if next_depth > MAX_DIR_DEPTH {
                 return Err(Error::Unsupported(format!(
@@ -343,11 +433,50 @@ fn collect_dir_keys<S: ByteSource>(
             };
             let sub_keys = file.directory_keys(key)?;
             if let DirEntryPlan::Dir(sub_plan) = &mut plan.entries[entry_idx] {
-                collect_dir_keys(file, file_idx, &sub_keys, &full_path, next_depth, active_seeks, total_dirs, sub_plan)?;
+                collect_dir_keys(
+                    file,
+                    file_idx,
+                    &sub_keys,
+                    &full_path,
+                    next_depth,
+                    unsupported_policy,
+                    active_seeks,
+                    total_dirs,
+                    skipped,
+                    skipped_paths,
+                    sub_plan,
+                )?;
             }
             active_seeks.remove(&key.seek_key);
         } else {
-            ensure_supported_kind(&full_path, &key.class_name, kind)?;
+            if let Err(err) = ensure_supported_kind(&full_path, &key.class_name, kind) {
+                match unsupported_policy {
+                    UnsupportedObjectPolicy::Error => return Err(err),
+                    UnsupportedObjectPolicy::Skip => {
+                        if let Some(&idx) = plan.index.get(&key.name) {
+                            let prev = match &plan.entries[idx] {
+                                DirEntryPlan::Dir(_) => "TDirectory",
+                                DirEntryPlan::Obj(obj) => obj.first_class.as_str(),
+                            };
+                            return Err(Error::Unsupported(format!(
+                                "path {full_path:?}: {} in input file {file_idx} conflicts with {prev} in an earlier file",
+                                key.class_name
+                            )));
+                        }
+                        if skipped_paths.get(&full_path).is_none() {
+                            skipped_paths.insert(full_path.clone(), key.class_name.clone());
+                            skipped.push((full_path, key.class_name.clone()));
+                        }
+                        continue;
+                    }
+                }
+            }
+            if let Some(prev_class) = skipped_paths.get(&full_path) {
+                return Err(Error::Unsupported(format!(
+                    "path {full_path:?}: {} in input file {file_idx} conflicts with {prev_class} in an earlier file",
+                    key.class_name
+                )));
+            }
             match plan.index.get(&key.name).copied() {
                 Some(idx) => match &mut plan.entries[idx] {
                     DirEntryPlan::Dir(_) => {
@@ -2519,6 +2648,7 @@ fn merge_rntuples<S: ByteSource, W: Write + Seek>(
     }
 
     let top_names: Vec<String> = final_schema.fields.iter().map(|(n, _)| n.clone()).collect();
+    let top_refs: Vec<&str> = top_names.iter().map(String::as_str).collect();
     let mut stream = fw
         .create_rntuple(dir_path, key_name, final_schema, options.rntuple.clone())
         .map_err(map_write_err)?;
@@ -2543,10 +2673,7 @@ fn merge_rntuples<S: ByteSource, W: Write + Seek>(
                 let mut cur = cluster.first_entry;
                 while cur < cluster_end {
                     let next = cur.saturating_add(chunk_entries).min(cluster_end);
-                    let mut cols: Vec<FieldData> = Vec::with_capacity(top_names.len());
-                    for field_name in &top_names {
-                        cols.push(file.read_field(nt, field_name, cur, next)?);
-                    }
+                    let cols = file.read_fields(nt, &top_refs, cur, next)?;
                     stream.fill_batch(&cols).map_err(map_write_err)?;
                     cur = next;
                 }

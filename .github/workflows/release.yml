@@ -48,6 +48,7 @@ jobs:
           PY
       - run: cargo test --all-targets --locked
       - run: cargo test --all-targets --features cli --locked
+      - run: cargo test --all-targets --features cli,remote --locked
       - run: cargo test --doc --locked
 
   wheels:
@@ -95,7 +96,7 @@ jobs:
       - run: python -m unittest discover -v tests
         working-directory: python
       # Then install optional ecosystem packages and run the full interop suite.
-      - run: pip install awkward pyarrow fsspec
+      - run: pip install awkward pyarrow polars fsspec
       - run: python -m unittest discover -v tests
         working-directory: python
 

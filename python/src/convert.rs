@@ -10,7 +10,7 @@ use hep_root::efficiency::{Efficiency, EfficiencyStatistic};
 use hep_root::graph::{Graph, Graph2D};
 use hep_root::histogram::{AnyHistogram, Axis, BinErrorOption};
 use hep_root::members::{Object, StreamedObject, Value};
-use hep_root::merge::{MergeReport, MetadataConflictPolicy};
+use hep_root::merge::{MergeReport, MetadataConflictPolicy, UnsupportedObjectPolicy};
 use hep_root::objects::ObjectKind;
 use hep_root::profile::{Profile, Profile2D, Profile3D, ProfileBins, ProfileErrorMode};
 use hep_root::rntuple::{ColumnEncoding, ColumnType, EntryValue, FieldData, FieldSpec, RNTupleSchema};
@@ -1135,6 +1135,7 @@ pub fn merge_report_to_dict<'py>(py: Python<'py>, r: MergeReport) -> PyResult<Py
     d.set_item("trees_reencoded", r.trees_reencoded)?;
     d.set_item("rntuples_merged", r.rntuples_merged)?;
     d.set_item("directories_created", r.directories_created)?;
+    d.set_item("objects_skipped", r.objects_skipped)?;
     Ok(d.into_any().unbind())
 }
 
@@ -1666,6 +1667,16 @@ pub fn parse_unsupported_policy(s: &str) -> PyResult<UnsupportedBranchPolicy> {
     match s.to_ascii_lowercase().as_str() {
         "error" => Ok(UnsupportedBranchPolicy::Error),
         "skip" => Ok(UnsupportedBranchPolicy::Skip),
+        other => Err(PyValueError::new_err(format!(
+            "unknown unsupported_policy {other:?} (expected 'error' or 'skip')"
+        ))),
+    }
+}
+
+pub fn parse_unsupported_object_policy(s: &str) -> PyResult<UnsupportedObjectPolicy> {
+    match s.to_ascii_lowercase().as_str() {
+        "error" => Ok(UnsupportedObjectPolicy::Error),
+        "skip" => Ok(UnsupportedObjectPolicy::Skip),
         other => Err(PyValueError::new_err(format!(
             "unknown unsupported_policy {other:?} (expected 'error' or 'skip')"
         ))),

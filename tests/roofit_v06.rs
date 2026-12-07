@@ -765,3 +765,20 @@ fn hostile_data_hist_with_huge_nbins_is_refused_without_oom() {
     assert_eq!(rdh.num_bins(), 1);
 }
 
+#[test]
+fn roofit_methods_reuse_cached_streamer_table() {
+    let f = open_v06();
+    // First RooFit call populates and caches the file's StreamerTable.
+    let _dh = f.data_hist_at("standalone_dh").unwrap();
+    let before = f.stats();
+    // Subsequent RooFit/RooStats calls read only the requested object key (1 request), not StreamerInfo again.
+    let _htr = f.hypo_test_result_at("standalone_htr").unwrap();
+    let after = f.stats();
+    assert_eq!(
+        after.requests - before.requests,
+        1,
+        "second RooFit call should reuse cached StreamerTable instead of re-reading TStreamerInfo"
+    );
+}
+
+

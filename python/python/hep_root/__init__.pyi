@@ -50,6 +50,7 @@ class MergeReport:
     trees_reencoded: int
     rntuples_merged: int
     directories_created: int
+    objects_skipped: list[tuple[str, str]] = ...
 
 @dataclass(frozen=True)
 class ConvertReport:
@@ -536,6 +537,26 @@ class RNTuple:
     def arrays(self, fields: Sequence[str] | None = None, *, start: int = 0, stop: int | None = None, library: Library = "np") -> Any: ...
     def iterate(self, fields: Sequence[str] | None = None, *, step_size: int = 100_000, start: int = 0, stop: int | None = None, library: Library = "np") -> Iterator[Any]: ...
 
+@dataclass(frozen=True)
+class ProxyStatus:
+    state: str
+    usable: bool
+    path: str | None
+    rule: str | None
+    tried: list[str]
+    identity: str | None
+    expires: str | None
+    seconds_left: int | None
+    organisation: str | None
+    attributes_expire: str | None
+    attributes_left: int | None
+    warning: str | None
+    message: str
+    renew: bool
+
+def proxy_status(proxy: str | None = None) -> ProxyStatus: ...
+def resolve_url(url: str, *, door: str | None = None) -> dict[str, Any]: ...
+
 class RootFile:
     def __init__(self, source: Any, *, threads: int = 0, storage_options: Mapping[str, Any] | None = None) -> None: ...
     @classmethod
@@ -587,7 +608,7 @@ class RootFile:
 def open(source: Any, *, threads: int = 0, storage_options: Mapping[str, Any] | None = None) -> RootFile: ...
 
 class TreeChain:
-    def __init__(self, paths: Sequence[str | os.PathLike[str]], tree_path: str, *, threads: int = 0) -> None: ...
+    def __init__(self, paths: Sequence[str | os.PathLike[str]], tree_path: str, *, threads: int = 0, storage_options: Mapping[str, Any] | None = None) -> None: ...
     @property
     def entries(self) -> int: ...
     @property
@@ -601,7 +622,7 @@ class TreeChain:
     def arrays(self, branches: Sequence[str], *, start: int = 0, stop: int | None = None, library: Library = "np") -> Any: ...
 
 class RNTupleChain:
-    def __init__(self, paths: Sequence[str | os.PathLike[str]], ntuple_path: str, *, threads: int = 0) -> None: ...
+    def __init__(self, paths: Sequence[str | os.PathLike[str]], ntuple_path: str, *, threads: int = 0, storage_options: Mapping[str, Any] | None = None) -> None: ...
     @property
     def entries(self) -> int: ...
     @property
@@ -626,6 +647,8 @@ def merge(
     large_file_threshold: int | None = None,
     tree_batch_entries: int | None = None,
     time: int | None = None,
+    unsupported_policy: str = "error",
+    storage_options: Mapping[str, Any] | None = None,
 ) -> MergeReport: ...
 
 def tree_to_rntuple(
@@ -644,6 +667,7 @@ def tree_to_rntuple(
     jagged_container: str = "vector",
     unsupported_policy: str = "error",
     description: str | None = None,
+    storage_options: Mapping[str, Any] | None = None,
 ) -> ConvertReport: ...
 
 def rntuple_to_parquet(
@@ -655,6 +679,7 @@ def rntuple_to_parquet(
     batch_size: int = 65536,
     compression: str = "zstd",
     threads: int = 0,
+    storage_options: Mapping[str, Any] | None = None,
 ) -> int: ...
 
 def parquet_to_rntuple(

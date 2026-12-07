@@ -23,9 +23,8 @@
 //! variables: 3,247 levels in the deepest public Combine workspace seen, at about 12 KiB a level unoptimised and
 //! 1.3 KiB optimised, which a 2 MiB test thread or an 8 MiB main thread cannot hold. The call waits for the thread;
 //! if it cannot be started (no memory for its stack, a platform without threads), the result is `Error::Unsupported`
-//! saying so. The `RootFile` methods read and parse the file's streamer-info record on every call; to read many
-//! objects of one file, call `RootFile::streamer_infos` once and the `parse_*` functions on each key's
-//! `RootFile::read_object`.
+//! saying so. `RootFile` methods reuse the file's cached [`crate::members::StreamerTable`] (`RootFile::streamer_table`)
+//! across calls, so the `TStreamerInfo` record is read and indexed at most once per opened file.
 
 use std::collections::{HashMap, HashSet};
 
@@ -1105,12 +1104,16 @@ fn elements(r: &Reader, o: &Object, name: &str) -> Result<Vec<f64>> {
 /// The `RooFitResult` in a key's object bytes (`RootFile::read_object`), with the file's streamer infos.
 /// Runs on a thread of its own with a 161 MiB stack reserved (see the module documentation).
 pub fn parse_fit_result(infos: &[StreamerInfo], object: &[u8], origin: u64) -> Result<FitResult> {
+    let table = Infos::new(infos);
+    parse_fit_result_with_table(&table, object, origin)
+}
+
+fn parse_fit_result_with_table(infos: &Infos, object: &[u8], origin: u64) -> Result<FitResult> {
     on_deep_stack(|| read_fit_result(infos, object, origin))
 }
 
-fn read_fit_result(infos: &[StreamerInfo], object: &[u8], origin: u64) -> Result<FitResult> {
-    let infos = Infos::new(infos);
-    let (r, top) = read_top(&infos, "RooFitResult", object, origin)?;
+fn read_fit_result(infos: &Infos, object: &[u8], origin: u64) -> Result<FitResult> {
+    let (r, top) = read_top(infos, "RooFitResult", object, origin)?;
     let o = r.object(top)?;
     if !(4..=5).contains(&o.version) {
         return Err(Error::Unsupported(format!("RooFitResult version {}", o.version)));
@@ -1165,15 +1168,19 @@ fn read_fit_result(infos: &[StreamerInfo], object: &[u8], origin: u64) -> Result
 /// The `RooRealVar`s of the `RooArgSet` or `RooArgList` (`class`) in a key's object bytes, in its order.
 /// Runs on a thread of its own with a 161 MiB stack reserved (see the module documentation).
 pub fn parse_variables(infos: &[StreamerInfo], class: &str, object: &[u8], origin: u64) -> Result<Vec<Variable>> {
+    let table = Infos::new(infos);
+    parse_variables_with_table(&table, class, object, origin)
+}
+
+fn parse_variables_with_table(infos: &Infos, class: &str, object: &[u8], origin: u64) -> Result<Vec<Variable>> {
     on_deep_stack(|| read_variables(infos, class, object, origin))
 }
 
-fn read_variables(infos: &[StreamerInfo], class: &str, object: &[u8], origin: u64) -> Result<Vec<Variable>> {
+fn read_variables(infos: &Infos, class: &str, object: &[u8], origin: u64) -> Result<Vec<Variable>> {
     if class != "RooArgSet" && class != "RooArgList" {
         return Err(Error::Unsupported(format!("{class} is not a RooArgSet or RooArgList")));
     }
-    let infos = Infos::new(infos);
-    let (r, top) = read_top(&infos, class, object, origin)?;
+    let (r, top) = read_top(infos, class, object, origin)?;
     let set = r.object(top)?;
     collection(&r, set)?.into_iter().map(|v| variable(&r, v)).collect()
 }
@@ -1456,9 +1463,13 @@ fn extract_data_hist(r: &Reader, d: &Object, budget: &mut ExtractBudget) -> Resu
 
 /// The `RooDataHist` in a key's object bytes (`RootFile::read_object`), with the file's streamer infos.
 pub fn parse_data_hist(infos: &[StreamerInfo], object: &[u8], origin: u64) -> Result<DataHist> {
+    let table = Infos::new(infos);
+    parse_data_hist_with_table(&table, object, origin)
+}
+
+fn parse_data_hist_with_table(infos: &Infos, object: &[u8], origin: u64) -> Result<DataHist> {
     on_deep_stack(|| {
-        let infos = Infos::new(infos);
-        let (r, top) = read_top(&infos, "RooDataHist", object, origin)?;
+        let (r, top) = read_top(infos, "RooDataHist", object, origin)?;
         let mut budget = ExtractBudget::for_buffer(object.len());
         extract_data_hist(&r, r.object(top)?, &mut budget)
     })
@@ -2050,10 +2061,9 @@ fn hydrate_tree_dataset<S: ByteSource>(file: &RootFile<S>, tree: &Tree, ds: &mut
 }
 
 /// Parse a `RooDataSet` from raw object bytes, returning the dataset and any pending external tree reference.
-fn parse_data_set_with_ext(infos: &[StreamerInfo], object: &[u8], origin: u64) -> Result<(DataSetData, Option<ExternalTreeRef>)> {
+fn parse_data_set_with_ext_table(infos: &Infos, object: &[u8], origin: u64) -> Result<(DataSetData, Option<ExternalTreeRef>)> {
     on_deep_stack(|| {
-        let infos = Infos::new(infos);
-        let (r, top) = read_top(&infos, "RooDataSet", object, origin)?;
+        let (r, top) = read_top(infos, "RooDataSet", object, origin)?;
         let mut budget = ExtractBudget::for_buffer(object.len());
         extract_data_set(&r, r.object(top)?, &mut budget)
     })
@@ -2064,7 +2074,8 @@ fn parse_data_set_with_ext(infos: &[StreamerInfo], object: &[u8], origin: u64) -
 /// Supports `RooVectorDataStore` and inline `RooTreeDataStore` directly; for a `RooTreeDataStore` whose tree
 /// is stored externally as a separate key in the file, use `RootFile::data_set` or `RootFile::data_set_at`.
 pub fn parse_data_set(infos: &[StreamerInfo], object: &[u8], origin: u64) -> Result<DataSetData> {
-    let (ds, ext) = parse_data_set_with_ext(infos, object, origin)?;
+    let table = Infos::new(infos);
+    let (ds, ext) = parse_data_set_with_ext_table(&table, object, origin)?;
     if let Some(ext) = ext {
         return Err(Error::Unsupported(format!(
             "RooDataSet {} stores its entries in external tree {}; use RootFile::data_set or data_set_at",
@@ -2124,9 +2135,13 @@ fn extract_hist_pdf(r: &Reader, o: &Object, budget: &mut ExtractBudget) -> Resul
 
 /// The `RooHistPdf` in a key's object bytes (`RootFile::read_object`), with the file's streamer infos.
 pub fn parse_hist_pdf(infos: &[StreamerInfo], object: &[u8], origin: u64) -> Result<HistPdf> {
+    let table = Infos::new(infos);
+    parse_hist_pdf_with_table(&table, object, origin)
+}
+
+fn parse_hist_pdf_with_table(infos: &Infos, object: &[u8], origin: u64) -> Result<HistPdf> {
     on_deep_stack(|| {
-        let infos = Infos::new(infos);
-        let (r, top) = read_top(&infos, "RooHistPdf", object, origin)?;
+        let (r, top) = read_top(infos, "RooHistPdf", object, origin)?;
         let mut budget = ExtractBudget::for_buffer(object.len());
         extract_hist_pdf(&r, r.object(top)?, &mut budget)
     })
@@ -2164,9 +2179,13 @@ fn extract_formula_var(r: &Reader, o: &Object) -> Result<FormulaVar> {
 
 /// The `RooFormulaVar` in a key's object bytes (`RootFile::read_object`), with the file's streamer infos.
 pub fn parse_formula_var(infos: &[StreamerInfo], object: &[u8], origin: u64) -> Result<FormulaVar> {
+    let table = Infos::new(infos);
+    parse_formula_var_with_table(&table, object, origin)
+}
+
+fn parse_formula_var_with_table(infos: &Infos, object: &[u8], origin: u64) -> Result<FormulaVar> {
     on_deep_stack(|| {
-        let infos = Infos::new(infos);
-        let (r, top) = read_top(&infos, "RooFormulaVar", object, origin)?;
+        let (r, top) = read_top(infos, "RooFormulaVar", object, origin)?;
         extract_formula_var(&r, r.object(top)?)
     })
 }
@@ -2219,9 +2238,13 @@ fn extract_model_config(o: &Object, named_sets: &[NamedSet]) -> Result<ModelConf
 
 /// The `RooStats::ModelConfig` in a key's object bytes (`RootFile::read_object`), with the file's streamer infos.
 pub fn parse_model_config(infos: &[StreamerInfo], object: &[u8], origin: u64) -> Result<ModelConfig> {
+    let table = Infos::new(infos);
+    parse_model_config_with_table(&table, object, origin)
+}
+
+fn parse_model_config_with_table(infos: &Infos, object: &[u8], origin: u64) -> Result<ModelConfig> {
     on_deep_stack(|| {
-        let infos = Infos::new(infos);
-        let (r, top) = read_top(&infos, "RooStats::ModelConfig", object, origin)?;
+        let (r, top) = read_top(infos, "RooStats::ModelConfig", object, origin)?;
         extract_model_config(r.object(top)?, &[])
     })
 }
@@ -2284,9 +2307,13 @@ fn extract_hypo_test_result(r: &Reader, o: &Object, budget: &mut ExtractBudget) 
 
 /// The `RooStats::HypoTestResult` in a key's object bytes (`RootFile::read_object`), with the file's streamer infos.
 pub fn parse_hypo_test_result(infos: &[StreamerInfo], object: &[u8], origin: u64) -> Result<HypoTestResult> {
+    let table = Infos::new(infos);
+    parse_hypo_test_result_with_table(&table, object, origin)
+}
+
+fn parse_hypo_test_result_with_table(infos: &Infos, object: &[u8], origin: u64) -> Result<HypoTestResult> {
     on_deep_stack(|| {
-        let infos = Infos::new(infos);
-        let (r, top) = read_top(&infos, "RooStats::HypoTestResult", object, origin)?;
+        let (r, top) = read_top(infos, "RooStats::HypoTestResult", object, origin)?;
         let mut budget = ExtractBudget::for_buffer(object.len());
         extract_hypo_test_result(&r, r.object(top)?, &mut budget)
     })
@@ -2909,9 +2936,17 @@ fn extract_hypo_test_inverter_result(r: &Reader, o: &Object, budget: &mut Extrac
 /// The `RooStats::HypoTestInverterResult` in a key's object bytes (`RootFile::read_object`), with the file's
 /// streamer infos.
 pub fn parse_hypo_test_inverter_result(infos: &[StreamerInfo], object: &[u8], origin: u64) -> Result<HypoTestInverterResult> {
+    let table = Infos::new(infos);
+    parse_hypo_test_inverter_result_with_table(&table, object, origin)
+}
+
+fn parse_hypo_test_inverter_result_with_table(
+    infos: &Infos,
+    object: &[u8],
+    origin: u64,
+) -> Result<HypoTestInverterResult> {
     on_deep_stack(|| {
-        let infos = Infos::new(infos);
-        let (r, top) = read_top(&infos, "RooStats::HypoTestInverterResult", object, origin)?;
+        let (r, top) = read_top(infos, "RooStats::HypoTestInverterResult", object, origin)?;
         let mut budget = ExtractBudget::for_buffer(object.len());
         extract_hypo_test_inverter_result(&r, r.object(top)?, &mut budget)
     })
@@ -3069,12 +3104,12 @@ fn unwrap_generic<'r>(r: &'r Reader, o: &'r Object) -> Result<&'r Object> {
 /// The `RooWorkspace` in a key's object bytes (`RootFile::read_object`), with the file's streamer infos.
 /// Runs on a thread of its own with a 161 MiB stack reserved (see the module documentation).
 pub fn parse_workspace(infos: &[StreamerInfo], object: &[u8], origin: u64) -> Result<Workspace> {
-    on_deep_stack(|| read_workspace_with_ext(infos, object, origin).map(|(w, _)| w))
+    let table = Infos::new(infos);
+    on_deep_stack(|| read_workspace_with_ext(&table, object, origin).map(|(w, _)| w))
 }
 
-fn read_workspace_with_ext(infos: &[StreamerInfo], object: &[u8], origin: u64) -> Result<(Workspace, Vec<(usize, ExternalTreeRef)>)> {
-    let infos = Infos::new(infos);
-    let (r, top) = read_top(&infos, "RooWorkspace", object, origin)?;
+fn read_workspace_with_ext(infos: &Infos, object: &[u8], origin: u64) -> Result<(Workspace, Vec<(usize, ExternalTreeRef)>)> {
+    let (r, top) = read_top(infos, "RooWorkspace", object, origin)?;
     let mut budget = ExtractBudget::for_buffer(object.len());
     let w = r.object(top)?;
     let owned = match w.get("_allOwnedNodes") {
@@ -3213,7 +3248,7 @@ fn read_workspace_with_ext(infos: &[StreamerInfo], object: &[u8], origin: u64) -
 
 impl<S: ByteSource> RootFile<S> {
     /// The object behind `key`, of one of `classes`, read by `parse`; an error names the key.
-    fn roofit<T>(&self, key: &Key, classes: &[&str], parse: impl FnOnce(&[StreamerInfo], &[u8], u64) -> Result<T>) -> Result<T> {
+    fn roofit<T>(&self, key: &Key, classes: &[&str], parse: impl FnOnce(&Infos, &[u8], u64) -> Result<T>) -> Result<T> {
         if !classes.contains(&key.class_name.as_str()) {
             return Err(Error::KeyNotFound(format!(
                 "{} is a {} not a {}",
@@ -3222,19 +3257,18 @@ impl<S: ByteSource> RootFile<S> {
                 classes.join(" or ")
             )));
         }
-        let infos = self.streamer_infos()?;
+        let table = self.streamer_table()?;
         let (object, origin) = self.read_object(key)?;
-        parse(&infos, &object, origin).map_err(|e| match e {
+        parse(&table, &object, origin).map_err(|e| match e {
             Error::Format { offset, message } => Error::format(offset, format!("{} {}: {message}", key.class_name, key.name)),
             Error::Unsupported(message) => Error::Unsupported(format!("{} {}: {message}", key.class_name, key.name)),
             other => other,
         })
     }
 
-    /// The `RooFitResult` behind `key`. Reads the file's streamer-info record on each call (as `variables` and
-    /// `workspace` do); see the module documentation.
+    /// The `RooFitResult` behind `key`. Reuses the file's cached `StreamerTable` across calls.
     pub fn fit_result(&self, key: &Key) -> Result<FitResult> {
-        self.roofit(key, &["RooFitResult"], parse_fit_result)
+        self.roofit(key, &["RooFitResult"], parse_fit_result_with_table)
     }
 
     /// The `RooFitResult` at `path` (`fit_s`, `dir/fit_b`), found as `key_at` finds it.
@@ -3246,8 +3280,8 @@ impl<S: ByteSource> RootFile<S> {
     /// is refused.
     pub fn variables(&self, key: &Key) -> Result<Vec<Variable>> {
         let class = key.class_name.clone();
-        self.roofit(key, &["RooArgSet", "RooArgList"], |infos, object, origin| {
-            parse_variables(infos, &class, object, origin)
+        self.roofit(key, &["RooArgSet", "RooArgList"], |table, object, origin| {
+            parse_variables_with_table(table, &class, object, origin)
         })
     }
 
@@ -3259,7 +3293,7 @@ impl<S: ByteSource> RootFile<S> {
 
     /// The `RooDataHist` behind `key`.
     pub fn data_hist(&self, key: &Key) -> Result<DataHist> {
-        self.roofit(key, &["RooDataHist"], parse_data_hist)
+        self.roofit(key, &["RooDataHist"], parse_data_hist_with_table)
     }
 
     /// The `RooDataHist` at `path`, found as `key_at` finds it.
@@ -3280,7 +3314,7 @@ impl<S: ByteSource> RootFile<S> {
     }
 
     fn data_set_in(&self, key: &Key, dir: &str) -> Result<DataSetData> {
-        let (mut ds, ext) = self.roofit(key, &["RooDataSet"], parse_data_set_with_ext)?;
+        let (mut ds, ext) = self.roofit(key, &["RooDataSet"], parse_data_set_with_ext_table)?;
         if let Some(ext) = ext {
             let tree_path = if dir.is_empty() {
                 ext.tree_key.clone()
@@ -3295,7 +3329,7 @@ impl<S: ByteSource> RootFile<S> {
 
     /// The `RooHistPdf` behind `key`.
     pub fn hist_pdf(&self, key: &Key) -> Result<HistPdf> {
-        self.roofit(key, &["RooHistPdf"], parse_hist_pdf)
+        self.roofit(key, &["RooHistPdf"], parse_hist_pdf_with_table)
     }
 
     /// The `RooHistPdf` at `path`, found as `key_at` finds it.
@@ -3305,7 +3339,7 @@ impl<S: ByteSource> RootFile<S> {
 
     /// The `RooFormulaVar` behind `key`.
     pub fn formula_var(&self, key: &Key) -> Result<FormulaVar> {
-        self.roofit(key, &["RooFormulaVar"], parse_formula_var)
+        self.roofit(key, &["RooFormulaVar"], parse_formula_var_with_table)
     }
 
     /// The `RooFormulaVar` at `path`, found as `key_at` finds it.
@@ -3315,7 +3349,7 @@ impl<S: ByteSource> RootFile<S> {
 
     /// The `RooStats::ModelConfig` behind `key`.
     pub fn model_config(&self, key: &Key) -> Result<ModelConfig> {
-        self.roofit(key, &["RooStats::ModelConfig"], parse_model_config)
+        self.roofit(key, &["RooStats::ModelConfig"], parse_model_config_with_table)
     }
 
     /// The `RooStats::ModelConfig` at `path`, found as `key_at` finds it.
@@ -3325,7 +3359,7 @@ impl<S: ByteSource> RootFile<S> {
 
     /// The `RooStats::HypoTestResult` behind `key`.
     pub fn hypo_test_result(&self, key: &Key) -> Result<HypoTestResult> {
-        self.roofit(key, &["RooStats::HypoTestResult"], parse_hypo_test_result)
+        self.roofit(key, &["RooStats::HypoTestResult"], parse_hypo_test_result_with_table)
     }
 
     /// The `RooStats::HypoTestResult` at `path`, found as `key_at` finds it.
@@ -3335,7 +3369,7 @@ impl<S: ByteSource> RootFile<S> {
 
     /// The `RooStats::HypoTestInverterResult` behind `key`.
     pub fn hypo_test_inverter_result(&self, key: &Key) -> Result<HypoTestInverterResult> {
-        self.roofit(key, &["RooStats::HypoTestInverterResult"], parse_hypo_test_inverter_result)
+        self.roofit(key, &["RooStats::HypoTestInverterResult"], parse_hypo_test_inverter_result_with_table)
     }
 
     /// The `RooStats::HypoTestInverterResult` at `path`, found as `key_at` finds it.
@@ -3350,7 +3384,9 @@ impl<S: ByteSource> RootFile<S> {
         if self.keys().iter().any(|k| k.seek_key == key.seek_key) {
             self.workspace_in(key, "")
         } else {
-            self.roofit(key, &["RooWorkspace"], parse_workspace)
+            self.roofit(key, &["RooWorkspace"], |table, object, origin| {
+                on_deep_stack(|| read_workspace_with_ext(table, object, origin).map(|(w, _)| w))
+            })
         }
     }
 
@@ -3362,8 +3398,8 @@ impl<S: ByteSource> RootFile<S> {
 
     /// The workspace behind `key`, with the entries and columns of its datasets' trees in the directory at `dir`.
     fn workspace_in(&self, key: &Key, dir: &str) -> Result<Workspace> {
-        let (mut w, pending_trees) = self.roofit(key, &["RooWorkspace"], |infos, object, origin| {
-            on_deep_stack(|| read_workspace_with_ext(infos, object, origin))
+        let (mut w, pending_trees) = self.roofit(key, &["RooWorkspace"], |table, object, origin| {
+            on_deep_stack(|| read_workspace_with_ext(table, object, origin))
         })?;
         for d in w.datasets.iter_mut().chain(w.embedded_datasets.iter_mut()) {
             let Some(tree) = d.tree.as_ref().filter(|_| d.entries.is_none()) else { continue };

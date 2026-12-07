@@ -14,7 +14,7 @@ use hep_root::write::{
 };
 use hep_root::{
     merge_files, merge_sources, EfficiencyStatistic, Error, LocalFile, MergeOptions, MergeReport,
-    MetadataConflictPolicy, ProfileErrorMode, RootFile,
+    MetadataConflictPolicy, ProfileErrorMode, RootFile, UnsupportedObjectPolicy,
 };
 
 fn fixed_write_opts(compression: Compression) -> Options {
@@ -1298,4 +1298,71 @@ fn merge_recomputes_zero_tsumw_stats_like_root_th1_add() {
     assert_eq!(got.tsumwx2, 29.125);
     assert_eq!(got.sumw2, vec![1.0, 29.0, 5.25, 3.0, 0.5]);
 }
+
+#[test]
+fn merge_unsupported_object_policy_error_vs_skip() {
+    // Take real ROOT-written roofit-6.38.root (which holds non-mergeable RooWorkspace, RooFitResult,
+    // RooArgSet, RooArgList alongside RooTreeDataStore_* TTrees) and append a TH1D via FileUpdater.
+    let make_mixed = |scale: f64| -> RootFile<MemorySource> {
+        let bytes = std::fs::read("tests/vectors/roofit-6.38.root").unwrap();
+        let mut upd = FileUpdater::new(Cursor::new(bytes), &fixed_write_opts(Compression::None)).unwrap();
+        let h = Histogram::new(HistogramClass::TH1D, "h_yield", "yield", Axis::Fixed { bins: 2, min: 0.0, max: 2.0 })
+            .with_values(&[10.0 * scale, 20.0 * scale]);
+        upd.add_histogram("", &h).unwrap();
+        open_mem(upd.finish().unwrap().into_inner())
+    };
+
+    // Default Error policy refuses the non-mergeable RooFit keys.
+    let err = merge_sources(
+        &[make_mixed(1.0), make_mixed(2.0)],
+        Cursor::new(Vec::new()),
+        "err.root",
+        &fixed_merge_opts(Compression::None),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::Unsupported(_)));
+
+    // Skip policy merges supported objects (TH1D + TTrees) and records each skipped path once.
+    let opts = fixed_merge_opts(Compression::None).with_unsupported_policy(UnsupportedObjectPolicy::Skip);
+    let (buf, report) = merge_sources(
+        &[make_mixed(1.0), make_mixed(2.0)],
+        Cursor::new(Vec::new()),
+        "skip.root",
+        &opts,
+    )
+    .unwrap();
+    assert_eq!(report.objects_merged, 1); // h_yield
+    assert!(report.trees_merged >= 1); // RooTreeDataStore_* trees
+    assert_eq!(report.objects_skipped.len(), 5); // w, fit, params, plist, ProcessID0
+    let unique_paths: std::collections::HashSet<&str> =
+        report.objects_skipped.iter().map(|(p, _)| p.as_str()).collect();
+    assert_eq!(unique_paths.len(), report.objects_skipped.len());
+    assert!(report.objects_skipped.iter().any(|(p, c)| p == "fit" && c == "RooFitResult"));
+    assert!(report.objects_skipped.iter().any(|(p, c)| p == "w" && c == "RooWorkspace"));
+    assert!(report.objects_skipped.iter().any(|(_, c)| c == "TProcessID"));
+
+    let out = open_mem(buf.into_inner());
+    assert_eq!(out.histogram_at("h_yield").unwrap().values(), &[30.0, 60.0]);
+    assert!(matches!(out.key_at("fit"), Err(Error::KeyNotFound(_))));
+    assert!(matches!(out.key_at("w"), Err(Error::KeyNotFound(_))));
+
+    // Conflict between a skipped unsupported key in file 1 and a supported key at the same path in file 2 is refused.
+    let mut conflict_dir = Directory::new();
+    conflict_dir
+        .add_histogram(
+            Histogram::new(HistogramClass::TH1D, "fit", "conflict", Axis::Fixed { bins: 2, min: 0.0, max: 2.0 })
+                .with_values(&[1.0, 2.0]),
+        )
+        .unwrap();
+    let cfile = open_mem(conflict_dir.to_bytes("c.root", &fixed_write_opts(Compression::None)).unwrap());
+    let conflict_err = merge_sources(
+        &[make_mixed(1.0), cfile],
+        Cursor::new(Vec::new()),
+        "conflict.root",
+        &opts,
+    )
+    .unwrap_err();
+    assert!(matches!(conflict_err, Error::Unsupported(_)));
+}
+
 

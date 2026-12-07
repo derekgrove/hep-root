@@ -751,7 +751,8 @@ impl PyRNTupleWriter {
 }
 
 #[pyfunction]
-#[pyo3(signature = (inputs, output, compression="lz4", level=None, metadata_conflict="keep_first", fast_tree_copy=true, basket_size=None, large_file_threshold=None, tree_batch_entries=None, time=None))]
+#[pyo3(signature = (inputs, output, compression="lz4", level=None, metadata_conflict="keep_first", fast_tree_copy=true, basket_size=None, large_file_threshold=None, tree_batch_entries=None, time=None, unsupported_policy="error", storage_options=None))]
+#[allow(clippy::too_many_arguments)]
 fn merge_files<'py>(
     py: Python<'py>,
     inputs: Vec<String>,
@@ -764,11 +765,14 @@ fn merge_files<'py>(
     large_file_threshold: Option<u64>,
     tree_batch_entries: Option<usize>,
     time: Option<u64>,
+    unsupported_policy: &str,
+    storage_options: Option<&Bound<'_, pyo3::types::PyDict>>,
 ) -> PyResult<Py<PyAny>> {
     let comp = convert::parse_compression(compression, level)?;
     let mut opts = MergeOptions::new()
         .with_compression(comp)
         .with_metadata_conflict(convert::parse_metadata_conflict(metadata_conflict)?)
+        .with_unsupported_policy(convert::parse_unsupported_object_policy(unsupported_policy)?)
         .with_fast_tree_copy(fast_tree_copy);
     if let Some(bs) = basket_size {
         opts = opts.with_basket_size(bs);
@@ -782,14 +786,15 @@ fn merge_files<'py>(
     if let Some(t) = time {
         opts = opts.with_time(t);
     }
+    let remote = crate::source::parse_remote_options(storage_options)?;
     let report = py
-        .detach(move || hep_root::merge_files(&inputs, &output, &opts))
+        .detach(move || hep_root::merge_files_with_remote(&inputs, &output, &opts, &remote))
         .map_err(map_err)?;
     convert::merge_report_to_dict(py, report)
 }
 
 #[pyfunction]
-#[pyo3(signature = (input, tree_path, output, ntuple_name=None, compression="zstd", level=None, cluster_entries=65536, page_size=None, batch_entries=65536, checksums=true, branches=None, jagged_container="vector", unsupported_policy="error", description=None))]
+#[pyo3(signature = (input, tree_path, output, ntuple_name=None, compression="zstd", level=None, cluster_entries=65536, page_size=None, batch_entries=65536, checksums=true, branches=None, jagged_container="vector", unsupported_policy="error", description=None, storage_options=None))]
 fn tree_to_rntuple_file<'py>(
     py: Python<'py>,
     input: String,
@@ -806,6 +811,7 @@ fn tree_to_rntuple_file<'py>(
     jagged_container: &str,
     unsupported_policy: &str,
     description: Option<String>,
+    storage_options: Option<&Bound<'_, pyo3::types::PyDict>>,
 ) -> PyResult<Py<PyAny>> {
     let opts = build_convert_options(
         compression,
@@ -819,14 +825,24 @@ fn tree_to_rntuple_file<'py>(
         unsupported_policy,
         description,
     )?;
+    let remote = crate::source::parse_remote_options(storage_options)?;
     let report = py
-        .detach(move || hep_root::tree_to_rntuple_file(&input, &tree_path, &output, ntuple_name.as_deref(), &opts))
+        .detach(move || {
+            hep_root::tree_to_rntuple_file_with_remote(
+                &input,
+                &tree_path,
+                &output,
+                ntuple_name.as_deref(),
+                &opts,
+                &remote,
+            )
+        })
         .map_err(map_err)?;
     convert::convert_report_to_dict(py, report)
 }
 
 #[pyfunction]
-#[pyo3(signature = (inputs, tree_path, output, ntuple_name=None, compression="zstd", level=None, cluster_entries=65536, page_size=None, batch_entries=65536, checksums=true, branches=None, jagged_container="vector", unsupported_policy="error", description=None))]
+#[pyo3(signature = (inputs, tree_path, output, ntuple_name=None, compression="zstd", level=None, cluster_entries=65536, page_size=None, batch_entries=65536, checksums=true, branches=None, jagged_container="vector", unsupported_policy="error", description=None, storage_options=None))]
 fn chain_to_rntuple_file<'py>(
     py: Python<'py>,
     inputs: Vec<String>,
@@ -843,6 +859,7 @@ fn chain_to_rntuple_file<'py>(
     jagged_container: &str,
     unsupported_policy: &str,
     description: Option<String>,
+    storage_options: Option<&Bound<'_, pyo3::types::PyDict>>,
 ) -> PyResult<Py<PyAny>> {
     let opts = build_convert_options(
         compression,
@@ -856,8 +873,18 @@ fn chain_to_rntuple_file<'py>(
         unsupported_policy,
         description,
     )?;
+    let remote = crate::source::parse_remote_options(storage_options)?;
     let report = py
-        .detach(move || hep_root::chain_to_rntuple_file(&inputs, &tree_path, &output, ntuple_name.as_deref(), &opts))
+        .detach(move || {
+            hep_root::chain_to_rntuple_file_with_remote(
+                &inputs,
+                &tree_path,
+                &output,
+                ntuple_name.as_deref(),
+                &opts,
+                &remote,
+            )
+        })
         .map_err(map_err)?;
     convert::convert_report_to_dict(py, report)
 }
