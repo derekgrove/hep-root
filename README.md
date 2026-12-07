@@ -104,30 +104,29 @@ hep-root to-rntuple events.root:Events events_rntuple.root:Events --compression 
 | [RooFit, Combine & RooStats](docs/roofit.md) | `RooFitResult`, `RooWorkspace`, `RooDataHist`, `RooDataSet`, `RooHistPdf`, `RooFormulaVar`, `ModelConfig`, `HypoTestResult`, `HypoTestInverterResult`, `Workspace::diff` |
 | [Writing, updating, merging & CLI](docs/writing-and-merging.md) | Streaming 64-bit `FileWriter`, safe `UPDATE` mode `FileUpdater`, pure-Rust `hadd`-style `merge_files`, CLI reference |
 | [Python package](python/README.md) | `abi3` wheels (`pip install hep-root`), remote/in-memory `open(...)`, NumPy / Arrow / Awkward / Polars / Parquet |
+| [Benchmarks](docs/benchmarks.md) | Reproducible Python (`bench_vs_uproot.py`) & pure-Rust (`bench_rust`) harnesses, methodology, full tables |
 | [Verification & fuzzing](docs/verification.md) | Live CERN ROOT 6.38 & `uproot` oracles (`verify_all.sh`), hostile-input bounds, 13 `cargo-fuzz` targets |
 
 Full Rust API docs live at [docs.rs/hep-root](https://docs.rs/hep-root).
 
 ## Benchmarking
 
-[`tests/vectors/bench_vs_uproot.py`](tests/vectors/bench_vs_uproot.py) compares single-threaded and multi-threaded `hep-root` against `uproot` on multi-basket compressed `TTree` and Format 1.0 `ROOT::RNTuple` workloads (verifying bit-exact numerical agreement before timing). Reference run on Apple M5 (`--entries 100000 --repeats 3 --threads 4`, Python 3.13, `hep-root` 0.6.0, `uproot` 5.7.5, `awkward` 2.11.0, apples-to-apples `library="ak"` on jagged TTree & RNTuple):
+Both the Python ([`tests/vectors/bench_vs_uproot.py`](tests/vectors/bench_vs_uproot.py)) and pure-Rust ([`examples/bench_rust.rs`](examples/bench_rust.rs)) benchmarks are checked in so anyone can reproduce and verify the numbers locally (bit-exact outputs are asserted before timing). Reference summary on Apple M5 (`--entries 100000 --repeats 3 --threads 4`, `hep-root` 0.6.0 vs `uproot` 5.7.5 + `awkward` 2.11.0; full tables & pure-Rust merge/convert numbers in [`docs/benchmarks.md`](docs/benchmarks.md)):
 
-| Workload | File (MB) | `uproot` 5.7.5 | `hep-root` 1T | `hep-root` 4T | Speedup (1T / 4T) |
-| :--- | ---: | ---: | ---: | ---: | ---: |
-| TTree flat (LZ4, np) | 6.95 | 5.6 ms (750 MB/s) | 3.1 ms (1350 MB/s) | 2.2 ms (1910 MB/s) | 1.80x / 2.55x |
-| TTree flat (ZSTD, np) | 6.77 | 6.5 ms (645 MB/s) | 6.3 ms (665 MB/s) | 2.7 ms (1535 MB/s) | 1.03x / 2.38x |
-| TTree flat (ZLIB, np) | 5.85 | 18.6 ms (226 MB/s) | 12.8 ms (327 MB/s) | 4.5 ms (933 MB/s) | 1.45x / 4.13x |
-| TTree flat+jagged (LZ4, ak) | 6.95 | 12.6 ms (515 MB/s) | 10.8 ms (603 MB/s) | 7.0 ms (929 MB/s) | 1.17x / 1.80x |
-| TTree flat+jagged (ZSTD, ak) | 6.77 | 21.8 ms (298 MB/s) | 20.1 ms (322 MB/s) | 11.6 ms (560 MB/s) | 1.08x / 1.88x |
-| TTree flat+jagged (ZLIB, ak) | 5.85 | 38.9 ms (167 MB/s) | 30.0 ms (216 MB/s) | 12.3 ms (528 MB/s) | 1.29x / 3.16x |
-| RNTuple v1.0 (LZ4, ak) | 5.00 | 17.8 ms (429 MB/s) | 11.9 ms (643 MB/s) | 10.0 ms (760 MB/s) | 1.50x / 1.77x |
-| RNTuple v1.0 (ZSTD, ak) | 4.93 | 24.2 ms (316 MB/s) | 18.9 ms (404 MB/s) | 11.1 ms (686 MB/s) | 1.28x / 2.17x |
-| RNTuple v1.0 (ZLIB, ak) | 4.51 | 29.0 ms (263 MB/s) | 16.4 ms (466 MB/s) | 9.8 ms (776 MB/s) | 1.77x / 2.95x |
+| Workload | `uproot` 5.7.5 | `hep-root` 1T | `hep-root` 4T | Speedup (1T / 4T) |
+| :--- | ---: | ---: | ---: | ---: |
+| TTree flat (LZ4, np) | 5.6 ms (750 MB/s) | 3.1 ms (1350 MB/s) | 2.2 ms (1910 MB/s) | 1.80x / 2.55x |
+| TTree flat (ZLIB, np) | 18.6 ms (226 MB/s) | 12.8 ms (327 MB/s) | 4.5 ms (933 MB/s) | 1.45x / 4.13x |
+| TTree flat+jagged (ZSTD, ak) | 21.8 ms (298 MB/s) | 20.1 ms (322 MB/s) | 11.6 ms (560 MB/s) | 1.08x / 1.88x |
+| TTree flat+jagged (ZLIB, ak) | 38.9 ms (167 MB/s) | 30.0 ms (216 MB/s) | 12.3 ms (528 MB/s) | 1.29x / 3.16x |
+| RNTuple v1.0 (ZSTD, ak) | 24.2 ms (316 MB/s) | 18.9 ms (404 MB/s) | 11.1 ms (686 MB/s) | 1.28x / 2.17x |
+| RNTuple v1.0 (ZLIB, ak) | 29.0 ms (263 MB/s) | 16.4 ms (466 MB/s) | 9.8 ms (776 MB/s) | 1.77x / 2.95x |
 
 Reproduce on your own hardware:
 
 ```sh
 python3 tests/vectors/bench_vs_uproot.py --entries 100000 --repeats 3 --threads 4
+cargo run --release --example bench_rust -- --entries 100000 --repeats 3 --threads 4
 ```
 
 ## Verification

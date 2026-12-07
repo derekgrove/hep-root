@@ -281,7 +281,9 @@ def run_benchmark(args: argparse.Namespace) -> int:
     except ImportError as exc:
         print(
             "hep_root is not installed in this Python environment.\n"
-            "Build and install it first, e.g.:\n"
+            "Install it from PyPI or build from source first, e.g.:\n"
+            "  pip install hep-root\n"
+            "  # or from a git checkout:\n"
             "  maturin develop --release -m python/Cargo.toml\n"
             f"(ImportError: {exc})",
             file=sys.stderr,

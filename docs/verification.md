@@ -47,10 +47,14 @@ cargo +nightly fuzz run convert -- -max_total_time=60 -rss_limit_mb=1024
 
 ## 5. Reproducible Benchmarking
 
-[`tests/vectors/bench_vs_uproot.py`](../tests/vectors/bench_vs_uproot.py) generates multi-basket compressed `TTree` (LZ4, Zstd, Zlib) and Format 1.0 `ROOT::RNTuple` files, verifies bit-exact numerical agreement between `hep-root` and `uproot` before timing, and reports median wall-clock time and throughput for `uproot` vs `hep-root` (single-threaded and multi-threaded):
+See [`docs/benchmarks.md`](benchmarks.md) for methodology, full tables, and both preserved harnesses:
+
+- Python (`hep-root` vs `uproot`, verifying bit-exact numerical agreement before timing): [`tests/vectors/bench_vs_uproot.py`](../tests/vectors/bench_vs_uproot.py)
+- Pure Rust (parallel reads, fast raw-basket `merge_files` vs re-encode, `tree_to_rntuple_file`): [`examples/bench_rust.rs`](../examples/bench_rust.rs)
 
 ```sh
 python3 tests/vectors/bench_vs_uproot.py --entries 100000 --repeats 3 --threads 4
+cargo run --release --example bench_rust -- --entries 100000 --repeats 3 --threads 4
 ```
 
 See [`tests/vectors/README.md`](../tests/vectors/README.md) for the provenance of every committed fixture and how to regenerate them with ROOT.
