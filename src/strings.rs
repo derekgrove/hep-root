@@ -7,6 +7,7 @@
 //! See <https://root.cern.ch/doc/master/TBufferFile_8cxx_source.html>.
 
 use crate::cursor::{Cursor, BYTE_COUNT_MASK, STREAMED_MEMBER_WISE};
+use crate::streamer_info::StreamerInfo;
 use crate::{Branch, ByteSource, Error, Result, RootFile};
 
 /// Whether `branch` is a `TLeafC` C-string branch (not counted by another leaf).
@@ -33,8 +34,19 @@ pub(crate) fn is_scalar_string_object(branch: &Branch) -> bool {
 }
 
 /// Whether this branch is a scalar string branch (`std::string`, `TString`, scalar split string member, or `TLeafC`).
+///
+/// Note: split `std::string` struct members carry `fStreamerType == 300` (shared with every split STL
+/// container) and require `StreamerInfo` to distinguish from `std::vector`/`std::map`/`std::set`;
+/// use [`is_string_with_infos`] when `StreamerInfo` is available.
 pub fn is_string(branch: &Branch) -> bool {
     is_scalar_string_object(branch) || is_tleafc(branch)
+}
+
+/// Whether this branch is a scalar string branch, additionally consulting `infos`
+/// (`RootFile::streamer_infos`) to identify split `std::string` struct members (`fStreamerType == 300`
+/// with `ElementKind::StlString` / `stl_type == 365`).
+pub fn is_string_with_infos(branch: &Branch, infos: &[StreamerInfo]) -> bool {
+    is_string(branch) || crate::columns::split_stl_is_string(branch, infos)
 }
 
 /// Whether this branch is an unsplit `std::vector<std::string>` or `std::vector<TString>`.
@@ -51,6 +63,11 @@ pub fn is_string_vector(branch: &Branch) -> bool {
     };
     let bare = element.strip_prefix("std::").unwrap_or(element);
     matches!(bare, "string" | "TString")
+}
+
+/// Whether this branch is an unsplit or split-struct-member `std::vector<std::string>` or `std::vector<TString>`.
+pub fn is_string_vector_with_infos(branch: &Branch, infos: &[StreamerInfo]) -> bool {
+    is_string_vector(branch) || crate::columns::split_stl_string_vector(branch, infos).is_some()
 }
 
 /// Decode one ROOT length-prefixed UTF-8 string (1 byte `< 255`, or `255` + big-endian `u32`).
@@ -92,11 +109,50 @@ pub fn value(branch: &Branch, bytes: &[u8]) -> Result<String> {
     Ok(text)
 }
 
+/// Decode one split `std::string` member entry (`TStreamerSTLstring`, `fStreamerType == 300`):
+/// 6-byte STL header (`u32` byte count with `BYTE_COUNT_MASK`, `u16` version), followed by one
+/// length-prefixed UTF-8 string filling the entry exactly.
+pub fn split_stl_string_value(branch: &Branch, bytes: &[u8]) -> Result<String> {
+    let mut cursor = Cursor::new(bytes, 0);
+    let count = cursor.u32()?;
+    if count & BYTE_COUNT_MASK == 0 {
+        return Err(cursor.error(format!("branch {}: split std::string entry without a byte count", branch.name)));
+    }
+    let byte_count = (count & !BYTE_COUNT_MASK) as usize;
+    if 4usize.checked_add(byte_count) != Some(bytes.len()) {
+        return Err(cursor.error(format!(
+            "branch {}: split std::string entry of {} bytes disagrees with byte count {byte_count}",
+            branch.name,
+            bytes.len()
+        )));
+    }
+    let version = cursor.u16()?;
+    if version & STREAMED_MEMBER_WISE != 0 {
+        return Err(Error::Unsupported(format!(
+            "branch {}: member-wise split std::string (version {version:#x}) is not supported",
+            branch.name
+        )));
+    }
+    let text = read_length_prefixed_utf8(&mut cursor, &branch.name)?;
+    if !cursor.at_end() {
+        return Err(cursor.error(format!(
+            "branch {}: {} trailing bytes after split std::string",
+            branch.name,
+            cursor.remaining()
+        )));
+    }
+    Ok(text)
+}
+
 /// Decode one entry of an unsplit `std::vector<std::string>` or `std::vector<TString>` branch:
 /// 10-byte STL header (`u32` byte count with `BYTE_COUNT_MASK`, `u16` version, `i32` count),
 /// followed by `count` length-prefixed UTF-8 strings filling the entry exactly.
 pub fn vector_values(branch: &Branch, bytes: &[u8]) -> Result<Vec<String>> {
     require_string_vector(branch)?;
+    decode_string_vector(branch, bytes)
+}
+
+fn decode_string_vector(branch: &Branch, bytes: &[u8]) -> Result<Vec<String>> {
     let mut cursor = Cursor::new(bytes, 0);
     let count = cursor.u32()?;
     if count & BYTE_COUNT_MASK == 0 {
@@ -164,39 +220,73 @@ fn require_string_vector(branch: &Branch) -> Result<()> {
 }
 
 impl<S: ByteSource> RootFile<S> {
-    /// One scalar `std::string`, `TString`, or `TLeafC` entry, preserving UTF-8 and (for
-    /// `std::string`/`TString`) embedded NUL bytes.
-    /// Numeric leaves, string vectors, array members, and object containers are refused.
-    pub fn read_string(&self, branch: &Branch, entry: i64) -> Result<String> {
+    /// Resolve whether `branch` is a plain scalar string (`Ok(false)`) or a split `TStreamerSTLstring`
+    /// member (`Ok(true)`, carrying a 6-byte version header before the string).
+    fn resolve_scalar_string_kind(&self, branch: &Branch) -> Result<bool> {
+        if is_string(branch) {
+            return Ok(false);
+        }
+        if crate::columns::is_split_stl_candidate(branch) {
+            let infos = self.streamer_infos()?;
+            if crate::columns::split_stl_is_string(branch, &infos) {
+                return Ok(true);
+            }
+        }
         require_string(branch)?;
-        value(branch, &self.read_entry(branch, entry)?)
+        Ok(false)
     }
 
-    /// Entries `first..last` of a scalar string branch (`std::string`, `TString`, or `TLeafC`),
-    /// reading baskets in one coalesced pass.
+    fn require_string_vector_in_file(&self, branch: &Branch) -> Result<()> {
+        if is_string_vector(branch) {
+            return Ok(());
+        }
+        if crate::columns::is_split_stl_candidate(branch) {
+            let infos = self.streamer_infos()?;
+            if crate::columns::split_stl_string_vector(branch, &infos).is_some() {
+                return Ok(());
+            }
+        }
+        require_string_vector(branch)
+    }
+
+    /// One scalar `std::string` (top-level or split struct member), `TString`, or `TLeafC` entry,
+    /// preserving UTF-8 and (for `std::string`/`TString`) embedded NUL bytes.
+    /// Numeric leaves, string vectors, array members, and non-string STL containers are refused.
+    pub fn read_string(&self, branch: &Branch, entry: i64) -> Result<String> {
+        let split_stl = self.resolve_scalar_string_kind(branch)?;
+        let bytes = self.read_entry(branch, entry)?;
+        if split_stl {
+            split_stl_string_value(branch, &bytes)
+        } else {
+            value(branch, &bytes)
+        }
+    }
+
+    /// Entries `first..last` of a scalar string branch (`std::string`, split `std::string` member,
+    /// `TString`, or `TLeafC`), reading baskets in one coalesced pass.
     pub fn read_strings(&self, branch: &Branch, first: i64, last: i64) -> Result<Vec<String>> {
-        require_string(branch)?;
+        let split_stl = self.resolve_scalar_string_kind(branch)?;
         let mut out = Vec::new();
         crate::bulk::for_each_entry_in_range(self, branch, first, last, |bytes| {
-            out.push(value(branch, bytes)?);
+            out.push(if split_stl { split_stl_string_value(branch, bytes)? } else { value(branch, bytes)? });
             Ok(())
         })?;
         Ok(out)
     }
 
-    /// One entry of an unsplit `std::vector<std::string>` or `std::vector<TString>` branch.
+    /// One entry of an unsplit or split-struct-member `std::vector<std::string>` or `std::vector<TString>` branch.
     pub fn read_string_vector(&self, branch: &Branch, entry: i64) -> Result<Vec<String>> {
-        require_string_vector(branch)?;
-        vector_values(branch, &self.read_entry(branch, entry)?)
+        self.require_string_vector_in_file(branch)?;
+        decode_string_vector(branch, &self.read_entry(branch, entry)?)
     }
 
-    /// Entries `first..last` of an unsplit `std::vector<std::string>` or `std::vector<TString>` branch,
-    /// reading baskets in one coalesced pass.
+    /// Entries `first..last` of an unsplit or split-struct-member `std::vector<std::string>` or
+    /// `std::vector<TString>` branch, reading baskets in one coalesced pass.
     pub fn read_string_vectors(&self, branch: &Branch, first: i64, last: i64) -> Result<Vec<Vec<String>>> {
-        require_string_vector(branch)?;
+        self.require_string_vector_in_file(branch)?;
         let mut out = Vec::new();
         crate::bulk::for_each_entry_in_range(self, branch, first, last, |bytes| {
-            out.push(vector_values(branch, bytes)?);
+            out.push(decode_string_vector(branch, bytes)?);
             Ok(())
         })?;
         Ok(out)

@@ -4,10 +4,11 @@
 //! of the items, and so on down; each level's pages are fetched in one coalesced read.
 
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 
 use super::column::{append, compatible, decode, packed_len, ColumnType, Elements};
 use super::format::xxh3;
-use super::{inflate, read_blobs, representations, Field, RNTuple, Structure, MAX_ZEROS_PER_READ};
+use super::{inflate, read_blobs, representations, BlobBytes, Field, RNTuple, Structure, MAX_ZEROS_PER_READ};
 use crate::bulk::Values;
 use crate::columns::Kind;
 use crate::error::{Error, Result};
@@ -281,25 +282,33 @@ struct Got {
 /// (cluster, physical column, page).
 type PageKey = (usize, usize, usize);
 
-type FallbackInfos<'a> = &'a dyn Fn() -> Result<Vec<StreamerInfo>>;
+/// Cached file-level `StreamerTable` / `StreamerInfo` loaders passed from `RootFile`.
+pub(crate) struct FileStreamerFallback<'a> {
+    pub(crate) table: &'a dyn Fn() -> Result<Arc<StreamerTable>>,
+    pub(crate) infos: &'a dyn Fn() -> Result<Arc<Vec<StreamerInfo>>>,
+}
 
 struct Reader<'a, B: ByteSource + ?Sized> {
     source: &'a B,
     nt: &'a RNTuple,
-    /// Pages read, decoded.
-    pages: HashMap<PageKey, Elements>,
+    /// Pages read, decoded (shared via `Arc` when multiple page entries share an identical locator/spec).
+    pages: HashMap<PageKey, Arc<Elements>>,
     /// Pages found missing on this pass.
     wanted: BTreeSet<PageKey>,
     /// Whether this pass builds the values (all pages are read) or only finds the pages wanted.
     building: bool,
     shapes: HashMap<usize, Shape>,
-    /// Elements made up of zeros on this pass (deferred columns), at most `MAX_ZEROS_PER_READ`.
+    /// Elements made up of zeros across this pass (deferred columns), cumulatively at most `MAX_ZEROS_PER_READ`.
     zeros: u64,
-    /// Streamer table built lazily from `nt.streamer_infos` (augmented with file-level infos on fallback).
-    streamer_table: Option<StreamerTable>,
-    /// Optional provider of file-level `TStreamerInfo` records, called only if `nt.streamer_infos` lacks a class.
-    file_infos: Option<FallbackInfos<'a>>,
-    file_infos_loaded: bool,
+    /// Streamer table built lazily from `nt.streamer_infos` (only when non-empty).
+    nt_streamer_table: Option<StreamerTable>,
+    /// Cached file-level streamer table fetched via `RootFile::streamer_table` on fallback.
+    file_streamer_table: Option<Arc<StreamerTable>>,
+    /// Combined table of `nt.streamer_infos` + cached file-level infos, built only when a class
+    /// requires definitions from both tables simultaneously.
+    merged_streamer_table: Option<StreamerTable>,
+    /// Optional provider of cached file-level `StreamerTable`/`StreamerInfo`s.
+    file_fallback: Option<&'a FileStreamerFallback<'a>>,
     /// Configured decompression thread count (`0` = auto, `1` = single-threaded).
     threads: usize,
 }
@@ -342,7 +351,7 @@ impl<B: ByteSource + ?Sized> Reader<'_, B> {
         let nt = self.nt;
         let (Some(cluster), true) = (cluster, from < to) else {
             let c = &nt.columns[representations(nt, &nt.fields[field])[&0][index]];
-            let elements = decode(c.column_type, c.bits, c.value_range, &[], 0).map_err(|m| Error::Unsupported(format!("{}: {m}", self.name(field))))?;
+            let elements = Elements::zeros(c.column_type, 0).map_err(|m| Error::Unsupported(format!("{}: {m}", self.name(field))))?;
             return Ok(Some(Got { column_type: c.column_type, elements, at: 0 }));
         };
         let id = self.columns(field, cluster)?[index];
@@ -360,19 +369,17 @@ impl<B: ByteSource + ?Sized> Reader<'_, B> {
         }
         let mut out: Option<Elements> = None;
         if from < range.zeros {
-            // The elements before a deferred column's first: zero bytes, decoded as the column's type decodes them.
+            // The elements before a deferred column's first read as logical zeros directly in decoded
+            // space (0, 0.0, false, (0, 0)), matching ROOT 6.38.04 even for Real32Quant.
             let n = to.min(range.zeros) - from;
-            if collect {
-                self.zeros = self.zeros.saturating_add(n);
-                if self.zeros > MAX_ZEROS_PER_READ {
-                    let c = &nt.clusters[cluster];
-                    let entries = format!("entries {} to {}", c.first_entry, c.first_entry + c.entries);
-                    return Err(Error::Unsupported(format!("{}: the entries asked for hold more than {MAX_ZEROS_PER_READ} elements of columns added while writing, before their first (they read as zeros; cluster {cluster}, {entries}): ask for fewer entries per call", self.name(field))));
-                }
+            self.zeros = self.zeros.saturating_add(n);
+            if self.zeros > MAX_ZEROS_PER_READ {
+                let c = &nt.clusters[cluster];
+                let entries = format!("entries {} to {}", c.first_entry, c.first_entry + c.entries);
+                return Err(Error::Unsupported(format!("{}: the entries asked for hold more than {MAX_ZEROS_PER_READ} elements of columns added while writing, before their first (they read as zeros; cluster {cluster}, {entries}): ask for fewer entries per call", self.name(field))));
             }
-            let len = packed_len(n, column.bits).and_then(|l| usize::try_from(l).ok()).ok_or_else(|| Error::format(at, format!("{}: {n} elements", self.name(field))))?;
             if collect {
-                out = Some(decode(column.column_type, column.bits, column.value_range, &vec![0; len], n as usize).map_err(|m| Error::format(at, format!("{}: {m}", self.name(field))))?);
+                out = Some(Elements::zeros(column.column_type, n as usize).map_err(|m| Error::format(at, format!("{}: {m}", self.name(field))))?);
             }
         }
         let low = from.max(range.zeros);
@@ -425,24 +432,77 @@ impl<B: ByteSource + ?Sized> Reader<'_, B> {
         Ok(Some((start, ends.to_vec(), got.at)))
     }
 
-    /// Read every page wanted, verify, decompress and decode it.
+    /// Read every page wanted, deduplicating identical page locators (and identical decode specs)
+    /// before fetching, verifying, decompressing, and decoding them.
     fn fetch(&mut self) -> Result<()> {
+        #[derive(Clone, Copy, PartialEq, Eq, Hash)]
+        struct DecodeKey {
+            offset: u64,
+            size: u64,
+            checksum: bool,
+            elements: u32,
+            column_type: ColumnType,
+            bits: u16,
+            value_range: Option<(u64, u64)>,
+        }
+
         let nt = self.nt;
         let keys: Vec<PageKey> = std::mem::take(&mut self.wanted).into_iter().collect();
-        let mut spans = Vec::with_capacity(keys.len());
-        for &(cluster, column, page) in &keys {
-            let page = &nt.clusters[cluster].columns[column].pages[page];
+        let mut unique_spans: Vec<(u64, u64)> = Vec::new();
+        let mut span_map: HashMap<(u64, u64), usize> = HashMap::new();
+        let mut unique_decodes: Vec<(PageKey, usize)> = Vec::new();
+        let mut decode_map: HashMap<DecodeKey, usize> = HashMap::new();
+        let mut key_to_decode: Vec<usize> = Vec::with_capacity(keys.len());
+
+        for &(cluster, column, page_idx) in &keys {
+            let page = &nt.clusters[cluster].columns[column].pages[page_idx];
+            let col = &nt.columns[column];
             let size = page
                 .locator
                 .size
                 .checked_add(if page.checksum { 8 } else { 0 })
-                .ok_or_else(|| Error::format(page.locator.offset, format!("{}: page size overflows", self.name(nt.columns[column].field))))?;
-            spans.push((page.locator.offset, size));
+                .ok_or_else(|| Error::format(page.locator.offset, format!("{}: page size overflows", self.name(col.field))))?;
+            let span = (page.locator.offset, size);
+            let span_idx = match span_map.get(&span) {
+                Some(&idx) => idx,
+                None => {
+                    let idx = unique_spans.len();
+                    span_map.insert(span, idx);
+                    unique_spans.push(span);
+                    idx
+                }
+            };
+            let dkey = DecodeKey {
+                offset: page.locator.offset,
+                size,
+                checksum: page.checksum,
+                elements: page.elements,
+                column_type: col.column_type,
+                bits: col.bits,
+                value_range: col.value_range.map(|(a, b)| (a.to_bits(), b.to_bits())),
+            };
+            let decode_idx = match decode_map.get(&dkey) {
+                Some(&idx) => idx,
+                None => {
+                    let idx = unique_decodes.len();
+                    decode_map.insert(dkey, idx);
+                    unique_decodes.push(((cluster, column, page_idx), span_idx));
+                    idx
+                }
+            };
+            key_to_decode.push(decode_idx);
         }
-        let raws = read_blobs(self.source, &spans, nt.anchor.max_key_size, "an RNTuple page")?;
-        let total_bytes: usize = raws.iter().map(Vec::len).fold(0usize, usize::saturating_add);
-        let items: Vec<(PageKey, Vec<u8>)> = keys.into_iter().zip(raws).collect();
-        let decoded = crate::parallel::try_map_indexed(self.threads, total_bytes, items, |_, ((cluster, id, index), raw)| {
+
+        let raws = read_blobs(self.source, &unique_spans, nt.anchor.max_key_size, "an RNTuple page")?;
+        let total_bytes: usize = unique_decodes
+            .iter()
+            .map(|&(_, span_idx)| raws[span_idx].len())
+            .fold(0usize, usize::saturating_add);
+        let items: Vec<(PageKey, BlobBytes)> = unique_decodes
+            .into_iter()
+            .map(|(pk, span_idx)| (pk, raws[span_idx].clone()))
+            .collect();
+        let decoded: Vec<Arc<Elements>> = crate::parallel::try_map_indexed(self.threads, total_bytes, items, |_, ((cluster, id, index), raw)| {
             let page = nt.clusters[cluster].columns[id].pages[index];
             let column = &nt.columns[id];
             let what = format!("RNTuple {}, field {}, page {index} of column {id} in cluster {cluster}", nt.name, nt.path(column.field));
@@ -459,10 +519,10 @@ impl<B: ByteSource + ?Sized> Reader<'_, B> {
             let data = inflate(body, len, &what, at)?;
             let elements = decode(column.column_type, column.bits, column.value_range, &data, page.elements as usize)
                 .map_err(|m| Error::format(at, format!("{what}: {m}")))?;
-            Ok(((cluster, id, index), elements))
+            Ok(Arc::new(elements))
         })?;
-        for (key, elements) in decoded {
-            self.pages.insert(key, elements);
+        for (key, decode_idx) in keys.into_iter().zip(key_to_decode) {
+            self.pages.insert(key, Arc::clone(&decoded[decode_idx]));
         }
         Ok(())
     }
@@ -598,7 +658,7 @@ impl<B: ByteSource + ?Sized> Reader<'_, B> {
                 let Elements::Unsigned(raw_bytes) = got.elements else { unreachable!("Byte columns decode to unsigned integers") };
                 let bytes: Vec<u8> = raw_bytes.into_iter().map(|b| b as u8).collect();
                 let offsets = rebase(start, &ends);
-                let mut objects = Vec::with_capacity(n);
+                let mut objects = Vec::new();
                 for w in offsets.windows(2) {
                     let slice = &bytes[w[0] as usize..w[1] as usize];
                     objects.push(self.parse_streamed(field, &f.type_name, slice, got.at)?);
@@ -608,32 +668,78 @@ impl<B: ByteSource + ?Sized> Reader<'_, B> {
         })
     }
 
-    /// Decode one streamed object of `class` from `slice`, lazily building the [`StreamerTable`] from
-    /// `nt.streamer_infos` and falling back to the file's `StreamerInfo` list if a referenced class is missing.
+    /// Decode one streamed object of `class` from `slice`, lazily building a [`StreamerTable`] from
+    /// `nt.streamer_infos` and falling back to the file's cached [`StreamerTable`] if a referenced
+    /// class is missing. Deferred `extra_type_info` streamer-info parse errors are surfaced only
+    /// when no table holds the needed class.
     fn parse_streamed(&mut self, field: usize, class: &str, slice: &[u8], at: u64) -> Result<StreamedObject> {
-        if self.streamer_table.is_none() {
-            self.streamer_table = Some(StreamerTable::new(&self.nt.streamer_infos));
-        }
-        let attempt = parse_object(self.streamer_table.as_ref().unwrap(), class, slice, 0);
-        let result = match attempt {
-            Ok(obj) => Ok(obj),
-            Err(Error::Unsupported(ref msg)) if !self.file_infos_loaded && msg.contains("no streamer info") => {
-                if let Some(loader) = self.file_infos {
-                    self.file_infos_loaded = true;
-                    let mut merged = self.nt.streamer_infos.clone();
-                    merged.extend(loader()?);
-                    self.streamer_table = Some(StreamerTable::new(&merged));
-                    parse_object(self.streamer_table.as_ref().unwrap(), class, slice, 0)
-                } else {
-                    attempt
-                }
-            }
+        let nt = self.nt;
+        let is_missing = |res: &Result<StreamedObject>| matches!(res, Err(Error::Unsupported(msg)) if msg.contains("no streamer info"));
+        let map_err = |e: Error| match e {
+            Error::Format { message, .. } => Error::format(at, format!("RNTuple {}, field {}: {message}", nt.name, nt.path(field))),
             other => other,
         };
-        result.map_err(|e| match e {
-            Error::Format { message, .. } => Error::format(at, format!("{}: {message}", self.name(field))),
-            other => other,
-        })
+
+        let mut last_err: Option<Error> = None;
+
+        // 1. If a merged table was already built on an earlier entry, try it directly.
+        if let Some(table) = self.merged_streamer_table.as_ref() {
+            let res = parse_object(table, class, slice, 0);
+            if !is_missing(&res) {
+                return res.map_err(map_err);
+            }
+            last_err = res.err();
+        } else if !self.nt.streamer_infos.is_empty() {
+            // 2. Try the RNTuple's own extra_type_info StreamerInfos first.
+            if self.nt_streamer_table.is_none() {
+                self.nt_streamer_table = Some(StreamerTable::new(&self.nt.streamer_infos));
+            }
+            let res = parse_object(self.nt_streamer_table.as_ref().unwrap(), class, slice, 0);
+            if !is_missing(&res) {
+                return res.map_err(map_err);
+            }
+            last_err = res.err();
+        }
+
+        // 3. Fall back to the file's cached StreamerTable (zero disk re-reads after first load).
+        if let Some(fb) = self.file_fallback {
+            if self.file_streamer_table.is_none() {
+                self.file_streamer_table = Some((fb.table)()?);
+            }
+            let res = parse_object(self.file_streamer_table.as_ref().unwrap(), class, slice, 0);
+            if !is_missing(&res) {
+                return res.map_err(map_err);
+            }
+            last_err = res.err();
+
+            // 4. If both tables had partial definitions (e.g. outer class in RNTuple, inner in TFile), merge once.
+            if !self.nt.streamer_infos.is_empty() && self.merged_streamer_table.is_none() {
+                let file_infos = (fb.infos)()?;
+                let mut merged = self.nt.streamer_infos.clone();
+                merged.extend(file_infos.iter().cloned());
+                self.merged_streamer_table = Some(StreamerTable::new(&merged));
+                let res = parse_object(self.merged_streamer_table.as_ref().unwrap(), class, slice, 0);
+                if !is_missing(&res) {
+                    return res.map_err(map_err);
+                }
+                last_err = res.err();
+            }
+        } else if last_err.is_none() {
+            // Neither nt.streamer_infos nor file_fallback is available; let parse_object produce the standard error
+            // (which also handles built-in hand-written streamers like TObject, TNamed, TList, TExMap, etc.).
+            let empty = StreamerTable::new(&[]);
+            let res = parse_object(&empty, class, slice, 0);
+            if !is_missing(&res) {
+                return res.map_err(map_err);
+            }
+            last_err = res.err();
+        }
+
+        // 5. If no table had the class and RNTuple extra_type_info had a deferred parse error, surface it now.
+        if let Some(ref extra_err) = self.nt.extra_streamer_info_error {
+            return Err(Error::format(at, format!("{}: {extra_err}", self.name(field))));
+        }
+        Err(map_err(last_err.unwrap_or_else(|| Error::Unsupported(format!("no streamer info for {class}")))))
     }
 
     /// The elements of a number column as `kind`, little-endian.
@@ -659,10 +765,10 @@ pub(crate) fn read_field_with_options<B: ByteSource + ?Sized>(
     path: &str,
     first: u64,
     last: u64,
-    file_infos: Option<FallbackInfos<'_>>,
+    file_fallback: Option<&FileStreamerFallback<'_>>,
     threads: usize,
 ) -> Result<FieldData> {
-    let mut out = read_fields_with_options(source, nt, &[path], first, last, file_infos, threads)?;
+    let mut out = read_fields_with_options(source, nt, &[path], first, last, file_fallback, threads)?;
     Ok(out.pop().expect("one field requested"))
 }
 
@@ -672,7 +778,7 @@ pub(crate) fn read_fields_with_options<B: ByteSource + ?Sized>(
     paths: &[&str],
     first: u64,
     last: u64,
-    file_infos: Option<FallbackInfos<'_>>,
+    file_fallback: Option<&FileStreamerFallback<'_>>,
     threads: usize,
 ) -> Result<Vec<FieldData>> {
     let mut chains = Vec::with_capacity(paths.len());
@@ -703,14 +809,15 @@ pub(crate) fn read_fields_with_options<B: ByteSource + ?Sized>(
         building: false,
         shapes: HashMap::new(),
         zeros: 0,
-        streamer_table: None,
-        file_infos,
-        file_infos_loaded: false,
+        nt_streamer_table: None,
+        file_streamer_table: None,
+        merged_streamer_table: None,
+        file_fallback,
         threads,
     };
     loop {
+        reader.zeros = 0;
         for chain in &chains {
-            reader.zeros = 0;
             let (top, below) = (chain[0], &chain[1..]);
             for &(cluster, from, to) in &parts {
                 reader.walk(top, below, Some(cluster), from, to)?;
@@ -722,9 +829,9 @@ pub(crate) fn read_fields_with_options<B: ByteSource + ?Sized>(
         reader.fetch()?;
     }
     reader.building = true;
+    reader.zeros = 0;
     let mut results = Vec::with_capacity(chains.len());
     for chain in &chains {
-        reader.zeros = 0;
         let (top, below) = (chain[0], &chain[1..]);
         let mut out: Option<FieldData> = None;
         for &(cluster, from, to) in &parts {

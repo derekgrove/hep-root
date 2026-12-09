@@ -13,12 +13,13 @@ use super::objects::{Efficiency, Named, ObjString, Parameter, OBJ_STRING_TITLE};
 use super::profile::Profile;
 use super::tree::{
     append_entry_offsets, basket_header, basket_header_with_cycle, basket_key_len, encode_tree_record, push_le_as_be,
-    push_tstring, validate_branch_specs, BranchRecordMeta, BranchSpec, Column, PlacedBasket, Tree, ValidatedSpecs,
+    push_tstring, validate_branch_specs, validate_column_refs, BranchRecordMeta, BranchSpec, Column, PlacedBasket, Tree,
+    ValidatedSpecs,
 };
 use super::update::FileUpdater;
 use super::{
-    check_key, check_name, datime, random_uuid, Options, WriteError, BEGIN, DEFAULT_BASKET_SIZE, DIR_RECORD,
-    FILE_VERSION, MAX_FILE_SIZE, MAX_OBJECT_SIZE, STREAMER_INFO,
+    check_key, check_name, random_uuid, validate_file_options, Options, WriteError, BEGIN, DEFAULT_BASKET_SIZE,
+    DIR_RECORD, FILE_VERSION, MAX_FILE_SIZE, MAX_OBJECT_SIZE, STREAMER_INFO,
 };
 use crate::cursor::Cursor;
 
@@ -29,6 +30,26 @@ pub(crate) const STREAMER_INFO_EXT: &[u8] = include_bytes!("streamer_info_ext.bi
 /// `TKey` header length for small (32-bit, v4) or large (64-bit, v1004) keys.
 pub(crate) fn key_len_for(is_large: bool, class: &str, name: &str, title: &str) -> usize {
     (if is_large { 34 } else { 26 }) + string_len(class) + string_len(name) + string_len(title)
+}
+
+fn checked_i32_offset(val: u64) -> Result<i32, WriteError> {
+    i32::try_from(val).map_err(|_| WriteError::TooLarge { bytes: val, limit: i32::MAX as u64 })
+}
+
+fn checked_i64_offset(val: u64) -> Result<i64, WriteError> {
+    i64::try_from(val).map_err(|_| WriteError::TooLarge { bytes: val, limit: i64::MAX as u64 })
+}
+
+fn checked_i32_usize(val: usize, what: &str) -> Result<i32, WriteError> {
+    i32::try_from(val).map_err(|_| WriteError::Invalid(format!("{what} ({val}) exceeds {}", i32::MAX)))
+}
+
+fn checked_i32_u32(val: u32, what: &str) -> Result<i32, WriteError> {
+    i32::try_from(val).map_err(|_| WriteError::Invalid(format!("{what} ({val}) exceeds {}", i32::MAX)))
+}
+
+fn checked_i16_usize(val: usize, what: &str) -> Result<i16, WriteError> {
+    i16::try_from(val).map_err(|_| WriteError::Invalid(format!("{what} ({val}) exceeds {}", i16::MAX)))
 }
 
 /// Build a `TKey` header (v4 for 32-bit seeks, v1004 for 64-bit seeks).
@@ -44,22 +65,26 @@ pub(crate) fn key_header_for(
     title: &str,
     dt: u32,
     cycle: u16,
-) -> Vec<u8> {
+) -> Result<Vec<u8>, WriteError> {
     let kl = key_len_for(is_large, class, name, title);
+    let nbytes_i32 = checked_i32_usize(nbytes, "TKey nbytes")?;
+    let objlen_i32 = checked_i32_usize(objlen, "TKey objlen")?;
+    let kl_i16 = checked_i16_usize(kl, "TKey keylen")?;
+    let cycle_i16 = i16::try_from(cycle).map_err(|_| WriteError::Invalid(format!("TKey cycle ({cycle}) exceeds {}", i16::MAX)))?;
     let mut b = Buf::default();
-    b.i32(nbytes as i32)
+    b.i32(nbytes_i32)
         .i16(if is_large { 1004 } else { 4 })
-        .i32(objlen as i32)
+        .i32(objlen_i32)
         .u32(dt)
-        .i16(kl as i16)
-        .i16(cycle as i16);
+        .i16(kl_i16)
+        .i16(cycle_i16);
     if is_large {
-        b.i64(seek as i64).i64(pdir as i64);
+        b.i64(checked_i64_offset(seek)?).i64(checked_i64_offset(pdir)?);
     } else {
-        b.i32(seek as i32).i32(pdir as i32);
+        b.i32(checked_i32_offset(seek)?).i32(checked_i32_offset(pdir)?);
     }
     b.string(class).string(name).string(title);
-    b.0
+    Ok(b.0)
 }
 
 /// Build a 60-byte `TDirectory` record: v5 (32-bit seeks + 12 zero pad bytes) or v1005 (64-bit seeks).
@@ -74,28 +99,30 @@ pub(crate) fn dir_record_for(
     seek_parent: u64,
     seek_keys: u64,
     uuid: &[u8; 16],
-) -> Vec<u8> {
+) -> Result<Vec<u8>, WriteError> {
+    let nbytes_keys_i32 = checked_i32_usize(nbytes_keys, "TDirectory nbytes_keys")?;
+    let nbytes_name_i32 = checked_i32_usize(nbytes_name, "TDirectory nbytes_name")?;
     let mut b = Buf::default();
     if is_large {
         b.i16(1005)
             .u32(ctime)
             .u32(mtime)
-            .i32(nbytes_keys as i32)
-            .i32(nbytes_name as i32)
-            .i64(seek_dir as i64)
-            .i64(seek_parent as i64)
-            .i64(seek_keys as i64)
+            .i32(nbytes_keys_i32)
+            .i32(nbytes_name_i32)
+            .i64(checked_i64_offset(seek_dir)?)
+            .i64(checked_i64_offset(seek_parent)?)
+            .i64(checked_i64_offset(seek_keys)?)
             .u16(1)
             .bytes(uuid);
     } else {
         b.i16(5)
             .u32(ctime)
             .u32(mtime)
-            .i32(nbytes_keys as i32)
-            .i32(nbytes_name as i32)
-            .i32(seek_dir as i32)
-            .i32(seek_parent as i32)
-            .i32(seek_keys as i32)
+            .i32(nbytes_keys_i32)
+            .i32(nbytes_name_i32)
+            .i32(checked_i32_offset(seek_dir)?)
+            .i32(checked_i32_offset(seek_parent)?)
+            .i32(checked_i32_offset(seek_keys)?)
             .u16(1)
             .bytes(uuid)
             .i32(0)
@@ -103,7 +130,7 @@ pub(crate) fn dir_record_for(
             .i32(0);
     }
     debug_assert_eq!(b.len(), DIR_RECORD);
-    b.0
+    Ok(b.0)
 }
 
 /// Build the 100-byte `TFile` header (32-bit small file or 64-bit large file).
@@ -121,42 +148,48 @@ pub(crate) fn file_header_bytes(
     seek_info: u64,
     nbytes_info: u32,
     uuid: &[u8; 16],
-) -> [u8; BEGIN] {
+) -> Result<[u8; BEGIN], WriteError> {
     let mut h = Buf::default();
-    let version = if is_large { root_version + 1_000_000 } else { root_version };
-    h.bytes(b"root").i32(version).i32(begin as i32);
-    if is_large {
-        h.i64(end as i64).i64(seek_free as i64);
+    let version = if is_large {
+        root_version
+            .checked_add(1_000_000)
+            .ok_or_else(|| WriteError::Invalid(format!("TFile version overflow ({root_version})")))?
     } else {
-        h.i32(end as i32).i32(seek_free as i32);
+        root_version
+    };
+    h.bytes(b"root").i32(version).i32(checked_i32_u32(begin, "TFile fBEGIN")?);
+    if is_large {
+        h.i64(checked_i64_offset(end)?).i64(checked_i64_offset(seek_free)?);
+    } else {
+        h.i32(checked_i32_offset(end)?).i32(checked_i32_offset(seek_free)?);
     }
-    h.i32(nbytes_free as i32)
-        .i32(nfree as i32)
-        .i32(nbytes_name as i32)
+    h.i32(checked_i32_u32(nbytes_free, "TFile fNbytesFree")?)
+        .i32(checked_i32_u32(nfree, "TFile fNfree")?)
+        .i32(checked_i32_u32(nbytes_name, "TFile fNbytesName")?)
         .u8(if is_large { 8 } else { 4 })
         .i32(compress);
     if is_large {
-        h.i64(seek_info as i64);
+        h.i64(checked_i64_offset(seek_info)?);
     } else {
-        h.i32(seek_info as i32);
+        h.i32(checked_i32_offset(seek_info)?);
     }
-    h.i32(nbytes_info as i32).u16(1).bytes(uuid);
+    h.i32(checked_i32_u32(nbytes_info, "TFile fNbytesInfo")?).u16(1).bytes(uuid);
     let mut out = [0u8; BEGIN];
     out[..h.len()].copy_from_slice(&h.0);
-    out
+    Ok(out)
 }
 
 /// Serialize a list of inclusive `(first, last)` `TFree` segments.
-pub(crate) fn tfree_payload(segments: &[(u64, u64)], force_large: bool) -> Vec<u8> {
+pub(crate) fn tfree_payload(segments: &[(u64, u64)], force_large: bool) -> Result<Vec<u8>, WriteError> {
     let mut b = Buf::default();
     for &(first, last) in segments {
         if force_large || last > MAX_FILE_SIZE {
-            b.i16(1001).i64(first as i64).i64(last as i64);
+            b.i16(1001).i64(checked_i64_offset(first)?).i64(checked_i64_offset(last)?);
         } else {
-            b.i16(1).i32(first as i32).i32(last as i32);
+            b.i16(1).i32(checked_i32_offset(first)?).i32(checked_i32_offset(last)?);
         }
     }
-    b.0
+    Ok(b.0)
 }
 
 /// Validate a directory path, splitting into non-empty components; `""` and `"/"` map to the top directory.
@@ -293,6 +326,13 @@ impl RawStreamerList {
         if n < 0 {
             return Err(WriteError::Invalid(format!("negative StreamerInfo TList count {n}")));
         }
+        let list_end = hdr.end.unwrap_or(data.len()).min(data.len());
+        if c.pos() > list_end || (n as usize) > list_end.saturating_sub(c.pos()) / 5 {
+            return Err(WriteError::Invalid(format!(
+                "malformed StreamerInfo: TList claims {n} entries in {} remaining bytes",
+                list_end.saturating_sub(c.pos())
+            )));
+        }
         let mut infos = Vec::new();
         let mut rules: Option<RawRulesList> = None;
 
@@ -324,6 +364,16 @@ impl RawStreamerList {
                             return Err(WriteError::Invalid("negative TObjArray size in StreamerInfo".into()));
                         }
                         let lower_bound = c.i32().map_err(bad)?;
+                        let arr_limit = arr_hdr.end.map_or(arr_end, |e| e.min(arr_end)).min(data.len());
+                        if c.pos() > arr_limit {
+                            return Err(WriteError::Invalid("malformed StreamerInfo: TObjArray header overruns byte count".into()));
+                        }
+                        let avail = arr_limit - c.pos();
+                        if (an as usize) > avail / 4 {
+                            return Err(WriteError::Invalid(format!(
+                                "malformed StreamerInfo: TObjArray claims {an} elements in {avail} remaining bytes"
+                            )));
+                        }
                         let mut items = Vec::with_capacity(an as usize);
                         for _ in 0..an as usize {
                             match read_tbuffer_ptr(&mut c, &mut classes)? {
@@ -336,14 +386,26 @@ impl RawStreamerList {
                             }
                         }
                         if let Some(end) = arr_hdr.end {
+                            if c.pos() > end {
+                                return Err(WriteError::Invalid("malformed StreamerInfo: TObjArray overruns version byte count".into()));
+                            }
                             c.seek(end).map_err(bad)?;
+                        }
+                        if c.pos() > arr_end {
+                            return Err(WriteError::Invalid("malformed StreamerInfo: TObjArray overruns object byte count".into()));
                         }
                         c.seek(arr_end).map_err(bad)?;
                         Some(RawObjArray { version: arr_hdr.version, tobject_and_name: arr_tobj_name, lower_bound, items })
                     }
                 };
                 if let Some(end) = si_hdr.end {
+                    if c.pos() > end {
+                        return Err(WriteError::Invalid("malformed StreamerInfo: TStreamerInfo overruns version byte count".into()));
+                    }
                     c.seek(end).map_err(bad)?;
+                }
+                if c.pos() > item_end {
+                    return Err(WriteError::Invalid("malformed StreamerInfo: TStreamerInfo overruns object byte count".into()));
                 }
                 c.seek(item_end).map_err(bad)?;
                 let option = read_tlist_option(&mut c, tlist_version)?;
@@ -365,6 +427,16 @@ impl RawStreamerList {
                 if rn < 0 {
                     return Err(WriteError::Invalid("negative listOfRules TList size".into()));
                 }
+                let rl_limit = rl_hdr.end.map_or(item_end, |e| e.min(item_end)).min(data.len());
+                if c.pos() > rl_limit {
+                    return Err(WriteError::Invalid("malformed StreamerInfo: listOfRules header overruns byte count".into()));
+                }
+                let avail = rl_limit - c.pos();
+                if (rn as usize) > avail / 5 {
+                    return Err(WriteError::Invalid(format!(
+                        "malformed StreamerInfo: listOfRules claims {rn} entries in {avail} remaining bytes"
+                    )));
+                }
                 let mut rule_items = Vec::with_capacity(rn as usize);
                 for _ in 0..rn as usize {
                     let Some((rcls, rend)) = read_tbuffer_ptr(&mut c, &mut classes)? else {
@@ -380,7 +452,13 @@ impl RawStreamerList {
                     rule_items.push((body, ropt));
                 }
                 if let Some(end) = rl_hdr.end {
+                    if c.pos() > end {
+                        return Err(WriteError::Invalid("malformed StreamerInfo: listOfRules overruns version byte count".into()));
+                    }
                     c.seek(end).map_err(bad)?;
+                }
+                if c.pos() > item_end {
+                    return Err(WriteError::Invalid("malformed StreamerInfo: listOfRules overruns object byte count".into()));
                 }
                 c.seek(item_end).map_err(bad)?;
                 let option = read_tlist_option(&mut c, tlist_version)?;
@@ -391,11 +469,17 @@ impl RawStreamerList {
                     option,
                 });
             } else {
+                if c.pos() > item_end {
+                    return Err(WriteError::Invalid("malformed StreamerInfo: item overruns object byte count".into()));
+                }
                 c.seek(item_end).map_err(bad)?;
                 let _ = read_tlist_option(&mut c, tlist_version)?;
             }
         }
         if let Some(end) = hdr.end {
+            if c.pos() > end {
+                return Err(WriteError::Invalid("malformed StreamerInfo: TList overruns version byte count".into()));
+            }
             c.seek(end).map_err(bad)?;
         }
         Ok(RawStreamerList { tlist_version, tobject_and_name, infos, rules })
@@ -523,6 +607,7 @@ struct DirNode {
 /// Streaming ROOT file writer (`Write + Seek`), supporting nested directories, histograms, profiles, graphs,
 /// efficiencies, parameters, `TObjString`s, rich multi-basket trees, modern compression (`Zlib`, `Lz4`, `Zstd`),
 /// `RBlob` / `RNTuple` anchors, and automatic 64-bit large-file layout (>2 GiB).
+#[must_use = "call finish() to finalize the ROOT file header and directory key lists"]
 pub struct FileWriter<W> {
     writer: W,
     file_name: String,
@@ -544,11 +629,15 @@ pub struct FileWriter<W> {
 
 impl FileWriter<BufWriter<std::fs::File>> {
     /// Create or truncate a ROOT file on disk at `path`, streaming objects through a [`BufWriter`].
+    ///
+    /// Validates the recorded key name, `TDatime`, compression setting, and `large_file_threshold` before
+    /// creating or truncating `path`.
     pub fn create(path: impl AsRef<Path>, options: &Options) -> Result<Self, WriteError> {
         let path = path.as_ref();
         let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let (dt, setting, threshold) = validate_file_options(&file_name, options)?;
         let file = std::fs::File::create(path).map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
-        Self::new(BufWriter::new(file), &file_name, options)
+        Self::new_with_validated(BufWriter::new(file), &file_name, options, dt, setting, threshold, None, false)
     }
 }
 
@@ -559,18 +648,28 @@ impl<W: Write + Seek> FileWriter<W> {
     }
 
     pub(crate) fn new_with_config(
-        mut writer: W,
+        writer: W,
         file_name: &str,
         options: &Options,
         hard_limit: Option<u64>,
         single_basket_flat_trees: bool,
     ) -> Result<Self, WriteError> {
-        check_key("TFile", file_name, "")?;
-        let dt = datime(options.time.unwrap_or_else(|| {
-            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
-        }))?;
+        let (dt, setting, threshold) = validate_file_options(file_name, options)?;
+        Self::new_with_validated(writer, file_name, options, dt, setting, threshold, hard_limit, single_basket_flat_trees)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn new_with_validated(
+        mut writer: W,
+        file_name: &str,
+        options: &Options,
+        dt: u32,
+        setting: i32,
+        large_file_threshold: u64,
+        hard_limit: Option<u64>,
+        single_basket_flat_trees: bool,
+    ) -> Result<Self, WriteError> {
         let uuid = options.uuid.unwrap_or_else(random_uuid);
-        let setting = options.compression.setting()?;
         let basket_size = if options.basket_size == 0 { DEFAULT_BASKET_SIZE } else { options.basket_size };
 
         let top_kl = key_len_for(false, "TFile", file_name, "");
@@ -590,7 +689,7 @@ impl<W: Write + Seek> FileWriter<W> {
         writer.write_all(&zeros)?;
 
         let pos = initial_len as u64;
-        let is_large = pos >= options.large_file_threshold;
+        let is_large = pos >= large_file_threshold;
 
         let root_dir = DirNode {
             name: String::new(),
@@ -613,7 +712,7 @@ impl<W: Write + Seek> FileWriter<W> {
             compression: options.compression,
             setting,
             basket_size,
-            large_file_threshold: options.large_file_threshold,
+            large_file_threshold,
             hard_limit,
             single_basket_flat_trees,
             pos,
@@ -686,7 +785,7 @@ impl<W: Write + Seek> FileWriter<W> {
             }
             self.room(kl + DIR_RECORD)?;
             let at = self.pos;
-            let h = key_header_for(key_is_large, kl + DIR_RECORD, DIR_RECORD, at, parent_seek, "TDirectory", comp, comp, self.dt, 1);
+            let h = key_header_for(key_is_large, kl + DIR_RECORD, DIR_RECORD, at, parent_seek, "TDirectory", comp, comp, self.dt, 1)?;
             let mut placeholder = Vec::with_capacity(kl + DIR_RECORD);
             placeholder.extend_from_slice(&h);
             placeholder.resize(kl + DIR_RECORD, 0);
@@ -747,10 +846,13 @@ impl<W: Write + Seek> FileWriter<W> {
         }
         let packed = self.pack(data);
         let kl = key_len_for(is_large, class, name, title);
-        let nbytes = kl + packed.len();
+        let nbytes = kl
+            .checked_add(packed.len())
+            .filter(|&n| n <= i32::MAX as usize)
+            .ok_or_else(|| WriteError::Invalid(format!("{class} {name:?}: key+payload size overflows i32")))?;
         self.room(nbytes)?;
         let at = self.pos;
-        let h = key_header_for(is_large, nbytes, data.len(), at, pdir, class, name, title, self.dt, 1);
+        let h = key_header_for(is_large, nbytes, data.len(), at, pdir, class, name, title, self.dt, 1)?;
         self.writer.write_all(&h)?;
         self.writer.write_all(&packed)?;
         self.pos += nbytes as u64;
@@ -759,17 +861,30 @@ impl<W: Write + Seek> FileWriter<W> {
     }
 
     fn write_keys_list(&mut self, keys: &[Vec<u8>], class: &str, name: &str, title: &str, pdir: u64) -> Result<(u64, usize), WriteError> {
-        let mut data = Buf::default();
-        data.i32(keys.len() as i32);
+        let keys_len_i32 = checked_i32_usize(keys.len(), "key list count")?;
+        let payload_len = keys
+            .iter()
+            .try_fold(4usize, |acc, k| acc.checked_add(k.len()))
+            .filter(|&len| len <= MAX_OBJECT_SIZE)
+            .ok_or_else(|| {
+                WriteError::Invalid(format!(
+                    "{class} {name:?}: key list exceeds maximum ROOT object size ({MAX_OBJECT_SIZE} bytes)"
+                ))
+            })?;
+        let mut data = Buf(Vec::with_capacity(payload_len));
+        data.i32(keys_len_i32);
         for k in keys {
             data.bytes(k);
         }
         let is_large = self.use_large_key(self.pos, pdir);
         let kl = key_len_for(is_large, class, name, title);
-        let nbytes = kl + data.len();
+        let nbytes = kl
+            .checked_add(data.len())
+            .filter(|&n| n <= i32::MAX as usize)
+            .ok_or_else(|| WriteError::Invalid(format!("{class} {name:?}: key list record exceeds {}", i32::MAX)))?;
         self.room(nbytes)?;
         let at = self.pos;
-        let h = key_header_for(is_large, nbytes, data.len(), at, pdir, class, name, title, self.dt, 1);
+        let h = key_header_for(is_large, nbytes, data.len(), at, pdir, class, name, title, self.dt, 1)?;
         self.writer.write_all(&h)?;
         self.writer.write_all(&data.0)?;
         self.pos += nbytes as u64;
@@ -1053,7 +1168,13 @@ impl<W: Write + Seek> FileWriter<W> {
                 tree.name
             )));
         }
-        if self.single_basket_flat_trees && tree.is_all_scalar() {
+        let fits_single_basket = self.single_basket_flat_trees
+            && tree.is_all_scalar()
+            && tree
+                .columns
+                .iter()
+                .all(|(_, c)| c.scalar_byte_len().is_some_and(|b| b <= self.basket_size as u64));
+        if fits_single_basket {
             tree.check()?;
             let pdir = self.dirs[dir_id].seek_dir;
             let n = tree.entries();
@@ -1071,7 +1192,7 @@ impl<W: Write + Seek> FileWriter<W> {
                         bname,
                         &tree.name,
                         pdir,
-                        DEFAULT_BASKET_SIZE,
+                        self.basket_size,
                         width as i32,
                         n,
                         0,
@@ -1089,7 +1210,7 @@ impl<W: Write + Seek> FileWriter<W> {
                     name: &spec.name,
                     kind: &spec.kind,
                     baskets: bks,
-                    basket_size: DEFAULT_BASKET_SIZE,
+                    basket_size: self.basket_size,
                     is_counter: false,
                     max_count: 0,
                     counter_idx: None,
@@ -1162,6 +1283,7 @@ impl<W: Write + Seek> FileWriter<W> {
             states,
             entries: 0,
             basket_size,
+            poisoned: false,
         })
     }
 
@@ -1268,11 +1390,11 @@ impl<W: Write + Seek> FileWriter<W> {
         }
         let end = seek_free + (free_kl + seg_len) as u64;
         let free_last = if self.is_large { end + MAX_FILE_SIZE } else { MAX_FILE_SIZE };
-        let free_data = tfree_payload(&[(end, free_last)], self.is_large);
+        let free_data = tfree_payload(&[(end, free_last)], self.is_large)?;
         debug_assert_eq!(free_data.len(), seg_len);
         let nbytes_free = free_kl + free_data.len();
         self.room(nbytes_free)?;
-        let free_key = key_header_for(free_is_large, nbytes_free, free_data.len(), seek_free, BEGIN as u64, "TFile", &self.file_name, "", self.dt, 1);
+        let free_key = key_header_for(free_is_large, nbytes_free, free_data.len(), seek_free, BEGIN as u64, "TFile", &self.file_name, "", self.dt, 1)?;
         self.writer.write_all(&free_key)?;
         self.writer.write_all(&free_data)?;
         self.pos += nbytes_free as u64;
@@ -1280,7 +1402,7 @@ impl<W: Write + Seek> FileWriter<W> {
 
         // 4. Patch top TFile key + TDirectory record and all subdirectory TDirectory records.
         let top_rec_len = self.top_names.len() + DIR_RECORD;
-        let top_key = key_header_for(false, self.top_kl + top_rec_len, top_rec_len, BEGIN as u64, 0, "TFile", &self.file_name, "", self.dt, 1);
+        let top_key = key_header_for(false, self.top_kl + top_rec_len, top_rec_len, BEGIN as u64, 0, "TFile", &self.file_name, "", self.dt, 1)?;
         let top_dir_large = self.is_large || self.dirs[0].seek_keys >= self.large_file_threshold;
         let top_dir_rec = dir_record_for(
             top_dir_large,
@@ -1292,7 +1414,7 @@ impl<W: Write + Seek> FileWriter<W> {
             0,
             self.dirs[0].seek_keys,
             &self.uuid,
-        );
+        )?;
         self.writer.seek(SeekFrom::Start(BEGIN as u64))?;
         self.writer.write_all(&top_key)?;
         self.writer.write_all(&self.top_names)?;
@@ -1315,7 +1437,7 @@ impl<W: Write + Seek> FileWriter<W> {
                 pdir,
                 d.seek_keys,
                 &self.uuid,
-            );
+            )?;
             self.writer.seek(SeekFrom::Start(d.seek_dir + d.key_len as u64))?;
             self.writer.write_all(&rec)?;
         }
@@ -1334,7 +1456,7 @@ impl<W: Write + Seek> FileWriter<W> {
             seek_info,
             nbytes_info,
             &self.uuid,
-        );
+        )?;
         self.writer.seek(SeekFrom::Start(0))?;
         self.writer.write_all(&hdr)?;
         self.writer.seek(SeekFrom::Start(end))?;
@@ -1355,7 +1477,7 @@ impl<W: Write + Seek> RBlobSink for FileWriter<W> {
         let nbytes = RBLOB_KEY_LEN + payload.len();
         self.room(nbytes)?;
         let at = self.pos;
-        let h = key_header_for(true, nbytes, uncompressed_len, at, BEGIN as u64, "RBlob", "", "", self.dt, 1);
+        let h = key_header_for(true, nbytes, uncompressed_len, at, BEGIN as u64, "RBlob", "", "", self.dt, 1)?;
         debug_assert_eq!(h.len(), RBLOB_KEY_LEN);
         self.writer.write_all(&h)?;
         self.writer.write_all(payload)?;
@@ -1383,6 +1505,7 @@ impl<W: Write + Seek> RBlobSink for RNTupleTarget<'_, W> {
 ///
 /// Streams pages and envelopes as opaque `RBlob` keys directly into the enclosing `TFile`, writing the
 /// `ROOT::RNTuple` anchor key into its directory when [`RNTupleStream::finish`] is called.
+#[must_use = "call finish() to write the RNTuple footer and anchor key"]
 pub struct RNTupleStream<'a, W: Write + Seek> {
     pub(crate) dir_id: usize,
     pub(crate) name: String,
@@ -1456,6 +1579,7 @@ pub(crate) struct BranchStreamState {
 /// Call [`TreeWriter::fill_batch`] one or more times to append rows; each branch's basket is flushed automatically
 /// to the underlying stream whenever its uncompressed size reaches [`Options::basket_size`]. Call
 /// [`TreeWriter::finish`] to flush remaining baskets and write the `TTree` metadata record.
+#[must_use = "call finish() to flush remaining baskets and write the TTree metadata"]
 pub struct TreeWriter<'a, W> {
     pub(crate) target: TreeTarget<'a, W>,
     pub(crate) dir_id: usize,
@@ -1467,9 +1591,20 @@ pub struct TreeWriter<'a, W> {
     pub(crate) states: Vec<BranchStreamState>,
     pub(crate) entries: u64,
     pub(crate) basket_size: usize,
+    pub(crate) poisoned: bool,
 }
 
 impl<W: Write + Seek> TreeWriter<'_, W> {
+    fn check_not_poisoned(&self) -> Result<(), WriteError> {
+        if self.poisoned {
+            return Err(WriteError::Invalid(format!(
+                "tree {:?}: writer is poisoned after an earlier write failure",
+                self.name
+            )));
+        }
+        Ok(())
+    }
+
     /// Append a batch of rows (one [`Column`] per declared [`BranchSpec`], in order), flushing baskets
     /// automatically when they reach `basket_size`.
     pub fn fill_batch(&mut self, columns: &[Column]) -> Result<(), WriteError> {
@@ -1478,9 +1613,9 @@ impl<W: Write + Seek> TreeWriter<'_, W> {
     }
 
     pub(crate) fn fill_batch_refs(&mut self, columns: &[&Column]) -> Result<(), WriteError> {
-        // Validate columns against specs without cloning column data.
-        let owned_for_check = validate_column_slice(&self.name, &self.specs, &self.validated, columns)?;
-        let (n, batch_max_counts) = owned_for_check;
+        self.check_not_poisoned()?;
+        // Validate every column, counter relationship, and per-row size limit BEFORE mutating any branch state.
+        let (n, batch_max_counts) = validate_column_slice(&self.name, &self.specs, &self.validated, columns)?;
         if n == 0 {
             return Ok(());
         }
@@ -1489,18 +1624,24 @@ impl<W: Write + Seek> TreeWriter<'_, W> {
         }
 
         let bsize = self.basket_size;
-        for (i, col) in columns.iter().enumerate() {
-            if self.states[i].is_counter && batch_max_counts[i] > self.states[i].max_count {
-                self.states[i].max_count = batch_max_counts[i];
+        let res = (|| -> Result<(), WriteError> {
+            for (i, col) in columns.iter().enumerate() {
+                if self.states[i].is_counter && batch_max_counts[i] > self.states[i].max_count {
+                    self.states[i].max_count = batch_max_counts[i];
+                }
+                if let Some(width) = self.specs[i].kind.fixed_entry_width() {
+                    self.append_fixed_column(i, col, n, width, bsize)?;
+                } else {
+                    self.append_variable_column(i, col, n, bsize)?;
+                }
             }
-            if let Some(width) = self.specs[i].kind.fixed_entry_width() {
-                self.append_fixed_column(i, col, n, width, bsize)?;
-            } else {
-                self.append_variable_column(i, col, n, bsize)?;
-            }
+            self.entries += n as u64;
+            Ok(())
+        })();
+        if res.is_err() {
+            self.poisoned = true;
         }
-        self.entries += n as u64;
-        Ok(())
+        res
     }
 
     fn append_fixed_column(&mut self, idx: usize, col: &Column, n: usize, width: usize, bsize: usize) -> Result<(), WriteError> {
@@ -1659,6 +1800,7 @@ impl<W: Write + Seek> TreeWriter<'_, W> {
         last: usize,
         raw_payload: &[u8],
     ) -> Result<(), WriteError> {
+        self.check_not_poisoned()?;
         if branch_idx >= self.specs.len() {
             return Err(WriteError::Invalid(format!(
                 "tree {:?}: raw basket branch index {branch_idx} out of range ({})",
@@ -1687,7 +1829,7 @@ impl<W: Write + Seek> TreeWriter<'_, W> {
                 obj_len,
                 last,
                 raw_payload,
-            )?,
+            ),
             TreeTarget::Updater(fu) => fu.write_raw_basket_payload(
                 branch,
                 &self.name,
@@ -1700,7 +1842,14 @@ impl<W: Write + Seek> TreeWriter<'_, W> {
                 obj_len,
                 last,
                 raw_payload,
-            )?,
+            ),
+        };
+        let placed = match placed {
+            Ok(p) => p,
+            Err(e) => {
+                self.poisoned = true;
+                return Err(e);
+            }
         };
         self.states[branch_idx].baskets.push(placed);
         Ok(())
@@ -1708,6 +1857,7 @@ impl<W: Write + Seek> TreeWriter<'_, W> {
 
     /// Record the total entry count after raw-basket copying.
     pub(crate) fn set_total_entries(&mut self, entries: u64) -> Result<(), WriteError> {
+        self.check_not_poisoned()?;
         if entries > i64::MAX as u64 {
             return Err(WriteError::Invalid(format!("tree {:?}: entry count {entries} overflows i64", self.name)));
         }
@@ -1715,7 +1865,7 @@ impl<W: Write + Seek> TreeWriter<'_, W> {
         Ok(())
     }
 
-    /// Raise a counter branch's recorded `TLeafI::fMaximum` (used during fast raw-basket copying).
+    /// Raise a counter branch's recorded `TLeaf::fMaximum` (used during fast raw-basket copying).
     pub(crate) fn raise_counter_max(&mut self, branch_idx: usize, max_count: i32) {
         if let Some(st) = self.states.get_mut(branch_idx) {
             if st.is_counter && max_count > st.max_count {
@@ -1726,6 +1876,7 @@ impl<W: Write + Seek> TreeWriter<'_, W> {
 
     /// Flush any remaining buffered baskets and write the `TTree` metadata record and key to the file.
     pub fn finish(mut self) -> Result<(), WriteError> {
+        self.check_not_poisoned()?;
         for i in 0..self.specs.len() {
             self.flush_branch(i)?;
         }
@@ -1762,8 +1913,7 @@ fn validate_column_slice(
         return Err(WriteError::Invalid(format!("{what}: expected {} columns, got {}", specs.len(), columns.len())));
     }
     let n = columns.first().map_or(0, |c| c.len());
-    let mut max_counts = vec![0i32; specs.len()];
-    for (i, (spec, col)) in specs.iter().zip(columns).enumerate() {
+    for (spec, col) in specs.iter().zip(columns) {
         col.check(&what, &spec.name)?;
         if col.branch_kind() != spec.kind {
             return Err(WriteError::Invalid(format!(
@@ -1776,31 +1926,77 @@ fn validate_column_slice(
         if col.len() != n {
             return Err(WriteError::Invalid(format!("{what}: column {:?} has {} values, column {:?} has {n}", spec.name, col.len(), specs[0].name)));
         }
-        if validated.is_counter[i] {
-            if let Column::I32(vals) = col {
-                for (row, &v) in vals.iter().enumerate() {
-                    if v < 0 {
-                        return Err(WriteError::Invalid(format!("{what}: counter column {:?} has negative count {v} at row {row}", spec.name)));
-                    }
-                    if v > max_counts[i] {
-                        max_counts[i] = v;
-                    }
-                }
-            }
-        }
-        if let Some(ci) = validated.counter_idx[i] {
-            if let (Column::Counted { counts, .. }, Column::I32(cnt_vals)) = (col, columns[ci]) {
-                for (row, (&got, &expected)) in counts.iter().zip(cnt_vals.iter()).enumerate() {
-                    if expected < 0 || got != expected as usize {
+        // Upfront per-row MAX_OBJECT_SIZE validation before mutating any branch state.
+        match col {
+            Column::Counted { kind, counts, .. } => {
+                let width = kind.size();
+                for (row, &cnt) in counts.iter().enumerate() {
+                    let entry_len = cnt.checked_mul(width).ok_or_else(|| {
+                        WriteError::Invalid(format!(
+                            "{what}: branch {:?} entry at row {row} overflows single-basket limit {MAX_OBJECT_SIZE}",
+                            spec.name
+                        ))
+                    })?;
+                    if entry_len.saturating_add(12) > MAX_OBJECT_SIZE {
                         return Err(WriteError::Invalid(format!(
-                            "{what}: counted column {:?} has {got} values at row {row}, but counter {:?} is {expected}",
-                            spec.name, specs[ci].name
+                            "{what}: branch {:?} entry at row {row} takes {entry_len} bytes, exceeding single-basket limit {MAX_OBJECT_SIZE}",
+                            spec.name
                         )));
                     }
                 }
             }
+            Column::Vector { kind, counts, .. } => {
+                let width = kind.size();
+                for (row, &cnt) in counts.iter().enumerate() {
+                    let bytes = cnt.checked_mul(width).ok_or_else(|| {
+                        WriteError::Invalid(format!("{what}: vector entry at row {row} exceeds {MAX_OBJECT_SIZE}"))
+                    })?;
+                    let entry_len = bytes.checked_add(10).ok_or_else(|| {
+                        WriteError::Invalid(format!("{what}: vector entry at row {row} exceeds {MAX_OBJECT_SIZE}"))
+                    })?;
+                    if entry_len.saturating_add(12) > MAX_OBJECT_SIZE {
+                        return Err(WriteError::Invalid(format!(
+                            "{what}: branch {:?} vector entry at row {row} takes {entry_len} bytes, exceeding single-basket limit {MAX_OBJECT_SIZE}",
+                            spec.name
+                        )));
+                    }
+                }
+            }
+            Column::StdString(rows) | Column::TString(rows) => {
+                for (row, s) in rows.iter().enumerate() {
+                    let entry_len = string_len(s);
+                    if entry_len.saturating_add(12) > MAX_OBJECT_SIZE {
+                        return Err(WriteError::Invalid(format!(
+                            "{what}: branch {:?} entry at row {row} takes {entry_len} bytes, exceeding single-basket limit {MAX_OBJECT_SIZE}",
+                            spec.name
+                        )));
+                    }
+                }
+            }
+            Column::VectorString(rows) => {
+                for (row, strs) in rows.iter().enumerate() {
+                    if strs.len() > i32::MAX as usize {
+                        return Err(WriteError::Invalid(format!("{what}: vector<string> entry at row {row} overflows")));
+                    }
+                    let body_len = strs
+                        .iter()
+                        .try_fold(0usize, |acc, s| acc.checked_add(string_len(s)))
+                        .ok_or_else(|| WriteError::Invalid(format!("{what}: vector<string> entry at row {row} overflows")))?;
+                    let entry_len = body_len.checked_add(10).ok_or_else(|| {
+                        WriteError::Invalid(format!("{what}: vector<string> entry at row {row} exceeds {MAX_OBJECT_SIZE}"))
+                    })?;
+                    if entry_len.saturating_add(12) > MAX_OBJECT_SIZE {
+                        return Err(WriteError::Invalid(format!(
+                            "{what}: branch {:?} vector<string> entry at row {row} takes {entry_len} bytes, exceeding single-basket limit {MAX_OBJECT_SIZE}",
+                            spec.name
+                        )));
+                    }
+                }
+            }
+            _ => {}
         }
     }
+    let max_counts = validate_column_refs(tree_name, specs, validated, columns)?;
     Ok((n, max_counts))
 }
 
@@ -1838,5 +2034,77 @@ mod tests {
         let rf = crate::RootFile::open(crate::source::MemorySource(bytes)).unwrap();
         assert_eq!(rf.key("ntpl").unwrap().class_name, "ROOT::RNTuple");
         assert!(rf.streamer_infos().unwrap().iter().any(|si| si.class == "ROOT::RNTuple" && si.version == 2));
+    }
+
+    #[test]
+    fn raw_streamer_list_rejects_hostile_huge_counts_without_oom() {
+        // 1. Huge top-level TList count (n = i32::MAX)
+        let mut b = Buf::default();
+        b.versioned(5, |b| {
+            b.tobject(0).string("").i32(i32::MAX);
+        });
+        assert!(matches!(RawStreamerList::parse(&b.0, 64), Err(WriteError::Invalid(_))));
+
+        // 2. Huge TObjArray element count (an = i32::MAX) inside a TStreamerInfo
+        let mut b = Buf::default();
+        let mut classes = DynClasses::new(64);
+        b.versioned(5, |b| {
+            b.tobject(0).string("").i32(1);
+            classes.object(b, "TStreamerInfo", |b, classes| {
+                b.versioned(9, |b| {
+                    b.tnamed("Evil", "", 0).u32(0).i32(1);
+                    classes.object(b, "TObjArray", |b, _| {
+                        b.versioned(3, |b| {
+                            b.tobject(0).string("").i32(i32::MAX).i32(0);
+                        });
+                    });
+                });
+            });
+            b.u8(0);
+        });
+        assert!(matches!(RawStreamerList::parse(&b.0, 64), Err(WriteError::Invalid(_))));
+
+        // 3. Huge listOfRules TList count (rn = i32::MAX)
+        let mut b = Buf::default();
+        let mut classes = DynClasses::new(64);
+        b.versioned(5, |b| {
+            b.tobject(0).string("").i32(1);
+            classes.object(b, "TList", |b, _| {
+                b.versioned(5, |b| {
+                    b.tobject(0).string("listOfRules").i32(i32::MAX);
+                });
+            });
+            b.u8(0);
+        });
+        assert!(matches!(RawStreamerList::parse(&b.0, 64), Err(WriteError::Invalid(_))));
+    }
+
+    #[test]
+    fn checked_32bit_offsets_reject_overflow() {
+        let over = (i32::MAX as u64) + 1;
+        assert!(matches!(
+            key_header_for(false, 64, 32, over, 100, "TH1D", "h", "", 0, 1),
+            Err(WriteError::TooLarge { bytes, .. }) if bytes == over
+        ));
+        assert!(matches!(
+            key_header_for(false, 64, 32, 100, over, "TH1D", "h", "", 0, 1),
+            Err(WriteError::TooLarge { bytes, .. }) if bytes == over
+        ));
+        assert!(matches!(
+            dir_record_for(false, 0, 0, 64, 64, 100, 0, over, &[0; 16]),
+            Err(WriteError::TooLarge { bytes, .. }) if bytes == over
+        ));
+        assert!(matches!(
+            file_header_bytes(false, FILE_VERSION, 100, over, 100, 64, 1, 64, 0, 100, 64, &[0; 16]),
+            Err(WriteError::TooLarge { bytes, .. }) if bytes == over
+        ));
+        assert!(matches!(
+            file_header_bytes(false, FILE_VERSION, 100, 200, 100, 64, 1, 64, 0, over, 64, &[0; 16]),
+            Err(WriteError::TooLarge { bytes, .. }) if bytes == over
+        ));
+        assert!(matches!(
+            tfree_payload(&[(over, 100)], false),
+            Err(WriteError::TooLarge { bytes, .. }) if bytes == over
+        ));
     }
 }

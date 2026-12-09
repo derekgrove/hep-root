@@ -11,7 +11,8 @@ use hep_root::cursor::Cursor;
 use hep_root::efficiency::feldman_cousins;
 use hep_root::file::{parse_header, parse_key_list};
 use hep_root::source::{joined, ByteSource, MemorySource};
-use hep_root::{Error, RootFile};
+use hep_root::write::{Column, Compression, FileWriter, Options, Tree as WriteTree};
+use hep_root::{Error, RootFile, TreeChain};
 
 struct Counting;
 
@@ -257,6 +258,58 @@ fn hostile_file_inputs_never_oom_or_panic() {
         assert!(matches!(feldman_cousins(f64::NAN, 0.0, 0.68), Err(Error::Interval(_))));
         assert!(matches!(feldman_cousins(-5.0, 0.0, 0.68), Err(Error::Interval(_))));
         assert!(matches!(feldman_cousins(f64::INFINITY, 0.0, 0.68), Err(Error::Interval(_))));
+    }
+
+    // --- 8b. R1: Hostile TTree with fEntries = 1 << 45 in TreeChain must never OOM-abort ---
+    {
+        let sentinel: usize = 137;
+        let mut opts = Options::default();
+        opts.compression = Compression::None;
+        let mut fw = FileWriter::new(std::io::Cursor::new(Vec::new()), "huge_entries.root", &opts).unwrap();
+        fw.add_tree(
+            "",
+            &WriteTree::new(
+                "Events",
+                vec![
+                    ("label".into(), Column::StdString(vec!["a".into(); sentinel])),
+                    ("tags".into(), Column::VectorString(vec![vec!["t".into()]; sentinel])),
+                ],
+            ),
+        )
+        .unwrap();
+        let mut bytes = fw.finish().unwrap().into_inner();
+        let orig = RootFile::open(MemorySource(bytes.clone())).unwrap();
+        let key = orig.key("Events").unwrap();
+        let start = (key.seek_key + key.key_len as u64) as usize;
+        let end = (key.seek_key + key.nbytes as u64) as usize;
+        let needle = (sentinel as i64).to_be_bytes();
+        let huge = (1i64 << 45).to_be_bytes();
+        let mut patched_count = 0usize;
+        let mut pos = start;
+        while pos + 8 <= end {
+            if bytes[pos..pos + 8] == needle {
+                bytes[pos..pos + 8].copy_from_slice(&huge);
+                patched_count += 1;
+                pos += 8;
+            } else {
+                pos += 1;
+            }
+        }
+        assert!(patched_count >= 2, "expected to patch tree + branch fEntries");
+        let chain = TreeChain::open(vec![MemorySource(bytes)], "Events").unwrap();
+        assert_eq!(chain.entries(), 1i64 << 45);
+
+        let (res_s, peak_s, largest_s) = measure(|| chain.read_strings("label", 0, 1i64 << 45));
+        assert!(res_s.is_err(), "read_strings over huge fEntries must fail");
+        assert!(peak_s < 2 * MIB && largest_s < MIB, "R1 read_strings: peak={peak_s}, largest={largest_s}");
+
+        let (res_sv, peak_sv, largest_sv) = measure(|| chain.read_string_vectors("tags", 0, 1i64 << 45));
+        assert!(res_sv.is_err(), "read_string_vectors over huge fEntries must fail");
+        assert!(peak_sv < 2 * MIB && largest_sv < MIB, "R1 read_string_vectors: peak={peak_sv}, largest={largest_sv}");
+
+        let (res_o, peak_o, largest_o) = measure(|| chain.read_object_range("label", 0, 1i64 << 45));
+        assert!(res_o.is_err(), "read_object_range over huge fEntries must fail");
+        assert!(peak_o < 2 * MIB && largest_o < MIB, "R1 read_object_range: peak={peak_o}, largest={largest_o}");
     }
 
     // --- 9. Deterministic mutation sweep across real ROOT fixtures ---

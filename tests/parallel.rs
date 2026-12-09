@@ -348,11 +348,11 @@ fn read_branches_coalesces_deduplicates_handles_embedded_and_edge_cases() {
     // Invalid range and unsupported branch refusal.
     assert!(matches!(
         f_multi.read_branches(&[t_m.branch("x").unwrap()], -1, 5),
-        Err(Error::Unsupported(_))
+        Err(Error::EntryOutOfRange { .. })
     ));
     assert!(matches!(
         f_multi.read_branches(&[t_m.branch("x").unwrap()], 0, t_m.entries + 1),
-        Err(Error::Unsupported(_))
+        Err(Error::EntryOutOfRange { .. })
     ));
     assert!(matches!(
         f_multi.read_branches(&[t_m.branch("x").unwrap(), t_m.branch("label").unwrap()], 0, 10),

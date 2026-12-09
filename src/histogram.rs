@@ -57,6 +57,10 @@ use crate::cursor::Cursor;
 use crate::error::{Error, Result};
 use crate::streamed::{array_f64, count, counted_f64, counted_version, exact, finish, object_strings, pointer, skip_pointer, tnamed, values, Pointer};
 
+/// Maximum uniform bin count accepted on an unused axis (e.g. `y`/`z` of a `TH1`/`TProfile` or
+/// `z` of a `TH2`/`TProfile2D`) when `fXbins` is empty; ROOT defaults unused axes to 1 bin.
+pub const MAX_UNUSED_AXIS_BINS: usize = 1_000_000;
+
 /// `TAttAxis` (version 4): how an axis is drawn.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub struct AxisAttributes {
@@ -102,10 +106,13 @@ impl Axis {
     }
 
     /// The `bins + 1` bin edges: `edges` for a variable-width axis, otherwise `min + i * (max - min) / bins`, as
-    /// `TAxis::GetBinLowEdge` computes them.
+    /// `TAxis::GetBinLowEdge` computes them. Returns an empty vector when `edges` is empty and `bins == 0`.
     pub fn bin_edges(&self) -> Vec<f64> {
         if !self.edges.is_empty() {
             return self.edges.clone();
+        }
+        if self.bins == 0 {
+            return Vec::new();
         }
         let width = (self.max - self.min) / self.bins as f64;
         (0..=self.bins).map(|i| self.min + i as f64 * width).collect()
@@ -609,6 +616,14 @@ pub(crate) fn outer(c: &mut Cursor, class: &str, dimension: usize, layout: Layou
 }
 
 fn check_cells(c: &Cursor, th1: &Th1, dimension: usize) -> Result<()> {
+    for unused in th1.axes.iter().skip(dimension) {
+        if unused.edges.is_empty() && unused.bins > MAX_UNUSED_AXIS_BINS {
+            return Err(c.error(format!(
+                "unused axis {} has {} uniform bins (maximum {MAX_UNUSED_AXIS_BINS})",
+                unused.name, unused.bins
+            )));
+        }
+    }
     let expected = th1.axes.iter().take(dimension).try_fold(1usize, |n, a| n.checked_mul(a.bins.checked_add(2)?));
     if expected != Some(th1.cells) {
         return Err(c.error(format!("{} cells for axes of {:?} bins: not a {dimension}-dimensional histogram", th1.cells, th1.axes.iter().map(|a| a.bins).collect::<Vec<_>>())));

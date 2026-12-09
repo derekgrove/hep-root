@@ -24,7 +24,9 @@ mod tests;
 pub(crate) mod write;
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ops::Deref;
+use std::sync::Arc;
 
 pub use column::ColumnType;
 pub use format::{parse_anchor, Anchor, Locator, Page};
@@ -35,7 +37,7 @@ pub use write::{ColumnEncoding, EntryValue, FieldSpec, RNTupleFileWriter, RNTupl
 
 use crate::decompress::decompress;
 use crate::error::{Error, Result};
-use crate::file::{Key, RootFile};
+use crate::file::{read_span_slices_from, Key, RootFile, SpanBytes};
 use crate::source::ByteSource;
 use crate::streamer_info::StreamerInfo;
 use format::{parse_extra_streamer_infos, ColumnPages, ColumnRecord, FieldRecord, Schema, EXTRA_STREAMER_INFO_LIST};
@@ -203,6 +205,10 @@ pub struct RNTuple {
     /// `TStreamerInfo` records carried in header and footer extension `extra_type_info` records (for
     /// `Structure::Streamer` fields).
     pub streamer_infos: Vec<StreamerInfo>,
+    /// First parse error encountered in `extra_type_info` `kStreamerInfoList` records; deferred so
+    /// corrupt extra streamer info never aborts opening or reading non-streamed fields, and surfaced
+    /// only when a `Structure::Streamer` field actually needs a missing class.
+    pub(crate) extra_streamer_info_error: Option<String>,
 }
 
 impl RNTuple {
@@ -261,21 +267,38 @@ pub(crate) fn inflate(body: &[u8], len: u64, what: &str, at: u64) -> Result<Vec<
         return Ok(body.to_vec());
     }
     let wrong = |message: String| Error::format(at, format!("{what}: {message}"));
+    let map_comp = |e: Error| match e {
+        Error::Compression { algorithm, message } => Error::Compression { algorithm, message: format!("{message}, in {what} at byte {at}") },
+        other => other,
+    };
     let mut out = Vec::new();
-    let mut pos = 0;
+    let mut pos = 0usize;
     while pos < body.len() {
-        let header = body.get(pos..pos + 9).ok_or_else(|| wrong(format!("a compression block header cut short at byte {pos} of {}", body.len())))?;
+        let header_end = pos
+            .checked_add(9)
+            .filter(|&e| e <= body.len())
+            .ok_or_else(|| wrong(format!("a compression block header cut short at byte {pos} of {}", body.len())))?;
+        let header = &body[pos..header_end];
         let u24 = |b: &[u8]| b[0] as usize | (b[1] as usize) << 8 | (b[2] as usize) << 16;
         let (compressed, uncompressed) = (u24(&header[3..6]), u24(&header[6..9]));
-        let block = body.get(pos..pos + 9 + compressed).ok_or_else(|| wrong(format!("a compression block of {compressed} bytes at byte {pos} runs past the {} bytes", body.len())))?;
-        if out.len() as u64 + uncompressed as u64 > len {
+        let block_end = header_end
+            .checked_add(compressed)
+            .filter(|&e| e <= body.len())
+            .ok_or_else(|| wrong(format!("a compression block of {compressed} bytes at byte {pos} runs past the {} bytes", body.len())))?;
+        let block = &body[pos..block_end];
+        if (out.len() as u64).saturating_add(uncompressed as u64) > len {
             return Err(wrong(format!("compression blocks hold more than the {len} bytes expected")));
         }
-        out.extend(decompress(block, uncompressed).map_err(|e| match e {
-            Error::Compression { algorithm, message } => Error::Compression { algorithm, message: format!("{message}, in {what} at byte {at}") },
-            other => other,
-        })?);
-        pos += 9 + compressed;
+        // Fast path: single-block compressed payload (the common case for RNTuple pages and envelopes)
+        // avoids allocating a second buffer and copying `decompress`'s output.
+        if pos == 0 && block_end == body.len() {
+            if uncompressed as u64 != len {
+                return Err(wrong(format!("compression blocks hold {uncompressed} bytes, {len} expected")));
+            }
+            return decompress(block, uncompressed).map_err(map_comp);
+        }
+        out.extend(decompress(block, uncompressed).map_err(map_comp)?);
+        pos = block_end;
     }
     if out.len() as u64 != len {
         return Err(wrong(format!("compression blocks hold {} bytes, {len} expected", out.len())));
@@ -296,11 +319,13 @@ fn structure(code: u16) -> Structure {
 
 /// Adds a schema description (the header's, or the footer's extension) to the fields and columns so far: field IDs
 /// and physical column IDs continue from those before.
+#[allow(clippy::too_many_arguments)]
 fn add_schema(
     fields: &mut Vec<Field>,
     columns: &mut Vec<Column>,
     aliases: &mut Vec<(usize, usize)>,
     streamer_infos: &mut Vec<StreamerInfo>,
+    extra_streamer_info_error: &mut Option<String>,
     schema: Schema,
     extension: bool,
     at: u64,
@@ -331,14 +356,22 @@ fn add_schema(
     aliases.extend(schema.aliases.into_iter().map(|(physical, field)| (physical as usize, field as usize)));
     for extra in schema.extra_type_info {
         if extra.content_id == EXTRA_STREAMER_INFO_LIST {
-            streamer_infos.extend(parse_extra_streamer_infos(&extra.content, at)?);
+            match parse_extra_streamer_infos(&extra.content, at) {
+                Ok(infos) => streamer_infos.extend(infos),
+                Err(e) => {
+                    if extra_streamer_info_error.is_none() {
+                        *extra_streamer_info_error = Some(e.to_string());
+                    }
+                }
+            }
         }
     }
     Ok(())
 }
 
 /// The fields' columns (physical columns first, in ID order, then alias columns), each column's index within its
-/// representation, and checks that every ID named exists.
+/// representation, and checks that every ID named exists. Maintains `Field::columns`'s documented ordering
+/// invariant: ordered by representation, then by index within each representation.
 fn attach_columns(fields: &mut [Field], columns: &mut [Column], aliases: &[(usize, usize)], at: u64) -> Result<()> {
     let n = fields.len();
     for field in fields.iter() {
@@ -346,13 +379,22 @@ fn attach_columns(fields: &mut [Field], columns: &mut [Column], aliases: &[(usiz
             return Err(Error::format(at, format!("RNTuple field {} is projected from field {source}, of {n}", field.name)));
         }
     }
-    let attach = |fields: &mut [Field], columns: &mut [Column], field: usize, column: usize| -> Result<()> {
+    let mut rep_counts: HashMap<(usize, u16), usize> = HashMap::new();
+    let mut attach = |fields: &mut [Field], columns: &mut [Column], field: usize, column: usize| -> Result<()> {
         let f = fields.get_mut(field).ok_or_else(|| Error::format(at, format!("RNTuple column {column} belongs to field {field}, of {n}")))?;
         let representation = columns[column].representation;
-        let index = match f.columns.last().map(|&c| &columns[c]) {
-            Some(last) if last.representation == representation => last.index + 1,
-            _ => 0,
-        };
+        let count = rep_counts.entry((field, representation)).or_insert(0);
+        let index = u16::try_from(*count).map_err(|_| {
+            Error::format(
+                at,
+                format!(
+                    "RNTuple field {} representation {representation} has more than {} columns",
+                    f.name,
+                    u16::MAX as usize + 1
+                ),
+            )
+        })?;
+        *count += 1;
         if columns[column].field == field {
             columns[column].index = index;
         }
@@ -367,6 +409,12 @@ fn attach_columns(fields: &mut [Field], columns: &mut [Column], aliases: &[(usiz
             return Err(Error::format(at, format!("RNTuple alias column names physical column {physical}, of {}", columns.len())));
         }
         attach(fields, columns, field, physical)?;
+    }
+    for f in fields.iter_mut() {
+        if f.columns.len() > 1 {
+            // Stable sort preserves per-representation declaration order (i.e. `index` order).
+            f.columns.sort_by_key(|&c| columns[c].representation);
+        }
     }
     Ok(())
 }
@@ -397,36 +445,109 @@ fn per_entry(fields: &[Field], id: usize) -> (Option<u64>, bool) {
     (product, nested)
 }
 
-/// The clusters of the page lists, in entry order, each column's range in each; checked against the footer's cluster
-/// groups: the clusters follow each other from entry 0, and each group holds the clusters and entries it says.
-fn assemble_clusters(groups: &[format::GroupRecord], lists: Vec<Vec<format::ClusterRecord>>, fields: &[Field], columns: &[Column]) -> Result<(Vec<Cluster>, u64)> {
-    let mut clusters = Vec::new();
-    let mut next = 0u64;
-    for (g, (group, list)) in groups.iter().zip(lists).enumerate() {
-        if list.len() != group.clusters as usize {
-            return Err(Error::format(group.page_list.offset, format!("RNTuple cluster group {g}: the footer says {} clusters, the page list holds {}", group.clusters, list.len())));
+/// Validate that all envelope on-disk spans (header, footer, and page lists) fit within `file_size`,
+/// are non-empty, and do not overlap one another.
+fn check_non_overlapping_envelopes(spans: &[(u64, u64)], max_key_size: u64, file_size: u64) -> Result<()> {
+    let mut intervals: Vec<(u64, u64)> = Vec::with_capacity(spans.len());
+    for &(offset, size) in spans {
+        if size == 0 {
+            return Err(Error::format(offset, "RNTuple envelope has zero on-disk size"));
         }
-        let span: u64 = list.iter().try_fold(0u64, |s, c| s.checked_add(c.entries)).ok_or_else(|| Error::format(group.page_list.offset, "RNTuple cluster entries overflow"))?;
-        if span != group.entry_span || list.first().is_some_and(|c| c.first_entry != group.min_entry) {
-            let footer = format!("entries {} + {} in the footer", group.min_entry, group.entry_span);
-            return Err(Error::format(group.page_list.offset, format!("RNTuple cluster group {g}: {footer}, the page list's clusters say otherwise")));
-        }
-        for record in list {
-            if record.first_entry != next {
-                return Err(Error::format(group.page_list.offset, format!("RNTuple cluster of group {g} starts at entry {}, the one before ends at {next}", record.first_entry)));
-            }
-            next = record.first_entry.checked_add(record.entries).ok_or_else(|| Error::format(group.page_list.offset, "RNTuple cluster entries overflow"))?;
-            if record.columns.len() > columns.len() {
-                return Err(Error::format(group.page_list.offset, format!("RNTuple page list holds {} columns, the schema {}", record.columns.len(), columns.len())));
-            }
-            let mut ranges = Vec::with_capacity(record.columns.len());
-            for (column, found) in columns.iter().zip(record.columns) {
-                ranges.push(column_range(fields, column, record.entries, Some(found), group.page_list.offset)?);
-            }
-            clusters.push(Cluster { first_entry: record.first_entry, entries: record.entries, group: g, columns: ranges });
+        let on_disk = if max_key_size > 0 && size > max_key_size { max_key_size } else { size };
+        let end = offset
+            .checked_add(on_disk)
+            .filter(|&e| e <= file_size)
+            .ok_or_else(|| {
+                Error::format(
+                    offset,
+                    format!("RNTuple envelope of {on_disk} bytes at byte {offset} runs past the end of the file ({file_size} bytes)"),
+                )
+            })?;
+        intervals.push((offset, end));
+    }
+    intervals.sort_unstable();
+    for w in intervals.windows(2) {
+        if w[1].0 < w[0].1 {
+            return Err(Error::format(
+                w[1].0,
+                format!("RNTuple envelopes overlap on disk ([{}..{}) and [{}..{}))", w[0].0, w[0].1, w[1].0, w[1].1),
+            ));
         }
     }
-    Ok((clusters, next))
+    Ok(())
+}
+
+/// Validate footer cluster-group entry continuity before fetching any page lists.
+fn validate_groups_continuity(groups: &[format::GroupRecord]) -> Result<()> {
+    let mut expected_entry = 0u64;
+    for (g, group) in groups.iter().enumerate() {
+        if group.clusters == 0 && group.entry_span != 0 {
+            return Err(Error::format(
+                group.page_list.offset,
+                format!("RNTuple cluster group {g}: 0 clusters cannot span {} entries", group.entry_span),
+            ));
+        }
+        if group.clusters > 0 && group.min_entry != expected_entry {
+            return Err(Error::format(
+                group.page_list.offset,
+                format!("RNTuple cluster group {g}: starts at entry {}, expected {expected_entry}", group.min_entry),
+            ));
+        }
+        expected_entry = expected_entry
+            .checked_add(group.entry_span)
+            .ok_or_else(|| Error::format(group.page_list.offset, "RNTuple cluster group entries overflow"))?;
+    }
+    Ok(())
+}
+
+/// Validate and append one cluster group's parsed page list directly into `clusters`, advancing `next`.
+fn append_cluster_group(
+    g: usize,
+    group: &format::GroupRecord,
+    list: Vec<format::ClusterRecord>,
+    fields: &[Field],
+    columns: &[Column],
+    clusters: &mut Vec<Cluster>,
+    next: &mut u64,
+) -> Result<()> {
+    if list.len() != group.clusters as usize {
+        return Err(Error::format(
+            group.page_list.offset,
+            format!("RNTuple cluster group {g}: the footer says {} clusters, the page list holds {}", group.clusters, list.len()),
+        ));
+    }
+    let span: u64 = list
+        .iter()
+        .try_fold(0u64, |s, c| s.checked_add(c.entries))
+        .ok_or_else(|| Error::format(group.page_list.offset, "RNTuple cluster entries overflow"))?;
+    if span != group.entry_span || list.first().is_some_and(|c| c.first_entry != group.min_entry) {
+        let footer = format!("entries {} + {} in the footer", group.min_entry, group.entry_span);
+        return Err(Error::format(group.page_list.offset, format!("RNTuple cluster group {g}: {footer}, the page list's clusters say otherwise")));
+    }
+    for record in list {
+        if record.first_entry != *next {
+            return Err(Error::format(
+                group.page_list.offset,
+                format!("RNTuple cluster of group {g} starts at entry {}, the one before ends at {}", record.first_entry, *next),
+            ));
+        }
+        *next = record
+            .first_entry
+            .checked_add(record.entries)
+            .ok_or_else(|| Error::format(group.page_list.offset, "RNTuple cluster entries overflow"))?;
+        if record.columns.len() > columns.len() {
+            return Err(Error::format(
+                group.page_list.offset,
+                format!("RNTuple page list holds {} columns, the schema {}", record.columns.len(), columns.len()),
+            ));
+        }
+        let mut ranges = Vec::with_capacity(record.columns.len());
+        for (column, found) in columns.iter().zip(record.columns) {
+            ranges.push(column_range(fields, column, record.entries, Some(found), group.page_list.offset)?);
+        }
+        clusters.push(Cluster { first_entry: record.first_entry, entries: record.entries, group: g, columns: ranges });
+    }
+    Ok(())
 }
 
 /// The range of `column` in a cluster of `entries`, from its pages there (`found`; `None` when the page list does
@@ -467,39 +588,50 @@ fn column_range(fields: &[Field], column: &Column, entries: u64, found: Option<C
     Ok(range)
 }
 
-/// Bytes `(offset, length)` of `source`, each checked to lie inside it before anything is read, read as
-/// `RootFile::read_spans` reads them: joined where less than 8 kB apart, all ranges asked for at once.
-pub(crate) fn read_spans<B: ByteSource + ?Sized>(source: &B, spans: &[(u64, u64)], what: &str) -> Result<Vec<Vec<u8>>> {
-    const GAP: u64 = 8 * 1024;
-    let size = source.len();
-    let mut asked = Vec::with_capacity(spans.len());
-    for &(offset, len) in spans {
-        match usize::try_from(len).ok().filter(|_| offset.checked_add(len).is_some_and(|end| end <= size)) {
-            Some(len_usize) => asked.push((offset, len_usize)),
-            None => return Err(Error::format(offset, format!("{what} of {len} bytes at byte {offset} runs past the end of the file ({size} bytes)"))),
+/// Bytes of one RNTuple blob: a zero-copy view into a shared coalesced buffer for single-key blobs,
+/// or an `Arc`-shared reassembled buffer for multi-key chunked blobs.
+#[derive(Clone)]
+pub(crate) enum BlobBytes {
+    Shared(SpanBytes),
+    Owned(Arc<Vec<u8>>),
+}
+
+impl Deref for BlobBytes {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        match self {
+            BlobBytes::Shared(s) => s,
+            BlobBytes::Owned(v) => v,
         }
     }
-    let ranges = crate::source::joined(&asked, GAP);
-    let raws = source.read_ranges(&ranges)?;
-    if raws.len() != ranges.len() {
-        return Err(Error::SourceChanged(format!("source returned {} ranges for {} requested", raws.len(), ranges.len())));
+}
+
+impl AsRef<[u8]> for BlobBytes {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self
     }
-    // Each span lies whole in the last range that begins at or before it.
-    asked
-        .iter()
-        .map(|&(offset, len)| {
-            let at = ranges
-                .partition_point(|(first, _)| *first <= offset)
-                .checked_sub(1)
-                .ok_or_else(|| Error::format(offset, "span missing from joined ranges"))?;
-            let from = usize::try_from(offset - ranges[at].0).map_err(|_| Error::format(offset, "span offset overflow"))?;
-            let end = from.checked_add(len).ok_or_else(|| Error::format(offset, "span length overflow"))?;
-            raws[at]
-                .get(from..end)
-                .map(<[u8]>::to_vec)
-                .ok_or_else(|| Error::SourceChanged(format!("source returned {} bytes for range of {} bytes at byte {}", raws[at].len(), ranges[at].1, ranges[at].0)))
-        })
-        .collect()
+}
+
+impl std::fmt::Debug for BlobBytes {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("BlobBytes").field("len", &self.len()).finish()
+    }
+}
+
+impl PartialEq<Vec<u8>> for BlobBytes {
+    fn eq(&self, other: &Vec<u8>) -> bool {
+        &**self == other.as_slice()
+    }
+}
+
+/// Bytes `(offset, length)` of `source`, each checked to lie inside it before anything is read, read as
+/// `RootFile::read_span_slices` reads them: joined where less than 8 kB apart, returned as zero-copy views
+/// into shared `Arc<Vec<u8>>` buffers.
+pub(crate) fn read_spans<B: ByteSource + ?Sized>(source: &B, spans: &[(u64, u64)], what: &str) -> Result<Vec<SpanBytes>> {
+    read_span_slices_from(source, spans, what)
 }
 
 /// Blobs `(offset, size)` of `source`, reassembling any blob longer than `max_key_size` across its continuation
@@ -508,16 +640,28 @@ pub(crate) fn read_spans<B: ByteSource + ?Sized>(source: &B, spans: &[(u64, u64)
 /// `u64` offsets to the extra chunks (`n = ceil((size - m) / (m - 8))`, `8 * n <= m`), and the first `m - 8 * n`
 /// bytes followed by the `n` extra chunks (each `min(m, remaining)` bytes) form the blob. All first chunks are read
 /// in one coalesced `read_spans` call, and all extra chunks (when any blob is chunked) in a second coalesced call.
-pub(crate) fn read_blobs<B: ByteSource + ?Sized>(source: &B, blobs: &[(u64, u64)], max_key_size: u64, what: &str) -> Result<Vec<Vec<u8>>> {
+pub(crate) fn read_blobs<B: ByteSource + ?Sized>(source: &B, blobs: &[(u64, u64)], max_key_size: u64, what: &str) -> Result<Vec<BlobBytes>> {
     enum Plan {
         Single,
         Chunked { offset: u64, size: usize, first_data: usize, extra_chunks: usize },
     }
     let file_size = source.len();
+    let total_budget = file_size.saturating_mul(2);
+    let mut total_bytes = 0u64;
+    let mut total_chunked_bytes = 0u64;
     let mut plans = Vec::with_capacity(blobs.len());
     let mut first_spans = Vec::with_capacity(blobs.len());
     let mut any_chunked = false;
     for &(offset, size) in blobs {
+        total_bytes = total_bytes.checked_add(size).ok_or_else(|| {
+            Error::format(offset, format!("{what}: total requested blob size overflows"))
+        })?;
+        if total_bytes > total_budget {
+            return Err(Error::format(
+                offset,
+                format!("{what}: requested blobs total {total_bytes} bytes, exceeding budget of {total_budget} bytes for file of {file_size} bytes"),
+            ));
+        }
         if max_key_size == 0 || size <= max_key_size {
             plans.push(Plan::Single);
             first_spans.push((offset, size));
@@ -529,6 +673,15 @@ pub(crate) fn read_blobs<B: ByteSource + ?Sized>(source: &B, blobs: &[(u64, u64)
         }
         if size > file_size {
             return Err(Error::format(offset, format!("{what} of {size} bytes at byte {offset} runs past the end of the file ({file_size} bytes)")));
+        }
+        total_chunked_bytes = total_chunked_bytes.checked_add(size).ok_or_else(|| {
+            Error::format(offset, format!("{what}: total chunked blob size overflows"))
+        })?;
+        if total_chunked_bytes > file_size {
+            return Err(Error::format(
+                offset,
+                format!("{what}: chunked blobs total {total_chunked_bytes} bytes, exceeding file size ({file_size} bytes)"),
+            ));
         }
         let size_usize = usize::try_from(size).map_err(|_| Error::format(offset, format!("{what} of {size} bytes overflows addressable memory")))?;
         let _ = usize::try_from(m).map_err(|_| Error::format(offset, format!("{what}: maximum key size {m} overflows addressable memory")))?;
@@ -545,7 +698,7 @@ pub(crate) fn read_blobs<B: ByteSource + ?Sized>(source: &B, blobs: &[(u64, u64)
     }
     let first_raws = read_spans(source, &first_spans, what)?;
     if !any_chunked {
-        return Ok(first_raws);
+        return Ok(first_raws.into_iter().map(BlobBytes::Shared).collect());
     }
     let mut extra_spans = Vec::new();
     for (plan, first) in plans.iter().zip(&first_raws) {
@@ -571,7 +724,7 @@ pub(crate) fn read_blobs<B: ByteSource + ?Sized>(source: &B, blobs: &[(u64, u64)
     let mut out = Vec::with_capacity(plans.len());
     for (plan, first) in plans.into_iter().zip(first_raws) {
         match plan {
-            Plan::Single => out.push(first),
+            Plan::Single => out.push(BlobBytes::Shared(first)),
             Plan::Chunked { size, first_data, extra_chunks, .. } => {
                 let mut buf = Vec::with_capacity(size);
                 buf.extend_from_slice(&first[..first_data]);
@@ -579,7 +732,7 @@ pub(crate) fn read_blobs<B: ByteSource + ?Sized>(source: &B, blobs: &[(u64, u64)
                     buf.extend_from_slice(&extras.next().expect("extra chunk present"));
                 }
                 debug_assert_eq!(buf.len(), size);
-                out.push(buf);
+                out.push(BlobBytes::Owned(Arc::new(buf)));
             }
         }
     }
@@ -591,22 +744,51 @@ pub(crate) fn read_blobs<B: ByteSource + ?Sized>(source: &B, blobs: &[(u64, u64)
 #[doc(hidden)]
 pub fn open_with_anchor<B: ByteSource + ?Sized>(source: &B, anchor: Anchor, name: &str) -> Result<RNTuple> {
     let max = anchor.max_key_size;
-    let raw = read_blobs(source, &[(anchor.seek_header, anchor.nbytes_header), (anchor.seek_footer, anchor.nbytes_footer)], max, "an RNTuple envelope")?;
-    let header = format::parse_header(&inflate(&raw[0], anchor.len_header, "RNTuple header envelope", anchor.seek_header)?, anchor.seek_header)?;
-    let footer = format::parse_footer(&inflate(&raw[1], anchor.len_footer, "RNTuple footer envelope", anchor.seek_footer)?, anchor.seek_footer, header.checksum)?;
+    let file_size = source.len();
+    let header_footer = [(anchor.seek_header, anchor.nbytes_header), (anchor.seek_footer, anchor.nbytes_footer)];
+    check_non_overlapping_envelopes(&header_footer, max, file_size)?;
+    let (header, footer) = {
+        let raw = read_blobs(source, &header_footer, max, "an RNTuple envelope")?;
+        let header = format::parse_header(&inflate(&raw[0], anchor.len_header, "RNTuple header envelope", anchor.seek_header)?, anchor.seek_header)?;
+        let footer = format::parse_footer(&inflate(&raw[1], anchor.len_footer, "RNTuple footer envelope", anchor.seek_footer)?, anchor.seek_footer, header.checksum)?;
+        (header, footer)
+    };
     let (mut fields, mut columns, mut aliases, mut streamer_infos) = (Vec::new(), Vec::new(), Vec::new(), Vec::new());
-    add_schema(&mut fields, &mut columns, &mut aliases, &mut streamer_infos, header.schema, false, anchor.seek_header)?;
-    add_schema(&mut fields, &mut columns, &mut aliases, &mut streamer_infos, footer.extension, true, anchor.seek_footer)?;
+    let mut extra_streamer_info_error = None;
+    add_schema(&mut fields, &mut columns, &mut aliases, &mut streamer_infos, &mut extra_streamer_info_error, header.schema, false, anchor.seek_header)?;
+    add_schema(&mut fields, &mut columns, &mut aliases, &mut streamer_infos, &mut extra_streamer_info_error, footer.extension, true, anchor.seek_footer)?;
     attach_columns(&mut fields, &mut columns, &aliases, anchor.seek_header)?;
     check_depth(&fields, name)?;
-    let spans: Vec<(u64, u64)> = footer.groups.iter().map(|g| (g.page_list.offset, g.page_list.size)).collect();
-    let mut lists = Vec::with_capacity(spans.len());
-    for (group, raw) in footer.groups.iter().zip(read_blobs(source, &spans, max, "an RNTuple page list")?) {
-        let data = inflate(&raw, group.page_list_length, "RNTuple page list envelope", group.page_list.offset)?;
-        lists.push(format::parse_page_list(&data, group.page_list.offset, header.checksum)?);
+    validate_groups_continuity(&footer.groups)?;
+    let mut all_envelopes = Vec::with_capacity(2 + footer.groups.len());
+    all_envelopes.extend_from_slice(&header_footer);
+    for group in &footer.groups {
+        all_envelopes.push((group.page_list.offset, group.page_list.size));
     }
-    let (clusters, entries) = assemble_clusters(&footer.groups, lists, &fields, &columns)?;
-    Ok(RNTuple { name: header.name, description: header.description, writer: header.writer, anchor, entries, fields, columns, clusters, streamer_infos })
+    check_non_overlapping_envelopes(&all_envelopes, max, file_size)?;
+    // Stream page lists one group at a time so raw and inflated page-list buffers are dropped immediately.
+    let mut clusters = Vec::new();
+    let mut entries = 0u64;
+    for (g, group) in footer.groups.iter().enumerate() {
+        let list = {
+            let raws = read_blobs(source, &[(group.page_list.offset, group.page_list.size)], max, "an RNTuple page list")?;
+            let data = inflate(&raws[0], group.page_list_length, "RNTuple page list envelope", group.page_list.offset)?;
+            format::parse_page_list(&data, group.page_list.offset, header.checksum)?
+        };
+        append_cluster_group(g, group, list, &fields, &columns, &mut clusters, &mut entries)?;
+    }
+    Ok(RNTuple {
+        name: header.name,
+        description: header.description,
+        writer: header.writer,
+        anchor,
+        entries,
+        fields,
+        columns,
+        clusters,
+        streamer_infos,
+        extra_streamer_info_error,
+    })
 }
 
 /// `RootFile::read_field` over any source holding the RNTuple's pages. Public for the fuzz targets.
@@ -675,13 +857,16 @@ impl<S: ByteSource> RootFile<S> {
     /// and one call makes at most [`MAX_ZEROS_PER_READ`] of them: past that it is refused with `Error::Unsupported`,
     /// and fewer entries per call read them.
     pub fn read_field(&self, ntuple: &RNTuple, path: &str, first: u64, last: u64) -> Result<FieldData> {
+        let table = || self.streamer_table();
+        let infos = || self.cached_streamer_infos();
+        let fallback = read::FileStreamerFallback { table: &table, infos: &infos };
         read::read_field_with_options(
             self.source(),
             ntuple,
             path,
             first,
             last,
-            Some(&|| self.streamer_infos()),
+            Some(&fallback),
             self.decompression_threads(),
         )
     }
@@ -692,13 +877,16 @@ impl<S: ByteSource> RootFile<S> {
     /// Pages shared by multiple paths (for example, subfields of the same collection or repeated
     /// field paths) are fetched and decoded once. Output order matches `paths`.
     pub fn read_fields(&self, ntuple: &RNTuple, paths: &[&str], first: u64, last: u64) -> Result<Vec<FieldData>> {
+        let table = || self.streamer_table();
+        let infos = || self.cached_streamer_infos();
+        let fallback = read::FileStreamerFallback { table: &table, infos: &infos };
         read::read_fields_with_options(
             self.source(),
             ntuple,
             paths,
             first,
             last,
-            Some(&|| self.streamer_infos()),
+            Some(&fallback),
             self.decompression_threads(),
         )
     }

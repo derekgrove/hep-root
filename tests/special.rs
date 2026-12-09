@@ -61,7 +61,42 @@ fn hand_checked_values() {
     assert!((lgamma(10.0) - 362880f64.ln()).abs() < 1e-14);
     assert!((binomial_pdf(2, 0.5, 4) - 0.375).abs() < 1e-15);
     assert_eq!(binomial_pdf(5, 0.5, 4), 0.0);
-    // NaN in, NaN out, in finite time.
-    assert!(beta_quantile(0.3, f64::NAN, 2.0).is_nan() || beta_quantile(0.3, f64::NAN, 2.0) >= 0.0);
-    assert!(beta_quantile(f64::NAN, 2.0, 2.0).is_nan() || beta_quantile(f64::NAN, 2.0, 2.0) >= 0.0);
+    // NaN in, NaN out, in O(1) time.
+    assert!(beta_quantile(0.3, f64::NAN, 2.0).is_nan());
+    assert!(beta_quantile(f64::NAN, 2.0, 2.0).is_nan());
+}
+
+#[test]
+fn nan_and_inf_inputs_return_immediately_without_spinning() {
+    let start = std::time::Instant::now();
+    for bad in [f64::NAN, f64::INFINITY] {
+        assert!(inc_beta(0.5, bad, 2.0).is_nan());
+        assert!(inc_beta(0.5, 2.0, bad).is_nan());
+        assert!(beta_cdf(0.5, bad, 2.0).is_nan());
+        assert!(beta_cdf_c(0.5, bad, 2.0).is_nan());
+        assert!(beta_quantile(0.5, bad, 2.0).is_nan());
+        assert!(beta_quantile(0.5, 2.0, bad).is_nan());
+        assert!(beta_quantile_c(0.5, bad, 2.0).is_nan());
+        assert!(beta_quantile_c(0.5, 2.0, bad).is_nan());
+    }
+    assert!(inc_beta(f64::NAN, 2.0, 2.0).is_nan());
+    assert!(beta_cdf_c(f64::NAN, 2.0, 2.0).is_nan());
+    assert!(beta_quantile(f64::NAN, 2.0, 2.0).is_nan());
+    assert!(beta_quantile_c(f64::NAN, 2.0, 2.0).is_nan());
+    assert!(beta_pdf(f64::NAN, 2.0, 2.0).is_nan());
+    assert!(beta_pdf(0.5, f64::NAN, 2.0).is_nan());
+    assert!(beta_pdf(0.5, 2.0, f64::NAN).is_nan());
+    assert!(lgamma(f64::NAN).is_nan());
+    assert!(gamma(f64::NAN).is_nan());
+    assert!(normal_quantile(f64::NAN, 1.0).is_nan());
+    assert!(normal_quantile_c(f64::NAN, 1.0).is_nan());
+    // Boundary infinities preserve ROOT semantics
+    assert_eq!(inc_beta(f64::NEG_INFINITY, 2.0, 2.0), 0.0);
+    assert_eq!(inc_beta(f64::INFINITY, 2.0, 2.0), 1.0);
+    assert_eq!(inc_beta(0.5, f64::NEG_INFINITY, 2.0), 0.0);
+    assert_eq!(beta_quantile(f64::NEG_INFINITY, 2.0, 2.0), 0.0);
+    assert_eq!(beta_quantile(f64::INFINITY, 2.0, 2.0), 1.0);
+    assert_eq!(beta_quantile(0.5, f64::NEG_INFINITY, 2.0), 0.0);
+    let elapsed = start.elapsed();
+    assert!(elapsed < std::time::Duration::from_millis(10), "NaN/Inf special functions took {elapsed:?}");
 }

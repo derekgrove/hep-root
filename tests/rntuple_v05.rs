@@ -1008,3 +1008,167 @@ fn generate_oracle_files() {
         w.finish().unwrap();
     }
 }
+
+/// C1-rntuple: RNTupleFileWriter::create validates name, schema, compression, page_size, and datime
+/// BEFORE calling File::create(path) so invalid inputs never truncate an existing file on disk.
+#[test]
+fn writer_create_validates_upfront_without_clobbering_existing_file() {
+    let path = std::env::temp_dir().join(format!("hep_root_c1_noclobb_{}.root", std::process::id()));
+    let sentinel = b"DO NOT TRUNCATE EXISTING SENTINEL BYTES";
+    std::fs::write(&path, sentinel).unwrap();
+
+    let good_schema = RNTupleSchema::new().field("x", FieldSpec::I32);
+    // Invalid RNTuple name
+    assert!(matches!(
+        RNTupleFileWriter::create(&path, "bad/name", good_schema.clone(), RNTupleWriteOptions::default()),
+        Err(WriteError::Invalid(_))
+    ));
+    // Invalid field name
+    assert!(matches!(
+        RNTupleFileWriter::create(&path, "ok", RNTupleSchema::new().field("bad name", FieldSpec::I32), RNTupleWriteOptions::default()),
+        Err(WriteError::Invalid(_))
+    ));
+    // Invalid page_size
+    assert!(matches!(
+        RNTupleFileWriter::create(&path, "ok", good_schema.clone(), RNTupleWriteOptions::default().with_page_size(0)),
+        Err(WriteError::Invalid(_))
+    ));
+    // Invalid compression
+    assert!(matches!(
+        RNTupleFileWriter::create(&path, "ok", good_schema.clone(), RNTupleWriteOptions::default().with_compression(Compression::Zlib(0))),
+        Err(WriteError::Invalid(_))
+    ));
+    // Invalid datime (1970 < 1995)
+    assert!(matches!(
+        RNTupleFileWriter::create(&path, "ok", good_schema, RNTupleWriteOptions::default().with_time(0)),
+        Err(WriteError::Invalid(_))
+    ));
+
+    assert_eq!(std::fs::read(&path).unwrap(), sentinel, "existing file must not be truncated on invalid create()");
+    let _ = std::fs::remove_file(&path);
+}
+
+/// F12-names + R13 (Bit column bounds) + P9 (linear Optional batch writing across many clusters).
+#[test]
+fn writer_f12_names_bit_bounds_and_linear_optional_batch() {
+    let mk = |name: &str, schema: RNTupleSchema| {
+        RNTupleFileWriter::new(Cursor::new(Vec::new()), "f.root", name, schema, RNTupleWriteOptions::default())
+    };
+    let good = RNTupleSchema::new().field("x", FieldSpec::I32);
+
+    // F12: reject empty, '.', '/', '\\', ' ', and ASCII control chars in both RNTuple names and field names.
+    for bad in ["", "a.b", "a/b", "a\\b", "a b", "a\tb", "a\nb", "a\rb", "a\0b", "a\x7fb"] {
+        assert!(matches!(mk(bad, good.clone()), Err(WriteError::Invalid(_))), "RNTuple name {bad:?} must fail");
+        assert!(
+            matches!(mk("ok", RNTupleSchema::new().field(bad, FieldSpec::I32)), Err(WriteError::Invalid(_))),
+            "top field name {bad:?} must fail"
+        );
+        assert!(
+            matches!(
+                mk("ok", RNTupleSchema::new().field("rec", FieldSpec::untyped_record(vec![(bad, FieldSpec::I32)]))),
+                Err(WriteError::Invalid(_))
+            ),
+            "record member name {bad:?} must fail"
+        );
+    }
+
+    // R13: Integer field with Explicit(ColumnType::Bit) accepts 0 and 1, rejects 5 and -1 in fill & fill_batch!
+    let bit_schema = RNTupleSchema::new().field("flag", FieldSpec::I32.with_encoding(ColumnEncoding::Explicit(ColumnType::Bit)));
+    let mut bw = mk("bit_check", bit_schema).unwrap();
+    bw.fill(&[EntryValue::I32(0)]).unwrap();
+    bw.fill(&[EntryValue::I32(1)]).unwrap();
+    assert!(matches!(bw.fill(&[EntryValue::I32(5)]), Err(WriteError::Invalid(_))));
+    assert!(matches!(bw.fill(&[EntryValue::I32(-1)]), Err(WriteError::Invalid(_))));
+    let bad_batch = vec![FieldData::Values(Values {
+        kind: Kind::I32,
+        bytes: [0i32, 5i32].iter().flat_map(|v| v.to_le_bytes()).collect(),
+        counts: None,
+    })];
+    assert!(matches!(bw.fill_batch(&bad_batch), Err(WriteError::Invalid(_))));
+    let good_batch = vec![FieldData::Values(Values {
+        kind: Kind::I32,
+        bytes: [1i32, 0i32].iter().flat_map(|v| v.to_le_bytes()).collect(),
+        counts: None,
+    })];
+    bw.fill_batch(&good_batch).unwrap();
+    let bytes = bw.finish().unwrap().into_inner();
+    let rf = open_bytes(bytes);
+    let nt = rf.rntuple_at("bit_check").unwrap();
+    assert_eq!(int_col(&rf.read_field(&nt, "flag", 0, 4).unwrap(), Kind::I32), [0, 1, 1, 0]);
+
+    // P9: Optional (top-level, inside Vector, and inside Record) across 2,000 tiny clusters (cluster_entries = 1)
+    // runs in linear time using per-field running cursors and round-trips every entry identically.
+    let n = 2_000usize;
+    let opt_schema = RNTupleSchema::new()
+        .field("opt", FieldSpec::optional(FieldSpec::I32))
+        .field("vopt", FieldSpec::vector(FieldSpec::optional(FieldSpec::F32)))
+        .field("rec", FieldSpec::untyped_record(vec![("os", FieldSpec::optional(FieldSpec::String))]));
+
+    let opt_valid: Vec<bool> = (0..n).map(|i| i % 3 != 0).collect();
+    let opt_items: Vec<i32> = (0..n).filter(|i| i % 3 != 0).map(|i| i as i32 * 7).collect();
+    let opt_fd = FieldData::Optional {
+        valid: opt_valid.clone(),
+        items: Box::new(FieldData::Values(Values {
+            kind: Kind::I32,
+            bytes: opt_items.iter().flat_map(|v| v.to_le_bytes()).collect(),
+            counts: None,
+        })),
+    };
+
+    let mut vopt_offsets = Vec::with_capacity(n + 1);
+    vopt_offsets.push(0u64);
+    let mut vopt_valid = Vec::new();
+    let mut vopt_vals = Vec::new();
+    for i in 0..n {
+        let count = i % 3;
+        for k in 0..count {
+            let present = (i + k) % 2 == 0;
+            vopt_valid.push(present);
+            if present {
+                vopt_vals.push(i as f32 + 0.5 * k as f32);
+            }
+        }
+        vopt_offsets.push(vopt_valid.len() as u64);
+    }
+    let vopt_fd = FieldData::Collection {
+        offsets: vopt_offsets,
+        items: Box::new(FieldData::Optional {
+            valid: vopt_valid,
+            items: Box::new(FieldData::Values(Values {
+                kind: Kind::F32,
+                bytes: vopt_vals.iter().flat_map(|v| v.to_le_bytes()).collect(),
+                counts: None,
+            })),
+        }),
+    };
+
+    let os_valid: Vec<bool> = (0..n).map(|i| i % 4 == 1).collect();
+    let mut os_offsets = vec![0u64];
+    let mut os_bytes = Vec::new();
+    for i in (0..n).filter(|i| i % 4 == 1) {
+        let s = format!("v{i}");
+        os_bytes.extend_from_slice(s.as_bytes());
+        os_offsets.push(os_bytes.len() as u64);
+    }
+    let rec_fd = FieldData::Record {
+        len: n,
+        fields: vec![(
+            "os".into(),
+            FieldData::Optional {
+                valid: os_valid,
+                items: Box::new(FieldData::Strings { offsets: os_offsets, bytes: os_bytes }),
+            },
+        )],
+    };
+
+    let opts = RNTupleWriteOptions::default().with_cluster_entries(1);
+    let mut w = RNTupleFileWriter::new(Cursor::new(Vec::new()), "opt_p9.root", "p9", opt_schema, opts).unwrap();
+    w.fill_batch(&[opt_fd.clone(), vopt_fd.clone(), rec_fd.clone()]).unwrap();
+    let bytes = w.finish().unwrap().into_inner();
+    let rf = open_bytes(bytes);
+    let nt = rf.rntuple_at("p9").unwrap();
+    assert_eq!((nt.entries, nt.clusters.len()), (n as u64, n));
+    assert_eq!(rf.read_field(&nt, "opt", 0, n as u64).unwrap(), opt_fd);
+    assert_eq!(rf.read_field(&nt, "vopt", 0, n as u64).unwrap(), vopt_fd);
+    assert_eq!(rf.read_field(&nt, "rec", 0, n as u64).unwrap(), rec_fd);
+}

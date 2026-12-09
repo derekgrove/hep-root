@@ -16,17 +16,15 @@ fn failure(algorithm: &str, message: impl std::fmt::Display) -> Error {
     Error::Compression { algorithm: algorithm.to_string(), message: message.to_string() }
 }
 
-/// The most bytes one block holds, compressed or not: its sizes are 24 bits wide.
-const BLOCK_LIMIT: usize = 0xff_ffff;
-
 /// Decompress `body` (the bytes following a `TKey` header) into exactly
 /// `object_len` bytes.
 ///
-/// Memory follows what the blocks produce, not what `object_len` claims: an object of one block (most are) is
-/// allocated whole, a longer one grows block by block, and each block is decoded into no more than the bytes its own
-/// header says (less than 16 MiB), plus for XZ the dictionary its stream declares (at most [`XZ_DICTIONARY_LIMIT`]).
+/// Memory follows what the blocks produce, not what `object_len` claims: each block is validated against the
+/// remaining bytes of `object_len` before reserving space, and decoded directly into the output buffer (no
+/// per-block temporary buffer and no `Vec` doubling past `object_len`), plus for XZ the dictionary its stream
+/// declares (at most [`XZ_DICTIONARY_LIMIT`]).
 pub fn decompress(body: &[u8], object_len: usize) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(object_len.min(BLOCK_LIMIT));
+    let mut out = Vec::new();
     let mut pos: usize = 0;
     while out.len() < object_len {
         let Some(header_end) = pos.checked_add(HEADER).filter(|&end| end <= body.len()) else {
@@ -40,19 +38,42 @@ pub fn decompress(body: &[u8], object_len: usize) -> Result<Vec<u8>> {
         let Some(end) = start.checked_add(compressed).filter(|&end| end <= body.len()) else {
             return Err(failure(&String::from_utf8_lossy(algorithm), format!("block claims {compressed} bytes, {} available", body.len() - start)));
         };
-        let block = &body[start..end];
-        let produced = match algorithm {
-            b"ZL" => zlib(block, uncompressed)?,
-            b"L4" => lz4(block, uncompressed)?,
-            b"ZS" => zstd(block, uncompressed)?,
-            b"XZ" => xz(block, uncompressed)?,
+        let remaining = object_len - out.len();
+        if uncompressed > remaining {
+            return Err(failure(
+                &String::from_utf8_lossy(algorithm),
+                format!("block claims {uncompressed} uncompressed bytes, only {remaining} remain of {object_len}"),
+            ));
+        }
+        match algorithm {
+            b"ZL" | b"L4" | b"ZS" | b"XZ" => {}
             b"CS" => return Err(Error::Unsupported("legacy 'CS' (old zlib) compression".into())),
             other => return Err(Error::Unsupported(format!("compression algorithm {:?}", String::from_utf8_lossy(other)))),
-        };
-        if produced.len() != uncompressed {
-            return Err(failure(&String::from_utf8_lossy(algorithm), format!("block produced {} bytes, header says {uncompressed}", produced.len())));
         }
-        out.extend_from_slice(&produced);
+        let block = &body[start..end];
+        let lz4_payload = if algorithm == b"L4" { Some(verify_lz4_checksum(block)?) } else { None };
+        let before = out.len();
+        let target_len = before + uncompressed;
+        if out.capacity() < target_len {
+            // Single-block objects (and truncated single-block bombs) reserve the exact block size once;
+            // multi-block objects grow amortized up to `object_len` without doubling past it.
+            let grow = if before == 0 && (uncompressed == object_len || end == body.len()) {
+                uncompressed
+            } else {
+                let doubled = out.capacity().saturating_mul(2).max(target_len);
+                doubled.min(object_len) - before
+            };
+            out.reserve_exact(grow);
+        }
+        out.resize(target_len, 0);
+        let dst = &mut out[before..target_len];
+        match algorithm {
+            b"ZL" => zlib_into(block, dst)?,
+            b"L4" => lz4_into(lz4_payload.expect("verified above"), dst)?,
+            b"ZS" => zstd_into(block, dst)?,
+            b"XZ" => xz_into(block, dst)?,
+            _ => unreachable!("algorithm validated above"),
+        }
         pos = end;
     }
     if out.len() != object_len {
@@ -84,16 +105,45 @@ pub fn decompress_prefix(body: &[u8], want: usize) -> Result<Option<Vec<u8>>> {
     Ok(Some(out))
 }
 
-fn zlib(block: &[u8], uncompressed: usize) -> Result<Vec<u8>> {
-    let mut out = Vec::with_capacity(uncompressed);
-    flate2::read::ZlibDecoder::new(block)
-        .take(uncompressed as u64 + 1)
-        .read_to_end(&mut out)
-        .map_err(|error| failure("zlib", error))?;
-    Ok(out)
+/// Read exactly `dst.len()` bytes from `reader`, then confirm EOF with a 1-byte stack probe.
+/// Decoding directly into the pre-sized output slice avoids both a per-block temporary buffer and
+/// `Read::read_to_end`'s 2x `Vec` doubling.
+fn read_exact_eof(mut reader: impl Read, dst: &mut [u8], algorithm: &str) -> Result<()> {
+    let mut filled = 0;
+    while filled < dst.len() {
+        match reader.read(&mut dst[filled..]) {
+            Ok(0) => {
+                return Err(failure(
+                    algorithm,
+                    format!("block produced {filled} bytes, header says {}", dst.len()),
+                ));
+            }
+            Ok(n) => filled += n,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(failure(algorithm, e)),
+        }
+    }
+    let mut probe = [0u8; 1];
+    loop {
+        match reader.read(&mut probe) {
+            Ok(0) => return Ok(()),
+            Ok(n) => {
+                return Err(failure(
+                    algorithm,
+                    format!("block produced at least {} bytes, header says {}", dst.len() + n, dst.len()),
+                ));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(failure(algorithm, e)),
+        }
+    }
 }
 
-fn lz4(block: &[u8], uncompressed: usize) -> Result<Vec<u8>> {
+fn zlib_into(block: &[u8], dst: &mut [u8]) -> Result<()> {
+    read_exact_eof(flate2::read::ZlibDecoder::new(block), dst, "zlib")
+}
+
+fn verify_lz4_checksum(block: &[u8]) -> Result<&[u8]> {
     // ROOT prefixes each LZ4 block with the big-endian xxHash64 of the
     // compressed bytes.
     if block.len() < 8 {
@@ -105,17 +155,20 @@ fn lz4(block: &[u8], uncompressed: usize) -> Result<Vec<u8>> {
     if expected != actual {
         return Err(failure("lz4", format!("xxhash64 mismatch: stored {expected:016x}, computed {actual:016x}")));
     }
-    lz4_flex::block::decompress(payload, uncompressed).map_err(|error| failure("lz4", error))
+    Ok(payload)
 }
 
-fn zstd(block: &[u8], uncompressed: usize) -> Result<Vec<u8>> {
+fn lz4_into(payload: &[u8], dst: &mut [u8]) -> Result<()> {
+    let n = lz4_flex::block::decompress_into(payload, dst).map_err(|error| failure("lz4", error))?;
+    if n != dst.len() {
+        return Err(failure("lz4", format!("block produced {n} bytes, header says {}", dst.len())));
+    }
+    Ok(())
+}
+
+fn zstd_into(block: &[u8], dst: &mut [u8]) -> Result<()> {
     let decoder = ruzstd::decoding::StreamingDecoder::new(block).map_err(|error| failure("zstd", error))?;
-    let mut out = Vec::with_capacity(uncompressed);
-    decoder
-        .take(uncompressed as u64 + 1)
-        .read_to_end(&mut out)
-        .map_err(|error| failure("zstd", error))?;
-    Ok(out)
+    read_exact_eof(decoder, dst, "zstd")
 }
 
 /// The largest LZMA2 dictionary an XZ stream may declare: 64 MiB, what the highest xz preset declares and so the most
@@ -123,15 +176,14 @@ fn zstd(block: &[u8], uncompressed: usize) -> Result<Vec<u8>> {
 /// allocated for it.
 pub const XZ_DICTIONARY_LIMIT: usize = 64 << 20;
 
-fn xz(block: &[u8], uncompressed: usize) -> Result<Vec<u8>> {
-    // Decoded into a buffer of exactly the bytes the block header gives (a 24-bit size, so less than 16 MiB): a
-    // stream that would produce more stops there. The dictionary is allocated once the stream's own header is read,
-    // as large as that header says and never above the limit.
+fn xz_into(block: &[u8], dst: &mut [u8]) -> Result<()> {
+    // Decoded directly into the pre-sized output slice of the exact length the block header gives (a 24-bit size,
+    // bounded by the remaining bytes of `object_len`): a stream that would produce more stops there. The dictionary
+    // is allocated once the stream's own header is read, as large as that header says and never above the limit.
     let mut decoder = xz4rust::XzDecoder::in_heap_with_alloc_dict_size(0, XZ_DICTIONARY_LIMIT);
-    let mut out = vec![0u8; uncompressed];
     let (mut read, mut written) = (0, 0);
     loop {
-        let step = decoder.decode(&block[read..], &mut out[written..]).map_err(|error| match error {
+        let step = decoder.decode(&block[read..], &mut dst[written..]).map_err(|error| match error {
             xz4rust::XzError::NeedsLargerInputBuffer => failure("xz", format!("the stream is cut short after {} bytes ({written} bytes produced)", block.len())),
             xz4rust::XzError::DictionaryTooLarge(size) => failure("xz", format!("the stream declares a dictionary of {size} bytes; at most {XZ_DICTIONARY_LIMIT} are allocated")),
             other => failure("xz", other),
@@ -143,14 +195,16 @@ fn xz(block: &[u8], uncompressed: usize) -> Result<Vec<u8>> {
         }
         if !step.made_progress() {
             let why = if read == block.len() { "is cut short" } else { "holds more than the block header says" };
-            return Err(failure("xz", format!("the stream {why} ({read} of {} bytes read, {written} of {uncompressed} produced)", block.len())));
+            return Err(failure("xz", format!("the stream {why} ({read} of {} bytes read, {written} of {} produced)", block.len(), dst.len())));
         }
     }
     if read != block.len() {
         return Err(failure("xz", format!("{} bytes follow the end of the stream", block.len() - read)));
     }
-    out.truncate(written);
-    Ok(out)
+    if written != dst.len() {
+        return Err(failure("xz", format!("block produced {written} bytes, header says {}", dst.len())));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -291,7 +345,30 @@ mod tests {
         let data = vec![7u8; 100];
         let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
         encoder.write_all(&data).unwrap();
-        let body = block(b"ZL", &encoder.finish().unwrap(), 100);
+        let compressed = encoder.finish().unwrap();
+        let body = block(b"ZL", &compressed, 100);
         assert!(decompress(&body, 101).is_err());
+        // Block claims more uncompressed bytes than object_len allows.
+        let oversized_hdr = block(b"ZL", &compressed, 0xff_ffff);
+        assert!(matches!(
+            decompress(&oversized_hdr, 100),
+            Err(Error::Compression { message, .. }) if message.contains("only 100 remain")
+        ));
+        // Stream produces more bytes than block header says (and less).
+        assert!(decompress(&block(b"ZL", &compressed, 99), 99).is_err());
+        assert!(decompress(&block(b"ZL", &compressed, 101), 101).is_err());
+        // Zstd stream with wrong declared uncompressed length (both shorter and longer).
+        let plain = include_bytes!("../tests/vectors/block.bin");
+        let zst_raw = include_bytes!("../tests/vectors/block.zst");
+        assert!(decompress(&block(b"ZS", zst_raw, plain.len() - 1), plain.len() - 1).is_err());
+        assert!(decompress(&block(b"ZS", zst_raw, plain.len() + 1), plain.len() + 1).is_err());
+        assert!(decompress(&block(b"ZS", zst_raw, 0xff_ffff), 100).is_err());
+        // LZ4 block with wrong declared uncompressed length.
+        let lz4_comp = lz4_flex::block::compress(&data);
+        let mut lz4_payload = xxhash_rust::xxh64::xxh64(&lz4_comp, 0).to_be_bytes().to_vec();
+        lz4_payload.extend_from_slice(&lz4_comp);
+        assert!(decompress(&block(b"L4", &lz4_payload, 99), 99).is_err());
+        assert!(decompress(&block(b"L4", &lz4_payload, 101), 101).is_err());
+        assert!(decompress(&block(b"L4", &lz4_payload, 0xff_ffff), 100).is_err());
     }
 }

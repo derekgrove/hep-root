@@ -254,11 +254,20 @@ pub struct Parameter {
     pub name: String,
     /// The typed value (`TParameter::fVal`).
     pub value: ParameterValue,
+    /// `TObject::fBits` (defaults to `TParameter::kIsConst = 1 << 21`).
+    pub bits: u32,
 }
 
 impl Parameter {
     pub fn new(name: impl Into<String>, value: ParameterValue) -> Self {
-        Parameter { name: name.into(), value }
+        Parameter { name: name.into(), value, bits: PARAMETER_IS_CONST }
+    }
+
+    /// Set `TObject::fBits` (for example to preserve merge-mode flags such as `kMultiply`, `kMax`, `kMin`,
+    /// `kFirst`, `kLast`, or `kIsConst`).
+    pub fn with_bits(mut self, bits: u32) -> Self {
+        self.bits = bits;
+        self
     }
 
     pub fn bool(name: impl Into<String>, value: bool) -> Self {
@@ -297,7 +306,7 @@ impl Parameter {
     pub(crate) fn record(&self) -> Vec<u8> {
         let mut b = Buf::default();
         b.versioned(2, |b| {
-            b.tobject(PARAMETER_IS_CONST).string(&self.name);
+            b.tobject(self.bits).string(&self.name);
             match self.value {
                 ParameterValue::Bool(v) => {
                     b.u8(v as u8);
@@ -447,6 +456,6 @@ impl TryFrom<&crate::analysis::Parameter> for Parameter {
                 ParameterValue::I64(i)
             }
         };
-        Ok(Parameter { name: p.name.clone(), value })
+        Ok(Parameter { name: p.name.clone(), value, bits: p.bits })
     }
 }

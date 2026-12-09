@@ -52,6 +52,9 @@ const LGAM_C: [f64; 6] = [-3.51815701436523470549E2, -1.70642106651881159223E4, 
 
 /// `ROOT::Math::lgamma` (Cephes `lgam`): the logarithm of the absolute value of the gamma function.
 pub fn lgamma(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
     if x >= f64::INFINITY {
         return f64::INFINITY;
     }
@@ -135,6 +138,9 @@ fn stirf(x: f64) -> f64 {
 
 /// `ROOT::Math::tgamma`'s Cephes `gamma`: the gamma function.
 pub fn gamma(x: f64) -> f64 {
+    if x.is_nan() {
+        return f64::NAN;
+    }
     if x >= f64::INFINITY {
         return x;
     }
@@ -266,6 +272,9 @@ fn pseries(a: f64, b: f64, x: f64) -> f64 {
         u = (n - b) * x / n;
         t *= u;
         v = t / (a + n);
+        if !v.is_finite() {
+            break;
+        }
         s += v;
         n += 1.0;
     }
@@ -282,8 +291,11 @@ fn pseries(a: f64, b: f64, x: f64) -> f64 {
 }
 
 /// Cephes `incbet(a, b, x)`: the regularised incomplete beta function `I_x(a, b)`; 0 when `a` or `b` is not
-/// positive or `x <= 0`, 1 when `x >= 1`.
+/// positive or `x <= 0`, 1 when `x >= 1`, `NaN` on `NaN` or non-finite positive shape parameters.
 fn incbet(aa: f64, bb: f64, xx: f64) -> f64 {
+    if aa.is_nan() || bb.is_nan() || xx.is_nan() {
+        return f64::NAN;
+    }
     if aa <= 0.0 || bb <= 0.0 {
         return 0.0;
     }
@@ -292,6 +304,9 @@ fn incbet(aa: f64, bb: f64, xx: f64) -> f64 {
     }
     if xx >= 1.0 {
         return 1.0;
+    }
+    if !aa.is_finite() || !bb.is_finite() {
+        return f64::NAN;
     }
     let w = 1.0 - xx;
     // Reverse a and b if x is greater than the mean.
@@ -340,6 +355,9 @@ pub fn beta_cdf_c(x: f64, a: f64, b: f64) -> f64 {
 
 /// `ROOT::Math::beta_pdf(x, a, b)`: the density of the beta distribution, 0 outside [0, 1].
 pub fn beta_pdf(x: f64, a: f64, b: f64) -> f64 {
+    if x.is_nan() || a.is_nan() || b.is_nan() {
+        return f64::NAN;
+    }
     if !(0.0..=1.0).contains(&x) {
         return 0.0;
     }
@@ -382,6 +400,9 @@ const NDTRI_Q2: [f64; 8] = [6.02427039364742014255E0, 3.67983563856160859403E0, 
 
 /// Cephes `ndtri`: the quantile of the standard normal distribution; infinite at 0 and 1 and beyond.
 fn ndtri(y0: f64) -> f64 {
+    if y0.is_nan() {
+        return f64::NAN;
+    }
     if y0 <= 0.0 {
         return f64::NEG_INFINITY;
     }
@@ -434,13 +455,19 @@ enum Step {
 const MOST_HALVINGS: usize = 64;
 
 /// Cephes `incbi(a, b, y)`: the `x` for which `I_x(a, b) = y`; 0 when `a` or `b` is not positive or `y <= 0`, 1
-/// when `y >= 1`.
+/// when `y >= 1`, `NaN` immediately on `NaN` or non-finite positive shape parameters.
 fn incbi(aa: f64, bb: f64, yy0: f64) -> f64 {
+    if aa.is_nan() || bb.is_nan() || yy0.is_nan() {
+        return f64::NAN;
+    }
     if aa <= 0.0 || bb <= 0.0 || yy0 <= 0.0 {
         return 0.0;
     }
     if yy0 >= 1.0 {
         return 1.0;
+    }
+    if !aa.is_finite() || !bb.is_finite() {
+        return f64::NAN;
     }
     let (mut x0, mut yl, mut x1, mut yh) = (0.0, 0.0, 1.0, 1.0);
     let mut newton_done = false;
@@ -662,6 +689,9 @@ pub fn beta_quantile_c(z: f64, a: f64, b: f64) -> f64 {
 /// (`BrentMethods::MinimStep`) and Brent's method (`BrentMethods::MinimBrent`) on the bracket it leaves. Returns the
 /// position of the minimum, or `None` when no round converged.
 pub(crate) fn brent_minimum(f: impl Fn(f64) -> f64, low: f64, high: f64, npx: i32, max_iterations: usize, absolute: f64, relative: f64) -> Option<f64> {
+    if !low.is_finite() || !high.is_finite() || !absolute.is_finite() || !relative.is_finite() {
+        return None;
+    }
     let (mut xmin, mut xmax) = if low >= high { (high, low) } else { (low, high) };
     let mut rounds = 0;
     loop {
@@ -674,9 +704,15 @@ pub(crate) fn brent_minimum(f: impl Fn(f64) -> f64, low: f64, high: f64, npx: i3
         } else {
             let dx = (xmax - xmin) / f64::from(npx - 1);
             let (mut xxmin, mut yymin) = (xmin, f(xmin));
+            if yymin.is_nan() {
+                return None;
+            }
             for i in 1..npx {
                 let x = xmin + f64::from(i) * dx;
                 let y = f(x);
+                if y.is_nan() {
+                    return None;
+                }
                 if y < yymin {
                     xxmin = x;
                     yymin = y;
@@ -686,7 +722,7 @@ pub(crate) fn brent_minimum(f: impl Fn(f64) -> f64, low: f64, high: f64, npx: i3
             xmax = cmin(xmax, xxmin + dx);
             cmin(xxmin, xmax)
         };
-        let (x, converged) = brent(&f, &mut xmin, &mut xmax, middle, absolute, relative, max_iterations);
+        let (x, converged) = brent(&f, &mut xmin, &mut xmax, middle, absolute, relative, max_iterations)?;
         rounds += 1;
         if converged {
             return Some(x);
@@ -695,15 +731,19 @@ pub(crate) fn brent_minimum(f: impl Fn(f64) -> f64, low: f64, high: f64, npx: i3
 }
 
 /// `BrentMethods::MinimBrent`, type 0: Brent's minimisation from `middle` in `[xmin, xmax]`, converged when
-/// `|x - m| <= 2 tol - (b - a) / 2` with `tol = relative |x| + absolute`. Returns (x, converged); when not converged
-/// the bracket is left in `xmin`, `xmax`.
-fn brent(f: &impl Fn(f64) -> f64, xmin: &mut f64, xmax: &mut f64, middle: f64, absolute: f64, relative: f64, max_iterations: usize) -> (f64, bool) {
+/// `|x - m| <= 2 tol - (b - a) / 2` with `tol = relative |x| + absolute`. Returns `Some((x, converged))`, or
+/// `None` immediately if the objective yields `NaN` or non-finite values; when not converged the bracket is left
+/// in `xmin`, `xmax`.
+fn brent(f: &impl Fn(f64) -> f64, xmin: &mut f64, xmax: &mut f64, middle: f64, absolute: f64, relative: f64, max_iterations: usize) -> Option<(f64, bool)> {
     const C: f64 = 3.81966011250105097e-01;
     let (mut v, mut w, mut x) = (middle, middle, middle);
     let mut e: f64 = 0.0;
     let mut d: f64 = 0.0;
     let (mut a, mut b) = (*xmin, *xmax);
     let fx0 = f(x);
+    if !fx0.is_finite() {
+        return None;
+    }
     let (mut fv, mut fw, mut fx) = (fx0, fx0, fx0);
     let sign = |tol: f64, s: f64| if s >= 0.0 { tol.abs() } else { -tol.abs() };
     for _ in 0..max_iterations {
@@ -711,7 +751,7 @@ fn brent(f: &impl Fn(f64) -> f64, xmin: &mut f64, xmax: &mut f64, middle: f64, a
         let tol = relative * x.abs() + absolute;
         let t2 = 2.0 * tol;
         if (x - m).abs() <= t2 - 0.5 * (b - a) {
-            return (x, true);
+            return Some((x, true));
         }
         if e.abs() > tol {
             // Fit a parabola.
@@ -742,6 +782,9 @@ fn brent(f: &impl Fn(f64) -> f64, xmin: &mut f64, xmax: &mut f64, middle: f64, a
         }
         let u = if d.abs() >= tol { x + d } else { x + sign(tol, d) };
         let fu = f(u);
+        if !fu.is_finite() {
+            return None;
+        }
         if fu <= fx {
             if u < x {
                 b = x;
@@ -764,5 +807,5 @@ fn brent(f: &impl Fn(f64) -> f64, xmin: &mut f64, xmax: &mut f64, middle: f64, a
     }
     *xmin = a;
     *xmax = b;
-    (x, false)
+    Some((x, false))
 }

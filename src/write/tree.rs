@@ -25,8 +25,9 @@ pub enum BranchKind {
     Scalar(Kind),
     /// Fixed-length numeric/boolean array per entry, e.g. `x[3]/D` (`TBranch` + `TLeaf*` with `fLen = len`).
     FixedArray { kind: Kind, len: usize },
-    /// Variable-length array counted by an earlier `I32` scalar branch, e.g. `Jet_pt[nJet]/F` (`TBranch` + `TLeaf*`
-    /// with `fLeafCount` referencing the counter leaf).
+    /// Variable-length array counted by an earlier integer scalar branch (`I8`, `U8`, `I16`, `U16`, `I32`,
+    /// `U32`, `I64`, or `U64`), e.g. `Jet_pt[nJet]/F` (`TBranch` + `TLeaf*` with `fLeafCount` referencing
+    /// the counter leaf).
     CountedArray { kind: Kind, counter: String },
     /// Unsplit `std::vector<T>` for any of the 11 numeric/boolean [`Kind`]s (`TBranchElement` + `TLeafElement`).
     Vector(Kind),
@@ -113,7 +114,7 @@ pub enum Column {
     F64(Vec<f64>),
     /// Fixed-size array per entry (`x[len]/T`); `values` holds `entries * len * kind.size()` little-endian bytes.
     FixedArray { kind: Kind, len: usize, values: Vec<u8> },
-    /// Variable-size array counted by an earlier `I32` scalar column (`x[counter]/T`); `values` holds
+    /// Variable-size array counted by an earlier integer scalar column (`x[counter]/T`); `values` holds
     /// `counts.iter().sum::<usize>() * kind.size()` little-endian bytes.
     Counted { counter: String, kind: Kind, counts: Vec<usize>, values: Vec<u8> },
     /// Unsplit `std::vector<T>`; `values` holds `counts.iter().sum::<usize>() * kind.size()` little-endian bytes.
@@ -553,13 +554,13 @@ pub(crate) fn validate_branch_specs(tree_name: &str, tree_title: &str, specs: &[
             BranchKind::CountedArray { counter, .. } => {
                 let Some(&ci) = seen.get(counter.as_str()) else {
                     return Err(WriteError::Invalid(format!(
-                        "{what}: counted branch {:?} references counter {counter:?}, which must appear as an earlier I32 branch",
+                        "{what}: counted branch {:?} references counter {counter:?}, which must appear as an earlier integer scalar branch",
                         spec.name
                     )));
                 };
-                if specs[ci].kind != BranchKind::Scalar(Kind::I32) {
+                if !matches!(specs[ci].kind, BranchKind::Scalar(k) if is_counter_kind(k)) {
                     return Err(WriteError::Invalid(format!(
-                        "{what}: counted branch {:?} references counter {counter:?}, which must be an I32 scalar branch",
+                        "{what}: counted branch {:?} references counter {counter:?}, which must be an integer scalar branch",
                         spec.name
                     )));
                 }
@@ -653,7 +654,29 @@ impl Tree {
     }
 }
 
-fn validate_column_refs(
+/// Whether a scalar [`Kind`] can serve as the counter leaf of a [`BranchKind::CountedArray`].
+pub(crate) fn is_counter_kind(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::I8 | Kind::U8 | Kind::I16 | Kind::U16 | Kind::I32 | Kind::U32 | Kind::I64 | Kind::U64
+    )
+}
+
+fn counter_value_at(col: &Column, row: usize) -> Option<Result<u64, i64>> {
+    match col {
+        Column::I8(v) => Some(u64::try_from(v[row]).map_err(|_| v[row] as i64)),
+        Column::U8(v) => Some(Ok(v[row] as u64)),
+        Column::I16(v) => Some(u64::try_from(v[row]).map_err(|_| v[row] as i64)),
+        Column::U16(v) => Some(Ok(v[row] as u64)),
+        Column::I32(v) => Some(u64::try_from(v[row]).map_err(|_| v[row] as i64)),
+        Column::U32(v) => Some(Ok(v[row] as u64)),
+        Column::I64(v) => Some(u64::try_from(v[row]).map_err(|_| v[row])),
+        Column::U64(v) => Some(Ok(v[row])),
+        _ => None,
+    }
+}
+
+pub(crate) fn validate_column_refs(
     tree_name: &str,
     specs: &[BranchSpec],
     validated: &ValidatedSpecs,
@@ -663,21 +686,49 @@ fn validate_column_refs(
     let mut max_counts = vec![0i32; specs.len()];
     for (i, col) in columns.iter().enumerate() {
         if validated.is_counter[i] {
-            if let Column::I32(vals) = col {
-                for (row, &v) in vals.iter().enumerate() {
-                    if v < 0 {
-                        return Err(WriteError::Invalid(format!("{what}: counter column {:?} has negative count {v} at row {row}", specs[i].name)));
+            let len = col.len();
+            for row in 0..len {
+                match counter_value_at(col, row) {
+                    Some(Ok(v)) => {
+                        let clamped = v.min(i32::MAX as u64) as i32;
+                        if clamped > max_counts[i] {
+                            max_counts[i] = clamped;
+                        }
                     }
-                    if v > max_counts[i] {
-                        max_counts[i] = v;
+                    Some(Err(neg)) => {
+                        return Err(WriteError::Invalid(format!(
+                            "{what}: counter column {:?} has negative count {neg} at row {row}",
+                            specs[i].name
+                        )));
+                    }
+                    None => {
+                        return Err(WriteError::Invalid(format!(
+                            "{what}: counter column {:?} must be an integer scalar column",
+                            specs[i].name
+                        )));
                     }
                 }
             }
         }
         if let Some(ci) = validated.counter_idx[i] {
-            if let (Column::Counted { counts, .. }, Column::I32(cnt_vals)) = (col, columns[ci]) {
-                for (row, (&got, &expected)) in counts.iter().zip(cnt_vals.iter()).enumerate() {
-                    if expected < 0 || got != expected as usize {
+            if let Column::Counted { counts, .. } = col {
+                for (row, &got) in counts.iter().enumerate() {
+                    let expected = match counter_value_at(columns[ci], row) {
+                        Some(Ok(v)) => v,
+                        Some(Err(neg)) => {
+                            return Err(WriteError::Invalid(format!(
+                                "{what}: counted column {:?} has {got} values at row {row}, but counter {:?} is {neg}",
+                                specs[i].name, specs[ci].name
+                            )));
+                        }
+                        None => {
+                            return Err(WriteError::Invalid(format!(
+                                "{what}: counter column {:?} must be an integer scalar column",
+                                specs[ci].name
+                            )));
+                        }
+                    };
+                    if got as u64 != expected {
                         return Err(WriteError::Invalid(format!(
                             "{what}: counted column {:?} has {got} values at row {row}, but counter {:?} is {expected}",
                             specs[i].name, specs[ci].name
@@ -849,8 +900,30 @@ fn write_tbranch_v13(
                         b.i32(leaf_len).i32(size as i32).i32(0).u8(br.is_counter as u8).u8(unsigned as u8).u32(leaf_count_ref);
                     });
                     // fMinimum, fMaximum
-                    if br.is_counter && size == 4 {
-                        b.i32(0).i32(br.max_count);
+                    if br.is_counter {
+                        match kind {
+                            Kind::I8 => {
+                                b.u8(0).u8(br.max_count.clamp(0, i8::MAX as i32) as u8);
+                            }
+                            Kind::U8 => {
+                                b.u8(0).u8(br.max_count.clamp(0, u8::MAX as i32) as u8);
+                            }
+                            Kind::I16 => {
+                                b.i16(0).i16(br.max_count.clamp(0, i16::MAX as i32) as i16);
+                            }
+                            Kind::U16 => {
+                                b.u16(0).u16(br.max_count.clamp(0, u16::MAX as i32) as u16);
+                            }
+                            Kind::I32 | Kind::U32 => {
+                                b.i32(0).i32(br.max_count);
+                            }
+                            Kind::I64 | Kind::U64 => {
+                                b.i64(0).i64(br.max_count as i64);
+                            }
+                            _ => {
+                                b.bytes(&[0; 16][..2 * size]);
+                            }
+                        }
                     } else {
                         b.bytes(&[0; 16][..2 * size]);
                     }

@@ -84,13 +84,15 @@ fn tree_chain_reads_across_multiple_and_empty_files_with_stats() {
     let batches: Vec<Vec<i32>> = chain.iter_range("id", 5).map(|r| r.unwrap().to_i32_vec().unwrap()).collect();
     assert_eq!(batches, vec![vec![0, 1, 2, 3, 10], vec![11, 12, 13, 14, 100], vec![101, 102]]);
 
-    // Aggregated ReadStats match sum of per-file stats
+    // Aggregated ReadStats match sum of per-file stats (including atomic range_count, tracing off by default)
     let total = chain.stats();
     let per = chain.file_stats();
     assert_eq!(per.len(), 4);
     assert_eq!(total.requests, per.iter().map(|(_, s)| s.requests).sum::<u64>());
+    assert_eq!(total.range_count, per.iter().map(|(_, s)| s.range_count).sum::<u64>());
     assert_eq!(total.bytes, per.iter().map(|(_, s)| s.bytes).sum::<u64>());
-    assert!(total.requests > 0 && total.bytes > 0);
+    assert!(total.requests > 0 && total.range_count > 0 && total.bytes > 0);
+    assert!(total.ranges.is_empty());
 
     // Out-of-range error
     assert!(matches!(chain.read_range("id", 0, 13), Err(Error::EntryOutOfRange { .. })));
@@ -263,6 +265,8 @@ fn rntuple_chain_and_file_writer_and_updater_integration() {
     // Stats aggregation
     let stats = chain.stats();
     assert_eq!(stats.bytes, chain.file_stats().iter().map(|(_, s)| s.bytes).sum::<u64>());
+    assert_eq!(stats.range_count, chain.file_stats().iter().map(|(_, s)| s.range_count).sum::<u64>());
+    assert!(stats.range_count > 0 && stats.ranges.is_empty());
 }
 
 #[test]

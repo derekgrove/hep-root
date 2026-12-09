@@ -3,7 +3,10 @@
 //! confidence levels, statistic options, priors and bits, unweighted and weighted (`efficiency_intervals.txt`), and on
 //! the one-, two- and three-dimensional efficiencies of `objects.root` (`efficiency_objects.txt`).
 
-use hep_root::efficiency::{beta_mode, beta_shortest_interval, clopper_pearson, feldman_cousins, normal, wilson, MOST_FELDMAN_COUSINS};
+use hep_root::efficiency::{
+    beta_central_interval, beta_mean, beta_mode, beta_shortest_interval, clopper_pearson, feldman_cousins, mid_p,
+    normal, parse_efficiency, wilson, MOST_FELDMAN_COUSINS,
+};
 use hep_root::{AnyHistogram, Efficiency, EfficiencyStatistic, Error, LocalFile, RootFile};
 
 /// The largest difference from ROOT allowed, absolute (the numbers are in [0, 1]); the comparisons print the largest
@@ -168,4 +171,128 @@ fn bins_outside_and_too_many_events_for_feldman_cousins_are_errors() {
     // The other options are computed for any count.
     e.statistic = EfficiencyStatistic::MidP;
     assert!(e.interval(0).is_ok());
+}
+
+#[test]
+fn nan_and_inf_efficiency_inputs_return_fast_and_preserve_edge_levels() {
+    let start = std::time::Instant::now();
+    for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
+        // beta_shortest_interval
+        let (lo, hi) = beta_shortest_interval(bad, 2.0, 2.0);
+        assert!(lo.is_nan() && hi.is_nan(), "beta_shortest_interval({bad}, 2, 2) = ({lo}, {hi})");
+        let (lo, hi) = beta_shortest_interval(0.683, bad, 2.0);
+        assert!(lo.is_nan() && hi.is_nan());
+        let (lo, hi) = beta_shortest_interval(0.683, 2.0, bad);
+        assert!(lo.is_nan() && hi.is_nan());
+
+        // beta_central_interval
+        let (lo, hi) = beta_central_interval(bad, 2.0, 2.0);
+        assert!(lo.is_nan() && hi.is_nan());
+        let (lo, hi) = beta_central_interval(0.683, bad, 2.0);
+        assert!(lo.is_nan() && hi.is_nan());
+        let (lo, hi) = beta_central_interval(0.683, 2.0, bad);
+        assert!(lo.is_nan() && hi.is_nan());
+
+        // clopper_pearson
+        let (lo, hi) = clopper_pearson(bad, 5.0, 0.683);
+        assert!(lo.is_nan() && hi.is_nan());
+        let (lo, hi) = clopper_pearson(10.0, bad, 0.683);
+        assert!(lo.is_nan() && hi.is_nan());
+        let (lo, hi) = clopper_pearson(10.0, 5.0, bad);
+        assert!(lo.is_nan() && hi.is_nan());
+
+        // mid_p must return (NaN, NaN) — NEVER (0.0, 0.0)!
+        let (lo, hi) = mid_p(bad, 5.0, 0.683);
+        assert!(lo.is_nan() && hi.is_nan(), "mid_p({bad}, 5, 0.683) = ({lo}, {hi})");
+        let (lo, hi) = mid_p(10.0, bad, 0.683);
+        assert!(lo.is_nan() && hi.is_nan(), "mid_p(10, {bad}, 0.683) = ({lo}, {hi})");
+        let (lo, hi) = mid_p(10.0, 5.0, bad);
+        assert!(lo.is_nan() && hi.is_nan(), "mid_p(10, 5, {bad}) = ({lo}, {hi})");
+
+        // feldman_cousins must reject non-finite total/passed/level immediately even for large total
+        assert!(feldman_cousins(bad, 5.0, 0.683).is_err());
+        assert!(feldman_cousins(MOST_FELDMAN_COUSINS, bad, 0.683).is_err());
+        assert!(feldman_cousins(MOST_FELDMAN_COUSINS, 5.0, bad).is_err());
+
+        // beta_mean and beta_mode
+        assert!(beta_mean(bad, 2.0).is_nan());
+        assert!(beta_mean(2.0, bad).is_nan());
+        assert!(beta_mode(bad, 2.0).is_nan());
+        assert!(beta_mode(2.0, bad).is_nan());
+    }
+    let elapsed = start.elapsed();
+    assert!(elapsed < std::time::Duration::from_millis(10), "NaN/Inf efficiency calls took {elapsed:?}");
+
+    // Valid edge confidence levels 0.0 and 1.0 stay intact
+    assert_eq!(clopper_pearson(10.0, 5.0, 1.0), (0.0, 1.0));
+    let (cp_lo, cp_hi) = clopper_pearson(10.0, 5.0, 0.0);
+    assert!((cp_lo - 0.451694).abs() < 1e-5 && (cp_hi - 0.548306).abs() < 1e-5);
+    assert_eq!(beta_central_interval(0.0, 2.0, 2.0), (0.5, 0.5));
+    assert_eq!(beta_central_interval(1.0, 2.0, 2.0), (0.0, 1.0));
+    assert_eq!(beta_shortest_interval(0.0, 2.0, 2.0), (0.5, 0.5));
+    assert_eq!(beta_shortest_interval(1.0, 2.0, 2.0), (0.0, 1.0));
+    let (mp_lo, mp_hi) = mid_p(10.0, 5.0, 0.0);
+    assert!((mp_lo - 0.5).abs() < 1e-8 && (mp_hi - 0.5).abs() < 1e-8);
+    let (mp_lo1, mp_hi1) = mid_p(10.0, 5.0, 1.0);
+    assert!(mp_lo1 < 1e-8 && (mp_hi1 - 1.0).abs() < 1e-8);
+}
+
+#[test]
+fn feldman_cousins_large_n_avoids_likelihood_ratio_overflow() {
+    // ROOT 6.38.04 reference at n=2000, x=1000, level=0.683: [0.488748, 0.511252]
+    let (lo, hi) = feldman_cousins(2000.0, 1000.0, 0.683).unwrap();
+    assert!((lo - 0.488748).abs() < 1e-4 && (hi - 0.511252).abs() < 1e-4, "n=2000: [{lo}, {hi}]");
+    // n=50_000, x=25_000, level=0.683: without log-space, (rho/rho_hat)^x overflows to +INF while
+    // ((1-rho)/(1-rho_hat))^(n-x) is subnormal > 0, giving (+INF)*subnormal = +INF and corrupting the interval.
+    // Analytic 1-sigma half-width for p=0.5, n=50000 is ~1.0006 * 0.5 / sqrt(50000) ≈ 0.002237.
+    let (lo50, hi50) = feldman_cousins(50_000.0, 25_000.0, 0.683).unwrap();
+    assert!((lo50 - 0.49776).abs() < 1e-4 && (hi50 - 0.50224).abs() < 1e-4, "n=50000: [{lo50}, {hi50}]");
+    assert!((lo50 + hi50 - 1.0).abs() < 1e-6, "symmetric at x=n/2: [{lo50}, {hi50}]");
+}
+
+#[test]
+fn efficiency_pairs_handles_kbytecountvmask_memberwise_header() {
+    // Take real TEfficiency `eff/e1w` (which carries non-empty fBeta_bin_params) and wrap its
+    // inner pair version header with a 4-byte byte count (kByteCountVMask = 0x4000 in high 16 bits).
+    let file = open();
+    let key = file.key_at("eff/e1w").unwrap();
+    let (raw, origin) = file.read_object(&key).unwrap();
+    let orig = parse_efficiency("TEfficiency", &raw, origin).unwrap();
+    assert!(!orig.beta_bin_parameters.is_empty());
+
+    // Locate the member-wise fBeta_bin_params header: 0x400a (10 | STREAMED_MEMBER_WISE) followed by 0x0000 0x00d7bed2.
+    let needle = [0x40u8, 0x0a, 0x00, 0x00, 0x00, 0xd7, 0xbe, 0xd2];
+    let at = raw.windows(needle.len()).position(|w| w == needle).expect("find fBeta_bin_params header");
+    let vec_bcnt_pos = at - 4;
+    let old_vec_bcnt = u32::from_be_bytes(raw[vec_bcnt_pos..vec_bcnt_pos + 4].try_into().unwrap()) & !0x4000_0000;
+    let old_outer_bcnt = u32::from_be_bytes(raw[0..4].try_into().unwrap()) & !0x4000_0000;
+    let inner_payload_len = old_vec_bcnt - 2; // bytes after 0x400a (pair_ver + checksum + count + data)
+
+    // Case 1: 4-byte byte count (0x4000_0000 | inner_payload_len) before version 0 + checksum.
+    // Inserting 4 bytes before fPassedHistogram shifts it forward by 4; passing `origin - 4` keeps
+    // fTotalHistogram's class back-reference displacement identical to the original record.
+    let mut patched = Vec::with_capacity(raw.len() + 4);
+    patched.extend_from_slice(&raw[..at + 2]);
+    patched.extend_from_slice(&(0x4000_0000u32 | inner_payload_len).to_be_bytes());
+    patched.extend_from_slice(&raw[at + 2..]);
+    patched[vec_bcnt_pos..vec_bcnt_pos + 4].copy_from_slice(&(0x4000_0000u32 | (old_vec_bcnt + 4)).to_be_bytes());
+    patched[0..4].copy_from_slice(&(0x4000_0000u32 | (old_outer_bcnt + 4)).to_be_bytes());
+
+    let parsed = parse_efficiency("TEfficiency", &patched, origin - 4).unwrap();
+    assert_eq!(parsed.beta_bin_parameters, orig.beta_bin_parameters);
+
+    // Hostile kByteCountVMask claiming an inner byte count past the outer fBeta_bin_params end must fail.
+    let mut bad_inner = patched.clone();
+    bad_inner[at + 2..at + 6].copy_from_slice(&(0x4000_0000u32 | (inner_payload_len + 100)).to_be_bytes());
+    assert!(parse_efficiency("TEfficiency", &bad_inner, origin - 4).is_err());
+
+    // Case 2: 4-byte byte count before version 1 (no checksum)
+    let mut patched_v1 = Vec::with_capacity(raw.len());
+    patched_v1.extend_from_slice(&raw[..at + 2]);
+    patched_v1.extend_from_slice(&(0x4000_0000u32 | (inner_payload_len - 4)).to_be_bytes());
+    patched_v1.extend_from_slice(&1u16.to_be_bytes());
+    patched_v1.extend_from_slice(&raw[at + 8..]); // skip old 0000 + 4B checksum
+    // Total length unchanged (removed 6B, added 6B)
+    let parsed_v1 = parse_efficiency("TEfficiency", &patched_v1, origin).unwrap();
+    assert_eq!(parsed_v1.beta_bin_parameters, orig.beta_bin_parameters);
 }

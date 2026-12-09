@@ -473,6 +473,11 @@ fn streamer_fields_and_blobs_over_several_keys_read_as_filled() {
 fn only_the_pages_a_read_needs_are_fetched() {
     let file = open("rntuple_types.root");
     let nt = file.rntuple_at("types").unwrap();
+    // Range tracing is opt-in (off by default); aggregate counters are always maintained.
+    let s_off = file.stats();
+    assert!(s_off.ranges.is_empty());
+    assert!(s_off.range_count > 0 && s_off.requests > 0);
+    file.trace_ranges(true);
     // Entries 12 and 13 of a number: the pages of cluster 1 holding its elements 2 and 3, alone.
     let wanted = |column: usize, cluster: usize, from: u64, to: u64| -> Vec<(u64, u64)> {
         let mut start = 0u64;

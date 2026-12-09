@@ -645,15 +645,17 @@ fn a_hundred_thousand_one_bin_histograms_in_one_directory() {
 
 #[test]
 fn a_basket_above_16_mib_is_compressed_in_several_blocks() {
-    // 2,500,000 doubles: 20 MB, two of ROOT's 24-bit compression blocks
+    // 2,500,000 doubles: 20 MB, two of ROOT's 24-bit compression blocks (explicit basket_size > 20 MB)
     let values: Vec<f64> = (0..2_500_000).map(|i| (i % 1000) as f64).collect();
     let mut top = Directory::new();
     top.add_tree(Tree::new("t", vec![("x".into(), Column::F64(values.clone()))])).unwrap();
     let mut options = fixed();
     options.compression = Compression::Zlib(1);
+    options.basket_size = 25_000_000;
     let file = open(top.to_bytes("b.root", &options).unwrap());
     let tree = file.tree("t").unwrap();
     let b = &tree.branches[0];
+    assert_eq!(b.write_basket, 1);
     let raw = file.read(b.basket_seek[0] as u64, b.basket_bytes[0] as usize).unwrap();
     let keylen = u16::from_be_bytes([raw[14], raw[15]]) as usize;
     let first = u32::from_le_bytes([raw[keylen + 3], raw[keylen + 4], raw[keylen + 5], 0]) as usize;
@@ -661,4 +663,67 @@ fn a_basket_above_16_mib_is_compressed_in_several_blocks() {
     assert_eq!(b.tot_bytes as usize, keylen + 20_000_000);
     let x = file.read_range(b, 0, 2_500_000).unwrap();
     assert_eq!(x.bytes, values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+}
+
+#[test]
+fn directory_write_file_splits_large_scalar_tree_respecting_basket_size() {
+    // 20,000 doubles = 160,000 bytes > DEFAULT_BASKET_SIZE (32,000) -> must split into 5 baskets!
+    let values: Vec<f64> = (0..20_000).map(|i| i as f64 * 0.5).collect();
+    let mut top = Directory::new();
+    top.add_tree(Tree::new("big", vec![("x".into(), Column::F64(values.clone()))])).unwrap();
+
+    let dir = std::env::temp_dir().join(format!("hep-root-w6-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    for (tag, basket_size, expected_baskets) in [
+        ("default_32k", hep_root::write::DEFAULT_BASKET_SIZE, 5),
+        ("zero_means_32k", 0, 5),
+        ("custom_8k", 8_000, 20),
+    ] {
+        let path = dir.join(format!("{tag}.root"));
+        let mut opts = fixed();
+        opts.basket_size = basket_size;
+        top.write_file(&path, &opts).unwrap();
+        let file = RootFile::open(LocalFile::open(&path).unwrap()).unwrap();
+        let tree = file.tree("big").unwrap();
+        let br = &tree.branches[0];
+        assert_eq!(br.write_basket, expected_baskets, "{tag}: expected {expected_baskets} baskets");
+        let back = file.read_range(br, 0, 20_000).unwrap();
+        assert_eq!(back.bytes, values.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+    }
+
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn directory_write_file_leaves_existing_target_untouched_on_failure() {
+    let dir = std::env::temp_dir().join(format!("hep-root-c1-dir-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("existing.root");
+
+    let mut original = Directory::new();
+    original
+        .add_histogram(Histogram::new(HistogramClass::TH1D, "h", "orig", Axis::Fixed { bins: 2, min: 0.0, max: 2.0 }).with_values(&[1.0, 2.0]))
+        .unwrap();
+    original.write_file(&path, &fixed()).unwrap();
+    let original_bytes = std::fs::read(&path).unwrap();
+
+    // Failing write_file (bad compression, bad time, threshold > MAX_FILE_SIZE) must not touch `existing.root` or leave temp files.
+    let mut bad_comp = fixed();
+    bad_comp.compression = Compression::Zlib(10);
+    let mut bad_time = fixed();
+    bad_time.time = Some(0);
+    let mut bad_thresh = fixed();
+    bad_thresh.large_file_threshold = hep_root::write::MAX_FILE_SIZE + 1;
+    for bad_opts in [bad_comp, bad_time, bad_thresh] {
+        let err = original.write_file(&path, &bad_opts).unwrap_err();
+        assert!(matches!(err, WriteError::Invalid(_)));
+        assert_eq!(std::fs::read(&path).unwrap(), original_bytes);
+        let names: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(names.len(), 1, "stray temp file left: {names:?}");
+    }
+
+    std::fs::remove_dir_all(&dir).unwrap();
 }

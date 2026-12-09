@@ -4,6 +4,7 @@
 
 use std::fs::File;
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use crate::error::{Error, Result};
@@ -116,6 +117,11 @@ pub struct ReadRange {
 pub struct ReadStats {
     pub requests: u64,
     pub bytes: u64,
+    /// Total logical byte ranges read (always tracked, even when [`ReadStats::ranges`] tracing is off).
+    pub range_count: u64,
+    /// Individual completed ranges when tracing is enabled via [`Counting::trace_ranges`] /
+    /// [`crate::RootFile::trace_ranges`]; empty by default so long-running jobs never accumulate
+    /// unbounded history.
     pub ranges: Vec<ReadRange>,
 }
 
@@ -124,16 +130,55 @@ pub struct ReadStats {
 /// `transferred_bytes` semantics of the Python range reader's receipts.
 pub struct Counting<S> {
     inner: S,
-    stats: Mutex<ReadStats>,
+    requests: AtomicU64,
+    bytes: AtomicU64,
+    range_count: AtomicU64,
+    trace_enabled: AtomicBool,
+    trace: Mutex<Option<Vec<ReadRange>>>,
 }
 
 impl<S: ByteSource> Counting<S> {
     pub fn new(inner: S) -> Self {
-        Counting { inner, stats: Mutex::new(ReadStats::default()) }
+        Counting {
+            inner,
+            requests: AtomicU64::new(0),
+            bytes: AtomicU64::new(0),
+            range_count: AtomicU64::new(0),
+            trace_enabled: AtomicBool::new(false),
+            trace: Mutex::new(None),
+        }
+    }
+
+    /// Enable or disable recording individual [`ReadRange`] entries in [`ReadStats::ranges`].
+    ///
+    /// Tracing is disabled by default so long-running jobs do not accumulate unbounded history.
+    /// Turning tracing off drops any previously recorded ranges; aggregate counters (`requests`,
+    /// `bytes`, `range_count`) are always maintained.
+    pub fn trace_ranges(&self, on: bool) {
+        let mut trace = self.trace.lock().expect("trace lock");
+        if on {
+            if trace.is_none() {
+                *trace = Some(Vec::new());
+            }
+            self.trace_enabled.store(true, Ordering::Release);
+        } else {
+            self.trace_enabled.store(false, Ordering::Release);
+            *trace = None;
+        }
     }
 
     pub fn stats(&self) -> ReadStats {
-        self.stats.lock().expect("stats lock").clone()
+        let ranges = if self.trace_enabled.load(Ordering::Acquire) {
+            self.trace.lock().expect("trace lock").clone().unwrap_or_default()
+        } else {
+            Vec::new()
+        };
+        ReadStats {
+            requests: self.requests.load(Ordering::Relaxed),
+            bytes: self.bytes.load(Ordering::Relaxed),
+            range_count: self.range_count.load(Ordering::Relaxed),
+            ranges,
+        }
     }
 
     pub fn inner(&self) -> &S {
@@ -148,10 +193,15 @@ impl<S: ByteSource> ByteSource for Counting<S> {
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
         self.inner.read_at(offset, buf)?;
-        let mut stats = self.stats.lock().expect("stats lock");
-        stats.requests += 1;
-        stats.bytes += buf.len() as u64;
-        stats.ranges.push(ReadRange { offset, length: buf.len() as u64 });
+        let len = buf.len() as u64;
+        self.requests.fetch_add(1, Ordering::Relaxed);
+        self.bytes.fetch_add(len, Ordering::Relaxed);
+        self.range_count.fetch_add(1, Ordering::Relaxed);
+        if self.trace_enabled.load(Ordering::Acquire) {
+            if let Some(ranges) = self.trace.lock().expect("trace lock").as_mut() {
+                ranges.push(ReadRange { offset, length: len });
+            }
+        }
         Ok(())
     }
 
@@ -161,11 +211,15 @@ impl<S: ByteSource> ByteSource for Counting<S> {
 
     fn read_ranges(&self, ranges: &[(u64, usize)]) -> Result<Vec<Vec<u8>>> {
         let out = self.inner.read_ranges(ranges)?;
-        let mut stats = self.stats.lock().expect("stats lock");
-        for &(offset, len) in ranges {
-            stats.requests += 1;
-            stats.bytes += len as u64;
-            stats.ranges.push(ReadRange { offset, length: len as u64 });
+        let count = ranges.len() as u64;
+        let total_bytes: u64 = ranges.iter().map(|&(_, len)| len as u64).sum();
+        self.requests.fetch_add(count, Ordering::Relaxed);
+        self.bytes.fetch_add(total_bytes, Ordering::Relaxed);
+        self.range_count.fetch_add(count, Ordering::Relaxed);
+        if self.trace_enabled.load(Ordering::Acquire) {
+            if let Some(trace) = self.trace.lock().expect("trace lock").as_mut() {
+                trace.extend(ranges.iter().map(|&(offset, len)| ReadRange { offset, length: len as u64 }));
+            }
         }
         Ok(out)
     }
@@ -193,7 +247,7 @@ pub fn joined(ranges: &[(u64, usize)], gap: u64) -> Vec<(u64, usize)> {
 
 /// Returns `true` if `location` is a remote storage URL (`root://`, `davs://`, `https://`, or `http://`).
 pub fn is_remote_url(location: &str) -> bool {
-    let Some((scheme, _)) = location.split_once("://") else {
+    let Some((scheme, _)) = location.trim().split_once("://") else {
         return false;
     };
     scheme.eq_ignore_ascii_case("root")
@@ -302,5 +356,49 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn counting_traces_ranges_only_when_enabled_and_always_counts() {
+        let c = Counting::new(MemorySource(vec![42u8; 64]));
+        let mut buf = [0u8; 8];
+        c.read_at(0, &mut buf).unwrap();
+        let _ = c.read_ranges(&[(8, 4), (16, 10)]).unwrap();
+        let s = c.stats();
+        assert_eq!(s.requests, 3);
+        assert_eq!(s.range_count, 3);
+        assert_eq!(s.bytes, 22);
+        assert!(s.ranges.is_empty(), "range tracing must be off by default");
+
+        c.trace_ranges(true);
+        c.read_at(4, &mut buf[..2]).unwrap();
+        let _ = c.read_ranges(&[(20, 6)]).unwrap();
+        let s2 = c.stats();
+        assert_eq!(s2.requests, 5);
+        assert_eq!(s2.range_count, 5);
+        assert_eq!(s2.bytes, 30);
+        assert_eq!(
+            s2.ranges,
+            vec![ReadRange { offset: 4, length: 2 }, ReadRange { offset: 20, length: 6 }]
+        );
+
+        c.trace_ranges(false);
+        c.read_at(0, &mut buf[..1]).unwrap();
+        let s3 = c.stats();
+        assert_eq!(s3.requests, 6);
+        assert_eq!(s3.range_count, 6);
+        assert_eq!(s3.bytes, 31);
+        assert!(s3.ranges.is_empty(), "disabling tracing must clear recorded ranges");
+    }
+
+    #[test]
+    fn is_remote_url_trims_whitespace() {
+        assert!(is_remote_url("root://eospublic.cern.ch//eos/file.root"));
+        assert!(is_remote_url("  root://eospublic.cern.ch//eos/file.root\n"));
+        assert!(is_remote_url("\tHTTPS://example.org/a.root  "));
+        assert!(is_remote_url(" davs://server/x.root "));
+        assert!(is_remote_url(" http://127.0.0.1:8080/a.root"));
+        assert!(!is_remote_url("  file:///tmp/a.root "));
+        assert!(!is_remote_url("  /tmp/a.root  "));
     }
 }

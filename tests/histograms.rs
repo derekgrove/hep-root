@@ -67,3 +67,14 @@ fn missing_paths_and_other_classes_are_errors() {
     assert!(file.tree_at("top").unwrap_err().to_string().contains("not a TTree"));
     assert_eq!(file.directory_keys_at("").unwrap().len(), file.keys().len());
 }
+
+#[test]
+fn axis_bin_edges_guards_zero_bins_and_computes_uniform_edges() {
+    use hep_root::Axis;
+    // Axis::default() has bins == 0 and empty edges: must return empty vec (never divide by zero / NaN).
+    assert!(Axis::default().bin_edges().is_empty());
+    let uniform = Axis { bins: 4, min: 0.0, max: 2.0, ..Default::default() };
+    assert_eq!(uniform.bin_edges(), vec![0.0, 0.5, 1.0, 1.5, 2.0]);
+    let variable = Axis { bins: 2, edges: vec![0.0, 1.5, 4.0], ..Default::default() };
+    assert_eq!(variable.bin_edges(), vec![0.0, 1.5, 4.0]);
+}

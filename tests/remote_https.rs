@@ -105,14 +105,33 @@ impl ClientCertVerifier for ProxyRecordingVerifier {
 }
 
 #[derive(Clone, Debug)]
+struct RecordedRequest {
+    method: String,
+    path: String,
+    has_client_cert: bool,
+    headers: HashMap<String, String>,
+    body: Option<String>,
+}
+
+#[derive(Clone, Debug)]
 enum MultiMode {
     /// Serve standard RFC 7233 `multipart/byteranges` (with optional max spans cap -> 400).
     Multipart {
         max_spans: Option<usize>,
         reverse_parts: bool,
     },
+    /// Serve multipart/byteranges reporting a different total length in each part's `Content-Range`.
+    MultipartWithTotal { reported_total: usize },
     /// Coalesce all requested spans into a single `206` part (optionally padded to trigger TooWide).
     SingleCoalesced { pad_extra: usize },
+    /// Coalesce into a single `206` part reporting a different total length in `Content-Range`.
+    SingleCoalescedWithTotal { reported_total: usize },
+    /// Reply `206` without `multipart/byteranges` and without `Content-Range`.
+    MissingContentRange206,
+    /// Reply `200` when `spans.len() > max_spans`, otherwise serve `multipart/byteranges` (Apache `MaxRanges`).
+    Status200AboveSpans { max_spans: usize },
+    /// Reply `416` with `Content-Range: bytes */<reported_total>`.
+    Status416ChangedTotal { reported_total: usize },
     /// Ignore multi-range and reply `200` (triggers client single-range fallback).
     Unsupported200,
     /// Low-offset batches return TooWide, while high-offset batches enforce `max_spans_high` via 400.
@@ -134,6 +153,10 @@ enum SingleRangeMode {
     IgnoreRange200,
     ShiftedContentRange { shift: usize },
     ShrunkContentRange { reported_total: usize },
+    ChangedTotal { reported_total: usize },
+    MissingContentRange,
+    FullFile200WrongLength { reported_len: usize },
+    Status416ChangedTotal { reported_total: usize },
     CaseInsensitiveBytes,
 }
 
@@ -145,16 +168,25 @@ struct ServerConfigState {
     chunked: Arc<AtomicBool>,
     omit_head_content_length: Arc<AtomicBool>,
     reject_head_405: Arc<AtomicBool>,
+    reject_head_status: Arc<AtomicUsize>,
     require_client_cert_http: Arc<AtomicBool>,
     fail_first_n: Arc<AtomicUsize>,
     fail_status: Arc<AtomicUsize>,
+    fail_retry_after: Arc<Mutex<Option<String>>>,
     truncate_multipart_first_n: Arc<AtomicUsize>,
     redirect_to: Arc<Mutex<Option<String>>>,
     redirect_raw: Arc<Mutex<Option<(u16, String)>>>,
+    path_redirects: Arc<Mutex<HashMap<String, (u16, String)>>>,
+    get_redirects: Arc<Mutex<HashMap<String, (u16, String)>>>,
+    etag: Arc<Mutex<Option<String>>>,
+    last_modified: Arc<Mutex<Option<String>>>,
+    enforce_preconditions: Arc<AtomicBool>,
+    handler_delay_ms: Arc<AtomicUsize>,
     propfind_xml: Arc<Mutex<Option<String>>>,
     seen_auth_headers: Arc<Mutex<Vec<String>>>,
     seen_depths: Arc<Mutex<Vec<String>>>,
     seen_bodies: Arc<Mutex<Vec<String>>>,
+    recorded_requests: Arc<Mutex<Vec<RecordedRequest>>>,
     saw_client_cert: Arc<AtomicBool>,
     saw_valid_proxy_chain: Arc<AtomicBool>,
     connections: Arc<AtomicUsize>,
@@ -220,16 +252,25 @@ impl TestHttpsServer {
             chunked: Arc::new(AtomicBool::new(false)),
             omit_head_content_length: Arc::new(AtomicBool::new(false)),
             reject_head_405: Arc::new(AtomicBool::new(false)),
+            reject_head_status: Arc::new(AtomicUsize::new(0)),
             require_client_cert_http: Arc::new(AtomicBool::new(false)),
             fail_first_n: Arc::new(AtomicUsize::new(0)),
             fail_status: Arc::new(AtomicUsize::new(503)),
+            fail_retry_after: Arc::new(Mutex::new(None)),
             truncate_multipart_first_n: Arc::new(AtomicUsize::new(0)),
             redirect_to: Arc::new(Mutex::new(None)),
             redirect_raw: Arc::new(Mutex::new(None)),
+            path_redirects: Arc::new(Mutex::new(HashMap::new())),
+            get_redirects: Arc::new(Mutex::new(HashMap::new())),
+            etag: Arc::new(Mutex::new(None)),
+            last_modified: Arc::new(Mutex::new(None)),
+            enforce_preconditions: Arc::new(AtomicBool::new(false)),
+            handler_delay_ms: Arc::new(AtomicUsize::new(0)),
             propfind_xml: Arc::new(Mutex::new(None)),
             seen_auth_headers: Arc::new(Mutex::new(Vec::new())),
             seen_depths: Arc::new(Mutex::new(Vec::new())),
             seen_bodies: Arc::new(Mutex::new(Vec::new())),
+            recorded_requests: Arc::new(Mutex::new(Vec::new())),
             saw_client_cert,
             saw_valid_proxy_chain,
             connections: Arc::new(AtomicUsize::new(0)),
@@ -414,8 +455,49 @@ fn handle_tls_conn(
             if let Some(depth) = headers.get("depth") {
                 state.seen_depths.lock().unwrap().push(depth.clone());
             }
-            if let Some(b) = req_body {
-                state.seen_bodies.lock().unwrap().push(b);
+            if let Some(ref b) = req_body {
+                state.seen_bodies.lock().unwrap().push(b.clone());
+            }
+            state
+                .recorded_requests
+                .lock()
+                .unwrap()
+                .push(RecordedRequest {
+                    method: method.to_owned(),
+                    path: path.to_owned(),
+                    has_client_cert: has_peer_cert,
+                    headers: headers.clone(),
+                    body: req_body,
+                });
+
+            // Optional path-specific redirect (and GET-only path redirect).
+            if method == "GET" {
+                if let Some((code, loc)) = state.get_redirects.lock().unwrap().get(path).cloned() {
+                    let resp = format!(
+                        "HTTP/1.1 {code} Redirect\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+                    );
+                    if tls
+                        .write_all(resp.as_bytes())
+                        .and_then(|()| tls.flush())
+                        .is_err()
+                    {
+                        return;
+                    }
+                    continue;
+                }
+            }
+            if let Some((code, loc)) = state.path_redirects.lock().unwrap().get(path).cloned() {
+                let resp = format!(
+                    "HTTP/1.1 {code} Redirect\r\nLocation: {loc}\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n"
+                );
+                if tls
+                    .write_all(resp.as_bytes())
+                    .and_then(|()| tls.flush())
+                    .is_err()
+                {
+                    return;
+                }
+                continue;
             }
 
             // Optional raw redirect (status + exact Location) mode.
@@ -457,8 +539,14 @@ fn handle_tls_conn(
                 .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |v| v.checked_sub(1));
             if prev.is_ok() {
                 let code = state.fail_status.load(Ordering::SeqCst);
+                let ra_line = state
+                    .fail_retry_after
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map_or_else(String::new, |v| format!("Retry-After: {v}\r\n"));
                 let resp = format!(
-                    "HTTP/1.1 {code} Transient\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    "HTTP/1.1 {code} Transient\r\n{ra_line}Content-Length: 0\r\nConnection: close\r\n\r\n"
                 );
                 let _ = tls.write_all(resp.as_bytes()).and_then(|()| tls.flush());
                 return;
@@ -489,7 +577,25 @@ fn handle_tls_conn(
                 return;
             };
 
+            let cur_etag = state.etag.lock().unwrap().clone();
+            let cur_lm = state.last_modified.lock().unwrap().clone();
+            let mut validator_hdrs = String::new();
+            if let Some(ref e) = cur_etag {
+                validator_hdrs.push_str(&format!("ETag: {e}\r\n"));
+            }
+            if let Some(ref lm) = cur_lm {
+                validator_hdrs.push_str(&format!("Last-Modified: {lm}\r\n"));
+            }
+
             if method == "HEAD" {
+                let head_reject = state.reject_head_status.load(Ordering::SeqCst);
+                if head_reject != 0 {
+                    let resp = format!(
+                        "HTTP/1.1 {head_reject} Rejected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                    );
+                    let _ = tls.write_all(resp.as_bytes()).and_then(|()| tls.flush());
+                    return;
+                }
                 if state.reject_head_405.load(Ordering::SeqCst) {
                     let resp = b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                     let _ = tls.write_all(resp).and_then(|()| tls.flush());
@@ -501,7 +607,7 @@ fn handle_tls_conn(
                     format!("Content-Length: {}\r\n", data.len())
                 };
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\n{cl_line}Accept-Ranges: bytes\r\nDigest: adler32=00cafe42\r\nConnection: keep-alive\r\n\r\n"
+                    "HTTP/1.1 200 OK\r\n{cl_line}{validator_hdrs}Accept-Ranges: bytes\r\nDigest: adler32=00cafe42\r\nConnection: keep-alive\r\n\r\n"
                 );
                 if tls
                     .write_all(resp.as_bytes())
@@ -517,6 +623,27 @@ fn handle_tls_conn(
                 let resp = b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                 let _ = tls.write_all(resp).and_then(|()| tls.flush());
                 return;
+            }
+
+            let delay_ms = state.handler_delay_ms.load(Ordering::SeqCst);
+            if delay_ms > 0 {
+                std::thread::sleep(Duration::from_millis(delay_ms as u64));
+            }
+
+            if state.enforce_preconditions.load(Ordering::SeqCst) {
+                let if_match_failed = headers
+                    .get("if-match")
+                    .is_some_and(|want| cur_etag.as_deref() != Some(want.as_str()));
+                let if_unmod_failed = headers
+                    .get("if-unmodified-since")
+                    .is_some_and(|want| cur_lm.as_deref() != Some(want.as_str()));
+                if if_match_failed || if_unmod_failed {
+                    let resp = b"HTTP/1.1 412 Precondition Failed\r\nContent-Length: 0\r\nConnection: keep-alive\r\n\r\n";
+                    if tls.write_all(resp).and_then(|()| tls.flush()).is_err() {
+                        return;
+                    }
+                    continue;
+                }
             }
 
             let chunked = state.chunked.load(Ordering::SeqCst);
@@ -537,7 +664,7 @@ fn handle_tls_conn(
                     match s_mode {
                         SingleRangeMode::Normal => {
                             let prefix = format!(
-                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{}\r\n",
+                                "HTTP/1.1 206 Partial Content\r\n{validator_hdrs}Content-Range: bytes {start}-{end}/{}\r\n",
                                 data.len()
                             );
                             if write_http_body(&mut tls, &prefix, slice, chunked).is_err() {
@@ -547,7 +674,7 @@ fn handle_tls_conn(
                         }
                         SingleRangeMode::CaseInsensitiveBytes => {
                             let prefix = format!(
-                                "HTTP/1.1 206 Partial Content\r\nContent-Range: Bytes {start}-{end}/{}\r\n",
+                                "HTTP/1.1 206 Partial Content\r\n{validator_hdrs}Content-Range: Bytes {start}-{end}/{}\r\n",
                                 data.len()
                             );
                             if write_http_body(&mut tls, &prefix, slice, chunked).is_err() {
@@ -557,7 +684,7 @@ fn handle_tls_conn(
                         }
                         SingleRangeMode::IgnoreRange200 => {
                             let hdr = format!(
-                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                "HTTP/1.1 200 OK\r\n{validator_hdrs}Content-Length: {}\r\nConnection: close\r\n\r\n",
                                 data.len()
                             );
                             let _ = tls
@@ -589,6 +716,39 @@ fn handle_tls_conn(
                             }
                             continue;
                         }
+                        SingleRangeMode::ChangedTotal { reported_total } => {
+                            let prefix = format!(
+                                "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {start}-{end}/{reported_total}\r\n"
+                            );
+                            if write_http_body(&mut tls, &prefix, slice, false).is_err() {
+                                return;
+                            }
+                            continue;
+                        }
+                        SingleRangeMode::MissingContentRange => {
+                            let prefix = "HTTP/1.1 206 Partial Content\r\n";
+                            if write_http_body(&mut tls, prefix, slice, false).is_err() {
+                                return;
+                            }
+                            continue;
+                        }
+                        SingleRangeMode::FullFile200WrongLength { reported_len } => {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {reported_len}\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = tls
+                                .write_all(hdr.as_bytes())
+                                .and_then(|()| tls.write_all(&data))
+                                .and_then(|()| tls.flush());
+                            return;
+                        }
+                        SingleRangeMode::Status416ChangedTotal { reported_total } => {
+                            let resp = format!(
+                                "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{reported_total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                            );
+                            let _ = tls.write_all(resp.as_bytes()).and_then(|()| tls.flush());
+                            return;
+                        }
                     }
                 }
 
@@ -599,14 +759,14 @@ fn handle_tls_conn(
                     TcpStream,
                 >,
                                       spans: Vec<(usize, usize)>,
+                                      reported_total: usize,
                                       truncate_closing: bool|
                  -> std::io::Result<bool> {
                     let boundary = "HEP_ROOT_TEST_BOUNDARY";
                     let mut body = Vec::new();
                     for (start, end) in spans {
                         let part_hdr = format!(
-                                "\r\n--{boundary}\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes {start}-{end}/{}\r\n\r\n",
-                                data.len()
+                                "\r\n--{boundary}\r\nContent-Type: application/octet-stream\r\nContent-Range: bytes {start}-{end}/{reported_total}\r\n\r\n"
                             );
                         body.extend_from_slice(part_hdr.as_bytes());
                         body.extend_from_slice(&data[start..=end]);
@@ -614,7 +774,7 @@ fn handle_tls_conn(
                     if truncate_closing {
                         // Clean EOF without closing `--boundary--` line!
                         let hdr = format!(
-                                "HTTP/1.1 206 Partial Content\r\nContent-Type: multipart/byteranges; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                "HTTP/1.1 206 Partial Content\r\n{validator_hdrs}Content-Type: multipart/byteranges; boundary={boundary}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                                 body.len()
                             );
                         tls.write_all(hdr.as_bytes())?;
@@ -624,7 +784,7 @@ fn handle_tls_conn(
                     }
                     body.extend_from_slice(format!("\r\n--{boundary}--\r\n").as_bytes());
                     let prefix = format!(
-                            "HTTP/1.1 206 Partial Content\r\nContent-Type: multipart/byteranges; boundary={boundary}\r\n"
+                            "HTTP/1.1 206 Partial Content\r\n{validator_hdrs}Content-Type: multipart/byteranges; boundary={boundary}\r\n"
                         );
                     write_http_body(tls, &prefix, &body, chunked)?;
                     Ok(true)
@@ -635,7 +795,8 @@ fn handle_tls_conn(
                     TcpStream,
                 >,
                                       spans: &[(usize, usize)],
-                                      pad_extra: usize|
+                                      pad_extra: usize,
+                                      total_override: Option<usize>|
                  -> std::io::Result<()> {
                     let min_start = spans.iter().map(|&(s, _)| s).min().unwrap();
                     let max_end = spans.iter().map(|&(_, e)| e).max().unwrap();
@@ -644,9 +805,9 @@ fn handle_tls_conn(
                         body.resize(body.len() + pad_extra, 0);
                     }
                     let reported_end = min_start + body.len() - 1;
-                    let total = data.len().max(reported_end + 1);
+                    let total = total_override.unwrap_or_else(|| data.len().max(reported_end + 1));
                     let prefix = format!(
-                            "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes {min_start}-{reported_end}/{total}\r\n"
+                            "HTTP/1.1 206 Partial Content\r\n{validator_hdrs}Content-Range: bytes {min_start}-{reported_end}/{total}\r\n"
                         );
                     write_http_body(tls, &prefix, &body, chunked)
                 };
@@ -672,15 +833,62 @@ fn handle_tls_conn(
                         if reverse_parts {
                             spans.reverse();
                         }
-                        match send_multipart(&mut tls, spans, trunc) {
+                        match send_multipart(&mut tls, spans, data.len(), trunc) {
+                            Ok(true) => {}
+                            _ => return,
+                        }
+                    }
+                    MultiMode::MultipartWithTotal { reported_total } => {
+                        match send_multipart(&mut tls, spans, reported_total, false) {
                             Ok(true) => {}
                             _ => return,
                         }
                     }
                     MultiMode::SingleCoalesced { pad_extra } => {
-                        if send_coalesced(&mut tls, &spans, pad_extra).is_err() {
+                        if send_coalesced(&mut tls, &spans, pad_extra, None).is_err() {
                             return;
                         }
+                    }
+                    MultiMode::SingleCoalescedWithTotal { reported_total } => {
+                        if send_coalesced(&mut tls, &spans, 0, Some(reported_total)).is_err() {
+                            return;
+                        }
+                    }
+                    MultiMode::MissingContentRange206 => {
+                        if write_http_body(
+                            &mut tls,
+                            "HTTP/1.1 206 Partial Content\r\n",
+                            b"abc",
+                            false,
+                        )
+                        .is_err()
+                        {
+                            return;
+                        }
+                    }
+                    MultiMode::Status200AboveSpans { max_spans } => {
+                        if spans.len() > max_spans {
+                            let hdr = format!(
+                                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                data.len()
+                            );
+                            let _ = tls
+                                .write_all(hdr.as_bytes())
+                                .and_then(|()| tls.write_all(&data))
+                                .and_then(|()| tls.flush());
+                            return;
+                        }
+                        match send_multipart(&mut tls, spans, data.len(), false) {
+                            Ok(true) => {}
+                            _ => return,
+                        }
+                    }
+                    MultiMode::Status416ChangedTotal { reported_total } => {
+                        let resp = format!(
+                            "HTTP/1.1 416 Range Not Satisfiable\r\nContent-Range: bytes */{reported_total}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = tls.write_all(resp.as_bytes()).and_then(|()| tls.flush());
+                        return;
                     }
                     MultiMode::Unsupported200 => {
                         let hdr = format!(
@@ -699,7 +907,7 @@ fn handle_tls_conn(
                     } => {
                         let is_low = spans.iter().all(|&(s, _)| s < split_offset);
                         if is_low {
-                            if send_coalesced(&mut tls, &spans, 2 * 1024 * 1024).is_err() {
+                            if send_coalesced(&mut tls, &spans, 2 * 1024 * 1024, None).is_err() {
                                 return;
                             }
                         } else if spans.len() > max_spans_high {
@@ -709,7 +917,7 @@ fn handle_tls_conn(
                             }
                             continue;
                         } else {
-                            match send_multipart(&mut tls, spans, false) {
+                            match send_multipart(&mut tls, spans, data.len(), false) {
                                 Ok(true) => {}
                                 _ => return,
                             }
@@ -733,7 +941,7 @@ fn handle_tls_conn(
                             }
                             continue;
                         }
-                        match send_multipart(&mut tls, spans, false) {
+                        match send_multipart(&mut tls, spans, data.len(), false) {
                             Ok(true) => {}
                             _ => return,
                         }
@@ -1217,6 +1425,8 @@ fn head_probe_strictly_one_head_and_request_text_propfind_with_trust_scope() {
             final_url: url_with_tok.clone(),
             len: Some(4096),
             adler32: Some("00cafe42".into()),
+            etag: None,
+            last_modified: None,
         }
     );
     assert_eq!(srv.state.head_requests.load(Ordering::SeqCst), 1);
@@ -1833,4 +2043,883 @@ fn cached_disk_server_does_not_double_400_or_200_and_resets_when_fallback_fails(
         disk_reqs_before_fail + 1,
         "after fallback failure, cached_url must reset to door_url instead of retrying dead disk first"
     );
+}
+
+#[test]
+fn c2_e1_hostile_redirect_locations_rejected_fast() {
+    let door = TestHttpsServer::start(false);
+    let attacker = TestHttpsServer::start(false);
+    attacker.put_file("/pwn.root", vec![0xAA; 1024]);
+
+    let events: Arc<Mutex<Vec<RemoteEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let hook = Arc::clone(&events);
+    let client = RemoteClient::new(
+        RemoteOptions::new()
+            .without_proxy()
+            .with_ca_dir(ca_dir_string())
+            .with_retry_delays(vec![Duration::from_secs(5)])
+            .with_observer(Arc::new(move |ev| hook.lock().unwrap().push(ev.clone()))),
+    )
+    .unwrap();
+
+    let ap = attacker.addr.port();
+    let dp = door.addr.port();
+    let hostile_locations = [
+        format!("https://127.0.0.1:{ap}\\@localhost:{dp}/pwn.root"),
+        format!("/\\127.0.0.1:{ap}/pwn.root"),
+        format!("\\\\127.0.0.1:{ap}/pwn.root"),
+        format!("https://user:secret@127.0.0.1:{ap}/pwn.root"),
+        format!("https://@127.0.0.1:{ap}/pwn.root"),
+        "https://127.0.0.1:0/pwn.root".into(),
+        format!("https://127.0.0.1:{ap}/bad space.root"),
+        format!("https://127.0.0.1:{ap}/bad\ttab.root"),
+    ];
+
+    for loc in hostile_locations {
+        *door.state.redirect_raw.lock().unwrap() = Some((307, loc.clone()));
+        events.lock().unwrap().clear();
+        let t0 = Instant::now();
+        let err = client.head(&door.https_url("/e1.root")).unwrap_err();
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "hostile Location {loc:?} must fail fast without retrying"
+        );
+        assert!(matches!(err, Error::Remote(_)), "{err:?}");
+        assert!(
+            !err.to_string().contains("secret"),
+            "userinfo leaked in error: {err}"
+        );
+        assert!(events.lock().unwrap().iter().any(|e| matches!(
+            e,
+            RemoteEvent::Failure {
+                kind: RemoteFailure::Transport,
+                retryable: false,
+                ..
+            }
+        )));
+    }
+    assert_eq!(
+        attacker.state.requests.load(Ordering::SeqCst),
+        0,
+        "client must never connect to attacker host on rejected Location"
+    );
+}
+
+#[test]
+fn c2_e9_monotonic_redirect_trust_bounce_never_reacquires_creds() {
+    let dir = temp_test_dir("e9_bounce");
+    let valid_proxy = mint_rfc3820_proxy(&dir, "valid.pem", -60, 3600);
+
+    let door = TestHttpsServer::start(false);
+    let evil = TestHttpsServer::start(false);
+    let payload: Vec<u8> = (0..4096u32).map(|i| (i & 0xFF) as u8).collect();
+    door.put_file("/target.root", payload.clone());
+
+    // door (/entry.root) -> evil (/bounce) -> door (/target.root)
+    door.state.path_redirects.lock().unwrap().insert(
+        "/entry.root".into(),
+        (
+            307,
+            format!("https://127.0.0.1:{}/bounce", evil.addr.port()),
+        ),
+    );
+    evil.state
+        .path_redirects
+        .lock()
+        .unwrap()
+        .insert("/bounce".into(), (307, door.https_url("/target.root")));
+
+    let opts = RemoteOptions::new()
+        .with_proxy(valid_proxy.to_string_lossy().into_owned())
+        .with_ca_dir(ca_dir_string())
+        .with_header("Authorization", "Bearer door-secret")
+        .with_header("X-Auth-Token", "x-auth-secret")
+        .with_retry_delays(vec![]);
+
+    let rf = RemoteFile::open_with(&door.https_url("/entry.root"), opts).unwrap();
+    // Follow-up range read uses the cached target (`door/target.root`) and must STILL not send creds!
+    let mut buf = [0u8; 128];
+    rf.read_at(64, &mut buf).unwrap();
+    assert_eq!(&buf[..], &payload[64..192]);
+
+    let door_reqs = door.state.recorded_requests.lock().unwrap().clone();
+    let entry_reqs: Vec<_> = door_reqs
+        .iter()
+        .filter(|r| r.path == "/entry.root")
+        .collect();
+    let target_reqs: Vec<_> = door_reqs
+        .iter()
+        .filter(|r| r.path == "/target.root")
+        .collect();
+    assert!(!entry_reqs.is_empty());
+    assert!(
+        entry_reqs[0].has_client_cert
+            && entry_reqs[0].headers.contains_key("authorization")
+            && entry_reqs[0].headers.contains_key("x-auth-token"),
+        "initial trusted hop should receive proxy cert and custom headers"
+    );
+    assert!(
+        target_reqs.len() >= 2,
+        "expected HEAD + GET against bounced target, got {}",
+        target_reqs.len()
+    );
+    for req in target_reqs {
+        assert!(
+            !req.has_client_cert,
+            "monotonic trust broken: bounced {req:?} re-acquired proxy client cert!"
+        );
+        assert!(
+            !req.headers.contains_key("authorization"),
+            "monotonic trust broken: bounced {req:?} re-acquired Authorization!"
+        );
+        assert!(
+            !req.headers.contains_key("x-auth-token"),
+            "monotonic trust broken: bounced {req:?} re-acquired X-Auth-Token!"
+        );
+    }
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn c2_cached_url_bounce_never_reacquires_creds() {
+    let dir = temp_test_dir("cached_bounce");
+    let valid_proxy = mint_rfc3820_proxy(&dir, "valid.pem", -60, 3600);
+
+    let door = TestHttpsServer::start(false);
+    let evil = TestHttpsServer::start(false);
+    let payload: Vec<u8> = (0..4096u32).map(|i| ((i * 3) & 0xFF) as u8).collect();
+    evil.put_file("/cached.root", payload.clone());
+    door.put_file("/secret.root", payload.clone());
+
+    // HEAD /cached.root on door redirects to evil (/cached.root), which answers 200 OK so RemoteFile
+    // caches evil as its target. Then on GET /cached.root, evil redirects back to door (/secret.root)!
+    door.state.path_redirects.lock().unwrap().insert(
+        "/cached.root".into(),
+        (
+            307,
+            format!("https://127.0.0.1:{}/cached.root", evil.addr.port()),
+        ),
+    );
+    evil.state
+        .get_redirects
+        .lock()
+        .unwrap()
+        .insert("/cached.root".into(), (307, door.https_url("/secret.root")));
+
+    let opts = RemoteOptions::new()
+        .with_proxy(valid_proxy.to_string_lossy().into_owned())
+        .with_ca_dir(ca_dir_string())
+        .with_header("Authorization", "Bearer cached-secret")
+        .with_header("X-Auth-Token", "cached-x-auth")
+        .with_retry_delays(vec![]);
+
+    let rf = RemoteFile::open_with(&door.https_url("/cached.root"), opts).unwrap();
+    let mut buf = [0u8; 64];
+    rf.read_at(0, &mut buf).unwrap();
+    assert_eq!(&buf[..], &payload[..64]);
+
+    let door_reqs = door.state.recorded_requests.lock().unwrap().clone();
+    let secret_reqs: Vec<_> = door_reqs
+        .iter()
+        .filter(|r| r.path == "/secret.root")
+        .collect();
+    assert_eq!(secret_reqs.len(), 1);
+    assert!(
+        !secret_reqs[0].has_client_cert,
+        "cached untrusted URL bounce re-acquired client proxy cert!"
+    );
+    assert!(
+        !secret_reqs[0].headers.contains_key("authorization"),
+        "cached untrusted URL bounce re-acquired Authorization!"
+    );
+    assert!(
+        !secret_reqs[0].headers.contains_key("x-auth-token"),
+        "cached untrusted URL bounce re-acquired X-Auth-Token!"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn c2_http_upgrade_latches_require_https_and_blocks_downgrade() {
+    // Plain HTTP listener 2 (downgrade target — refuses TLS / speaks plain HTTP).
+    let plain2 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let plain2_port = plain2.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        for mut stream in plain2.incoming().flatten() {
+            let _ = stream.read(&mut [0u8; 512]);
+            let _ = stream.write_all(
+                b"HTTP/1.1 400 Bad Request\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+    });
+
+    // HTTPS middle hop that attempts to downgrade back to http://plain2.
+    let https_mid = TestHttpsServer::start(false);
+    *https_mid.state.redirect_to.lock().unwrap() = Some(format!("http://127.0.0.1:{plain2_port}"));
+
+    // Plain HTTP listener 1 that upgrades to https_mid.
+    let plain1 = TcpListener::bind("127.0.0.1:0").unwrap();
+    let plain1_port = plain1.local_addr().unwrap().port();
+    let mid_url = https_mid.https_url("/mid.root");
+    std::thread::spawn(move || {
+        for mut stream in plain1.incoming().flatten() {
+            let _ = stream.read(&mut [0u8; 512]);
+            let resp = format!(
+                "HTTP/1.1 307 Temporary Redirect\r\nLocation: {mid_url}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let t0 = Instant::now();
+    let opts = RemoteOptions::new()
+        .without_proxy()
+        .with_ca_dir(ca_dir_string())
+        .with_retry_delays(vec![Duration::from_secs(5)]);
+    let err = RemoteFile::open_with(&format!("http://127.0.0.1:{plain1_port}/start.root"), opts)
+        .err()
+        .expect("http -> https -> http downgrade must fail");
+    assert!(t0.elapsed() < Duration::from_secs(2), "must fail fast");
+    assert!(err.to_string().contains("plain HTTP"), "{err}");
+}
+
+#[test]
+fn r6_invalid_headers_fail_instantly_without_leaking_secret_values() {
+    let srv = TestHttpsServer::start(false);
+    srv.put_file("/a.root", vec![1u8; 64]);
+
+    // 1. Invalid header in RemoteOptions fails immediately in RemoteClient::new without echoing secret.
+    let t0 = Instant::now();
+    let err = RemoteClient::new(
+        RemoteOptions::new()
+            .without_proxy()
+            .with_ca_dir(ca_dir_string())
+            .with_header("Authorization", "Bearer SECRET_TOKEN_12345\r\nX-Evil: 1")
+            .with_retry_delays(vec![Duration::from_secs(5)]),
+    )
+    .err()
+    .expect("CRLF in header value must fail");
+    assert!(t0.elapsed() < Duration::from_secs(1));
+    let msg = err.to_string();
+    assert!(msg.contains("Authorization"), "{msg}");
+    assert!(!msg.contains("SECRET_TOKEN_12345"), "secret leaked: {msg}");
+    assert!(!msg.contains("X-Evil"), "injected header leaked: {msg}");
+
+    // 2. Invalid header name fails immediately without echoing value.
+    let err_name = RemoteClient::new(
+        RemoteOptions::new()
+            .without_proxy()
+            .with_header("Bad Header Name", "SECRET_VAL_999"),
+    )
+    .err()
+    .expect("invalid header name must fail");
+    assert!(
+        !err_name.to_string().contains("SECRET_VAL_999"),
+        "{err_name}"
+    );
+
+    // 3. Invalid per-call header in request_text fails immediately before hitting server.
+    let client = RemoteClient::new(
+        RemoteOptions::new()
+            .without_proxy()
+            .with_ca_dir(ca_dir_string())
+            .with_retry_delays(vec![Duration::from_secs(5)]),
+    )
+    .unwrap();
+    let t1 = Instant::now();
+    let err_rt = client
+        .request_text(
+            "GET",
+            &srv.https_url("/a.root"),
+            &[("X-Api-Key", "API_SECRET_XYZ\0")],
+            None,
+        )
+        .unwrap_err();
+    assert!(t1.elapsed() < Duration::from_secs(1));
+    let rt_msg = err_rt.to_string();
+    assert!(rt_msg.contains("X-Api-Key"), "{rt_msg}");
+    assert!(
+        !rt_msg.contains("API_SECRET_XYZ"),
+        "secret leaked: {rt_msg}"
+    );
+    assert_eq!(
+        srv.state.requests.load(Ordering::SeqCst),
+        0,
+        "invalid header must not hit server"
+    );
+}
+
+#[test]
+fn r7_file_mutation_etag_if_match_412_last_modified_and_content_range_checks() {
+    let payload: Vec<u8> = (0..4096u32).map(|i| (i & 0xFF) as u8).collect();
+    let base_opts = RemoteOptions::new()
+        .without_proxy()
+        .with_ca_dir(ca_dir_string())
+        .with_retry_delays(vec![Duration::from_secs(5)]);
+
+    // 1. Strong ETag -> sends If-Match -> 412 -> Error::SourceChanged (no retry, no door fallback!).
+    let door = TestHttpsServer::start(false);
+    let disk = TestHttpsServer::start(false);
+    disk.put_file("/mut.bin", payload.clone());
+    *disk.state.etag.lock().unwrap() = Some("\"v1\"".into());
+    disk.state
+        .enforce_preconditions
+        .store(true, Ordering::SeqCst);
+    *door.state.redirect_to.lock().unwrap() =
+        Some(format!("https://127.0.0.1:{}", disk.addr.port()));
+
+    let rf = RemoteFile::open_with(&door.https_url("/mut.bin"), base_opts.clone()).unwrap();
+    assert_eq!(rf.etag(), Some("\"v1\""));
+    let door_reqs_after_open = door.state.requests.load(Ordering::SeqCst);
+
+    let mut buf = [0u8; 64];
+    rf.read_at(0, &mut buf).unwrap();
+    assert_eq!(&buf[..], &payload[..64]);
+    assert_eq!(
+        disk.state
+            .recorded_requests
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .headers
+            .get("if-match")
+            .map(String::as_str),
+        Some("\"v1\"")
+    );
+
+    // Mutate file ETag on disk -> 412 must return Error::SourceChanged immediately without door bounce!
+    *disk.state.etag.lock().unwrap() = Some("\"v2\"".into());
+    let t0 = Instant::now();
+    let reqs_before = rf.requests();
+    let err412 = rf.read_at(64, &mut buf).unwrap_err();
+    assert!(t0.elapsed() < Duration::from_secs(2), "412 must not retry");
+    assert!(matches!(err412, Error::SourceChanged(_)), "{err412:?}");
+    assert_eq!(
+        rf.requests() - reqs_before,
+        1,
+        "412 must not retry or fall back to door"
+    );
+    assert_eq!(
+        door.state.requests.load(Ordering::SeqCst),
+        door_reqs_after_open,
+        "412 must not fall back to door"
+    );
+
+    // Multi-range GET also fails fast with SourceChanged on 412.
+    let err412_multi = rf.read_ranges(&[(0, 32), (100, 32)]).unwrap_err();
+    assert!(
+        matches!(err412_multi, Error::SourceChanged(_)),
+        "{err412_multi:?}"
+    );
+
+    // 2. Weak ETag `W/"v1"` -> must NOT send If-Match; passive ETag change -> SourceChanged.
+    let weak_srv = TestHttpsServer::start(false);
+    weak_srv.put_file("/weak.bin", payload.clone());
+    *weak_srv.state.etag.lock().unwrap() = Some("W/\"v1\"".into());
+    weak_srv
+        .state
+        .enforce_preconditions
+        .store(true, Ordering::SeqCst);
+    let rf_weak =
+        RemoteFile::open_with(&weak_srv.https_url("/weak.bin"), base_opts.clone()).unwrap();
+    assert_eq!(rf_weak.etag(), Some("W/\"v1\""));
+    rf_weak.read_at(0, &mut buf).unwrap();
+    assert!(
+        !weak_srv
+            .state
+            .recorded_requests
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .headers
+            .contains_key("if-match"),
+        "RFC 9110 forbids sending weak ETag in If-Match"
+    );
+    *weak_srv.state.etag.lock().unwrap() = Some("W/\"v2\"".into());
+    let err_weak = rf_weak.read_at(0, &mut buf).unwrap_err();
+    assert!(matches!(err_weak, Error::SourceChanged(_)), "{err_weak:?}");
+
+    // 3. Last-Modified only -> sends If-Unmodified-Since -> 412 -> SourceChanged.
+    let lm_srv = TestHttpsServer::start(false);
+    lm_srv.put_file("/lm.bin", payload.clone());
+    *lm_srv.state.last_modified.lock().unwrap() = Some("Wed, 21 Oct 2025 07:28:00 GMT".into());
+    lm_srv
+        .state
+        .enforce_preconditions
+        .store(true, Ordering::SeqCst);
+    let rf_lm = RemoteFile::open_with(&lm_srv.https_url("/lm.bin"), base_opts.clone()).unwrap();
+    assert_eq!(rf_lm.last_modified(), Some("Wed, 21 Oct 2025 07:28:00 GMT"));
+    rf_lm.read_at(0, &mut buf).unwrap();
+    assert_eq!(
+        lm_srv
+            .state
+            .recorded_requests
+            .lock()
+            .unwrap()
+            .last()
+            .unwrap()
+            .headers
+            .get("if-unmodified-since")
+            .map(String::as_str),
+        Some("Wed, 21 Oct 2025 07:28:00 GMT")
+    );
+    *lm_srv.state.last_modified.lock().unwrap() = Some("Thu, 22 Oct 2025 07:28:00 GMT".into());
+    let err_lm = rf_lm.read_at(0, &mut buf).unwrap_err();
+    assert!(matches!(err_lm, Error::SourceChanged(_)), "{err_lm:?}");
+
+    // 4. Content-Range missing / total mismatch (single, multipart, coalesced), 200 length mismatch, 416 changed total.
+    let cr_srv = TestHttpsServer::start(false);
+    cr_srv.put_file("/cr.bin", payload.clone());
+    let rf_cr = RemoteFile::open_with(&cr_srv.https_url("/cr.bin"), base_opts).unwrap();
+
+    // Missing Content-Range on single-range 206 -> fails fast!
+    *cr_srv.state.single_range_mode.lock().unwrap() = SingleRangeMode::MissingContentRange;
+    let err_missing = rf_cr.read_at(0, &mut buf).unwrap_err();
+    assert!(
+        matches!(err_missing, Error::Remote(ref m) if m.contains("missing Content-Range")),
+        "{err_missing:?}"
+    );
+
+    // Single-range 206 total changed (grew to 8192 while requested bytes 0..64 match!) -> SourceChanged!
+    *cr_srv.state.single_range_mode.lock().unwrap() = SingleRangeMode::ChangedTotal {
+        reported_total: 8192,
+    };
+    let err_single_total = rf_cr.read_at(0, &mut buf).unwrap_err();
+    assert!(
+        matches!(err_single_total, Error::SourceChanged(_)),
+        "{err_single_total:?}"
+    );
+
+    // Full-file 200 with mismatched Content-Length -> SourceChanged!
+    *cr_srv.state.single_range_mode.lock().unwrap() =
+        SingleRangeMode::FullFile200WrongLength { reported_len: 8192 };
+    let mut whole = vec![0u8; payload.len()];
+    let err_200_len = rf_cr.read_at(0, &mut whole).unwrap_err();
+    assert!(
+        matches!(err_200_len, Error::SourceChanged(_)),
+        "{err_200_len:?}"
+    );
+
+    // Single-range 416 with changed total -> SourceChanged!
+    *cr_srv.state.single_range_mode.lock().unwrap() = SingleRangeMode::Status416ChangedTotal {
+        reported_total: 512,
+    };
+    let err_416_single = rf_cr.read_at(0, &mut buf).unwrap_err();
+    assert!(
+        matches!(err_416_single, Error::SourceChanged(_)),
+        "{err_416_single:?}"
+    );
+
+    // Multipart 206 with mismatched total in parts -> SourceChanged!
+    *cr_srv.state.single_range_mode.lock().unwrap() = SingleRangeMode::Normal;
+    *cr_srv.state.multi_mode.lock().unwrap() = MultiMode::MultipartWithTotal {
+        reported_total: 8192,
+    };
+    let err_mp_total = rf_cr.read_ranges(&[(0, 32), (200, 32)]).unwrap_err();
+    assert!(
+        matches!(err_mp_total, Error::SourceChanged(_)),
+        "{err_mp_total:?}"
+    );
+
+    // Single-coalesced 206 with mismatched total -> SourceChanged!
+    *cr_srv.state.multi_mode.lock().unwrap() = MultiMode::SingleCoalescedWithTotal {
+        reported_total: 8192,
+    };
+    let err_coal_total = rf_cr.read_ranges(&[(0, 32), (100, 32)]).unwrap_err();
+    assert!(
+        matches!(err_coal_total, Error::SourceChanged(_)),
+        "{err_coal_total:?}"
+    );
+
+    // Multi-range 206 missing Content-Range -> Error::Remote!
+    *cr_srv.state.multi_mode.lock().unwrap() = MultiMode::MissingContentRange206;
+    let err_mp_missing = rf_cr.read_ranges(&[(0, 32), (100, 32)]).unwrap_err();
+    assert!(
+        matches!(err_mp_missing, Error::Remote(ref m) if m.contains("missing Content-Range")),
+        "{err_mp_missing:?}"
+    );
+
+    // Multi-range 416 with changed total -> SourceChanged (NOT TooMany)!
+    *cr_srv.state.multi_mode.lock().unwrap() = MultiMode::Status416ChangedTotal {
+        reported_total: 512,
+    };
+    let err_416_multi = rf_cr.read_ranges(&[(0, 32), (100, 32)]).unwrap_err();
+    assert!(
+        matches!(err_416_multi, Error::SourceChanged(_)),
+        "{err_416_multi:?}"
+    );
+}
+
+#[test]
+fn r8_custom_headers_scoped_to_initial_origin_and_303_drops_content_type() {
+    let dir = temp_test_dir("r8_scope");
+    let valid_proxy = mint_rfc3820_proxy(&dir, "valid.pem", -60, 3600);
+
+    let door = TestHttpsServer::start(false);
+    let disk = TestHttpsServer::start(false);
+    let payload = vec![0x5Au8; 1024];
+    disk.put_file("/item.bin", payload.clone());
+    door.put_file("/after303.txt", b"ok-after-303".to_vec());
+
+    // 1. All custom headers (`X-Auth-Token`, `X-API-Key`, `TransferHeaderAuthorization`, `Authorization`)
+    //    AND non-WLCG explicit proxy cert are stripped on redirect to a different origin (even same host, different port!).
+    *door.state.redirect_to.lock().unwrap() =
+        Some(format!("https://localhost:{}", disk.addr.port()));
+
+    let opts = RemoteOptions::new()
+        .with_proxy(valid_proxy.to_string_lossy().into_owned())
+        .with_ca_dir(ca_dir_string())
+        .with_header("Authorization", "Bearer tok1")
+        .with_header("X-Auth-Token", "tok2")
+        .with_header("X-API-Key", "tok3")
+        .with_header("TransferHeaderAuthorization", "tok4")
+        .with_retry_delays(vec![]);
+    let rf = RemoteFile::open_with(&door.https_url("/item.bin"), opts.clone()).unwrap();
+    let mut buf = [0u8; 32];
+    rf.read_at(0, &mut buf).unwrap();
+    assert_eq!(&buf[..], &payload[..32]);
+
+    // Door saw all 4 headers + proxy cert; disk (different port!) received NONE of them.
+    let door_first = door.state.recorded_requests.lock().unwrap()[0].clone();
+    assert!(door_first.has_client_cert);
+    for h in [
+        "authorization",
+        "x-auth-token",
+        "x-api-key",
+        "transferheaderauthorization",
+    ] {
+        assert!(door_first.headers.contains_key(h), "door missing {h}");
+    }
+    for req in disk.state.recorded_requests.lock().unwrap().iter() {
+        assert!(
+            !req.has_client_cert,
+            "non-WLCG explicit proxy leaked to different port on localhost!"
+        );
+        for h in [
+            "authorization",
+            "x-auth-token",
+            "x-api-key",
+            "transferheaderauthorization",
+        ] {
+            assert!(
+                !req.headers.contains_key(h),
+                "sensitive custom header {h} leaked across origin redirect!"
+            );
+        }
+    }
+
+    // 2. Explicit `with_header_origins` allows forwarding custom headers to that opted-in origin.
+    disk.state.recorded_requests.lock().unwrap().clear();
+    let opt_in = opts.with_header_origins(vec![format!("https://localhost:{}", disk.addr.port())]);
+    let rf_opt = RemoteFile::open_with(&door.https_url("/item.bin"), opt_in).unwrap();
+    rf_opt.read_at(0, &mut buf).unwrap();
+    assert_eq!(
+        disk.state.recorded_requests.lock().unwrap()[0]
+            .headers
+            .get("x-auth-token")
+            .map(String::as_str),
+        Some("tok2")
+    );
+
+    // 3. `303 See Other` switches POST -> GET and drops Content-Type and body (even on same origin!).
+    *door.state.redirect_to.lock().unwrap() = None;
+    door.state.recorded_requests.lock().unwrap().clear();
+    door.state
+        .path_redirects
+        .lock()
+        .unwrap()
+        .insert("/submit".into(), (303, "/after303.txt".into()));
+    let client = RemoteClient::new(
+        RemoteOptions::new()
+            .without_proxy()
+            .with_ca_dir(ca_dir_string())
+            .with_header("Content-Type", "application/json")
+            .with_retry_delays(vec![]),
+    )
+    .unwrap();
+    let (_, status, body) = client
+        .request_text(
+            "POST",
+            &door.https_url("/submit"),
+            &[
+                ("Content-Type", "application/json"),
+                ("X-Auth-Token", "same-origin-tok"),
+            ],
+            Some("{\"k\":1}"),
+        )
+        .unwrap();
+    assert_eq!(status, 200);
+    assert_eq!(body, "ok-after-303");
+    let after303 = door
+        .state
+        .recorded_requests
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|r| r.path == "/after303.txt")
+        .cloned()
+        .expect("follow-up GET after 303");
+    assert_eq!(after303.method, "GET");
+    assert!(after303.body.is_none());
+    assert!(
+        !after303.headers.contains_key("content-type"),
+        "303 switch to GET must drop Content-Type"
+    );
+    assert_eq!(
+        after303.headers.get("x-auth-token").map(String::as_str),
+        Some("same-origin-tok")
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn r15_head_501_400_403_fallback_per_hop_403_retry_after_deadline_door_fallback_and_proxy_reload() {
+    let dir = temp_test_dir("r15_resilience");
+    let valid_proxy = mint_rfc3820_proxy(&dir, "valid.pem", -60, 3600);
+    let payload: Vec<u8> = (0..4096u32).map(|i| ((i * 11) & 0xFF) as u8).collect();
+
+    // 1. HEAD returning 501, 403 (S3/GCS presigned GET), or 400 falls back IMMEDIATELY to GET Range: 0-0!
+    for head_code in [501usize, 403, 400] {
+        let srv = TestHttpsServer::start(false);
+        srv.put_file("/presigned.bin", payload.clone());
+        srv.state
+            .reject_head_status
+            .store(head_code, Ordering::SeqCst);
+        let t0 = Instant::now();
+        let rf = RemoteFile::open_with(
+            &srv.https_url("/presigned.bin"),
+            RemoteOptions::new()
+                .without_proxy()
+                .with_ca_dir(ca_dir_string())
+                .with_retry_delays(vec![Duration::from_secs(5)]),
+        )
+        .unwrap();
+        assert!(
+            t0.elapsed() < Duration::from_secs(2),
+            "HEAD {head_code} must fall back immediately without retrying"
+        );
+        assert_eq!(srv.state.head_requests.load(Ordering::SeqCst), 1);
+        assert_eq!(rf.len(), payload.len() as u64);
+    }
+
+    // 2. Per-hop `used_proxy` on 403: door (with proxy!) -> untrusted disk (NO proxy!) -> 403 must NOT retry!
+    let door = TestHttpsServer::start(false);
+    let disk = TestHttpsServer::start(false);
+    disk.put_file("/deny.bin", payload.clone());
+    disk.state
+        .require_client_cert_http
+        .store(true, Ordering::SeqCst);
+    *door.state.redirect_to.lock().unwrap() =
+        Some(format!("https://127.0.0.1:{}", disk.addr.port()));
+
+    let events: Arc<Mutex<Vec<RemoteEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let hook = Arc::clone(&events);
+    let t0 = Instant::now();
+    let err = RemoteFile::open_with(
+        &door.https_url("/deny.bin"),
+        RemoteOptions::new()
+            .with_proxy(valid_proxy.to_string_lossy().into_owned())
+            .with_ca_dir(ca_dir_string())
+            .with_retry_delays(vec![Duration::from_secs(5)])
+            .with_observer(Arc::new(move |ev| hook.lock().unwrap().push(ev.clone()))),
+    )
+    .err()
+    .expect("403 from untrusted disk without proxy must fail");
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "403 on untrusted hop (no proxy sent) must NOT retry as EOS 403"
+    );
+    assert!(err.to_string().contains("403"), "{err}");
+    assert!(events.lock().unwrap().iter().any(|e| matches!(
+        e,
+        RemoteEvent::Failure {
+            kind: RemoteFailure::Forbidden { used_proxy: false },
+            retryable: false,
+            ..
+        }
+    )));
+
+    // 3. Retry-After: 0 on 429 retries immediately instead of sleeping retry_delays[0] (5s)!
+    let ra_srv = TestHttpsServer::start(false);
+    ra_srv.put_file("/ra.bin", payload.clone());
+    ra_srv.state.fail_status.store(429, Ordering::SeqCst);
+    ra_srv.state.fail_first_n.store(1, Ordering::SeqCst);
+    *ra_srv.state.fail_retry_after.lock().unwrap() = Some("0".into());
+    let t0 = Instant::now();
+    let rf_ra = RemoteFile::open_with(
+        &ra_srv.https_url("/ra.bin"),
+        RemoteOptions::new()
+            .without_proxy()
+            .with_ca_dir(ca_dir_string())
+            .with_retry_delays(vec![Duration::from_secs(5)]),
+    )
+    .unwrap();
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "Retry-After: 0 should override 5s backoff"
+    );
+    assert_eq!(rf_ra.len(), payload.len() as u64);
+
+    // 4. Operation deadline aborts long retry schedule immediately.
+    let dl_srv = TestHttpsServer::start(false);
+    dl_srv.put_file("/dl.bin", payload.clone());
+    dl_srv.state.fail_status.store(503, Ordering::SeqCst);
+    dl_srv.state.fail_first_n.store(10, Ordering::SeqCst);
+    let t0 = Instant::now();
+    let err_dl = RemoteFile::open_with(
+        &dl_srv.https_url("/dl.bin"),
+        RemoteOptions::new()
+            .without_proxy()
+            .with_ca_dir(ca_dir_string())
+            .with_retry_delays(vec![Duration::from_secs(2), Duration::from_secs(2)])
+            .with_operation_timeout(Duration::from_millis(80)),
+    )
+    .err()
+    .expect("503 past operation_timeout must fail");
+    assert!(
+        t0.elapsed() < Duration::from_millis(500),
+        "operation_timeout must bound retries, took {:?}",
+        t0.elapsed()
+    );
+    assert!(err_dl.to_string().contains("503"), "{err_dl}");
+
+    // 5. Single-range (`range_count == 1`) 400 on cached disk DOES fall back to door!
+    let fb_door = TestHttpsServer::start(false);
+    let fb_disk = TestHttpsServer::start(false);
+    fb_disk.put_file("/tok.bin", payload.clone());
+    fb_door.put_file("/tok.bin", payload.clone());
+    *fb_door.state.redirect_to.lock().unwrap() =
+        Some(format!("https://127.0.0.1:{}", fb_disk.addr.port()));
+    let rf_fb = RemoteFile::open_with(
+        &fb_door.https_url("/tok.bin"),
+        RemoteOptions::new()
+            .without_proxy()
+            .with_ca_dir(ca_dir_string())
+            .with_retry_delays(vec![]),
+    )
+    .unwrap();
+    // Now expire the cached disk token (400) and have door serve directly.
+    *fb_door.state.redirect_to.lock().unwrap() = None;
+    fb_disk.state.fail_status.store(400, Ordering::SeqCst);
+    fb_disk.state.fail_first_n.store(5, Ordering::SeqCst);
+    let mut buf = [0u8; 64];
+    rf_fb.read_at(10, &mut buf).unwrap();
+    assert_eq!(&buf[..], &payload[10..74]);
+
+    // 6. Proxy file reload on atomic replacement (expired -> valid renewal on same RemoteClient!).
+    let reload_path = dir.join("renewable.pem");
+    let initial = mint_rfc3820_proxy(&dir, "renewable.pem", -60, 3600);
+    assert_eq!(initial, reload_path);
+    let client = RemoteClient::new(
+        RemoteOptions::new()
+            .with_proxy(reload_path.to_string_lossy().into_owned())
+            .with_ca_dir(ca_dir_string())
+            .with_retry_delays(vec![]),
+    )
+    .unwrap();
+    assert!(client.has_proxy());
+
+    // Replace with an expired proxy -> client detects file change and stops presenting it.
+    let _ = mint_rfc3820_proxy(&dir, "renewable.pem", -7200, 3600);
+    assert!(!client.has_proxy());
+    assert_eq!(client.current_proxy_status().state, "expired");
+
+    // Renew with a fresh valid proxy -> client reloads and succeeds on mandatory mTLS!
+    let _ = mint_rfc3820_proxy(&dir, "renewable.pem", -30, 3600);
+    assert!(client.has_proxy());
+    assert_eq!(client.current_proxy_status().state, "valid");
+    let strict_srv = TestHttpsServer::start(true);
+    strict_srv.put_file("/renewed.bin", payload.clone());
+    let rf_renew = client.open(&strict_srv.https_url("/renewed.bin")).unwrap();
+    rf_renew.read_at(0, &mut buf).unwrap();
+    assert_eq!(&buf[..], &payload[..64]);
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn p7_connection_pool_reuses_six_tls_sockets_and_steps_down_200_from_64_to_16() {
+    let payload: Vec<u8> = (0..400_000u32)
+        .map(|i| (i.wrapping_mul(37) & 0xFF) as u8)
+        .collect();
+
+    // 1. Pooled TLS connection reuse under `max_concurrency = 6` across 3 rounds of 6 parallel GETs!
+    let pool_srv = TestHttpsServer::start(false);
+    pool_srv.put_file("/pool.bin", payload.clone());
+    pool_srv.state.handler_delay_ms.store(15, Ordering::SeqCst);
+
+    let rf_pool = RemoteFile::open_with(
+        &pool_srv.https_url("/pool.bin"),
+        RemoteOptions::new()
+            .without_proxy()
+            .with_ca_dir(ca_dir_string())
+            .with_max_concurrency(6)
+            .with_max_ranges_per_request(1)
+            .with_join_gap(0)
+            .with_retry_delays(vec![]),
+    )
+    .unwrap();
+
+    // 6 widely spaced ranges so join_gap=0 runs 6 concurrent single-range GETs per round.
+    let six_ranges: Vec<(u64, usize)> = (0..6).map(|i| (i * 40_000, 128)).collect();
+    let expected_six: Vec<Vec<u8>> = six_ranges
+        .iter()
+        .map(|&(o, l)| payload[o as usize..o as usize + l].to_vec())
+        .collect();
+    for _ in 0..3 {
+        assert_eq!(rf_pool.read_ranges(&six_ranges).unwrap(), expected_six);
+    }
+    assert_eq!(pool_srv.state.get_requests.load(Ordering::SeqCst), 18);
+    let conns = pool_srv.state.connections.load(Ordering::SeqCst);
+    assert!(
+        conns <= 6,
+        "expected <= 6 pooled TLS connections across 18 parallel GETs (3 rounds x 6), got {conns}"
+    );
+
+    // 2. Default max_ranges_per_request == 64; server returning 200 on > 16 spans steps down 64 -> 16!
+    assert_eq!(RemoteOptions::default().max_ranges_per_request, 64);
+    let apache_srv = TestHttpsServer::start(false);
+    apache_srv.put_file("/apache.bin", payload.clone());
+    *apache_srv.state.multi_mode.lock().unwrap() = MultiMode::Status200AboveSpans { max_spans: 16 };
+
+    let events: Arc<Mutex<Vec<RemoteEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let hook = Arc::clone(&events);
+    let rf_apache = RemoteFile::open_with(
+        &apache_srv.https_url("/apache.bin"),
+        RemoteOptions::new()
+            .without_proxy()
+            .with_ca_dir(ca_dir_string())
+            .with_retry_delays(vec![])
+            .with_observer(Arc::new(move |ev| hook.lock().unwrap().push(ev.clone()))),
+    )
+    .unwrap();
+
+    let forty_ranges: Vec<(u64, usize)> = (0..40).map(|i| (i * 8_000 + 13, 64)).collect();
+    let expected_forty: Vec<Vec<u8>> = forty_ranges
+        .iter()
+        .map(|&(o, l)| payload[o as usize..o as usize + l].to_vec())
+        .collect();
+    assert_eq!(
+        rf_apache.read_ranges(&forty_ranges).unwrap(),
+        expected_forty
+    );
+    assert_eq!(
+        rf_apache.multipart_fallbacks(),
+        0,
+        "200 on > 16 spans should step down to 16-span multipart without disabling multipart"
+    );
+    assert!(events.lock().unwrap().iter().any(|e| matches!(
+        e,
+        RemoteEvent::Response {
+            method: "GET",
+            range_count: 16,
+            status: 206,
+            ..
+        }
+    )));
 }

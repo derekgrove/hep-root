@@ -2,9 +2,10 @@
 //! `TNtuple`) inside TDirectories (`tree_at`, `trees_listing`); any object by
 //! its path (`key_at`) and one-dimensional histograms (`histogram_at`).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::ops::{Deref, Range};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use crate::cursor::Cursor;
 use crate::decompress::{decompress, decompress_prefix};
@@ -98,6 +99,178 @@ pub struct Directory {
     pub seek_keys: u64,
 }
 
+/// Zero-copy slice into a coalesced read buffer (`Arc<Vec<u8>>`), avoiding per-span `.to_vec()`
+/// copies and preventing memory amplification when requested spans overlap or lie within one
+/// joined range.
+#[derive(Clone)]
+pub(crate) struct SpanBytes {
+    buf: Arc<Vec<u8>>,
+    range: Range<usize>,
+}
+
+impl SpanBytes {
+    #[inline]
+    pub(crate) fn as_slice(&self) -> &[u8] {
+        &self.buf[self.range.clone()]
+    }
+
+    #[inline]
+    pub(crate) fn len(&self) -> usize {
+        self.range.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn shares_backing(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.buf, &other.buf)
+    }
+}
+
+impl Deref for SpanBytes {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+impl AsRef<[u8]> for SpanBytes {
+    #[inline]
+    fn as_ref(&self) -> &[u8] {
+        self.as_slice()
+    }
+}
+
+/// Read byte spans `(offset, length)` from `source`, coalescing spans within 8 KiB into ranges of
+/// at most `MOST_JOINED`, returning zero-copy [`SpanBytes`] views into shared joined buffers.
+pub(crate) fn read_span_slices_from<B: ByteSource + ?Sized>(
+    source: &B,
+    spans: &[(u64, u64)],
+    what: &str,
+) -> Result<Vec<SpanBytes>> {
+    const GAP: u64 = 8 * 1024;
+    if spans.is_empty() {
+        return Ok(Vec::new());
+    }
+    let size = source.len();
+    let mut asked = Vec::with_capacity(spans.len());
+    for &(offset, len) in spans {
+        let len_usize = usize::try_from(len)
+            .ok()
+            .filter(|_| offset.checked_add(len).is_some_and(|end| end <= size))
+            .ok_or_else(|| {
+                Error::format(offset, format!("{what} of {len} bytes at byte {offset} runs past the end of the file ({size} bytes)"))
+            })?;
+        asked.push((offset, len_usize));
+    }
+    let ranges = crate::source::joined(&asked, GAP);
+    let raws: Vec<Arc<Vec<u8>>> = source.read_ranges(&ranges)?.into_iter().map(Arc::new).collect();
+    if raws.len() != ranges.len() {
+        return Err(Error::SourceChanged(format!("source returned {} ranges for {} requested", raws.len(), ranges.len())));
+    }
+    // Each span lies whole in the last range that begins at or before it.
+    asked
+        .iter()
+        .map(|&(offset, len)| {
+            let at = ranges
+                .partition_point(|(first, _)| *first <= offset)
+                .checked_sub(1)
+                .ok_or_else(|| Error::format(offset, "span missing from joined ranges"))?;
+            let from = usize::try_from(offset - ranges[at].0).map_err(|_| Error::format(offset, "span offset overflow"))?;
+            let end = from.checked_add(len).ok_or_else(|| Error::format(offset, "span length overflow"))?;
+            if end > raws[at].len() {
+                return Err(Error::SourceChanged(format!(
+                    "source returned {} bytes for range of {} bytes at byte {}",
+                    raws[at].len(),
+                    ranges[at].1,
+                    ranges[at].0
+                )));
+            }
+            Ok(SpanBytes { buf: Arc::clone(&raws[at]), range: from..end })
+        })
+        .collect()
+}
+
+/// Maximum total `Key` entries kept across all cached subdirectories of one `RootFile`.
+const MAX_CACHED_DIR_KEYS: usize = 200_000;
+/// Maximum number of subdirectories kept in the per-file directory cache (bounds empty directories).
+const MAX_CACHED_DIRS: usize = 4_096;
+
+/// Cached subdirectory key list and O(1) latest-cycle name index.
+struct DirListing {
+    keys: Vec<Key>,
+    latest: HashMap<String, usize>,
+}
+
+impl DirListing {
+    fn new(keys: Vec<Key>) -> Self {
+        let mut latest: HashMap<String, usize> = HashMap::with_capacity(keys.len());
+        for (i, key) in keys.iter().enumerate() {
+            match latest.get(&key.name) {
+                Some(&j) if keys[j].cycle >= key.cycle => {}
+                _ => {
+                    latest.insert(key.name.clone(), i);
+                }
+            }
+        }
+        DirListing { keys, latest }
+    }
+
+    fn get(&self, name: &str) -> Option<&Key> {
+        self.latest.get(name).map(|&i| &self.keys[i])
+    }
+}
+
+/// Bounded LRU cache of subdirectory key lists, keyed by `TDirectory` `key.seek_key`.
+#[derive(Default)]
+struct DirCache {
+    map: HashMap<u64, (Arc<DirListing>, u64)>,
+    order: BTreeMap<u64, u64>,
+    tick: u64,
+    total_keys: usize,
+}
+
+impl DirCache {
+    fn get(&mut self, seek_key: u64) -> Option<Arc<DirListing>> {
+        let listing = self.map.get(&seek_key).map(|(l, _)| Arc::clone(l))?;
+        self.tick += 1;
+        let tick = self.tick;
+        if let Some((_, last)) = self.map.get_mut(&seek_key) {
+            self.order.remove(last);
+            *last = tick;
+            self.order.insert(tick, seek_key);
+        }
+        Some(listing)
+    }
+
+    fn insert(&mut self, seek_key: u64, listing: Arc<DirListing>) {
+        let len = listing.keys.len();
+        if len > MAX_CACHED_DIR_KEYS {
+            return;
+        }
+        if let Some((old, last)) = self.map.insert(seek_key, (listing, 0)) {
+            self.total_keys -= old.keys.len();
+            self.order.remove(&last);
+        }
+        self.total_keys += len;
+        self.tick += 1;
+        let tick = self.tick;
+        if let Some((_, last)) = self.map.get_mut(&seek_key) {
+            *last = tick;
+        }
+        self.order.insert(tick, seek_key);
+        while self.total_keys > MAX_CACHED_DIR_KEYS || self.order.len() > MAX_CACHED_DIRS {
+            if let Some((_, oldest)) = self.order.pop_first() {
+                if let Some((evicted, _)) = self.map.remove(&oldest) {
+                    self.total_keys -= evicted.keys.len();
+                }
+            } else {
+                break;
+            }
+        }
+    }
+}
+
 pub struct RootFile<S: ByteSource> {
     source: Counting<S>,
     header: FileHeader,
@@ -109,6 +282,10 @@ pub struct RootFile<S: ByteSource> {
     /// The index in `keys` of the highest cycle of each top-level name, built on first lookup (a flat shapes file
     /// holds hundreds of thousands of keys).
     names: OnceLock<HashMap<String, usize>>,
+    /// Bounded LRU cache of subdirectory key lists and latest-cycle indexes, keyed by `key.seek_key`.
+    dir_cache: Mutex<DirCache>,
+    /// Cached parsed file-level `TStreamerInfo` list, populated lazily on first use.
+    streamer_infos_cache: OnceLock<Arc<Vec<crate::streamer_info::StreamerInfo>>>,
     /// Cached parsed streamer-info table, populated lazily on first use.
     streamer_table: OnceLock<Arc<crate::members::StreamerTable>>,
     /// Thread count for parallel basket and RNTuple page decompression (`0` = auto, `1` = single-threaded).
@@ -269,6 +446,8 @@ impl<S: ByteSource> RootFile<S> {
             keys,
             baskets: BasketCache::new(DEFAULT_BASKET_CACHE),
             names: OnceLock::new(),
+            dir_cache: Mutex::new(DirCache::default()),
+            streamer_infos_cache: OnceLock::new(),
             streamer_table: OnceLock::new(),
             decompression_threads: AtomicUsize::new(0),
         })
@@ -294,6 +473,14 @@ impl<S: ByteSource> RootFile<S> {
         self.source.stats()
     }
 
+    /// Enable or disable recording individual [`crate::source::ReadRange`] entries in
+    /// [`ReadStats::ranges`] (disabled by default to avoid unbounded memory growth).
+    /// Disabling tracing clears any recorded ranges; aggregate counters (`requests`, `bytes`,
+    /// `range_count`) are always maintained.
+    pub fn trace_ranges(&self, on: bool) {
+        self.source.trace_ranges(on);
+    }
+
     /// Set the thread count used for parallel basket and RNTuple page decompression.
     ///
     /// - `0` (default): automatic (`available_parallelism().min(8)`).
@@ -311,13 +498,23 @@ impl<S: ByteSource> RootFile<S> {
         self.decompression_threads.load(Ordering::Relaxed)
     }
 
+    /// Cached file-level `TStreamerInfo` list, read and parsed from disk at most once per `RootFile`.
+    pub(crate) fn cached_streamer_infos(&self) -> Result<Arc<Vec<crate::streamer_info::StreamerInfo>>> {
+        if let Some(infos) = self.streamer_infos_cache.get() {
+            return Ok(Arc::clone(infos));
+        }
+        let infos = Arc::new(self.streamer_infos()?);
+        let _ = self.streamer_infos_cache.set(Arc::clone(&infos));
+        Ok(self.streamer_infos_cache.get().map(Arc::clone).unwrap_or(infos))
+    }
+
     /// Cached reusable [`crate::members::StreamerTable`] built from the file's `TStreamerInfo` list
     /// on first call.
     pub fn streamer_table(&self) -> Result<Arc<crate::members::StreamerTable>> {
         if let Some(table) = self.streamer_table.get() {
             return Ok(Arc::clone(table));
         }
-        let infos = self.streamer_infos()?;
+        let infos = self.cached_streamer_infos()?;
         let table = Arc::new(crate::members::StreamerTable::new(&infos));
         let _ = self.streamer_table.set(Arc::clone(&table));
         Ok(self.streamer_table.get().map(Arc::clone).unwrap_or(table))
@@ -416,32 +613,81 @@ impl<S: ByteSource> RootFile<S> {
         Ok(key)
     }
 
-    /// The key of the object at `path`: a top-level `name` or `dir/sub/name` inside TDirectories, the highest cycle
-    /// of each name. Any depth; a leading `/` is ignored.
-    pub fn key_at(&self, path: &str) -> Result<Key> {
-        let path = path.trim_matches('/');
-        let Some((dirs, name)) = path.rsplit_once('/') else {
-            return self.key(path).cloned();
+    /// Cached subdirectory listing for `key` (verified to be a `TDirectory*`).
+    fn directory_listing(&self, key: &Key) -> Result<Arc<DirListing>> {
+        if !key.class_name.starts_with("TDirectory") {
+            return Err(Error::KeyNotFound(format!("{} is a {} not a TDirectory", key.name, key.class_name)));
+        }
+        if let Some(hit) = self.dir_cache.lock().expect("dir cache lock").get(key.seek_key) {
+            return Ok(hit);
+        }
+        let (object, origin) = self.read_object(key)?;
+        let directory = parse_directory(&object, key.seek_key + origin)?;
+        let keys = if directory.nbytes_keys == 0 {
+            Vec::new()
+        } else {
+            parse_key_list(&self.read(directory.seek_keys, directory.nbytes_keys as usize)?, directory.seek_keys)?
         };
-        let keys = self.directory_keys_at(dirs)?;
-        let key = latest_cycles(&keys).into_iter().find(|k| k.name == name).ok_or_else(|| Error::KeyNotFound(path.to_string()))?;
-        Ok(key.clone())
+        let listing = Arc::new(DirListing::new(keys));
+        self.dir_cache
+            .lock()
+            .expect("dir cache lock")
+            .insert(key.seek_key, Arc::clone(&listing));
+        Ok(listing)
+    }
+
+    /// Walk directory components in `path`, returning `None` for the top directory or the cached
+    /// [`DirListing`] of the final subdirectory.
+    fn directory_listing_at(&self, path: &str) -> Result<Option<Arc<DirListing>>> {
+        let mut current: Option<Arc<DirListing>> = None;
+        for dir in path.split('/').filter(|s| !s.is_empty()) {
+            let key = match &current {
+                None => self.key(dir).ok().cloned(),
+                Some(listing) => listing.get(dir).cloned(),
+            };
+            let key = key
+                .filter(|k| k.class_name.starts_with("TDirectory"))
+                .ok_or_else(|| Error::KeyNotFound(format!("{}: no directory {dir}", path.trim_matches('/'))))?;
+            current = Some(self.directory_listing(&key)?);
+        }
+        Ok(current)
+    }
+
+    /// The key of the object at `path`: a top-level `name` or `dir/sub/name` inside TDirectories, the highest cycle
+    /// of each name. Any depth; leading, trailing, and repeated `/` separators are ignored.
+    pub fn key_at(&self, path: &str) -> Result<Key> {
+        let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        let Some((&name, dirs)) = parts.split_last() else {
+            return Err(Error::KeyNotFound(path.trim_matches('/').to_string()));
+        };
+        if dirs.is_empty() {
+            return self.key(name).cloned();
+        }
+        let mut current: Option<Arc<DirListing>> = None;
+        for &dir in dirs {
+            let key = match &current {
+                None => self.key(dir).ok().cloned(),
+                Some(listing) => listing.get(dir).cloned(),
+            };
+            let key = key
+                .filter(|k| k.class_name.starts_with("TDirectory"))
+                .ok_or_else(|| Error::KeyNotFound(format!("{}: no directory {dir}", dirs.join("/"))))?;
+            current = Some(self.directory_listing(&key)?);
+        }
+        current
+            .expect("dirs is non-empty")
+            .get(name)
+            .cloned()
+            .ok_or_else(|| Error::KeyNotFound(parts.join("/")))
     }
 
     /// The keys of the TDirectory at `path` (`dir/sub`; `""` or `/` for the top directory), every cycle, in the
     /// order of its key list (`latest_cycles` keeps the highest cycle of each name).
     pub fn directory_keys_at(&self, path: &str) -> Result<Vec<Key>> {
-        let path = path.trim_matches('/');
-        if path.is_empty() {
-            return Ok(self.keys.clone());
+        match self.directory_listing_at(path)? {
+            None => Ok(self.keys.clone()),
+            Some(listing) => Ok(listing.keys.clone()),
         }
-        let mut keys: Vec<Key> = Vec::new();
-        for (i, dir) in path.split('/').enumerate() {
-            let key = if i == 0 { self.key(dir).ok().cloned() } else { latest_cycles(&keys).into_iter().find(|k| k.name == dir).cloned() };
-            let key = key.filter(|k| k.class_name.starts_with("TDirectory")).ok_or_else(|| Error::KeyNotFound(format!("{path}: no directory {dir}")))?;
-            keys = self.directory_keys(&key)?;
-        }
-        Ok(keys)
     }
 
     /// The one-dimensional histogram (`TH1C`, `TH1S`, `TH1I`, `TH1L`, `TH1F`, `TH1D`) behind `key`.
@@ -461,12 +707,7 @@ impl<S: ByteSource> RootFile<S> {
 
     /// The keys of the TDirectory behind `key`.
     pub fn directory_keys(&self, key: &Key) -> Result<Vec<Key>> {
-        let (object, origin) = self.read_object(key)?;
-        let directory = parse_directory(&object, key.seek_key + origin)?;
-        if directory.nbytes_keys == 0 {
-            return Ok(Vec::new());
-        }
-        parse_key_list(&self.read(directory.seek_keys, directory.nbytes_keys as usize)?, directory.seek_keys)
+        Ok(self.directory_listing(key)?.keys.clone())
     }
 
     /// Every tree of the file with its entries and top-level branches, and every RNTuple, looking at most
@@ -499,7 +740,7 @@ impl<S: ByteSource> RootFile<S> {
                 }
             }
             let spans: Vec<(u64, u64)> = trees.iter().map(|(_, k)| (k.seek_key, k.nbytes as u64)).collect();
-            for ((path, key), raw) in trees.iter().zip(self.read_spans(&spans)?) {
+            for ((path, key), raw) in trees.iter().zip(self.read_span_slices(&spans)?) {
                 match object_from_raw(key, &raw).and_then(|(object, origin)| tree_from_object(key, &object, origin)) {
                     Ok(tree) => listing.trees.push(ListedTree { path: path.clone(), entries: tree.entries, branches: tree.branches.len() }),
                     Err(e) if source_error(&e) => return Err(e),
@@ -523,19 +764,28 @@ impl<S: ByteSource> RootFile<S> {
     fn directories(&self, directories: &[(String, &Key)]) -> Result<Vec<(String, Vec<Key>)>> {
         let spans: Vec<(u64, u64)> = directories.iter().map(|(_, k)| (k.seek_key, k.nbytes as u64)).collect();
         let mut records = Vec::new();
-        for ((path, key), raw) in directories.iter().zip(self.read_spans(&spans)?) {
+        for ((path, key), raw) in directories.iter().zip(self.read_span_slices(&spans)?) {
             match object_from_raw(key, &raw).and_then(|(object, origin)| parse_directory(&object, key.seek_key + origin)) {
-                Ok(directory) if directory.nbytes_keys > 0 => records.push((format!("{path}/"), directory)),
-                Ok(_) => {}
+                Ok(directory) if directory.nbytes_keys > 0 => records.push((format!("{path}/"), key.seek_key, directory)),
+                Ok(_) => {
+                    self.dir_cache
+                        .lock()
+                        .expect("dir cache lock")
+                        .insert(key.seek_key, Arc::new(DirListing::new(Vec::new())));
+                }
                 Err(e) if source_error(&e) => return Err(e),
                 Err(_) => {}
             }
         }
-        let spans: Vec<(u64, u64)> = records.iter().map(|(_, d)| (d.seek_keys, d.nbytes_keys as u64)).collect();
+        let spans: Vec<(u64, u64)> = records.iter().map(|(_, _, d)| (d.seek_keys, d.nbytes_keys as u64)).collect();
         let mut out = Vec::new();
-        for ((prefix, directory), list) in records.into_iter().zip(self.read_spans(&spans)?) {
+        for ((prefix, seek_key, directory), list) in records.into_iter().zip(self.read_span_slices(&spans)?) {
             match parse_key_list(&list, directory.seek_keys) {
-                Ok(keys) => out.push((prefix, keys)),
+                Ok(keys) => {
+                    let listing = Arc::new(DirListing::new(keys.clone()));
+                    self.dir_cache.lock().expect("dir cache lock").insert(seek_key, listing);
+                    out.push((prefix, keys));
+                }
                 Err(e) if source_error(&e) => return Err(e),
                 Err(_) => {}
             }
@@ -549,7 +799,7 @@ impl<S: ByteSource> RootFile<S> {
     pub fn trees(&self, names: &[&str]) -> Result<Vec<Tree>> {
         let keys: Vec<&Key> = names.iter().filter_map(|n| self.key(n).ok()).filter(|k| is_tree(&k.class_name)).collect();
         let spans: Vec<(u64, u64)> = keys.iter().map(|k| (k.seek_key, k.nbytes as u64)).collect();
-        let raws = self.read_spans(&spans)?;
+        let raws = self.read_span_slices(&spans)?;
         keys.iter()
             .zip(raws)
             .map(|(key, raw)| {
@@ -559,45 +809,30 @@ impl<S: ByteSource> RootFile<S> {
             .collect()
     }
 
+    /// Read byte spans `(offset, length)` as zero-copy [`SpanBytes`] views into shared coalesced buffers.
+    pub(crate) fn read_span_slices(&self, spans: &[(u64, u64)]) -> Result<Vec<SpanBytes>> {
+        read_span_slices_from(&self.source, spans, "read")
+    }
+
     /// Read byte spans `(offset, length)`, merging spans at most 8 kB apart
     /// (one more read costs about what 8 kB more of one does, from the page
     /// cache) into ranges of at most `MOST_JOINED` (`source::joined`), asking for all ranges at
     /// once (`ByteSource::read_ranges`: one round trip over XRootD); returns
     /// each span's bytes in the order given.
     pub fn read_spans(&self, spans: &[(u64, u64)]) -> Result<Vec<Vec<u8>>> {
-        const GAP: u64 = 8 * 1024;
-        let size = self.source.len();
-        let mut asked = Vec::with_capacity(spans.len());
-        for &(offset, len) in spans {
-            let len_usize = usize::try_from(len)
-                .ok()
-                .filter(|_| offset.checked_add(len).is_some_and(|end| end <= size))
-                .ok_or_else(|| {
-                    Error::format(offset, format!("read of {len} bytes at byte {offset} runs past the end of the file ({size} bytes)"))
-                })?;
-            asked.push((offset, len_usize));
-        }
-        let ranges = crate::source::joined(&asked, GAP);
-        let raws = self.source.read_ranges(&ranges)?;
-        if raws.len() != ranges.len() {
-            return Err(Error::SourceChanged(format!("source returned {} ranges for {} requested", raws.len(), ranges.len())));
-        }
-        // Each span lies whole in the last range that begins at or before it.
-        asked
+        let total: u64 = spans
             .iter()
-            .map(|&(offset, len)| {
-                let at = ranges
-                    .partition_point(|(first, _)| *first <= offset)
-                    .checked_sub(1)
-                    .ok_or_else(|| Error::format(offset, "span missing from joined ranges"))?;
-                let from = usize::try_from(offset - ranges[at].0).map_err(|_| Error::format(offset, "span offset overflow"))?;
-                let end = from.checked_add(len).ok_or_else(|| Error::format(offset, "span length overflow"))?;
-                raws[at]
-                    .get(from..end)
-                    .map(<[u8]>::to_vec)
-                    .ok_or_else(|| Error::SourceChanged(format!("source returned {} bytes for range of {} bytes at byte {}", raws[at].len(), ranges[at].1, ranges[at].0)))
-            })
-            .collect()
+            .try_fold(0u64, |acc, &(_, len)| acc.checked_add(len))
+            .ok_or_else(|| Error::format(0, "requested byte spans total length overflows"))?;
+        let budget = self.source.len().saturating_mul(2).max(1 << 20);
+        if total > budget {
+            return Err(Error::format(
+                0,
+                format!("requested spans total {total} bytes, exceeding overlap copy budget of {budget} bytes"),
+            ));
+        }
+        let slices = self.read_span_slices(spans)?;
+        Ok(slices.into_iter().map(|s| s.as_slice().to_vec()).collect())
     }
 }
 
@@ -754,5 +989,38 @@ mod tests {
         assert!(changed(&listed("TDirectoryFile"), &key_bytes("TH1F", "events", 51, &body)));
         assert!(changed(&listed("TDirectoryFile"), &key_bytes("TDirectory", "other", 51, &body)));
         assert!(changed(&Key { obj_len: 59, ..listed("TDirectoryFile") }, &raw));
+    }
+
+    #[test]
+    fn dir_cache_serves_repeated_key_at_double_slash_and_checks_class() {
+        let file = fixture("uproot_flat.root");
+        let before = file.stats().requests;
+        let expected = file.key_at("deep/a/b/t").unwrap();
+        for _ in 0..1000 {
+            let k = file.key_at("deep/a/b/t").unwrap();
+            assert_eq!(k.seek_key, expected.seek_key);
+        }
+        // Double slashes and leading/trailing slashes resolve identically via cache.
+        assert_eq!(file.key_at("/deep//a///b//t/").unwrap().seek_key, expected.seek_key);
+        assert_eq!(file.directory_keys_at("deep//a//b").unwrap().len(), file.directory_keys_at("deep/a/b").unwrap().len());
+        let reads = file.stats().requests - before;
+        assert!(reads <= 10, "1000 key_at calls should hit DirCache and make <= 10 reads, made {reads}");
+
+        // directory_keys refuses a non-TDirectory key cleanly.
+        let tree_key = file.key("analysis").unwrap();
+        assert!(matches!(file.directory_keys(tree_key), Err(Error::KeyNotFound(_))));
+    }
+
+    #[test]
+    fn read_span_slices_shares_joined_buffer_for_overlapping_spans() {
+        let data: Vec<u8> = (0..4096u32).map(|i| (i * 37 % 251) as u8).collect();
+        let src = crate::source::MemorySource(data.clone());
+        let spans: Vec<(u64, u64)> = (0..200u64).map(|i| (i, 2000 - i)).collect();
+        let slices = read_span_slices_from(&src, &spans, "test").unwrap();
+        assert_eq!(slices.len(), 200);
+        for (i, s) in slices.iter().enumerate() {
+            assert!(s.shares_backing(&slices[0]), "span {i} should share one Arc<Vec<u8>>");
+            assert_eq!(s.as_slice(), &data[i..2000]);
+        }
     }
 }

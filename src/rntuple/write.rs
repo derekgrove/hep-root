@@ -463,14 +463,18 @@ fn resolve_index_column(encoding: ColumnEncoding, field_name: &str) -> Result<Co
     Ok(ct)
 }
 
-fn check_field_name(name: &str) -> Result<(), WriteError> {
+fn check_rntuple_identifier(kind: &str, name: &str) -> Result<(), WriteError> {
     if name.is_empty() {
-        return Err(WriteError::Invalid("RNTuple field with an empty name".into()));
+        return Err(WriteError::Invalid(format!("{kind} with an empty name")));
     }
-    if name.contains('.') {
-        return Err(WriteError::Invalid(format!("RNTuple field {name:?}: field names cannot contain '.'")));
+    if let Some(bad) = name.chars().find(|&c| matches!(c, '.' | '/' | '\\' | ' ') || c.is_ascii_control()) {
+        return Err(WriteError::Invalid(format!("{kind} {name:?}: names cannot contain {bad:?}")));
     }
     Ok(())
+}
+
+fn check_field_name(name: &str) -> Result<(), WriteError> {
+    check_rntuple_identifier("RNTuple field", name)
 }
 
 impl CompiledSchema {
@@ -966,6 +970,7 @@ struct CommittedGroup {
 // ---------------------------------------------------------------------------
 
 /// Format 1.0 RNTuple writer over any [`RBlobSink`].
+#[must_use = "call finish_anchor() to finalize and flush the RNTuple"]
 pub(crate) struct RNTupleWriter<S: RBlobSink> {
     sink: S,
     name: String,
@@ -982,6 +987,7 @@ pub(crate) struct RNTupleWriter<S: RBlobSink> {
     pending_clusters: Vec<PendingCluster>,
     committed_groups: Vec<CommittedGroup>,
     max_key_size: u64,
+    poisoned: bool,
 }
 
 impl<S: RBlobSink> RNTupleWriter<S> {
@@ -1022,7 +1028,18 @@ impl<S: RBlobSink> RNTupleWriter<S> {
             pending_clusters: Vec::new(),
             committed_groups: Vec::new(),
             max_key_size: MAX_KEY_SIZE,
+            poisoned: false,
         })
+    }
+
+    fn check_not_poisoned(&self) -> Result<(), WriteError> {
+        if self.poisoned {
+            return Err(WriteError::Invalid(format!(
+                "RNTuple {}: writer is poisoned after an earlier write failure",
+                self.name
+            )));
+        }
+        Ok(())
     }
 
     pub(crate) fn name(&self) -> &str {
@@ -1035,6 +1052,7 @@ impl<S: RBlobSink> RNTupleWriter<S> {
 
     /// Append one entry (one [`EntryValue`] per top-level field, in schema order).
     pub(crate) fn fill(&mut self, values: &[EntryValue]) -> Result<(), WriteError> {
+        self.check_not_poisoned()?;
         if values.len() != self.schema.top_fields.len() {
             return Err(WriteError::Invalid(format!(
                 "RNTuple {}: got {} field values, schema has {} top-level fields",
@@ -1047,21 +1065,28 @@ impl<S: RBlobSink> RNTupleWriter<S> {
         for (&fid, val) in self.schema.top_fields.iter().zip(values) {
             validate_entry(&self.schema, fid, val)?;
         }
-        for (&fid, val) in self.schema.top_fields.iter().zip(values) {
-            append_entry(&self.schema, &mut self.columns, fid, val)?;
+        let res = (|| -> Result<(), WriteError> {
+            for (&fid, val) in self.schema.top_fields.iter().zip(values) {
+                append_entry(&self.schema, &mut self.columns, fid, val)?;
+            }
+            for col in &mut self.columns {
+                col.flush_full_pages(&mut self.sink, &self.options)?;
+            }
+            self.cluster_entries_written += 1;
+            if self.options.cluster_entries > 0 && self.cluster_entries_written >= self.options.cluster_entries {
+                self.commit_cluster()?;
+            }
+            Ok(())
+        })();
+        if res.is_err() {
+            self.poisoned = true;
         }
-        for col in &mut self.columns {
-            col.flush_full_pages(&mut self.sink, &self.options)?;
-        }
-        self.cluster_entries_written += 1;
-        if self.options.cluster_entries > 0 && self.cluster_entries_written >= self.options.cluster_entries {
-            self.commit_cluster()?;
-        }
-        Ok(())
+        res
     }
 
     /// Append a columnar batch (one [`FieldData`] per top-level field, all of equal length).
     pub(crate) fn fill_batch(&mut self, columns: &[FieldData]) -> Result<(), WriteError> {
+        self.check_not_poisoned()?;
         if columns.len() != self.schema.top_fields.len() {
             return Err(WriteError::Invalid(format!(
                 "RNTuple {}: got {} FieldData columns, schema has {} top-level fields",
@@ -1088,33 +1113,41 @@ impl<S: RBlobSink> RNTupleWriter<S> {
         if n == 0 {
             return Ok(());
         }
-        let mut pos = 0usize;
-        while pos < n {
-            let take = if self.options.cluster_entries == 0 {
-                n - pos
-            } else {
-                let rem = self.options.cluster_entries.saturating_sub(self.cluster_entries_written);
-                let rem_usize = usize::try_from(rem).unwrap_or(usize::MAX).max(1);
-                (n - pos).min(rem_usize)
-            };
-            for (&fid, data) in self.schema.top_fields.iter().zip(columns) {
-                append_field_data_range(&self.schema, &mut self.columns, fid, data, pos, pos + take)?;
+        let mut opt_cursors = vec![0usize; self.schema.fields.len()];
+        let res = (|| -> Result<(), WriteError> {
+            let mut pos = 0usize;
+            while pos < n {
+                let take = if self.options.cluster_entries == 0 {
+                    n - pos
+                } else {
+                    let rem = self.options.cluster_entries.saturating_sub(self.cluster_entries_written);
+                    let rem_usize = usize::try_from(rem).unwrap_or(usize::MAX).max(1);
+                    (n - pos).min(rem_usize)
+                };
+                for (&fid, data) in self.schema.top_fields.iter().zip(columns) {
+                    append_field_data_range(&self.schema, &mut self.columns, &mut opt_cursors, fid, data, pos, pos + take)?;
+                }
+                for col in &mut self.columns {
+                    col.flush_full_pages(&mut self.sink, &self.options)?;
+                }
+                self.cluster_entries_written += take as u64;
+                pos += take;
+                if self.options.cluster_entries > 0 && self.cluster_entries_written >= self.options.cluster_entries {
+                    self.commit_cluster()?;
+                }
             }
-            for col in &mut self.columns {
-                col.flush_full_pages(&mut self.sink, &self.options)?;
-            }
-            self.cluster_entries_written += take as u64;
-            pos += take;
-            if self.options.cluster_entries > 0 && self.cluster_entries_written >= self.options.cluster_entries {
-                self.commit_cluster()?;
-            }
+            Ok(())
+        })();
+        if res.is_err() {
+            self.poisoned = true;
         }
-        Ok(())
+        res
     }
 
     /// Advance entry/cluster counters for an empty-schema (`0`-field) RNTuple in `O(clusters)` time,
     /// bounding the number of clusters to prevent hang/OOM on hostile entry counts with no backing data.
     pub(crate) fn fill_empty(&mut self, mut count: u64) -> Result<(), WriteError> {
+        self.check_not_poisoned()?;
         if !self.schema.top_fields.is_empty() {
             return Err(WriteError::Invalid(format!(
                 "RNTuple {}: fill_empty requires an empty schema, found {} top-level fields",
@@ -1144,73 +1177,94 @@ impl<S: RBlobSink> RNTupleWriter<S> {
                 self.name
             )));
         }
-        while count > 0 {
-            let rem = self.options.cluster_entries.saturating_sub(self.cluster_entries_written).max(1);
-            let take = count.min(rem);
-            self.cluster_entries_written = self
-                .cluster_entries_written
-                .checked_add(take)
-                .filter(|&n| n < (1u64 << 56))
-                .ok_or_else(|| WriteError::Invalid("cluster entry count exceeds 56-bit Format 1.0 limit".into()))?;
-            count -= take;
-            if self.cluster_entries_written >= self.options.cluster_entries {
-                self.commit_cluster()?;
+        let res = (|| -> Result<(), WriteError> {
+            while count > 0 {
+                let rem = self.options.cluster_entries.saturating_sub(self.cluster_entries_written).max(1);
+                let take = count.min(rem);
+                self.cluster_entries_written = self
+                    .cluster_entries_written
+                    .checked_add(take)
+                    .filter(|&n| n < (1u64 << 56))
+                    .ok_or_else(|| WriteError::Invalid("cluster entry count exceeds 56-bit Format 1.0 limit".into()))?;
+                count -= take;
+                if self.cluster_entries_written >= self.options.cluster_entries {
+                    self.commit_cluster()?;
+                }
             }
+            Ok(())
+        })();
+        if res.is_err() {
+            self.poisoned = true;
         }
-        Ok(())
+        res
     }
 
     /// Flush all buffered pages and close the current cluster (no-op if no entries were filled since the last commit).
     pub(crate) fn commit_cluster(&mut self) -> Result<(), WriteError> {
+        self.check_not_poisoned()?;
         if self.cluster_entries_written == 0 {
             return Ok(());
         }
         if self.cluster_entries_written >= (1u64 << 56) {
             return Err(WriteError::Invalid("cluster entry count exceeds 56-bit Format 1.0 limit".into()));
         }
-        for col in &mut self.columns {
-            col.flush_all(&mut self.sink, &self.options)?;
+        let res = (|| -> Result<(), WriteError> {
+            for col in &mut self.columns {
+                col.flush_all(&mut self.sink, &self.options)?;
+            }
+            let written_cols = self.columns.iter_mut().map(|c| c.take_cluster_column(self.compression_setting)).collect();
+            let first_entry = self.current_cluster_first_entry;
+            let entries = self.cluster_entries_written;
+            self.pending_clusters.push(PendingCluster { first_entry, entries, columns: written_cols });
+            self.current_cluster_first_entry = self
+                .current_cluster_first_entry
+                .checked_add(entries)
+                .ok_or_else(|| WriteError::Invalid("total RNTuple entry count overflows u64".into()))?;
+            self.cluster_entries_written = 0;
+            Ok(())
+        })();
+        if res.is_err() {
+            self.poisoned = true;
         }
-        let written_cols = self.columns.iter_mut().map(|c| c.take_cluster_column(self.compression_setting)).collect();
-        let first_entry = self.current_cluster_first_entry;
-        let entries = self.cluster_entries_written;
-        self.pending_clusters.push(PendingCluster { first_entry, entries, columns: written_cols });
-        self.current_cluster_first_entry = self
-            .current_cluster_first_entry
-            .checked_add(entries)
-            .ok_or_else(|| WriteError::Invalid("total RNTuple entry count overflows u64".into()))?;
-        self.cluster_entries_written = 0;
-        Ok(())
+        res
     }
 
     /// Commit any open cluster and write a page list envelope for all pending clusters as one cluster group (no-op if
     /// no uncommitted clusters exist).
     pub(crate) fn commit_cluster_group(&mut self) -> Result<(), WriteError> {
+        self.check_not_poisoned()?;
         self.commit_cluster()?;
         if self.pending_clusters.is_empty() {
             return Ok(());
         }
-        let clusters = std::mem::take(&mut self.pending_clusters);
-        let min_entry = clusters[0].first_entry;
-        let entry_span: u64 = clusters.iter().map(|c| c.entries).sum();
-        let n_clusters = u32::try_from(clusters.len()).map_err(|_| WriteError::Invalid("too many clusters in one group".into()))?;
-        let (pl_bytes, _) = encode_page_list(self.header_checksum, &clusters)?;
-        let pl_len = pl_bytes.len() as u64;
-        let packed = pack(&pl_bytes, self.options.compression, 0);
-        let pl_size = packed.len() as u64;
-        let pl_offset = self.sink.write_rblob(&packed, pl_bytes.len())?;
-        self.committed_groups.push(CommittedGroup {
-            min_entry,
-            entry_span,
-            clusters: n_clusters,
-            page_list_length: pl_len,
-            page_list: Locator { offset: pl_offset, size: pl_size },
-        });
-        Ok(())
+        let res = (|| -> Result<(), WriteError> {
+            let clusters = std::mem::take(&mut self.pending_clusters);
+            let min_entry = clusters[0].first_entry;
+            let entry_span: u64 = clusters.iter().map(|c| c.entries).sum();
+            let n_clusters = u32::try_from(clusters.len()).map_err(|_| WriteError::Invalid("too many clusters in one group".into()))?;
+            let (pl_bytes, _) = encode_page_list(self.header_checksum, &clusters)?;
+            let pl_len = pl_bytes.len() as u64;
+            let packed = pack(&pl_bytes, self.options.compression, 0);
+            let pl_size = packed.len() as u64;
+            let pl_offset = self.sink.write_rblob(&packed, pl_bytes.len())?;
+            self.committed_groups.push(CommittedGroup {
+                min_entry,
+                entry_span,
+                clusters: n_clusters,
+                page_list_length: pl_len,
+                page_list: Locator { offset: pl_offset, size: pl_size },
+            });
+            Ok(())
+        })();
+        if res.is_err() {
+            self.poisoned = true;
+        }
+        res
     }
 
     /// Commit any remaining cluster/group, write the footer envelope, and return `(anchor_object_bytes, sink)`.
     pub(crate) fn finish_anchor(mut self) -> Result<(Vec<u8>, S), WriteError> {
+        self.check_not_poisoned()?;
         self.commit_cluster_group()?;
         let (footer_bytes, _) = encode_footer(self.header_checksum, &self.committed_groups)?;
         let len_footer = footer_bytes.len() as u64;
@@ -1351,22 +1405,26 @@ fn encode_anchor(
 
 fn check_int_fits_column(ct: ColumnType, v: i128, field_name: &str) -> Result<(), WriteError> {
     use ColumnType::*;
-    let bounds: Option<(i128, i128)> = match ct {
-        Bit => None,
-        Byte | UInt8 => Some((0, u8::MAX as i128)),
-        Char | Int8 => Some((i8::MIN as i128, i8::MAX as i128)),
-        Int16 | SplitInt16 => Some((i16::MIN as i128, i16::MAX as i128)),
-        UInt16 | SplitUInt16 => Some((0, u16::MAX as i128)),
-        Int32 | SplitInt32 => Some((i32::MIN as i128, i32::MAX as i128)),
-        UInt32 | SplitUInt32 | Index32 | SplitIndex32 => Some((0, u32::MAX as i128)),
-        Int64 | SplitInt64 => Some((i64::MIN as i128, i64::MAX as i128)),
-        UInt64 | SplitUInt64 | Index64 | SplitIndex64 => Some((0, u64::MAX as i128)),
-        _ => None,
-    };
-    if let Some((lo, hi)) = bounds {
-        if v < lo || v > hi {
-            return Err(WriteError::Invalid(format!("field {field_name:?}: value {v} is out of range for {ct:?} column")));
+    let (lo, hi): (i128, i128) = match ct {
+        Bit => (0, 1),
+        Byte | UInt8 => (0, u8::MAX as i128),
+        Char | Int8 => (i8::MIN as i128, i8::MAX as i128),
+        Int16 | SplitInt16 => (i16::MIN as i128, i16::MAX as i128),
+        UInt16 | SplitUInt16 => (0, u16::MAX as i128),
+        Int32 | SplitInt32 => (i32::MIN as i128, i32::MAX as i128),
+        UInt32 | SplitUInt32 | Index32 | SplitIndex32 => (0, u32::MAX as i128),
+        Int64 | SplitInt64 => (i64::MIN as i128, i64::MAX as i128),
+        UInt64 | SplitUInt64 | Index64 | SplitIndex64 => (0, u64::MAX as i128),
+        other => {
+            return Err(WriteError::Invalid(format!(
+                "field {field_name:?}: column type {other:?} does not accept integer values"
+            )));
         }
+    };
+    if v < lo || v > hi {
+        return Err(WriteError::Invalid(format!(
+            "field {field_name:?}: value {v} is out of range for {ct:?} column"
+        )));
     }
     Ok(())
 }
@@ -1455,18 +1513,18 @@ fn validate_entry(schema: &CompiledSchema, fid: usize, val: &EntryValue) -> Resu
 }
 
 fn push_index_offset(col: &mut ColumnBuffer, count: u64, field_name: &str) -> Result<(), WriteError> {
-    col.cluster_offset = col
+    let new_offset = col
         .cluster_offset
         .checked_add(count)
         .ok_or_else(|| WriteError::Invalid(format!("field {field_name:?}: cluster offset overflow")))?;
-    if matches!(col.spec.column_type, ColumnType::Index32 | ColumnType::SplitIndex32) && col.cluster_offset > u32::MAX as u64 {
+    if matches!(col.spec.column_type, ColumnType::Index32 | ColumnType::SplitIndex32) && new_offset > u32::MAX as u64 {
         return Err(WriteError::Invalid(format!(
-            "field {field_name:?}: cluster offset {} exceeds 32-bit index column limit",
-            col.cluster_offset
+            "field {field_name:?}: cluster offset {new_offset} exceeds 32-bit index column limit",
         )));
     }
+    col.cluster_offset = new_offset;
     let Elements::Unsigned(ref mut v) = col.buf else { unreachable!("index column stores Unsigned") };
-    v.push(col.cluster_offset);
+    v.push(new_offset);
     Ok(())
 }
 
@@ -1719,6 +1777,7 @@ fn validate_field_data(schema: &CompiledSchema, fid: usize, data: &FieldData) ->
 fn append_field_data_range(
     schema: &CompiledSchema,
     cols: &mut [ColumnBuffer],
+    opt_cursors: &mut [usize],
     fid: usize,
     data: &FieldData,
     from: usize,
@@ -1822,23 +1881,24 @@ fn append_field_data_range(
             }
             let item_from = offsets[from] as usize;
             let item_to = offsets[to] as usize;
-            append_field_data_range(schema, cols, *item, items, item_from, item_to)
+            append_field_data_range(schema, cols, opt_cursors, *item, items, item_from, item_to)
         }
         (NodeKind::Optional { idx_col, item }, FieldData::Optional { valid, items }) => {
-            let item_from = valid[..from].iter().filter(|&&b| b).count();
+            let item_from = opt_cursors[fid];
             let mut present = 0usize;
             for &v in &valid[from..to] {
                 push_index_offset(&mut cols[*idx_col], v as u64, &f.name)?;
                 present += v as usize;
             }
-            append_field_data_range(schema, cols, *item, items, item_from, item_from + present)
+            opt_cursors[fid] = item_from + present;
+            append_field_data_range(schema, cols, opt_cursors, *item, items, item_from, item_from + present)
         }
         (NodeKind::Array { size, item }, FieldData::Array { items, .. }) => {
-            append_field_data_range(schema, cols, *item, items, from * *size, to * *size)
+            append_field_data_range(schema, cols, opt_cursors, *item, items, from * *size, to * *size)
         }
         (NodeKind::Record { children }, FieldData::Record { fields, .. }) => {
             for (&cid, (_, mdata)) in children.iter().zip(fields) {
-                append_field_data_range(schema, cols, cid, mdata, from, to)?;
+                append_field_data_range(schema, cols, opt_cursors, cid, mdata, from, to)?;
             }
             Ok(())
         }
@@ -1901,6 +1961,7 @@ impl<W: Write + Seek> RBlobSink for FileBlobSink<W> {
 /// Pages, envelopes, and `RBlob` keys are streamed sequentially to `W`, and on [`finish`](Self::finish) the
 /// `ROOT::RNTuple` anchor, `KeysList`, `StreamerInfo`, `FreeSegments`, top `TDirectory`, and 100-byte `TFile` header
 /// are finalized (automatically selecting 32-bit or 64-bit `TFile` headers based on final file size).
+#[must_use = "call finish() to finalize and flush the ROOT file"]
 pub struct RNTupleFileWriter<W: Write + Seek> {
     inner: RNTupleWriter<FileBlobSink<W>>,
     file_name: String,
@@ -1913,8 +1974,34 @@ pub struct RNTupleFileWriter<W: Write + Seek> {
     compress_setting: i32,
 }
 
+struct ValidatedFileWriterInputs {
+    compiled: CompiledSchema,
+    compression_setting: u32,
+    dt: u32,
+}
+
+fn validate_file_writer_inputs(
+    file_name: &str,
+    name: &str,
+    schema: &RNTupleSchema,
+    options: &RNTupleWriteOptions,
+) -> Result<ValidatedFileWriterInputs, WriteError> {
+    check_key_64("TFile", file_name, "")?;
+    check_key_64("ROOT::RNTuple", name, "")?;
+    let (compiled, compression_setting) = validate_writer_inputs(name, schema, options)?;
+    let dt = datime(options.time.unwrap_or_else(|| {
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
+    }))?;
+    Ok(ValidatedFileWriterInputs { compiled, compression_setting, dt })
+}
+
 impl RNTupleFileWriter<BufWriter<std::fs::File>> {
     /// Create or truncate the ROOT file at `path` and initialize an RNTuple named `name`.
+    ///
+    /// All metadata, schema, option, and timestamp validations run before `File::create(path)` so
+    /// invalid inputs never truncate or clobber an existing file on disk.
     pub fn create(
         path: impl AsRef<Path>,
         name: impl Into<String>,
@@ -1923,16 +2010,16 @@ impl RNTupleFileWriter<BufWriter<std::fs::File>> {
     ) -> Result<Self, WriteError> {
         let path = path.as_ref();
         let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = name.into();
+        let validated = validate_file_writer_inputs(&file_name, &name, &schema, &options)?;
         let file = std::fs::File::create(path)
             .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
-        Self::new(BufWriter::new(file), file_name, name, schema, options)
+        Self::from_validated(BufWriter::new(file), file_name, name, validated, options)
     }
 }
 
 fn validate_writer_inputs(name: &str, schema: &RNTupleSchema, options: &RNTupleWriteOptions) -> Result<(CompiledSchema, u32), WriteError> {
-    if name.is_empty() || name.contains('/') {
-        return Err(WriteError::Invalid(format!("RNTuple name {name:?} must be non-empty and contain no '/'")));
-    }
+    check_rntuple_identifier("RNTuple", name)?;
     let compression_setting = options.compression.setting()? as u32;
     if options.page_size == 0 || options.page_size > MAX_PAGE_SIZE {
         return Err(WriteError::Invalid(format!(
@@ -1947,7 +2034,7 @@ fn validate_writer_inputs(name: &str, schema: &RNTupleSchema, options: &RNTupleW
 impl<W: Write + Seek> RNTupleFileWriter<W> {
     /// Initialize a standalone ROOT `TFile` on `writer` (starting at byte 0) holding an RNTuple named `name`.
     pub fn new(
-        mut writer: W,
+        writer: W,
         file_name: impl Into<String>,
         name: impl Into<String>,
         schema: RNTupleSchema,
@@ -1955,15 +2042,19 @@ impl<W: Write + Seek> RNTupleFileWriter<W> {
     ) -> Result<Self, WriteError> {
         let file_name = file_name.into();
         let name = name.into();
-        check_key_64("TFile", &file_name, "")?;
-        check_key_64("ROOT::RNTuple", &name, "")?;
-        let (compiled, compression_setting) = validate_writer_inputs(&name, &schema, &options)?;
+        let validated = validate_file_writer_inputs(&file_name, &name, &schema, &options)?;
+        Self::from_validated(writer, file_name, name, validated, options)
+    }
+
+    fn from_validated(
+        mut writer: W,
+        file_name: String,
+        name: String,
+        validated: ValidatedFileWriterInputs,
+        options: RNTupleWriteOptions,
+    ) -> Result<Self, WriteError> {
+        let ValidatedFileWriterInputs { compiled, compression_setting, dt } = validated;
         let compress_setting = compression_setting as i32;
-        let dt = datime(options.time.unwrap_or_else(|| {
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map_or(0, |d| d.as_secs())
-        }))?;
         let uuid = options.uuid.unwrap_or_else(random_uuid);
 
         let top_kl = key_len_64("TFile", &file_name, "");
@@ -2187,4 +2278,33 @@ fn random_uuid() -> [u8; 16] {
     uuid[6] = (uuid[6] & 0x0f) | 0x40;
     uuid[8] = (uuid[8] & 0x3f) | 0x80;
     uuid
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn push_index_offset_is_atomic_on_u32_limit_and_overflow() {
+        let mut col = ColumnBuffer::new(
+            CompiledColumn {
+                column_type: ColumnType::Index32,
+                bits: 32,
+                field: 0,
+                storage: StorageKind::Unsigned,
+            },
+            64,
+        );
+        col.cluster_offset = u32::MAX as u64 - 2;
+        assert!(matches!(push_index_offset(&mut col, 5, "v"), Err(WriteError::Invalid(_))));
+        assert_eq!(col.cluster_offset, u32::MAX as u64 - 2, "cluster_offset must remain unchanged on error");
+        assert_eq!(col.buf.len(), 0);
+
+        // Exact boundary u32::MAX succeeds, then +1 fails without mutating cluster_offset.
+        push_index_offset(&mut col, 2, "v").unwrap();
+        assert_eq!(col.cluster_offset, u32::MAX as u64);
+        assert!(matches!(push_index_offset(&mut col, 1, "v"), Err(WriteError::Invalid(_))));
+        assert_eq!(col.cluster_offset, u32::MAX as u64);
+        assert_eq!(col.buf.len(), 1);
+    }
 }

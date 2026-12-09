@@ -709,9 +709,9 @@ fn wrong_classes_unsupported_versions_and_hostile_inputs_are_refused() {
     // Tree object branch out-of-range check
     let tree = file.tree("events").unwrap();
     let b_lv = tree.branch("lv").unwrap();
-    assert!(matches!(file.read_object_range(b_lv, -1, 2), Err(Error::Unsupported(_))));
-    assert!(matches!(file.read_object_range(b_lv, 5, 3), Err(Error::Unsupported(_))));
-    assert!(matches!(file.read_object_range(b_lv, 0, 13), Err(Error::Unsupported(_))));
+    assert!(matches!(file.read_object_range(b_lv, -1, 2), Err(Error::EntryOutOfRange { entry: -1, entries: 12 })));
+    assert!(matches!(file.read_object_range(b_lv, 5, 3), Err(Error::EntryOutOfRange { entry: 5, entries: 12 })));
+    assert!(matches!(file.read_object_range(b_lv, 0, 13), Err(Error::EntryOutOfRange { entry: 13, entries: 12 })));
 
     // Hostile member-wise container: class inheriting only from an empty base class must be refused!
     let base_el = StreamerElement {

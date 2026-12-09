@@ -39,7 +39,7 @@ pub(crate) fn read(r: &mut Reader, c: &mut Cursor, class: &str) -> Result<Object
             if version != 1 {
                 return Err(Error::Unsupported(format!("RooRefArray version {version}")));
             }
-            let mut object = Object { class: class.into(), version: 1, ..Object::default() };
+            let mut object = Object::new(class, 1);
             object.bases.push(r.trefarray(c)?);
             exact(c, end, class, version)?;
             Ok(object)
@@ -52,7 +52,7 @@ pub(crate) fn read(r: &mut Reader, c: &mut Cursor, class: &str) -> Result<Object
             if version != 1 {
                 return r.members(c, class, version, checksum, end);
             }
-            let mut object = Object { class: class.into(), version: 1, ..Object::default() };
+            let mut object = Object::new(class, 1);
             object.bases.push(r.class(c, "RooAbsBinning")?);
             object.members.push(("_xlo".into(), Value::Float(c.f64()?)));
             object.members.push(("_xhi".into(), Value::Float(c.f64()?)));
@@ -68,7 +68,7 @@ pub(crate) fn read(r: &mut Reader, c: &mut Cursor, class: &str) -> Result<Object
             if version != 1 {
                 return Err(Error::Unsupported(format!("{class} version {version} without a streamer info")));
             }
-            let mut object = Object { class: class.into(), version: 1, ..Object::default() };
+            let mut object = Object::new(class, 1);
             object.members.push(("_expr".into(), Value::Str(c.string()?)));
             object.members.push(("_cat".into(), Value::Object(Box::new(r.class(c, "RooCatType")?))));
             exact(c, end, class, version)?;
@@ -84,7 +84,7 @@ fn real_var(r: &mut Reader, c: &mut Cursor) -> Result<Object> {
     if !(1..=10).contains(&version) {
         return Err(Error::Unsupported(format!("RooRealVar version {version}")));
     }
-    let mut object = Object { class: "RooRealVar".into(), version: version as i32, ..Object::default() };
+    let mut object = Object::new("RooRealVar", version as i32);
     object.bases.push(r.class(c, "RooAbsRealLValue")?);
     if version == 1 {
         object.members.push(("fitMin".into(), Value::Float(c.f64()?)));
@@ -115,7 +115,7 @@ fn linked_list(r: &mut Reader, c: &mut Cursor) -> Result<Object> {
     if !(1..=3).contains(&version) {
         return Err(Error::Unsupported(format!("RooLinkedList version {version}")));
     }
-    let mut object = Object { class: "RooLinkedList".into(), version: version as i32, ..Object::default() };
+    let mut object = Object::new("RooLinkedList", version as i32);
     object.bases.push(r.tobject(c)?);
     let n = count(c, "RooLinkedList")?;
     if n > c.remaining() / 4 {
@@ -134,7 +134,7 @@ fn linked_list(r: &mut Reader, c: &mut Cursor) -> Result<Object> {
 
 fn category(r: &mut Reader, c: &mut Cursor) -> Result<Object> {
     let (version, checksum, end) = r.version(c, "RooCategory")?;
-    let mut object = Object { class: "RooCategory".into(), version, ..Object::default() };
+    let mut object = Object::new("RooCategory", version);
     match version {
         1 | 2 => {
             object.bases.push(r.class(c, "RooAbsCategoryLValue")?);
@@ -156,7 +156,7 @@ fn code_repo(c: &mut Cursor) -> Result<Object> {
     if !(1..=2).contains(&version) {
         return Err(Error::Unsupported(format!("{class} version {version}")));
     }
-    let mut object = Object { class: class.into(), version: version as i32, ..Object::default() };
+    let mut object = Object::new(class, version as i32);
     let maps: &[(&str, usize)] = if version == 2 { &[("classes", 3), ("relations", 2), ("headers", 2)] } else { &[("classes", 3), ("relations", 2)] };
     for &(name, strings) in maps {
         let n = count(c, class)?;
@@ -181,7 +181,7 @@ fn abs_binning(r: &mut Reader, c: &mut Cursor) -> Result<Object> {
     if !(1..=2).contains(&version) {
         return Err(Error::Unsupported(format!("RooAbsBinning version {version}")));
     }
-    let mut object = Object { class: "RooAbsBinning".into(), version: version as i32, ..Object::default() };
+    let mut object = Object::new("RooAbsBinning", version as i32);
     object.bases.push(if version == 1 { r.tobject(c)? } else { r.tnamed(c)? });
     object.bases.push(r.class(c, "RooPrintable")?);
     exact(c, end, "RooAbsBinning", version)?;
@@ -247,7 +247,7 @@ fn basket(r: &mut Reader, c: &mut Cursor) -> Result<Object> {
         r.charge(c, n)?;
         buffer = Some(c.bytes(n)?.to_vec());
     }
-    let mut object = Object { class: "TBasket".into(), version: version as i32, ..Object::default() };
+    let mut object = Object::new("TBasket", version as i32);
     object.members.push(("fKeylen".into(), Value::Int(key_len as i64)));
     object.members.push(("fNevBuf".into(), Value::Int(nev_buf as i64)));
     object.members.push(("fLast".into(), Value::Int(last as i64)));

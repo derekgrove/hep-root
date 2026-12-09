@@ -23,6 +23,7 @@ use crate::error::{Error, Result};
 use crate::file::RootFile;
 use crate::float_pack::FloatPack;
 use crate::source::ByteSource;
+use crate::streamer_info::{stl, types, ElementKind, StreamerElement, StreamerInfo};
 use crate::tree::{Branch, Tree};
 
 /// Maximum nesting depth supported for nested numeric `std::vector<...<T>...>` branches.
@@ -281,7 +282,7 @@ fn column(branch: &Branch) -> std::result::Result<(Kind, Layout), String> {
         "TLeafB" => if u { Kind::U8 } else { Kind::I8 },
         "TLeafS" => if u { Kind::U16 } else { Kind::I16 },
         "TLeafI" => if u { Kind::U32 } else { Kind::I32 },
-        "TLeafL" => if u { Kind::U64 } else { Kind::I64 },
+        "TLeafG" | "TLeafL" => if u { Kind::U64 } else { Kind::I64 },
         "TLeafF" => Kind::F32,
         "TLeafF16" => Kind::F32,
         "TLeafD" => Kind::F64,
@@ -299,11 +300,15 @@ fn column(branch: &Branch) -> std::result::Result<(Kind, Layout), String> {
                 8 | 9 => Kind::F64,
                 11 => Kind::U8,
                 12 => Kind::U16,
-                13 | 15 => Kind::U32,
+                13 => Kind::U32,
                 14 | 17 => Kind::U64,
+                15 => {
+                    return Err("streamer type 15 (TObject::fBits: variable-width when kIsReferenced is set) is not a fixed-width basic type".into());
+                }
                 18 => Kind::Bool,
                 other => {
                     let what = match other {
+                        41..=59 => " (a counted basic pointer with 1-byte isPresent prefix)",
                         61..=64 => " (an object)",
                         65 => " (a TString)",
                         66 | 67 => " (a TObject)",
@@ -469,16 +474,174 @@ fn strip_array_dims(name: &str) -> &str {
 
 fn leaf_range_title(title: &str, is_float16: bool) -> Option<&str> {
     let tag = if is_float16 { 'f' } else { 'd' };
-    if let Some((_, rest)) = title.split_once('/') {
-        if let Some(after) = rest.strip_prefix(tag) {
-            let after = after.trim_start();
-            if after.starts_with('[') {
-                return Some(after);
-            }
+    let candidate = title
+        .split_once('/')
+        .and_then(|(_, rest)| rest.strip_prefix(tag))
+        .unwrap_or(title);
+    candidate.contains('[').then_some(candidate)
+}
+
+/// Find the `StreamerInfo` for `class` (normalised) preferring an exact checksum, then an exact
+/// class version, then the first record for that class.
+fn lookup_streamer_info<'a>(
+    infos: &'a [StreamerInfo],
+    class: &str,
+    version: Option<i32>,
+    checksum: Option<u32>,
+) -> Option<&'a StreamerInfo> {
+    let norm = crate::members::normalise(class);
+    if let Some(sum) = checksum.filter(|&s| s != 0) {
+        if let Some(info) = infos.iter().find(|i| i.checksum == sum && crate::members::normalise(&i.class) == norm) {
+            return Some(info);
         }
     }
-    let trimmed = title.trim_start();
-    trimmed.starts_with('[').then_some(trimmed)
+    if let Some(ver) = version {
+        if let Some(info) = infos.iter().find(|i| i.version == ver && crate::members::normalise(&i.class) == norm) {
+            return Some(info);
+        }
+    }
+    infos.iter().find(|i| crate::members::normalise(&i.class) == norm)
+}
+
+/// Recursively resolve a member's `StreamerElement` across base classes and embedded structs
+/// (bounded to 32 levels to guard against cyclic `StreamerInfo` graphs).
+pub(crate) fn find_member_element<'a>(
+    infos: &'a [StreamerInfo],
+    class: &str,
+    version: Option<i32>,
+    checksum: Option<u32>,
+    member: &str,
+) -> Option<&'a StreamerElement> {
+    fn walk<'a>(
+        infos: &'a [StreamerInfo],
+        class: &str,
+        version: Option<i32>,
+        checksum: Option<u32>,
+        member: &str,
+        depth: usize,
+    ) -> Option<&'a StreamerElement> {
+        if depth > 32 || member.is_empty() {
+            return None;
+        }
+        let info = lookup_streamer_info(infos, class, version, checksum)?;
+        // 1. Direct member match.
+        if let Some(el) = info.elements.iter().find(|el| el.name == member) {
+            return Some(el);
+        }
+        // 2. Dotted path `head.tail` into an embedded object/base member.
+        if let Some((head, tail)) = member.split_once('.') {
+            for el in &info.elements {
+                if el.name == head {
+                    match el.kind {
+                        ElementKind::Base => {
+                            if let Some(found) = walk(infos, &el.name, el.base_version, None, tail, depth + 1) {
+                                return Some(found);
+                            }
+                        }
+                        ElementKind::Object | ElementKind::ObjectAny => {
+                            let sub_cls = el.type_name.trim_end_matches('*').trim();
+                            if let Some(found) = walk(infos, sub_cls, None, None, tail, depth + 1) {
+                                return Some(found);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        // 3. Recurse into base classes.
+        for el in &info.elements {
+            if el.kind == ElementKind::Base {
+                if let Some(found) = walk(infos, &el.name, el.base_version, None, member, depth + 1) {
+                    return Some(found);
+                }
+            }
+        }
+        None
+    }
+
+    if let Some(found) = walk(infos, class, version, checksum, member, 0) {
+        return Some(found);
+    }
+    // Strip leading parent-branch prefixes (e.g. `items.pt` -> `pt`, `parent.sub.x` -> `sub.x` -> `x`).
+    let mut rest = member;
+    while let Some((_, tail)) = rest.split_once('.') {
+        if let Some(found) = walk(infos, class, version, checksum, tail, 0) {
+            return Some(found);
+        }
+        rest = tail;
+    }
+    None
+}
+
+/// Whether `branch` is a scalar split STL member (`TBranchElement` with `fType == 0`,
+/// `fStreamerType == 300`, no sub-branches, single `TLeafElement` with `element_type == 300`,
+/// `len == 1`, `count.is_none()`).
+pub(crate) fn is_split_stl_candidate(branch: &Branch) -> bool {
+    if branch.kind != "TBranchElement"
+        || branch.element_type != 0
+        || branch.streamer_type != types::STL
+        || !branch.branches.is_empty()
+        || branch.class_name.is_empty()
+    {
+        return false;
+    }
+    let [leaf] = branch.leaves.as_slice() else { return false };
+    leaf.class == "TLeafElement" && leaf.element_type == types::STL && leaf.len == 1 && leaf.count.is_none()
+}
+
+/// Resolve the `StreamerElement` describing a split `TBranchElement` member.
+pub(crate) fn resolve_branch_element<'a>(infos: &'a [StreamerInfo], branch: &Branch) -> Option<&'a StreamerElement> {
+    if branch.class_name.is_empty() {
+        return None;
+    }
+    let ver = Some(branch.class_version);
+    let sum = (branch.checksum != 0).then_some(branch.checksum);
+    let bname = strip_array_dims(&branch.name);
+    find_member_element(infos, &branch.class_name, ver, sum, bname).or_else(|| {
+        branch
+            .leaves
+            .first()
+            .and_then(|l| find_member_element(infos, &branch.class_name, ver, sum, strip_array_dims(&l.name)))
+    })
+}
+
+/// If `branch` is a split `std::string` member (`fStreamerType == 300` whose `StreamerElement` is
+/// `TStreamerSTLstring` / `stl_type == 365`), returns `true`.
+pub(crate) fn split_stl_is_string(branch: &Branch, infos: &[StreamerInfo]) -> bool {
+    if !is_split_stl_candidate(branch) {
+        return false;
+    }
+    let Some(el) = resolve_branch_element(infos, branch) else {
+        return false;
+    };
+    el.kind == ElementKind::StlString || el.stl.is_some_and(|(st, _)| st == types::STL_STRING)
+}
+
+/// If `branch` is a split `std::vector<T>` member of a basic numeric type `T`, returns `Some(Kind)`.
+pub(crate) fn split_stl_vector_kind(branch: &Branch, infos: &[StreamerInfo]) -> Option<Kind> {
+    if !is_split_stl_candidate(branch) {
+        return None;
+    }
+    let el = resolve_branch_element(infos, branch)?;
+    if el.kind != ElementKind::Stl || el.stl.is_none_or(|(st, _)| st != stl::VECTOR) {
+        return None;
+    }
+    let inner = vector_element(&el.type_name)?;
+    basic(inner)
+}
+
+/// If `branch` is a split `std::vector<std::string>` / `std::vector<TString>` member, returns `Some(&type_name)`.
+pub(crate) fn split_stl_string_vector<'a>(branch: &Branch, infos: &'a [StreamerInfo]) -> Option<&'a str> {
+    if !is_split_stl_candidate(branch) {
+        return None;
+    }
+    let el = resolve_branch_element(infos, branch)?;
+    if el.kind != ElementKind::Stl || el.stl.is_none_or(|(st, _)| st != stl::VECTOR) {
+        return None;
+    }
+    let inner = vector_element(&el.type_name)?;
+    is_string_type_name(inner).then_some(el.type_name.as_str())
 }
 
 /// Resolve the [`FloatPack`] wire encoding for a `Float16_t` or `Double32_t` branch, consulting
@@ -507,13 +670,17 @@ pub(crate) fn resolve_float_pack<S: ByteSource>(file: &RootFile<S>, branch: &Bra
             .or_else(|| table.member_title(&branch.class_name, ver, sum, lname))
         {
             found = Some(t.to_string());
+        } else if let Ok(infos) = file.streamer_infos() {
+            if let Some(el) = resolve_branch_element(&infos, branch) {
+                found = Some(el.title.clone());
+            }
         }
     }
-    let title = match found.as_deref() {
-        Some(t) => t,
-        None if branch.title.trim_start().starts_with('[') => branch.title.as_str(),
-        None if leaf.title.trim_start().starts_with('[') => leaf.title.as_str(),
-        None => "",
+    let Some(title) = found.as_deref() else {
+        return Err(Error::Unsupported(format!(
+            "branch {}: compressed float streamer element not found for class {:?}",
+            branch.name, branch.class_name
+        )));
     };
     Ok(Some(FloatPack::from_title(title, is_float16)?))
 }
@@ -619,6 +786,16 @@ pub enum Shape {
 /// through `Tree::branch`; a branch that no path can single out (a sibling of the same name comes first) is
 /// `Unreadable`.
 pub fn inventory(tree: &Tree) -> Vec<BranchInfo> {
+    inventory_inner(tree, None)
+}
+
+/// Like [`inventory`], additionally consulting `infos` (`RootFile::streamer_infos`) to classify
+/// split STL struct members (`std::string`, `std::vector<T>`, `std::vector<std::string>`).
+pub fn inventory_with_streamers(tree: &Tree, infos: &[StreamerInfo]) -> Vec<BranchInfo> {
+    inventory_inner(tree, Some(infos))
+}
+
+fn inventory_inner(tree: &Tree, infos: Option<&[StreamerInfo]>) -> Vec<BranchInfo> {
     let walk = tree.walk();
     // What `Tree::branch` finds for a bare name: a top-level branch of that name, else the first one depth first.
     let mut named = HashMap::new();
@@ -646,11 +823,16 @@ pub fn inventory(tree: &Tree) -> Vec<BranchInfo> {
         let found = *first.entry(full.clone()).or_insert(i);
         paths.push(if named.get(branch.name.as_str()) == Some(&i) { (branch.name.clone(), true) } else { (full, found == i) });
     }
-    // A counter leaf belongs to the first branch that has it among its leaves.
-    let mut counters = HashMap::new();
+    // Map each counter leaf to its owning branch: by exact buffer displacement `at` first (so sibling
+    // split structs with identical counter leaf names never collide), falling back to leaf name.
+    let mut counters_by_at = HashMap::new();
+    let mut counters_by_name = HashMap::new();
     for (i, (_, branch)) in walk.iter().enumerate() {
         for leaf in &branch.leaves {
-            counters.entry(leaf.name.as_str()).or_insert(i);
+            if leaf.at != 0 {
+                counters_by_at.entry(leaf.at).or_insert(i);
+            }
+            counters_by_name.entry(leaf.name.as_str()).or_insert(i);
         }
     }
     let mut out = Vec::with_capacity(walk.len());
@@ -676,6 +858,12 @@ pub fn inventory(tree: &Tree) -> Vec<BranchInfo> {
                     (type_name, Shape::String)
                 } else if crate::strings::is_string_vector(branch) {
                     (branch.class_name.clone(), Shape::VectorString)
+                } else if infos.is_some_and(|st| split_stl_is_string(branch, st)) {
+                    ("string".to_string(), Shape::String)
+                } else if let Some(kind) = infos.and_then(|st| split_stl_vector_kind(branch, st)) {
+                    (format!("vector<{}>", kind.name()), Shape::Vector(kind))
+                } else if let Some(tname) = infos.and_then(|st| split_stl_string_vector(branch, st)) {
+                    (tname.to_string(), Shape::VectorString)
                 } else if unsplit_object(branch) && branch.branches.is_empty() && !branch.class_name.trim().is_empty() {
                     let class = branch.class_name.trim();
                     if let Some(element) = vector_element(class) {
@@ -703,9 +891,17 @@ pub fn inventory(tree: &Tree) -> Vec<BranchInfo> {
             Ok((kind, Layout::Plain)) => {
                 let leaf = branch.leaves.first();
                 // The path of the branch holding the counter leaf (`nJet` for uproot and NanoAOD, where leaf and branch
-                // share the name; `mus` for the leaf `mus_` of a split TClonesArray), else the leaf's name; a split
-                // member without one is counted by its collection.
-                let counter = leaf.and_then(|l| l.count.as_deref()).map(|name| counters.get(name).map_or(name.to_string(), |&c| paths[c].0.clone()))
+                // share the name; `mus` for the leaf `mus_` of a split TClonesArray), matched by exact leaf offset
+                // first so sibling split structs with identical counter leaf names never collide; a split member
+                // without one is counted by its collection.
+                let counter = leaf
+                    .and_then(|l| {
+                        let idx = l
+                            .leaf_count_at
+                            .and_then(|at| counters_by_at.get(&at).copied())
+                            .or_else(|| l.count.as_deref().and_then(|name| counters_by_name.get(name).copied()));
+                        idx.map(|c| paths[c].0.clone()).or_else(|| l.count.clone())
+                    })
                     .or_else(|| split_member.then(|| parent[i].map(|p| paths[p].0.clone())).flatten());
                 match (counter, leaf.map_or(1, |l| l.len.max(1) as usize)) {
                     (Some(counter), 1) => (format!("{}[{counter}]", kind.name()), Shape::Jagged { counter }),
@@ -772,10 +968,22 @@ pub fn u32_items(item: &[u8]) -> Vec<u32> {
 
 impl<S: ByteSource> RootFile<S> {
     /// Every value of one entry of a basic-type branch, compressed float (`Float16_t` / `Double32_t`),
-    /// or `std::vector` of a basic type, as `f64` (exact for every type but 64-bit integers above 2^53;
-    /// use `read_u64` for those).
+    /// or `std::vector` of a basic type (unsplit or split struct member), as `f64` (exact for every
+    /// type but 64-bit integers above 2^53; use `read_u64` for those).
     pub fn read_values(&self, branch: &Branch, entry: i64) -> Result<Vec<f64>> {
-        let (kind, layout) = column(branch).map_err(|why| refused(branch, why))?;
+        let (kind, layout) = match column(branch) {
+            Ok(col) => col,
+            Err(why) => {
+                if is_split_stl_candidate(branch) {
+                    let infos = self.streamer_infos()?;
+                    if let Some(kind) = split_stl_vector_kind(branch, &infos) {
+                        let bytes = self.read_entry(branch, entry)?;
+                        return vector_values(kind, &bytes);
+                    }
+                }
+                return Err(refused(branch, why));
+            }
+        };
         let bytes = self.read_entry(branch, entry)?;
         if let Some(pack) = resolve_float_pack(self, branch)? {
             let width = pack.wire_size();
@@ -943,7 +1151,17 @@ mod tests {
         b.class_name = class.into();
         b.element_type = element_type;
         b.streamer_type = streamer_type;
-        b.leaves = vec![crate::tree::Leaf { name: "b".into(), title: String::new(), class: leaf.0.into(), len: 1, unsigned: false, element_type: leaf.1, count: None }];
+        b.leaves = vec![crate::tree::Leaf {
+            name: "b".into(),
+            title: String::new(),
+            class: leaf.0.into(),
+            len: 1,
+            unsigned: false,
+            element_type: leaf.1,
+            count: None,
+            at: 0,
+            leaf_count_at: None,
+        }];
         b
     }
 
@@ -1098,5 +1316,153 @@ mod tests {
         let mut retyped = rows.clone();
         retyped[1].type_name = "float".into();
         assert_ne!(a, signature("KUAnalysis", &retyped));
+    }
+
+    #[test]
+    fn tleafg_supports_signed_and_unsigned_64bit_integers() {
+        let mut signed = branch("TBranch", "", 0, -1, ("TLeafG", -1));
+        assert_eq!((Kind::of(&signed).unwrap(), layout(&signed)), (Kind::I64, Layout::Plain));
+        assert_eq!(values(Kind::of(&signed).unwrap(), &(-5_000_000_000i64).to_be_bytes()).unwrap(), vec![-5_000_000_000.0]);
+        assert!(integer(&signed, &(-5_000_000_000i64).to_be_bytes()).is_err());
+        assert_eq!(integer(&signed, &5_000_000_000i64.to_be_bytes()).unwrap(), 5_000_000_000);
+
+        signed.leaves[0].unsigned = true;
+        assert_eq!((Kind::of(&signed).unwrap(), layout(&signed)), (Kind::U64, Layout::Plain));
+        assert_eq!(integer(&signed, &u64::MAX.to_be_bytes()).unwrap(), u64::MAX);
+    }
+
+    #[test]
+    fn kbits_and_koffsetp_are_refused_safely() {
+        // fType == 15 (kBits) and 35 (kOffsetL + kBits) can append a 2-byte pidf when kIsReferenced is set.
+        for code in [15, 35] {
+            let b = branch("TBranchElement", "TObject", 0, code, ("TLeafElement", code));
+            let err = Kind::of(&b).unwrap_err().to_string();
+            assert!(err.contains("TObject::fBits"), "code {code}: {err}");
+        }
+        // kOffsetP + kFloat (45): T* //[n] has a 1-byte isPresent prefix before elements.
+        let ptr = branch("TBranchElement", "S", 0, 45, ("TLeafElement", 45));
+        let err = Kind::of(&ptr).unwrap_err().to_string();
+        assert!(err.contains("isPresent"), "{err}");
+    }
+
+    #[test]
+    fn sibling_split_structs_with_same_counter_leaf_name_do_not_collide() {
+        // Two sibling split structs `a` and `b`, each holding counter leaf `n` (at distinct buffer
+        // displacements 1000 and 2000) and counted leaf `vals` referencing its own struct's `n`.
+        let make_struct = |parent_name: &str, n_at: u64, v_at: u64| -> Branch {
+            let mut parent = branch("TBranchElement", "S", 0, -1, ("TLeafElement", -1));
+            parent.name = parent_name.into();
+            let mut b_n = branch("TBranchElement", "S", 0, 6, ("TLeafElement", 6));
+            b_n.name = "n".into();
+            b_n.leaves[0].name = "n".into();
+            b_n.leaves[0].at = n_at;
+            let mut b_v = branch("TBranchElement", "S", 0, 5, ("TLeafElement", 5));
+            b_v.name = "vals".into();
+            b_v.leaves[0].name = "vals".into();
+            b_v.leaves[0].at = v_at;
+            b_v.leaves[0].count = Some("n".into());
+            b_v.leaves[0].leaf_count_at = Some(n_at);
+            parent.branches = vec![b_n, b_v];
+            parent
+        };
+        let mut tree = crate::tree::Tree::with_branches("T", &[]);
+        tree.branches = vec![make_struct("a", 1000, 1100), make_struct("b", 2000, 2100)];
+        let inv = inventory(&tree);
+        // `a/n` gets bare path `"n"`, `b/n` gets disambiguated `"b/n"`.
+        // `a/vals` (bare `"vals"`) must point to `"n"`, while `b/vals` MUST point to `"b/n"` (not `"n"`!).
+        let a_vals = inv.iter().find(|b| b.path == "vals").unwrap();
+        let b_vals = inv.iter().find(|b| b.path == "b/vals").unwrap();
+        assert_eq!(a_vals.shape, Shape::Jagged { counter: "n".into() });
+        assert_eq!(b_vals.shape, Shape::Jagged { counter: "b/n".into() });
+    }
+
+    #[test]
+    fn inventory_with_streamers_and_recursive_member_element_lookup() {
+        let mk_el = |kind, name: &str, code, tname: &str, title: &str, stl_info| StreamerElement {
+            kind,
+            name: name.into(),
+            title: title.into(),
+            type_code: code,
+            type_name: tname.into(),
+            size: 0,
+            array_length: 0,
+            array_dim: 0,
+            max_index: [0; 5],
+            counter: None,
+            base_version: Some(1),
+            stl: stl_info,
+        };
+        let infos = vec![
+            StreamerInfo {
+                class: "Base".into(),
+                version: 1,
+                checksum: 11,
+                elements: vec![mk_el(ElementKind::BasicType, "base_d32", types::DOUBLE32, "Double32_t", "[-5, 5, 16]", None)],
+            },
+            StreamerInfo {
+                class: "Inner".into(),
+                version: 1,
+                checksum: 22,
+                elements: vec![mk_el(ElementKind::BasicType, "inner_f16", types::FLOAT16, "Float16_t", "[0, 100, 12]", None)],
+            },
+            StreamerInfo {
+                class: "Derived".into(),
+                version: 1,
+                checksum: 33,
+                elements: vec![
+                    mk_el(ElementKind::Base, "Base", types::BASE, "BASE", "", None),
+                    mk_el(ElementKind::ObjectAny, "sub", types::ANY, "Inner", "", None),
+                    mk_el(ElementKind::StlString, "s", types::STL, "string", "", Some((types::STL_STRING, types::STL_STRING))),
+                    mk_el(ElementKind::Stl, "vf", types::STL, "vector<float>", "", Some((stl::VECTOR, types::FLOAT))),
+                    mk_el(ElementKind::Stl, "vs", types::STL, "vector<string>", "", Some((stl::VECTOR, types::STL_STRING))),
+                    mk_el(ElementKind::Stl, "mp", types::STL, "map<int,int>", "", Some((stl::MAP, types::INT))),
+                ],
+            },
+            // Cyclic StreamerInfo to verify recursion depth cap never overflows the stack
+            StreamerInfo {
+                class: "Cycle".into(),
+                version: 1,
+                checksum: 44,
+                elements: vec![mk_el(ElementKind::Base, "Cycle", types::BASE, "BASE", "", None)],
+            },
+        ];
+
+        // Recursive lookup finds base-class member, embedded-struct member, and terminates on cycles
+        assert_eq!(find_member_element(&infos, "Derived", Some(1), Some(33), "base_d32").unwrap().title, "[-5, 5, 16]");
+        assert_eq!(find_member_element(&infos, "Derived", Some(1), Some(33), "sub.inner_f16").unwrap().title, "[0, 100, 12]");
+        assert_eq!(find_member_element(&infos, "Derived", Some(1), Some(33), "parent.sub.inner_f16").unwrap().title, "[0, 100, 12]");
+        assert!(find_member_element(&infos, "Cycle", Some(1), Some(44), "missing").is_none());
+
+        // Inventory with streamers classifies split STL members cleanly while bare inventory stays conservative
+        let mk_stl = |name: &str| {
+            let mut b = branch("TBranchElement", "Derived", 0, types::STL, ("TLeafElement", types::STL));
+            b.name = name.into();
+            b.leaves[0].name = name.into();
+            b.class_version = 1;
+            b.checksum = 33;
+            b
+        };
+        let mut tree = crate::tree::Tree::with_branches("T", &[]);
+        tree.branches = vec![mk_stl("s"), mk_stl("vf"), mk_stl("vs"), mk_stl("mp")];
+
+        let bare = inventory(&tree);
+        assert!(bare.iter().all(|b| matches!(b.shape, Shape::Unreadable { .. })));
+
+        let rich = inventory_with_streamers(&tree, &infos);
+        assert_eq!(rich[0].shape, Shape::String);
+        assert_eq!(rich[1].shape, Shape::Vector(Kind::F32));
+        assert_eq!(rich[2].shape, Shape::VectorString);
+        assert!(matches!(rich[3].shape, Shape::Unreadable { .. }));
+    }
+
+    #[test]
+    fn resolve_float_pack_refuses_split_tleaf_element_missing_from_streamer_table() {
+        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/tree_v05.root");
+        let file = RootFile::open(crate::source::LocalFile::open(path).unwrap()).unwrap();
+        let mut missing = branch("TBranchElement", "NonExistentClass", 0, types::DOUBLE32, ("TLeafElement", types::DOUBLE32));
+        missing.name = "x".into();
+        missing.leaves[0].name = "x".into();
+        let err = resolve_float_pack(&file, &missing).unwrap_err();
+        assert!(matches!(err, Error::Unsupported(ref m) if m.contains("NonExistentClass")), "{err:?}");
     }
 }

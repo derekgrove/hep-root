@@ -13,6 +13,8 @@ use std::io::{BufRead, BufReader, Read};
 pub struct Part {
     /// Starting byte offset within the remote file.
     pub offset: u64,
+    /// Total file size reported by the part's `Content-Range` header (`bytes a-b/total`), if known.
+    pub total: Option<u64>,
     /// Exact payload bytes starting at `offset`.
     pub bytes: Vec<u8>,
 }
@@ -186,7 +188,7 @@ pub fn parse_parts(
             Some(_) => return Err("response body is not valid multipart/byteranges".into()),
         }
 
-        let mut span: Option<(u64, u64)> = None;
+        let mut span: Option<(u64, u64, Option<u64>)> = None;
         let mut header_lines = 0usize;
         while let Some(header) = read_bounded_line(&mut reader)?.filter(|h| !h.is_empty()) {
             header_lines += 1;
@@ -195,16 +197,19 @@ pub fn parse_parts(
             }
             if let Some((name, value)) = header.split_once(':') {
                 if name.trim().eq_ignore_ascii_case("content-range") {
-                    if let Some(ContentRange::Span { offset, length, .. }) =
-                        parse_content_range(value)
+                    if let Some(ContentRange::Span {
+                        offset,
+                        length,
+                        total,
+                    }) = parse_content_range(value)
                     {
-                        span = Some((offset, length));
+                        span = Some((offset, length, total));
                     }
                 }
             }
         }
 
-        let (offset, length) = span
+        let (offset, length, total) = span
             .ok_or_else(|| "multipart part is missing a valid Content-Range header".to_string())?;
         payload_total = payload_total.saturating_add(length);
         if payload_total > max_payload || parts.len() >= MAX_PARTS {
@@ -224,7 +229,11 @@ pub fn parse_parts(
                 bytes.len()
             ));
         }
-        parts.push(Part { offset, bytes });
+        parts.push(Part {
+            offset,
+            total,
+            bytes,
+        });
     }
 }
 
@@ -321,6 +330,7 @@ mod tests {
             decoded[0],
             Part {
                 offset: 10,
+                total: Some(10_000),
                 bytes: b"hello".to_vec()
             }
         );
@@ -328,6 +338,7 @@ mod tests {
             decoded[1],
             Part {
                 offset: 500,
+                total: Some(10_000),
                 bytes: tricky.to_vec()
             }
         );
@@ -335,19 +346,28 @@ mod tests {
             decoded[2],
             Part {
                 offset: 0,
+                total: Some(10_000),
                 bytes: vec![0, 255, 10, 13]
             }
         );
 
-        // Case-insensitive `Bytes` unit inside multipart part headers.
-        let mixed_case = b"--BOUND\r\nContent-Range: Bytes 10-14/100\r\n\r\nhello\r\n--BOUND--\r\n";
-        let decoded2 = parse_parts(&mixed_case[..], "BOUND", 5).unwrap();
+        // Case-insensitive `Bytes` unit inside multipart part headers and unknown `*` total.
+        let mixed_case = b"--BOUND\r\nContent-Range: Bytes 10-14/100\r\n\r\nhello\r\n--BOUND\r\nContent-Range: bytes 0-1/*\r\n\r\nhi\r\n--BOUND--\r\n";
+        let decoded2 = parse_parts(&mixed_case[..], "BOUND", 7).unwrap();
         assert_eq!(
             decoded2,
-            vec![Part {
-                offset: 10,
-                bytes: b"hello".to_vec()
-            }]
+            vec![
+                Part {
+                    offset: 10,
+                    total: Some(100),
+                    bytes: b"hello".to_vec()
+                },
+                Part {
+                    offset: 0,
+                    total: None,
+                    bytes: b"hi".to_vec()
+                }
+            ]
         );
     }
 

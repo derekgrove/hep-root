@@ -14,6 +14,16 @@ use crate::file::{parse_key, Key, RootFile};
 use crate::decompress::decompress;
 use crate::source::ByteSource;
 
+/// A branch stored in a `TTree` whose class is not `TBranch` or `TBranchElement`
+/// (e.g. `TBranchObject`, `TBranchSTL`, `TBranchClones`, `TBranchRef`), surfaced
+/// on [`Tree::unread_branches`] rather than silently discarded.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnreadBranch {
+    pub name: String,
+    pub class_name: String,
+    pub reason: String,
+}
+
 #[derive(Debug, Clone)]
 pub struct Tree {
     pub name: String,
@@ -21,6 +31,15 @@ pub struct Tree {
     pub version: u16,
     pub entries: i64,
     pub branches: Vec<Branch>,
+    /// Branches in `fBranches` (at any nesting depth) whose class is not `TBranch` or
+    /// `TBranchElement` and were therefore skipped while parsing the tree.
+    pub unread_branches: Vec<UnreadBranch>,
+    /// `TTree::fAutoFlush` (0 for `TTree` versions before 18).
+    pub auto_flush: i64,
+    /// `TTree::fClusterRangeEnd` (empty for `TTree` versions before 19 or when unwritten).
+    pub cluster_range_end: Vec<i64>,
+    /// `TTree::fClusterSize` (empty for `TTree` versions before 19 or when unwritten).
+    pub cluster_size: Vec<i64>,
     /// A custom ntuple opened through a branch mapping: canonical NanoAOD-style name → stored branch path. When set,
     /// `branch` looks names up here only (strictly), so readers written for NanoAOD see exactly what the mapping
     /// provides; `stored_branch` still finds the stored branches by their own names.
@@ -86,6 +105,10 @@ pub struct Leaf {
     /// The name of the leaf counting this one's values (`fLeafCount`): `nJet` for `Jet_pt[nJet]/F`, `mus_` for the
     /// members of a split TClonesArray `mus`; `None` for a scalar or fixed-size leaf.
     pub count: Option<String>,
+    /// Buffer displacement tag (`at`) of this leaf inside the `TTree` record, or `0` when constructed synthetically.
+    pub at: u64,
+    /// Buffer displacement tag of the counter leaf referenced by `fLeafCount`, when resolved.
+    pub leaf_count_at: Option<u64>,
 }
 
 impl Tree {
@@ -124,7 +147,18 @@ impl Tree {
                 element_id: -1,
             }
         };
-        Tree { name: name.into(), title: String::new(), version: 20, entries: 1, branches: names.iter().map(|n| branch(n)).collect(), aliases: None }
+        Tree {
+            name: name.into(),
+            title: String::new(),
+            version: 20,
+            entries: 1,
+            branches: names.iter().map(|n| branch(n)).collect(),
+            unread_branches: Vec::new(),
+            auto_flush: 0,
+            cluster_range_end: Vec::new(),
+            cluster_size: Vec::new(),
+            aliases: None,
+        }
     }
 
     /// A branch by name (`stored_branch`), or, when the tree has `aliases` (a custom ntuple opened through a branch
@@ -566,6 +600,9 @@ impl BasketCache {
     }
 
     pub fn insert(&self, position: u64, basket: Arc<Basket>) {
+        if basket.data.len() > MAX_BASKET_CACHE_BYTES {
+            return;
+        }
         let mut inner = self.inner.lock().expect("basket cache lock");
         inner.bytes += basket.data.len();
         if let Some((old, last)) = inner.map.insert(position, (basket, 0)) {
@@ -670,8 +707,34 @@ fn read_object_any(c: &mut Cursor, refs: &mut Refs) -> Result<Element> {
     Ok(Element::Object { class, end, at })
 }
 
-/// Parse a `TObjArray` of branches; other element classes are skipped.
-fn parse_branch_array(c: &mut Cursor, refs: &mut Refs, depth: usize) -> Result<Vec<Branch>> {
+/// Best-effort read of the `TNamed` name of an unsupported branch subclass (e.g. `TBranchObject`,
+/// `TBranchClones`, `TBranchSTL`, `TBranchRef`) without disturbing the caller's cursor.
+fn peek_unread_branch_name(c: &Cursor, end: usize) -> String {
+    let mut probe = c.clone();
+    if probe.version().is_err() || probe.pos() > end {
+        return String::new();
+    }
+    // Most branch subclasses (TBranchObject, TBranchClones, TBranchSTL, TBranchRef) embed a `TBranch`
+    // base record whose first member is `TNamed`.
+    let mut base_probe = probe.clone();
+    if base_probe.version().is_ok() && base_probe.pos() <= end {
+        if let Ok((name, _)) = base_probe.tnamed() {
+            if base_probe.pos() <= end && !name.is_empty() {
+                return name;
+            }
+        }
+    }
+    // Fallback for objects deriving directly from `TNamed`.
+    if let Ok((name, _)) = probe.tnamed() {
+        if probe.pos() <= end && !name.is_empty() {
+            return name;
+        }
+    }
+    String::new()
+}
+
+/// Parse a `TObjArray` of branches; unsupported branch classes are recorded in `unread` and skipped by byte count.
+fn parse_branch_array(c: &mut Cursor, refs: &mut Refs, depth: usize, unread: &mut Vec<UnreadBranch>) -> Result<Vec<Branch>> {
     if depth > MAX_TREE_DEPTH {
         return Err(c.error(format!("branches nested deeper than {MAX_TREE_DEPTH} levels")));
     }
@@ -689,7 +752,11 @@ fn parse_branch_array(c: &mut Cursor, refs: &mut Refs, depth: usize) -> Result<V
             Element::Null | Element::Reference(_) => {}
             Element::Object { class, end, .. } => {
                 if class == "TBranch" || class == "TBranchElement" {
-                    out.push(parse_branch(c, refs, &class, end, depth + 1)?);
+                    out.push(parse_branch(c, refs, &class, end, depth + 1, unread)?);
+                } else {
+                    let name = peek_unread_branch_name(c, end);
+                    let reason = format!("branch class {class} is not supported (only TBranch and TBranchElement are read)");
+                    unread.push(UnreadBranch { name, class_name: class, reason });
                 }
                 c.seek(end)?;
             }
@@ -701,7 +768,7 @@ fn parse_branch_array(c: &mut Cursor, refs: &mut Refs, depth: usize) -> Result<V
     Ok(out)
 }
 
-fn parse_branch(c: &mut Cursor, refs: &mut Refs, class: &str, end: usize, depth: usize) -> Result<Branch> {
+fn parse_branch(c: &mut Cursor, refs: &mut Refs, class: &str, end: usize, depth: usize, unread: &mut Vec<UnreadBranch>) -> Result<Branch> {
     let element = class == "TBranchElement";
     let outer = c.version()?;
     let (kind_version, branch_version) = if element {
@@ -732,7 +799,7 @@ fn parse_branch(c: &mut Cursor, refs: &mut Refs, class: &str, end: usize, depth:
     let first_entry = c.i64()?;
     let tot_bytes = c.i64()?;
     let zip_bytes = c.i64()?;
-    let branches = parse_branch_array(c, refs, depth)?;
+    let branches = parse_branch_array(c, refs, depth, unread)?;
     let leaves = parse_leaf_array(c, refs)?;
     let (mut embedded, kept_unread) = parse_basket_array(c, refs, write_basket.max(0) as usize, &name)?;
     if max_baskets < 0 {
@@ -850,7 +917,11 @@ fn read_leaf(c: &mut Cursor, refs: &mut Refs, depth: usize) -> Result<Option<Lea
     let _is_range = c.u8()?;
     let unsigned = c.u8()? != 0;
     // fLeafCount: the counter leaf, written in full the first time and as a reference after that.
-    let count = read_leaf(c, refs, depth + 1)?.map(|counter| counter.name);
+    let counter_leaf = read_leaf(c, refs, depth + 1)?;
+    let (count, leaf_count_at) = match counter_leaf {
+        Some(counter) => (Some(counter.name), (counter.at != 0).then_some(counter.at)),
+        None => (None, None),
+    };
     let mut element_type = -1;
     if class == "TLeafElement" {
         if let Some(base_end) = base.end {
@@ -860,7 +931,7 @@ fn read_leaf(c: &mut Cursor, refs: &mut Refs, depth: usize) -> Result<Option<Lea
         element_type = c.i32()?;
     }
     c.seek(end)?;
-    let leaf = Leaf { name, title, class, len, unsigned, element_type, count };
+    let leaf = Leaf { name, title, class, len, unsigned, element_type, count, at, leaf_count_at };
     refs.leaves.insert(at, leaf.clone());
     Ok(Some(leaf))
 }
@@ -988,24 +1059,37 @@ pub fn parse_tree(object: &[u8], origin: u64) -> Result<Tree> {
     let _max_entry_loop = c.i64()?;
     let _max_virtual_size = c.i64()?;
     let _auto_save = c.i64()?;
-    if version >= 18 {
-        let _auto_flush = c.i64()?;
-    }
+    let auto_flush = if version >= 18 { c.i64()? } else { 0 };
     let _estimate = c.i64()?;
-    if version >= 19 {
+    let (cluster_range_end, cluster_size) = if version >= 19 {
         if n_cluster_range < 0 {
             return Err(c.error(format!("negative fNClusterRange {n_cluster_range}")));
         }
         let has_end = c.u8()?;
-        let _cluster_range_end = if has_end != 0 { c.i64_array(n_cluster_range as usize)? } else { Vec::new() };
+        let ends = if has_end != 0 { c.i64_array(n_cluster_range as usize)? } else { Vec::new() };
         let has_size = c.u8()?;
-        let _cluster_size = if has_size != 0 { c.i64_array(n_cluster_range as usize)? } else { Vec::new() };
-    }
+        let sizes = if has_size != 0 { c.i64_array(n_cluster_range as usize)? } else { Vec::new() };
+        (ends, sizes)
+    } else {
+        (Vec::new(), Vec::new())
+    };
     if version >= 20 {
         c.skip_versioned("TIOFeatures")?;
     }
-    let branches = parse_branch_array(&mut c, &mut refs, 0)?;
-    Ok(Tree { name, title, version, entries, branches, aliases: None })
+    let mut unread_branches = Vec::new();
+    let branches = parse_branch_array(&mut c, &mut refs, 0, &mut unread_branches)?;
+    Ok(Tree {
+        name,
+        title,
+        version,
+        entries,
+        branches,
+        unread_branches,
+        auto_flush,
+        cluster_range_end,
+        cluster_size,
+        aliases: None,
+    })
 }
 
 #[cfg(test)]

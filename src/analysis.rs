@@ -69,6 +69,8 @@ pub struct Parameter {
     pub class_name: String,
     pub name: String,
     pub value: ParameterValue,
+    /// `TObject::fBits` (carrying e.g. `TParameter::fMergeMode` in bits 19–22).
+    pub bits: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -118,7 +120,7 @@ pub fn parse_parameter(class: &str, object: &[u8], origin: u64) -> Result<Parame
     if !(1..=2).contains(&version) {
         return Err(Error::Unsupported(format!("{class} class version {version}")));
     }
-    tobject(&mut c)?;
+    let (_, bits) = tobject(&mut c)?;
     let name = c.string()?;
     let value = match kind {
         ParamKind::Bool => ParameterValue::Bool(c.u8()? != 0),
@@ -134,7 +136,7 @@ pub fn parse_parameter(class: &str, object: &[u8], origin: u64) -> Result<Parame
         ParamKind::F64 => ParameterValue::Float(c.f64()?),
     };
     exact(&mut c, end, class, version)?;
-    Ok(Parameter { class_name: class.to_string(), name, value })
+    Ok(Parameter { class_name: class.to_string(), name, value, bits })
 }
 
 // ---------------------------------------------------------------------------
@@ -645,6 +647,10 @@ fn parse_att_axis(c: &mut Cursor) -> Result<AxisAttributes> {
     Ok(a)
 }
 
+/// Maximum uniform bin count accepted on a `THn`/`THnSparse` axis when `fXbins` is empty,
+/// preventing hostile empty N-dimensional histograms from causing unbounded allocations in [`Axis::bin_edges`].
+pub const MAX_SPARSE_AXIS_BINS: usize = 16_777_216;
+
 /// Parse a `TAxis` (versions 6 to 10; versions 9 and 10 read whole with labels).
 fn parse_taxis(c: &mut Cursor) -> Result<Axis> {
     let (version, end) = counted_version(c, "TAxis")?;
@@ -661,6 +667,11 @@ fn parse_taxis(c: &mut Cursor) -> Result<Axis> {
     let min = c.f64()?;
     let max = c.f64()?;
     let edges = array_f64(c, "TAxis::fXbins")?;
+    if edges.is_empty() && bins > MAX_SPARSE_AXIS_BINS {
+        return Err(c.error(format!(
+            "axis {name} has {bins} uniform bins (maximum {MAX_SPARSE_AXIS_BINS})"
+        )));
+    }
     if !edges.is_empty() && bins.checked_add(1) != Some(edges.len()) {
         return Err(c.error(format!("axis {name}: {} edges for {bins} bins", edges.len())));
     }

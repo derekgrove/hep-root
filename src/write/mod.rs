@@ -50,7 +50,8 @@ mod update;
 
 use std::collections::HashSet;
 use std::io::{BufWriter, Cursor, Seek, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use buf::string_len;
 pub use compress::Compression;
@@ -273,26 +274,32 @@ impl Directory {
         options: &Options,
         hard_limit: Option<u64>,
     ) -> Result<W, WriteError> {
-        let single_basket_flat = options.basket_size == 0 || options.basket_size == DEFAULT_BASKET_SIZE;
-        let mut fw = FileWriter::new_with_config(writer, file_name, options, hard_limit, single_basket_flat)?;
+        let _ = checked_threshold(options)?;
+        let mut fw = FileWriter::new_with_config(writer, file_name, options, hard_limit, true)?;
         write_directory_items(&mut fw, "", self)?;
         fw.finish()
     }
 
-    /// Write the file whose top directory this is to `path` (created or replaced), streaming directly via
-    /// [`FileWriter`]; its recorded name is the last component of `path`.
+    /// Write the file whose top directory this is to `path` (created or atomically replaced via a sibling temporary
+    /// file, synced and renamed into place), streaming directly via [`FileWriter`]; its recorded name is the last
+    /// component of `path`.
     pub fn write_file(&self, path: impl AsRef<Path>, options: &Options) -> Result<(), WriteError> {
         let path = path.as_ref();
         let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-        let f = std::fs::File::create(path).map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
-        let mut writer = self
-            .write_into(BufWriter::new(f), &name, options, None)
-            .map_err(|e| match e {
-                WriteError::Io(io) => WriteError::Io(std::io::Error::new(io.kind(), format!("{}: {io}", path.display()))),
-                other => other,
-            })?;
-        writer.flush().map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
-        Ok(())
+        let _ = validate_file_options(&name, options)?;
+        write_replacing(
+            path,
+            &[],
+            |p| WriteError::Invalid(format!("output path {} matches an input file", p.display())),
+            |f| {
+                let mut writer = self.write_into(BufWriter::new(f), &name, options, None).map_err(|e| match e {
+                    WriteError::Io(io) => WriteError::Io(std::io::Error::new(io.kind(), format!("{}: {io}", path.display()))),
+                    other => other,
+                })?;
+                writer.flush().map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+                Ok(())
+            },
+        )
     }
 }
 
@@ -315,6 +322,163 @@ fn write_directory_items<W: Write + Seek>(fw: &mut FileWriter<W>, path: &str, di
         }
     }
     Ok(())
+}
+
+/// Validate that `options.large_file_threshold <= MAX_FILE_SIZE` (required so 32-bit `TFree` trailing
+/// segments `MAX_FILE_SIZE` and 32-bit `TKey`/`TDirectory`/`TFile` offsets never overflow).
+pub(crate) fn checked_threshold(options: &Options) -> Result<u64, WriteError> {
+    if options.large_file_threshold > MAX_FILE_SIZE {
+        return Err(WriteError::Invalid(format!(
+            "large_file_threshold {} exceeds MAX_FILE_SIZE ({MAX_FILE_SIZE})",
+            options.large_file_threshold
+        )));
+    }
+    Ok(options.large_file_threshold)
+}
+
+/// Upfront validation of file-level options (`TFile` key name, `TDatime`, compression setting, and
+/// `large_file_threshold`) before creating or truncating any output file.
+pub(crate) fn validate_file_options(file_name: &str, options: &Options) -> Result<(u32, i32, u64), WriteError> {
+    check_key("TFile", file_name, "")?;
+    let dt = datime(options.time.unwrap_or_else(|| {
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+    }))?;
+    let setting = options.compression.effective_setting()?;
+    let threshold = checked_threshold(options)?;
+    Ok((dt, setting, threshold))
+}
+
+fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
+    if s.len() <= max_bytes {
+        return s;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    &s[..end]
+}
+
+fn resolve_path_for_comparison(path: &Path) -> Option<PathBuf> {
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        return Some(canon);
+    }
+    let name = path.file_name()?;
+    let parent = match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let canon_parent = std::fs::canonicalize(parent).ok()?;
+    Some(canon_parent.join(name))
+}
+
+#[cfg(unix)]
+fn file_identity(path: &Path) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata(path).ok().map(|m| (m.dev(), m.ino()))
+}
+
+struct TempFileGuard {
+    path: Option<PathBuf>,
+}
+
+impl TempFileGuard {
+    fn disarm(&mut self) {
+        self.path = None;
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if let Some(p) = self.path.take() {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+}
+
+/// Atomically write a replacement file at `out` by writing to a unique sibling temporary file,
+/// syncing it with `sync_all()`, and renaming it into place.
+///
+/// Refuses to clobber any path listed in `local_inputs` (comparing canonical paths and Unix device/inode
+/// identity before creating the temporary file), and guarantees the temporary file is removed on any error
+/// or panic via an RAII drop guard.
+pub(crate) fn write_replacing<T, E: From<std::io::Error>>(
+    out: &Path,
+    local_inputs: &[&Path],
+    same_input_err: impl FnOnce(&Path) -> E,
+    write: impl FnOnce(std::fs::File) -> std::result::Result<T, E>,
+) -> std::result::Result<T, E> {
+    let Some(file_name) = out.file_name() else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("{}: invalid output file path", out.display()),
+        )
+        .into());
+    };
+    if !local_inputs.is_empty() {
+        let out_resolved = resolve_path_for_comparison(out);
+        #[cfg(unix)]
+        let out_id = file_identity(out);
+        for &inp in local_inputs {
+            if out_resolved.is_some() && resolve_path_for_comparison(inp) == out_resolved {
+                return Err(same_input_err(out));
+            }
+            #[cfg(unix)]
+            if out_id.is_some() && file_identity(inp) == out_id {
+                return Err(same_input_err(out));
+            }
+        }
+    }
+
+    let parent = match out.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
+    };
+    let base_lossy = file_name.to_string_lossy();
+    let prefix = truncate_utf8(&base_lossy, 180);
+    let pid = std::process::id();
+    static TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+    let mut created = None;
+    for _ in 0..1024 {
+        let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp_path = parent.join(format!(".hep-root-{prefix}.{pid}.{seq}.tmp"));
+        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp_path) {
+            Ok(f) => {
+                created = Some((tmp_path, f));
+                break;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => {
+                return Err(std::io::Error::new(e.kind(), format!("{}: {e}", out.display())).into());
+            }
+        }
+    }
+    let Some((tmp_path, file)) = created else {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::AlreadyExists,
+            format!("{}: could not create unique temporary file", out.display()),
+        )
+        .into());
+    };
+
+    // Declare guard BEFORE sync_file so on unwind/error sync_file closes before remove_file runs.
+    let mut guard = TempFileGuard { path: Some(tmp_path.clone()) };
+    let sync_file = file
+        .try_clone()
+        .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", out.display())))?;
+
+    let value = write(file)?;
+
+    sync_file
+        .sync_all()
+        .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", out.display())))?;
+    drop(sync_file);
+
+    std::fs::rename(&tmp_path, out)
+        .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", out.display())))?;
+    guard.disarm();
+    Ok(value)
 }
 
 /// A name that can be found again by path: not empty, without `/`.
@@ -421,5 +585,128 @@ mod tests {
     #[test]
     fn random_uuids_differ() {
         assert_ne!(random_uuid(), random_uuid());
+    }
+
+    #[test]
+    fn checked_threshold_rejects_above_max_file_size() {
+        assert_eq!(checked_threshold(&Options { large_file_threshold: 0, ..Options::default() }).unwrap(), 0);
+        assert_eq!(
+            checked_threshold(&Options { large_file_threshold: MAX_FILE_SIZE, ..Options::default() }).unwrap(),
+            MAX_FILE_SIZE
+        );
+        assert!(matches!(
+            checked_threshold(&Options { large_file_threshold: MAX_FILE_SIZE + 1, ..Options::default() }),
+            Err(WriteError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn write_replacing_atomic_error_panic_same_input_and_long_name() {
+        let dir = std::env::temp_dir().join(format!("hep-root-atomic-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let target = dir.join("target.root");
+        std::fs::write(&target, b"original-bytes").unwrap();
+
+        // 1. Error inside closure preserves existing target and removes temp file.
+        let err: Result<(), WriteError> = write_replacing(
+            &target,
+            &[],
+            |_| WriteError::Invalid("same".into()),
+            |mut f| {
+                f.write_all(b"partial-new-bytes")?;
+                Err(WriteError::Invalid("simulated failure".into()))
+            },
+        );
+        assert!(matches!(err, Err(WriteError::Invalid(_))));
+        assert_eq!(std::fs::read(&target).unwrap(), b"original-bytes");
+        let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(entries.len(), 1, "stray temp files left after error: {entries:?}");
+
+        // 2. Panic inside closure preserves existing target and removes temp file via RAII drop guard.
+        let panic_res = std::panic::catch_unwind(|| {
+            let _: Result<(), WriteError> = write_replacing(
+                &target,
+                &[],
+                |_| WriteError::Invalid("same".into()),
+                |mut f| {
+                    f.write_all(b"panicking-bytes")?;
+                    panic!("simulated panic during write");
+                },
+            );
+        });
+        assert!(panic_res.is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"original-bytes");
+        let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
+        assert_eq!(entries.len(), 1, "stray temp files left after panic: {entries:?}");
+
+        // 3. Refuses output == local input (direct path, relative `./` path, and Unix symlink/hardlink).
+        let input = dir.join("input.root");
+        std::fs::write(&input, b"input-data").unwrap();
+        let dot_input = dir.join(".").join("input.root");
+        let res: Result<(), WriteError> = write_replacing(
+            &dot_input,
+            &[input.as_path()],
+            |p| WriteError::Invalid(format!("same input: {}", p.display())),
+            |_| Ok(()),
+        );
+        assert!(matches!(res, Err(WriteError::Invalid(ref m)) if m.contains("same input")));
+        assert_eq!(std::fs::read(&input).unwrap(), b"input-data");
+
+        #[cfg(unix)]
+        {
+            let link = dir.join("symlink_to_input.root");
+            std::os::unix::fs::symlink(&input, &link).unwrap();
+            let res: Result<(), WriteError> = write_replacing(
+                &link,
+                &[input.as_path()],
+                |p| WriteError::Invalid(format!("same via symlink: {}", p.display())),
+                |_| Ok(()),
+            );
+            assert!(matches!(res, Err(WriteError::Invalid(ref m)) if m.contains("same via symlink")));
+            let _ = std::fs::remove_file(&link);
+
+            let hard = dir.join("hardlink_to_input.root");
+            std::fs::hard_link(&input, &hard).unwrap();
+            let res: Result<(), WriteError> = write_replacing(
+                &hard,
+                &[input.as_path()],
+                |p| WriteError::Invalid(format!("same via hardlink: {}", p.display())),
+                |_| Ok(()),
+            );
+            assert!(matches!(res, Err(WriteError::Invalid(ref m)) if m.contains("same via hardlink")));
+            let _ = std::fs::remove_file(&hard);
+        }
+
+        // 4. Long filename (240 bytes) succeeds because temp prefix is truncated below NAME_MAX.
+        let long_name = format!("{}.root", "a".repeat(235));
+        let long_path = dir.join(&long_name);
+        write_replacing(
+            &long_path,
+            &[input.as_path()],
+            |_| WriteError::Invalid("same".into()),
+            |mut f| -> Result<(), WriteError> {
+                f.write_all(b"long-name-ok")?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&long_path).unwrap(), b"long-name-ok");
+
+        // 5. Successful atomic replacement swaps content cleanly.
+        write_replacing(
+            &target,
+            &[input.as_path()],
+            |_| WriteError::Invalid("same".into()),
+            |mut f| -> Result<(), WriteError> {
+                f.write_all(b"replaced-ok")?;
+                Ok(())
+            },
+        )
+        .unwrap();
+        assert_eq!(std::fs::read(&target).unwrap(), b"replaced-ok");
+
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

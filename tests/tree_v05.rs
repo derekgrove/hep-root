@@ -241,7 +241,7 @@ fn nested_vector_all_eleven_kinds_deep_nesting_and_hostile_inputs() {
         embedded_baskets: Vec::new(),
         kept_unread: None,
         branches: Vec::new(),
-        leaves: vec![Leaf { name: "v".into(), title: "v".into(), class: "TLeafElement".into(), len: 1, unsigned: false, element_type: -1, count: None }],
+        leaves: vec![Leaf { name: "v".into(), title: "v".into(), class: "TLeafElement".into(), len: 1, unsigned: false, element_type: -1, count: None, at: 0, leaf_count_at: None }],
         element_type: 0,
         streamer_type: -1,
         checksum: 0,

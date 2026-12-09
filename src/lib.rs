@@ -112,7 +112,7 @@ pub use roofit::{
 };
 pub use source::{ByteSource, LocalFile, ReadRange, ReadStats};
 pub use streamer_info::{StreamerElement, StreamerInfo};
-pub use tree::{Branch, Tree};
+pub use tree::{Branch, Tree, UnreadBranch};
 
 /// The README and guide examples, compiled and checked as doctests.
 #[cfg(doctest)]

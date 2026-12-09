@@ -67,6 +67,7 @@ fn aggregate_stats<S: ByteSource>(files: &[RootFile<S>]) -> ReadStats {
         let s = f.stats();
         total.requests = total.requests.saturating_add(s.requests);
         total.bytes = total.bytes.saturating_add(s.bytes);
+        total.range_count = total.range_count.saturating_add(s.range_count);
         total.ranges.extend(s.ranges);
     }
     total
@@ -324,7 +325,7 @@ impl<S: ByteSource> TreeChain<S> {
     /// Read scalar string branch (`std::string`, `TString`, `TLeafC`) across global entries `first..last`.
     pub fn read_strings(&self, branch_path: &str, first: i64, last: i64) -> Result<Vec<String>> {
         let slices = self.slices(first, last)?;
-        let mut out = Vec::with_capacity((last - first).max(0) as usize);
+        let mut out = Vec::new();
         for (idx, lo, hi) in slices {
             let tree = self.tree(idx)?;
             let branch = tree.branch(branch_path).ok_or_else(|| Error::BranchNotFound(branch_path.to_string()))?;
@@ -336,7 +337,7 @@ impl<S: ByteSource> TreeChain<S> {
     /// Read string-vector branch (`std::vector<std::string>` or `std::vector<TString>`) across `first..last`.
     pub fn read_string_vectors(&self, branch_path: &str, first: i64, last: i64) -> Result<Vec<Vec<String>>> {
         let slices = self.slices(first, last)?;
-        let mut out = Vec::with_capacity((last - first).max(0) as usize);
+        let mut out = Vec::new();
         for (idx, lo, hi) in slices {
             let tree = self.tree(idx)?;
             let branch = tree.branch(branch_path).ok_or_else(|| Error::BranchNotFound(branch_path.to_string()))?;
@@ -348,7 +349,7 @@ impl<S: ByteSource> TreeChain<S> {
     /// Read unsplit object or `std::vector<Object>` branch across global entries `first..last`.
     pub fn read_object_range(&self, branch_path: &str, first: i64, last: i64) -> Result<Vec<StreamedObject>> {
         let slices = self.slices(first, last)?;
-        let mut out = Vec::with_capacity((last - first).max(0) as usize);
+        let mut out = Vec::new();
         for (idx, lo, hi) in slices {
             let tree = self.tree(idx)?;
             let branch = tree.branch(branch_path).ok_or_else(|| Error::BranchNotFound(branch_path.to_string()))?;

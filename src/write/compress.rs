@@ -19,16 +19,28 @@ pub enum Compression {
     None,
     /// zlib at this level, 1 to 9 (ROOT's setting `100 + level`, header `ZL\x08`).
     Zlib(u32),
-    /// LZ4 at this level, 1 to 9 (ROOT's setting `400 + level`, header `L4\x01` + 8-byte BE xxHash64).
-    Lz4(u32),
-    /// Zstandard at this level, 1 to 22 (ROOT's setting `500 + level`, header `ZS\x01`).
+    /// LZ4 at this level, 1 to 9 (header `L4\x01` + 8-byte BE xxHash64).
     ///
-    /// Encoded with `ruzstd`'s pure-Rust fast encoder (zero C dependencies, zero `unsafe`).
+    /// Encoded with `lz4_flex`'s pure-Rust standard LZ4 block compressor (zero C dependencies, zero `unsafe`),
+    /// which always encodes at effective level 1 regardless of the requested level. [`Compression::setting`]
+    /// returns `400 + level` while [`Compression::effective_setting`] returns `401` (which `TFile`/`TTree`
+    /// writers record in `fCompress`).
+    Lz4(u32),
+    /// Zstandard at this level, 1 to 22 (header `ZS\x01`).
+    ///
+    /// Encoded with `ruzstd`'s pure-Rust fast encoder (`CompressionLevel::Fastest`, zero C dependencies,
+    /// zero `unsafe`), which always encodes at effective level 1 regardless of the requested level.
+    /// [`Compression::setting`] returns `500 + level` while [`Compression::effective_setting`] returns `501`
+    /// (which `TFile`/`TTree` writers record in `fCompress`).
     Zstd(u32),
 }
 
 impl Compression {
-    /// Validate compression parameters and return ROOT's `fCompress` setting integer.
+    /// Validate compression parameters and return ROOT's requested `fCompress` setting integer (`0`, `100 + level`,
+    /// `400 + level`, or `500 + level`).
+    ///
+    /// Note that for [`Compression::Lz4`] and [`Compression::Zstd`], the pure-Rust encoders always encode at
+    /// level 1 regardless of the requested level; see [`Compression::effective_setting`].
     pub fn setting(self) -> Result<i32, WriteError> {
         match self {
             Compression::None => Ok(0),
@@ -39,6 +51,19 @@ impl Compression {
             Compression::Zstd(level @ 1..=22) => Ok(500 + level as i32),
             Compression::Zstd(level) => Err(WriteError::Invalid(format!("zstd level {level}; it is 1 to 22"))),
         }
+    }
+
+    /// Validate compression parameters and return the effective ROOT `fCompress` setting integer actually produced
+    /// by this crate's pure-Rust encoders (`0` for `None`, `100 + level` for `Zlib`, `401` for `Lz4`, and `501`
+    /// for `Zstd`).
+    pub fn effective_setting(self) -> Result<i32, WriteError> {
+        let _ = self.setting()?;
+        Ok(match self {
+            Compression::None => 0,
+            Compression::Zlib(level) => 100 + level as i32,
+            Compression::Lz4(_) => 401,
+            Compression::Zstd(_) => 501,
+        })
     }
 
     /// Whether compression is enabled.
@@ -113,11 +138,19 @@ mod tests {
         assert_eq!(Compression::Zlib(1).setting().unwrap(), 101);
         assert_eq!(Compression::Lz4(4).setting().unwrap(), 404);
         assert_eq!(Compression::Zstd(5).setting().unwrap(), 505);
+        assert_eq!(Compression::None.effective_setting().unwrap(), 0);
+        assert_eq!(Compression::Zlib(6).effective_setting().unwrap(), 106);
+        assert_eq!(Compression::Lz4(4).effective_setting().unwrap(), 401);
+        assert_eq!(Compression::Zstd(5).effective_setting().unwrap(), 501);
         assert!(Compression::Zlib(0).setting().is_err());
         assert!(Compression::Zlib(10).setting().is_err());
         assert!(Compression::Lz4(0).setting().is_err());
         assert!(Compression::Lz4(10).setting().is_err());
         assert!(Compression::Zstd(0).setting().is_err());
         assert!(Compression::Zstd(23).setting().is_err());
+        assert!(Compression::Lz4(0).effective_setting().is_err());
+        assert!(Compression::Lz4(10).effective_setting().is_err());
+        assert!(Compression::Zstd(0).effective_setting().is_err());
+        assert!(Compression::Zstd(23).effective_setting().is_err());
     }
 }

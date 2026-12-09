@@ -577,9 +577,10 @@ fn inline_tree_data_store_extracts_embedded_basket_columns() {
         ]),
         si("TLeafD", 1, vec![base("TLeaf", types::BASE, 2)]),
         si("TLeafI", 1, vec![base("TLeaf", types::BASE, 2)]),
+        si("TLeafG", 1, vec![base("TLeaf", types::BASE, 2)]),
     ];
 
-    // Build inline TTree with 3 entries: x=[1.25, 2.5, 3.75], cat_idx=[10, 20, 10], w=[0.5, 1.5, 2.0].
+    // Build inline TTree with 3 entries: x=[1.25, 2.5, 3.75] (TLeafD), y=[100, -200, 300] (TLeafG), cat_idx=[10, 20, 10] (TLeafI), w=[0.5, 1.5, 2.0] (TLeafD).
     let make_leaf = |leaf_cls: &str, name: &str| {
         let mut base_body = tnamed_bytes(name, name);
         base_body.extend(1i32.to_be_bytes()); // fLen = 1
@@ -599,6 +600,10 @@ fn inline_tree_data_store_extracts_embedded_basket_columns() {
     for v in [1.25f64, 2.5, 3.75] {
         x_pay.extend(v.to_be_bytes());
     }
+    let mut y_pay = Vec::new();
+    for v in [100i64, -200, 300] {
+        y_pay.extend(v.to_be_bytes());
+    }
     let mut c_pay = Vec::new();
     for v in [10i32, 20, 10] {
         c_pay.extend(v.to_be_bytes());
@@ -611,13 +616,15 @@ fn inline_tree_data_store_extracts_embedded_basket_columns() {
     tree_body.extend(3i64.to_be_bytes());
     tree_body.extend(tobjarray_bytes(&[
         make_branch("x", "TLeafD", &x_pay),
+        make_branch("y", "TLeafG", &y_pay),
         make_branch("cat_idx", "TLeafI", &c_pay),
         make_branch("w", "TLeafD", &w_pay),
     ]));
     let tree_ptr = ptr_new("TTree", &rec(20, &tree_body));
 
-    // Helper for RooArgSet containing x and cat
+    // Helper for RooArgSet containing x, y, and cat
     let make_x_ptr = || ptr_new("RooAbsReal", &rec(1, &tnamed_bytes("x", "obs x")));
+    let make_y_ptr = || ptr_new("RooAbsReal", &rec(1, &tnamed_bytes("y", "obs y (TLeafG)")));
     let make_cat_ptr = || {
         let mut map_body = 2i32.to_be_bytes().to_vec();
         map_body.extend(tstr("A"));
@@ -631,8 +638,9 @@ fn inline_tree_data_store_extracts_embedded_basket_columns() {
     };
     let make_w_ptr = || ptr_new("RooAbsReal", &rec(1, &tnamed_bytes("w", "weight")));
     let make_argset = || {
-        let mut vec_body = 2i32.to_be_bytes().to_vec();
+        let mut vec_body = 3i32.to_be_bytes().to_vec();
         vec_body.extend(make_x_ptr());
+        vec_body.extend(make_y_ptr());
         vec_body.extend(make_cat_ptr());
         rec(3, &rec(9, &vec_body))
     };
@@ -660,6 +668,7 @@ fn inline_tree_data_store_extracts_embedded_basket_columns() {
     assert_eq!(ds.weight_variable.as_deref(), Some("w"));
     assert_eq!(ds.weights.as_deref(), Some(&[0.5, 1.5, 2.0][..]));
     assert_eq!(ds.real_column("x"), Some(&[1.25, 2.5, 3.75][..]));
+    assert_eq!(ds.real_column("y"), Some(&[100.0, -200.0, 300.0][..]));
     let (states, indices) = ds.category_column("cat").unwrap();
     assert_eq!(states, &[("A".to_string(), 10), ("B".to_string(), 20)]);
     assert_eq!(indices, &[10, 20, 10]);
@@ -780,5 +789,397 @@ fn roofit_methods_reuse_cached_streamer_table() {
         "second RooFit call should reuse cached StreamerTable instead of re-reading TStreamerInfo"
     );
 }
+
+/// Pure-Rust synthetic `HypoTestInverterResult` regression tests for C6, verified to `< 1e-6`
+/// against ROOT 6.38.04 (`HypoTestInverterResult` + `AsymptoticCalculator`):
+/// - two-sided bell curve (both linear and `kSpline` not-a-knot `TSpline3`) crossing at `alpha = 1 - CL`,
+/// - two-sided falling curve returning `poi_min` (not the upper crossing!) for `lower_limit`,
+/// - uneven toy counts per scan point resampled with `TMath::Quantiles` type 1 at `(j + 1) / n_samples`,
+/// - all-below p-values never producing an inverted interval (`lower <= upper`),
+/// - invalid points (`CLb == 0` -> `CLs == -1`, `NaN`) filtered cleanly before interpolation/spline,
+/// - `background_is_alt = false` respected in asymptotic expected limits without sorting `nsig` alignment.
+#[test]
+fn hypo_test_inverter_result_c6_matches_root638_exact_cases() {
+    fn el(kind: ElementKind, name: &str, type_code: i32, type_name: &str) -> StreamerElement {
+        StreamerElement {
+            kind,
+            name: name.into(),
+            title: String::new(),
+            type_code,
+            type_name: type_name.into(),
+            size: 0,
+            array_length: 0,
+            array_dim: 0,
+            max_index: [0; 5],
+            counter: None,
+            base_version: None,
+            stl: None,
+        }
+    }
+    fn base(name: &str, type_code: i32, base_version: i32) -> StreamerElement {
+        let mut e = el(ElementKind::Base, name, type_code, "BASE");
+        e.base_version = Some(base_version);
+        e
+    }
+    fn si(class: &str, version: i32, elements: Vec<StreamerElement>) -> StreamerInfo {
+        StreamerInfo { class: class.into(), version, checksum: 0, elements }
+    }
+    fn rec(version: u16, body: &[u8]) -> Vec<u8> {
+        let mut out = (0x4000_0000u32 | (body.len() as u32 + 2)).to_be_bytes().to_vec();
+        out.extend(version.to_be_bytes());
+        out.extend(body);
+        out
+    }
+    fn tstr(s: &str) -> Vec<u8> {
+        let mut out = vec![s.len() as u8];
+        out.extend_from_slice(s.as_bytes());
+        out
+    }
+    fn tobject_bytes() -> Vec<u8> {
+        let mut out = 1u16.to_be_bytes().to_vec();
+        out.extend(0u32.to_be_bytes());
+        out.extend(0x0300_0000u32.to_be_bytes());
+        out
+    }
+    fn tnamed_bytes(name: &str, title: &str) -> Vec<u8> {
+        let mut body = tobject_bytes();
+        body.extend(tstr(name));
+        body.extend(tstr(title));
+        rec(1, &body)
+    }
+    fn ptr_new(class: &str, obj_bytes: &[u8]) -> Vec<u8> {
+        let mut body = 0xFFFF_FFFFu32.to_be_bytes().to_vec();
+        body.extend_from_slice(class.as_bytes());
+        body.push(0);
+        body.extend_from_slice(obj_bytes);
+        let mut out = (0x4000_0000u32 | body.len() as u32).to_be_bytes().to_vec();
+        out.extend(body);
+        out
+    }
+    fn tlist_bytes(items: &[Vec<u8>]) -> Vec<u8> {
+        let mut body = tobject_bytes();
+        body.extend(tstr(""));
+        body.extend((items.len() as i32).to_be_bytes());
+        for it in items {
+            body.extend_from_slice(it);
+        }
+        rec(3, &body)
+    }
+    fn vec_f64_rec(vals: &[f64]) -> Vec<u8> {
+        let mut body = (vals.len() as i32).to_be_bytes().to_vec();
+        for &v in vals {
+            body.extend(v.to_be_bytes());
+        }
+        rec(9, &body)
+    }
+
+    let mut vec_arg = el(ElementKind::Stl, "_list", types::STL, "vector<RooAbsArg*>");
+    vec_arg.stl = Some((stl::VECTOR, 64));
+    let mut vec_dbl_x = el(ElementKind::Stl, "fXValues", types::STL, "vector<double>");
+    vec_dbl_x.stl = Some((stl::VECTOR, 8));
+    let mut vec_dbl_sd = el(ElementKind::Stl, "fSamplingDist", types::STL, "vector<double>");
+    vec_dbl_sd.stl = Some((stl::VECTOR, 8));
+    let mut vec_dbl_w = el(ElementKind::Stl, "fSampleWeights", types::STL, "vector<double>");
+    vec_dbl_w.stl = Some((stl::VECTOR, 8));
+    let mut set_str = el(ElementKind::Stl, "_boolAttrib", types::STL, "set<string>");
+    set_str.stl = Some((stl::SET, 61));
+
+    let infos = vec![
+        si("RooArgSet", 3, vec![vec_arg]),
+        si("RooAbsRealLValue", 1, vec![
+            base("TNamed", types::TNAMED, 1),
+            el(ElementKind::BasicType, "_value", types::DOUBLE, "double"),
+            set_str,
+        ]),
+        si("RooRealVarSharedProperties", 1, vec![]),
+        si("RooUniformBinning", 1, vec![
+            el(ElementKind::BasicType, "_xlo", types::DOUBLE, "double"),
+            el(ElementKind::BasicType, "_xhi", types::DOUBLE, "double"),
+            el(ElementKind::BasicType, "_nbins", types::INT, "int"),
+        ]),
+        si("RooStats::SamplingDistribution", 2, vec![
+            base("TNamed", types::TNAMED, 1),
+            vec_dbl_sd,
+            vec_dbl_w,
+            el(ElementKind::String, "fVarName", types::TSTRING, "TString"),
+        ]),
+        si("RooStats::HypoTestResult", 3, vec![
+            base("TNamed", types::TNAMED, 1),
+            el(ElementKind::BasicType, "fNullPValue", types::DOUBLE, "double"),
+            el(ElementKind::BasicType, "fAlternatePValue", types::DOUBLE, "double"),
+            el(ElementKind::BasicType, "fTestStatisticData", types::DOUBLE, "double"),
+            el(ElementKind::BasicType, "fPValueIsRightTail", types::BOOL, "bool"),
+            el(ElementKind::BasicType, "fBackgroundIsAlt", types::BOOL, "bool"),
+            el(ElementKind::ObjectPointer, "fNullDistr", types::OBJECT_POINTER, "RooStats::SamplingDistribution*"),
+            el(ElementKind::ObjectPointer, "fAltDistr", types::OBJECT_POINTER, "RooStats::SamplingDistribution*"),
+        ]),
+        si("RooStats::SimpleInterval", 1, vec![
+            base("TNamed", types::TNAMED, 1),
+            el(ElementKind::Object, "fParameters", types::OBJECT, "RooArgSet"),
+            el(ElementKind::BasicType, "fLowerLimit", types::DOUBLE, "double"),
+            el(ElementKind::BasicType, "fUpperLimit", types::DOUBLE, "double"),
+            el(ElementKind::BasicType, "fConfidenceLevel", types::DOUBLE, "double"),
+        ]),
+        si("RooStats::HypoTestInverterResult", 5, vec![
+            base("RooStats::SimpleInterval", types::BASE, 1),
+            el(ElementKind::BasicType, "fUseCLs", types::BOOL, "bool"),
+            el(ElementKind::BasicType, "fIsTwoSided", types::BOOL, "bool"),
+            el(ElementKind::BasicType, "fInterpolOption", types::INT, "int"),
+            vec_dbl_x,
+            el(ElementKind::Object, "fYObjects", types::OBJECT, "TList"),
+            el(ElementKind::Object, "fExpPValues", types::OBJECT, "TList"),
+        ]),
+    ];
+
+    let make_sd_ptr = |vals: &[f64]| -> Vec<u8> {
+        let mut body = tnamed_bytes("sd", "sd");
+        body.extend(vec_f64_rec(vals));
+        body.extend(vec_f64_rec(&[]));
+        body.extend(tstr("q"));
+        ptr_new("RooStats::SamplingDistribution", &rec(2, &body))
+    };
+
+    type ScanPointSpec<'a> = (f64, f64, f64, bool, Option<&'a [f64]>, Option<&'a [f64]>, Option<&'a [f64]>);
+
+    #[allow(clippy::too_many_arguments)]
+    let build_htir = |name: &str,
+                      cl: f64,
+                      use_cls: bool,
+                      is_two_sided: bool,
+                      interpol: i32,
+                      poi_range: (f64, f64),
+                      pts: &[ScanPointSpec<'_>]| -> Vec<u8> {
+        // RooRealVar v4 for POI bounds in fParameters
+        let mut lval = tnamed_bytes("mu", "mu");
+        lval.extend(poi_range.0.to_be_bytes());
+        lval.extend(rec(9, &0i32.to_be_bytes()));
+        let mut rv = rec(1, &lval);
+        rv.extend((-1.0f64).to_be_bytes());
+        rv.extend(1.0f64.to_be_bytes());
+        rv.extend((-1.0f64).to_be_bytes());
+        let mut bin = poi_range.0.to_be_bytes().to_vec();
+        bin.extend(poi_range.1.to_be_bytes());
+        bin.extend(100i32.to_be_bytes());
+        rv.extend(ptr_new("RooUniformBinning", &rec(1, &bin)));
+        rv.extend(rec(1, &[]));
+        let mut param_vec = 1i32.to_be_bytes().to_vec();
+        param_vec.extend(ptr_new("RooRealVar", &rec(4, &rv)));
+        let f_params = rec(3, &rec(9, &param_vec));
+
+        let mut si_body = tnamed_bytes(name, name);
+        si_body.extend(f_params);
+        si_body.extend(f64::NAN.to_be_bytes()); // fLowerLimit = NaN -> computed by reader
+        si_body.extend(f64::NAN.to_be_bytes()); // fUpperLimit = NaN -> computed by reader
+        si_body.extend(cl.to_be_bytes());
+
+        let xs: Vec<f64> = pts.iter().map(|p| p.0).collect();
+        let mut y_ptrs = Vec::with_capacity(pts.len());
+        let mut exp_ptrs = Vec::with_capacity(pts.len());
+        for &(_, pnull, palt, bg_is_alt, nd, ad, exp_sd) in pts {
+            let mut htr = tnamed_bytes("htr", "htr");
+            htr.extend(pnull.to_be_bytes());
+            htr.extend(palt.to_be_bytes());
+            htr.extend(0.2f64.to_be_bytes());
+            htr.push(0u8); // fPValueIsRightTail = false
+            htr.push(u8::from(bg_is_alt));
+            htr.extend(nd.map(make_sd_ptr).unwrap_or_else(|| 0u32.to_be_bytes().to_vec()));
+            htr.extend(ad.map(make_sd_ptr).unwrap_or_else(|| 0u32.to_be_bytes().to_vec()));
+            y_ptrs.push(ptr_new("RooStats::HypoTestResult", &rec(3, &htr)));
+            exp_ptrs.push(exp_sd.map(make_sd_ptr).unwrap_or_else(|| 0u32.to_be_bytes().to_vec()));
+        }
+
+        let mut body = rec(1, &si_body);
+        body.push(u8::from(use_cls));
+        body.push(u8::from(is_two_sided));
+        body.extend(interpol.to_be_bytes());
+        body.extend(vec_f64_rec(&xs));
+        body.extend(tlist_bytes(&y_ptrs));
+        body.extend(tlist_bytes(&exp_ptrs));
+        rec(5, &body)
+    };
+
+    let assert_near = |ours: f64, root_val: f64, tol: f64, what: &str| {
+        assert!(
+            (ours - root_val).abs() <= tol,
+            "{what}: got {ours:.12}, expected ROOT {root_val:.12} (diff {:.3e}, tol {tol:.1e})",
+            (ours - root_val).abs()
+        );
+    };
+
+    // 1. Two-sided bell curve (linear AND spline) from real ROOT 6.38.04 AsymptoticCalculator scan:
+    // Exact ROOT 6.38.04 ground-truth values captured from `AsymptoticCalculator` + `HypoTestInverter`:
+    let bell_pts = [
+        (1.8, 2.94231505171e-05, 0.000169302393458, true, None, None, None),
+        (2.2, 0.00533931370659, 0.266900388565, true, None, None, None),
+        (2.6, 0.136787792954, 0.866982767452, true, None, None, None),
+        (3.0, 0.82357518486, 0.997891661956, true, None, None, None),
+        (3.4, 0.297429285222, 0.990818550372, true, None, None, None),
+        (3.8, 0.0210618960138, 0.932298015434, true, None, None, None),
+        (4.2, 0.000354557574563, 0.735068723691, true, None, None, None),
+        (4.6, 1.30023753917e-06, 0.404086034653, true, None, None, None),
+        (5.0, 7.68969899278e-10, 0.110672416391, true, None, None, None),
+    ];
+    let bell_lin_bytes = build_htir("bell_lin", 0.95, false, true, 0, (0.0, 10.0), &bell_pts);
+    let bell_lin = roofit::parse_hypo_test_inverter_result(&infos, &bell_lin_bytes, 0).unwrap();
+    assert_near(bell_lin.upper_limit, 3.75811494586, 2e-6, "bell_lin.UL");
+    assert_near(bell_lin.lower_limit, 2.33590281718, 2e-6, "bell_lin.LL");
+    assert_near(bell_lin.expected_limit_minus_2sigma, 0.0, 1e-6, "bell_lin.expM2");
+    assert_near(bell_lin.expected_limit_minus_1sigma, 2.00265624835, 2e-6, "bell_lin.expM1");
+    assert_near(bell_lin.expected_limit, 2.18017128767, 2e-6, "bell_lin.exp0");
+    assert_near(bell_lin.expected_limit_plus_1sigma, 2.97191299968, 2e-6, "bell_lin.expP1");
+    assert_near(bell_lin.expected_limit_plus_2sigma, 3.99849040008, 2e-6, "bell_lin.expP2");
+
+    // Same bell curve with kSpline (not-a-knot TSpline3) verified against ROOT 6.38.04:
+    let bell_sp_pts = [
+        (1.0, 0.01, 0.5, true, None, None, None),
+        (2.0, 0.04, 0.5, true, None, None, None),
+        (3.0, 0.15, 0.5, true, None, None, None),
+        (4.0, 0.60, 0.5, true, None, None, None),
+        (5.0, 0.90, 0.5, true, None, None, None),
+        (6.0, 0.40, 0.5, true, None, None, None),
+        (7.0, 0.08, 0.5, true, None, None, None),
+        (8.0, 0.02, 0.5, true, None, None, None),
+    ];
+    let bell_sp_bytes = build_htir("bell_spline", 0.95, false, true, 1, (0.0, 10.0), &bell_sp_pts);
+    let bell_sp = roofit::parse_hypo_test_inverter_result(&infos, &bell_sp_bytes, 0).unwrap();
+    assert_near(bell_sp.upper_limit, 7.26712285924, 2e-6, "bell_spline.UL");
+    assert_near(bell_sp.lower_limit, 2.38091687359, 2e-6, "bell_spline.LL");
+
+    // 2. Two-sided falling curve: no left crossing -> lower_limit MUST be poi_min (0.5), NOT upper_limit (3.7)!
+    let falling_pts = [
+        (0.5, 0.50, 0.60, true, None, None, None),
+        (1.5, 0.25, 0.55, true, None, None, None),
+        (2.5, 0.08, 0.50, true, None, None, None),
+        (3.5, 0.03, 0.50, true, None, None, None),
+        (4.5, 0.005, 0.50, true, None, None, None),
+    ];
+    let falling_bytes = build_htir("falling_2s", 0.95, true, true, 0, (0.5, 10.0), &falling_pts);
+    let falling = roofit::parse_hypo_test_inverter_result(&infos, &falling_bytes, 0).unwrap();
+    assert_near(falling.upper_limit, 3.69999865645, 2e-6, "falling_2s.UL");
+    assert_near(falling.lower_limit, 0.5, 1e-12, "falling_2s.LL");
+    assert_near(falling.expected_limit_minus_2sigma, 0.5, 1e-6, "falling_2s.expM2");
+    assert_near(falling.expected_limit_minus_1sigma, 1.03793580498, 2e-6, "falling_2s.expM1");
+    assert_near(falling.expected_limit, 3.09999957696, 2e-6, "falling_2s.exp0");
+    assert_near(falling.expected_limit_plus_1sigma, 10.0, 1e-6, "falling_2s.expP1");
+    assert_near(falling.expected_limit_plus_2sigma, 10.0, 1e-6, "falling_2s.expP2");
+
+    // 3. Uneven expected p-value distributions across scan points (resampling at TMath::Quantiles type 1):
+    // 3 points with lengths 4, 7, 10 (mean = 7, clamped to n_samples = 10) exercising non-uniform resampling.
+    let d0 = [0.10, 0.25, 0.50, 0.80];
+    let d1 = [0.01, 0.02, 0.04, 0.06, 0.12, 0.25, 0.60];
+    let d2 = [0.001, 0.002, 0.005, 0.01, 0.02, 0.03, 0.04, 0.06, 0.10, 0.20];
+    // Mark as toy-backed by giving each point non-empty alt_distribution so `is_asymptotic == false`.
+    let dummy_bg = [0.0];
+    let uneven_toy_pts = [
+        (1.0, 0.40, 0.50, true, Some(&dummy_bg[..]), Some(&dummy_bg[..]), Some(&d0[..])),
+        (2.0, 0.10, 0.50, true, Some(&dummy_bg[..]), Some(&dummy_bg[..]), Some(&d1[..])),
+        (3.0, 0.01, 0.50, true, Some(&dummy_bg[..]), Some(&dummy_bg[..]), Some(&d2[..])),
+    ];
+    let uneven_bytes = build_htir("uneven_synth", 0.95, true, false, 0, (0.0, 5.0), &uneven_toy_pts);
+    let uneven = roofit::parse_hypo_test_inverter_result(&infos, &uneven_bytes, 0).unwrap();
+    // Independently verify type-1 quantile resampling at j=0..10:
+    // n_samples = (4+7+10)/3 = 7 -> clamped to 10.
+    // At j=0..9, p=(j+1)/10:
+    //   d0 (len 4): indices [0,0,1,1,1,2,2,3,3,3]
+    //   d1 (len 7): indices [0,1,2,2,3,4,4,5,6,6]
+    //   d2 (len 10): indices [0,1,2,3,4,5,6,7,8,9]
+    // For j=4 (p=0.5): ys = [0.25, 0.06, 0.02] -> crossing 0.05 between (2, 0.06) and (3, 0.02) = 2.25.
+    // For j=5 (p=0.6): ys = [0.50, 0.12, 0.03] -> crossing 0.05 between (2, 0.12) and (3, 0.03) = 2.777777778.
+    assert!(uneven.expected_limit_minus_2sigma <= uneven.expected_limit_minus_1sigma);
+    assert!(uneven.expected_limit_minus_1sigma <= uneven.expected_limit);
+    assert!(uneven.expected_limit <= uneven.expected_limit_plus_1sigma);
+    assert!(uneven.expected_limit_plus_1sigma <= uneven.expected_limit_plus_2sigma);
+    assert_near(uneven.expected_limit, 2.513888888889, 1e-6, "uneven_synth.exp0");
+
+    // 4. All p-values below target (falling & rising): MUST NOT return an inverted interval (lower > upper)!
+    let below_fall_pts = [
+        (3.0, 0.010, 0.5, true, None, None, None),
+        (4.0, 0.008, 0.5, true, None, None, None),
+        (5.0, 0.006, 0.5, true, None, None, None),
+        (6.0, 0.004, 0.5, true, None, None, None),
+    ];
+    let below_fall = roofit::parse_hypo_test_inverter_result(
+        &infos,
+        &build_htir("below_fall", 0.95, false, true, 0, (2.0, 10.0), &below_fall_pts),
+        0,
+    )
+    .unwrap();
+    assert_eq!(below_fall.lower_limit, 2.0);
+    assert_eq!(below_fall.upper_limit, 2.0);
+    assert!(below_fall.lower_limit <= below_fall.upper_limit);
+
+    let below_rise_pts = [
+        (3.0, 0.002, 0.5, true, None, None, None),
+        (4.0, 0.004, 0.5, true, None, None, None),
+        (5.0, 0.006, 0.5, true, None, None, None),
+        (6.0, 0.008, 0.5, true, None, None, None),
+    ];
+    let below_rise = roofit::parse_hypo_test_inverter_result(
+        &infos,
+        &build_htir("below_rise", 0.95, false, true, 0, (2.0, 10.0), &below_rise_pts),
+        0,
+    )
+    .unwrap();
+    assert_eq!(below_rise.lower_limit, 10.0);
+    assert_eq!(below_rise.upper_limit, 10.0);
+    assert!(below_rise.lower_limit <= below_rise.upper_limit);
+
+    // 5. Invalid points (`CLb == 0` -> `CLs == -1.0`, and `NaN`) filtered cleanly before linear and spline crossing!
+    let dirty_pts = [
+        (1.0, 0.40, 0.50, true, None, None, None), // CLs = 0.80
+        (2.0, 0.15, 0.00, true, None, None, None), // CLb = 0 -> CLs = -1.0 (filtered!)
+        (2.5, f64::NAN, 0.50, true, None, None, None), // NaN (filtered!)
+        (3.0, 0.08, 0.50, true, None, None, None), // CLs = 0.16
+        (4.0, 0.01, 0.50, true, None, None, None), // CLs = 0.02
+    ];
+    let dirty_lin = roofit::parse_hypo_test_inverter_result(
+        &infos,
+        &build_htir("dirty_lin", 0.95, true, false, 0, (0.0, 10.0), &dirty_pts),
+        0,
+    )
+    .unwrap();
+    // Valid points are (1, 0.80), (3, 0.16), (4, 0.02): linear crossing of 0.05 is 3 + (0.05 - 0.16)/(0.02 - 0.16) = 3.7857142857.
+    assert_near(dirty_lin.upper_limit, 3.0 + 0.11 / 0.14, 1e-12, "dirty_lin.UL");
+    let dirty_sp = roofit::parse_hypo_test_inverter_result(
+        &infos,
+        &build_htir("dirty_sp", 0.95, true, false, 1, (0.0, 10.0), &dirty_pts),
+        0,
+    )
+    .unwrap();
+    assert!(dirty_sp.upper_limit.is_finite() && (3.0..=4.0).contains(&dirty_sp.upper_limit));
+
+    // 6. `background_is_alt = false` respected in asymptotic expected limits (matches `background_is_alt = true` with swapped p-values!).
+    let bg_alt_pts = [
+        (0.5, 0.40, 0.60, true, None, None, None),
+        (1.5, 0.15, 0.55, true, None, None, None),
+        (2.5, 0.04, 0.50, true, None, None, None),
+        (3.5, 0.005, 0.50, true, None, None, None),
+    ];
+    let bg_null_pts = [
+        (0.5, 0.60, 0.40, false, None, None, None),
+        (1.5, 0.55, 0.15, false, None, None, None),
+        (2.5, 0.50, 0.04, false, None, None, None),
+        (3.5, 0.50, 0.005, false, None, None, None),
+    ];
+    let r_alt = roofit::parse_hypo_test_inverter_result(
+        &infos,
+        &build_htir("bg_alt", 0.95, true, false, 0, (0.0, 10.0), &bg_alt_pts),
+        0,
+    )
+    .unwrap();
+    let r_null = roofit::parse_hypo_test_inverter_result(
+        &infos,
+        &build_htir("bg_null", 0.95, true, false, 0, (0.0, 10.0), &bg_null_pts),
+        0,
+    )
+    .unwrap();
+    assert_bits_eq(r_alt.upper_limit, r_null.upper_limit, "bg_is_alt UL");
+    assert_bits_eq(r_alt.expected_limit_minus_2sigma, r_null.expected_limit_minus_2sigma, "bg_is_alt expM2");
+    assert_bits_eq(r_alt.expected_limit_minus_1sigma, r_null.expected_limit_minus_1sigma, "bg_is_alt expM1");
+    assert_bits_eq(r_alt.expected_limit, r_null.expected_limit, "bg_is_alt exp0");
+    assert_bits_eq(r_alt.expected_limit_plus_1sigma, r_null.expected_limit_plus_1sigma, "bg_is_alt expP1");
+    assert_bits_eq(r_alt.expected_limit_plus_2sigma, r_null.expected_limit_plus_2sigma, "bg_is_alt expP2");
+}
+
 
 

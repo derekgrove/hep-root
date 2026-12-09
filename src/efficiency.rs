@@ -183,6 +183,9 @@ impl Efficiency {
 /// `TEfficiency::ClopperPearson`: the (lower, upper) edges of the Clopper-Pearson interval of `passed` in `total` at
 /// confidence `level`, from the Beta quantiles; 0 below when `passed` is 0, 1 above when `passed` equals `total`.
 pub fn clopper_pearson(total: f64, passed: f64, level: f64) -> (f64, f64) {
+    if !total.is_finite() || !passed.is_finite() || !level.is_finite() {
+        return (f64::NAN, f64::NAN);
+    }
     let alpha = (1.0 - level) / 2.0;
     let low = if passed == 0.0 { 0.0 } else { beta_quantile(alpha, passed, total - passed + 1.0) };
     let up = if passed == total { 1.0 } else { beta_quantile(1.0 - alpha, passed + 1.0, total - passed) };
@@ -231,16 +234,21 @@ pub const MOST_FELDMAN_COUSINS: f64 = 100_000.0;
 /// One outcome `x` of `n` trials at efficiency `rho` (ROOT's `BinomialProbHelper`): (likelihood ratio
 /// `L(rho) / L(x / n)`, binomial probability, x).
 fn outcome(rho: f64, x: i32, n: i32) -> (f64, f64, i32) {
-    let rho_hat = f64::from(x) / f64::from(n);
     let prob = binomial_pdf(x as u32, rho, n as u32);
-    let ratio = if x == 0 {
+    let ratio = if n == 0 {
+        1.0
+    } else if x == 0 {
         (1.0 - rho).powf(f64::from(n))
     } else if x == n {
         rho.powf(f64::from(n))
+    } else if rho <= 0.0 || rho >= 1.0 {
+        0.0
     } else {
-        let term1 = (rho / rho_hat).powf(f64::from(x));
-        let term2 = ((1.0 - rho) / (1.0 - rho_hat)).powf(f64::from(n - x));
-        if term1 == 0.0 || term2 == 0.0 { 0.0 } else { term1 * term2 }
+        // Compute likelihood ratio in log-space so large `n` never overflows `(+INF) * subnormal = +INF`.
+        let rho_hat = f64::from(x) / f64::from(n);
+        let log_ratio = f64::from(x) * (rho / rho_hat).ln()
+            + f64::from(n - x) * ((1.0 - rho) / (1.0 - rho_hat)).ln();
+        log_ratio.exp()
     };
     (ratio, prob, x)
 }
@@ -275,6 +283,9 @@ pub fn feldman_cousins(total: f64, passed: f64, level: f64) -> Result<(f64, f64)
     if !total.is_finite() || total < 0.0 {
         return Err(Error::Interval(format!("Feldman-Cousins interval of {total} total events (must be finite and non-negative)")));
     }
+    if !passed.is_finite() || !level.is_finite() {
+        return Err(Error::Interval(format!("Feldman-Cousins interval requires finite passed ({passed}) and confidence level ({level})")));
+    }
     if total > MOST_FELDMAN_COUSINS {
         return Err(Error::Interval(format!("Feldman-Cousins interval of {total} total events (at most {MOST_FELDMAN_COUSINS})")));
     }
@@ -306,6 +317,9 @@ pub fn feldman_cousins(total: f64, passed: f64, level: f64) -> Result<(f64, f64)
 /// One edge of `TEfficiency::MidPInterval`: halving [0, 1] to 1e-9 for the efficiency at which the mid-P tail
 /// probability is `alpha / 2`; between 0 and 1 passed events, the line between the edges for 0 and 1.
 fn mid_p_edge(total: f64, passed: f64, level: f64, upper: bool) -> f64 {
+    if !total.is_finite() || !passed.is_finite() || !level.is_finite() {
+        return f64::NAN;
+    }
     let alpha_min = (1.0 - level) / 2.0;
     if passed > 0.0 && passed < 1.0 {
         let p0 = mid_p_edge(total, 0.0, level, upper);
@@ -318,6 +332,9 @@ fn mid_p_edge(total: f64, passed: f64, level: f64, upper: bool) -> f64 {
         let mut v = 0.5 * beta_pdf(p, passed + 1.0, total - passed + 1.0) / (total + 1.0);
         if passed - 1.0 >= 0.0 {
             v += beta_cdf_c(p, passed, total - passed + 1.0);
+        }
+        if v.is_nan() {
+            return f64::NAN;
         }
         let vmin = if upper { alpha_min } else { 1.0 - alpha_min };
         if v > vmin {
@@ -334,8 +351,11 @@ pub fn mid_p(total: f64, passed: f64, level: f64) -> (f64, f64) {
     (mid_p_edge(total, passed, level, false), mid_p_edge(total, passed, level, true))
 }
 
-/// `TEfficiency::BetaMean`: `a / (a + b)`, 0 unless both are positive.
+/// `TEfficiency::BetaMean`: `a / (a + b)`, 0 unless both are positive, `NaN` on non-finite inputs.
 pub fn beta_mean(a: f64, b: f64) -> f64 {
+    if !a.is_finite() || !b.is_finite() {
+        return f64::NAN;
+    }
     if a <= 0.0 || b <= 0.0 {
         return 0.0;
     }
@@ -343,8 +363,11 @@ pub fn beta_mean(a: f64, b: f64) -> f64 {
 }
 
 /// `TEfficiency::BetaMode`: `(a - 1) / (a + b - 2)`; when `a` or `b` is at most 1, 0 or 1 towards the larger
-/// parameter, 0.5 when they are equal; 0 unless both are positive.
+/// parameter, 0.5 when they are equal; 0 unless both are positive, `NaN` on non-finite inputs.
 pub fn beta_mode(a: f64, b: f64) -> f64 {
+    if !a.is_finite() || !b.is_finite() {
+        return f64::NAN;
+    }
     if a <= 0.0 || b <= 0.0 {
         return 0.0;
     }
@@ -363,8 +386,11 @@ pub fn beta_mode(a: f64, b: f64) -> f64 {
 }
 
 /// `TEfficiency::BetaCentralInterval`: the `(1 - level) / 2` and `(1 + level) / 2` quantiles of Beta(a, b); [0, 1]
-/// unless both are positive.
+/// unless both are positive, `(NaN, NaN)` on non-finite inputs.
 pub fn beta_central_interval(level: f64, a: f64, b: f64) -> (f64, f64) {
+    if !level.is_finite() || !a.is_finite() || !b.is_finite() {
+        return (f64::NAN, f64::NAN);
+    }
     if a > 0.0 && b > 0.0 {
         (beta_quantile((1.0 - level) / 2.0, a, b), beta_quantile((1.0 + level) / 2.0, a, b))
     } else {
@@ -380,10 +406,19 @@ pub fn beta_central_interval(level: f64, a: f64, b: f64) -> (f64, f64) {
 /// The length hardly changes around its minimum, so the last bits of the Beta functions decide where the minimum is
 /// found: the edges agree with ROOT's to about 1e-7 (the same interval moved by that much), the length to rounding.
 pub fn beta_shortest_interval(level: f64, a: f64, b: f64) -> (f64, f64) {
+    if !level.is_finite() || !a.is_finite() || !b.is_finite() {
+        return (f64::NAN, f64::NAN);
+    }
     if a <= 0.0 || b <= 0.0 {
         return (0.0, 1.0);
     }
+    if level >= 1.0 {
+        return (0.0, 1.0);
+    }
     let mode = beta_mode(a, b);
+    if level <= 0.0 {
+        return (mode, mode);
+    }
     if mode == 0.0 {
         return (0.0, beta_quantile(level, a, b));
     }
@@ -393,8 +428,12 @@ pub fn beta_shortest_interval(level: f64, a: f64, b: f64) -> (f64, f64) {
     if a == b && a <= 1.0 {
         return beta_central_interval(level, a, b);
     }
+    let upper = beta_quantile_c(level, a, b);
+    if !upper.is_finite() {
+        return (0.0, 1.0);
+    }
     let length = |lower: f64| beta_quantile(beta_cdf(lower, a, b) + level, a, b) - lower;
-    match brent_minimum(length, 0.0, beta_quantile_c(level, a, b), 2, 100, 1e-10, 1e-10) {
+    match brent_minimum(length, 0.0, upper, 2, 100, 1e-10, 1e-10) {
         Some(lower) => (lower, lower + length(lower)),
         None => (0.0, 1.0),
     }
@@ -422,9 +461,16 @@ fn pairs(c: &mut Cursor) -> Result<Vec<(f64, f64)>> {
     if version & STREAMED_MEMBER_WISE == 0 {
         return Err(Error::Unsupported(format!("TEfficiency::fBeta_bin_params written object-wise (version {version})")));
     }
-    // TBufferFile::ReadVersionForMemberWise: the pair's class version, and its checksum when that is 0.
-    let pair_version = c.i16()?;
-    if pair_version <= 0 {
+    // TBufferFile::ReadVersion / ReadVersionForMemberWise: optional 4-byte byte count
+    // (`kByteCountVMask` = 0x4000 in the high 16 bits), then the pair's class version, and its
+    // checksum when version <= 0.
+    let pair_hdr = c.version()?;
+    if let Some(inner_end) = pair_hdr.end {
+        if inner_end > end {
+            return Err(c.error("TEfficiency::fBeta_bin_params element byte count runs past container end"));
+        }
+    }
+    if (pair_hdr.version as i16) <= 0 {
         let _checksum = c.u32()?;
     }
     let n = count(c, "fBeta_bin_params")?;

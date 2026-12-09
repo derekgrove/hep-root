@@ -171,7 +171,8 @@ impl<S: ByteSource> RootFile<S> {
     pub fn read_object_range_with_table(&self, table: &StreamerTable, branch: &Branch, first: i64, last: i64) -> Result<Vec<StreamedObject>> {
         let mode = branch_mode(branch)?;
         if first < 0 || first > last || last > branch.entries {
-            return Err(Error::Unsupported(format!("branch {}: entries {first} to {last} are not in the branch", branch.name)));
+            let entry = if first < 0 || first > last { first } else { last };
+            return Err(Error::EntryOutOfRange { entry, entries: branch.entries });
         }
         if first == last {
             return Ok(Vec::new());

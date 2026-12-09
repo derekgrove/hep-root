@@ -240,6 +240,26 @@ impl Elements {
         }
     }
 
+    /// `n` logical zero elements of the variant `decode` produces for `column` (`false`, `0`, `0.0`,
+    /// or `(0, 0)`), allocated directly in decoded space without a packed temporary buffer.
+    ///
+    /// Matches ROOT 6.38.04 semantics for deferred columns, including `Real32Quant` (which reads as
+    /// logical `0.0` before its first element, rather than unquantizing zero bits to `min`).
+    pub(crate) fn zeros(column: ColumnType, n: usize) -> std::result::Result<Elements, String> {
+        use ColumnType::*;
+        Ok(match column {
+            Bit => Elements::Bool(vec![false; n]),
+            Byte | UInt8 | UInt16 | UInt32 | UInt64 | Index32 | Index64 | SplitUInt16 | SplitUInt32 | SplitUInt64 | SplitIndex32 | SplitIndex64 => {
+                Elements::Unsigned(vec![0; n])
+            }
+            Char | Int8 | Int16 | Int32 | Int64 | SplitInt16 | SplitInt32 | SplitInt64 => Elements::Signed(vec![0; n]),
+            Real16 | SplitReal16 | Real32 | SplitReal32 | Real32Trunc => Elements::F32(vec![0.0; n]),
+            Real64 | SplitReal64 | Real32Quant => Elements::F64(vec![0.0; n]),
+            Switch => Elements::Switch(vec![(0, 0); n]),
+            Unknown(code) => return Err(format!("column type {code:#x}")),
+        })
+    }
+
     /// The elements as unsigned integers (an index column's offsets).
     pub(crate) fn unsigned(&self) -> Option<&[u64]> {
         match self {
@@ -392,6 +412,7 @@ fn encode_integers(column: ColumnType, values: impl ExactSizeIterator<Item = i12
         Bit => {
             let mut out = vec![0u8; n.div_ceil(8)];
             for (i, v) in values.enumerate() {
+                check_range(v, 0, 1)?;
                 if v != 0 {
                     out[i / 8] |= 1 << (i % 8);
                 }
@@ -715,6 +736,10 @@ mod tests {
             }
         }
         // Out-of-range checks.
+        assert!(encode(Bit, &Elements::Signed(vec![0, 1])).is_ok());
+        assert!(encode(Bit, &Elements::Signed(vec![5])).is_err());
+        assert!(encode(Bit, &Elements::Signed(vec![-1])).is_err());
+        assert!(encode(Bit, &Elements::Unsigned(vec![2])).is_err());
         assert!(encode(Index32, &Elements::Unsigned(vec![u32::MAX as u64 + 1])).is_err());
         assert!(encode(SplitIndex32, &Elements::Unsigned(vec![u32::MAX as u64 + 1])).is_err());
         assert!(encode(UInt16, &Elements::Signed(vec![-1])).is_err());

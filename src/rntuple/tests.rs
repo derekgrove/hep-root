@@ -414,3 +414,578 @@ fn rntuple_writer_generic_rblob_sink_and_extra_type_info_parsing() {
     // Malformed content rejected with Error::Format.
     assert!(matches!(format::parse_extra_streamer_infos(&[0x40, 0, 0, 2, 0, 99], 42), Err(Error::Unsupported(_) | Error::Format { .. })));
 }
+
+/// C11: Deferred Real32Quant column with value range [-5.0, 5.0] reads as logical 0.0 (not -5.0)
+/// before its first element, both across whole clusters and mid-cluster before a real page.
+#[test]
+fn deferred_real32_quant_reads_logical_zero_not_min() {
+    const REAL32_QUANT: u16 = 0x1D;
+    // Header: one float field `q`, deferred Real32Quant column (bits = 8, first_element = 4, range = [-5.0, 5.0]).
+    let mut w = Writer::default();
+    w.u64(0).string("quant_def").string("").string("hand");
+    w.list(1, |w| {
+        w.record(|w| {
+            w.u32(0).u32(0).u32(0).u16(0).u16(0);
+            w.string("q").string("float").string("").string("");
+        });
+    });
+    w.list(1, |w| {
+        w.record(|w| {
+            // flags = DEFERRED (0x01) | RANGE (0x02) = 0x03
+            w.u16(REAL32_QUANT).u16(8).u32(0).u16(0x03).u16(0);
+            w.u64(4u64); // first_element = 4
+            w.u64((-5.0f64).to_bits()).u64(5.0f64.to_bits());
+        });
+    });
+    w.list(0, |_| {}).list(0, |_| {});
+    let mut data = w.envelope(HEADER);
+    let header = (0u64, data.len() as u64);
+    let checksum = u64::from_le_bytes(data[data.len() - 8..].try_into().unwrap());
+
+    // Cluster 0: 3 entries (all deferred, column unlisted).
+    // Cluster 1: 3 entries (entry 3 deferred -> 0.0; entries 4..6 in one page: raw 0 => -5.0, raw 255 => +5.0).
+    let page_at = data.len() as u64;
+    let page_bytes = vec![0u8, 255u8];
+    data.extend_from_slice(&page_bytes);
+
+    let mut w = Writer::default();
+    w.u64(checksum);
+    w.list(2, |w| {
+        w.record(|w| { w.u64(0).u64(3); });
+        w.record(|w| { w.u64(3).u64(3); });
+    });
+    w.list(2, |w| {
+        w.list(0, |_| {});
+        w.list(1, |w| {
+            w.list(1, |w| {
+                w.u32(2).u32(page_bytes.len() as u32).u64(page_at);
+                w.u64(4).u32(0);
+            });
+        });
+    });
+    let pl = w.envelope(PAGE_LIST);
+    let pl_at = data.len() as u64;
+    let pl_len = pl.len() as u64;
+    data.extend_from_slice(&pl);
+
+    let mut w = Writer::default();
+    w.u64(0).u64(checksum).record(|_| {});
+    w.list(1, |w| {
+        w.record(|w| {
+            w.u64(0).u64(6).u32(2).u64(pl_len).u32(pl_len as u32).u64(pl_at);
+        });
+    });
+    let footer = w.envelope(FOOTER);
+    let footer_at = data.len() as u64;
+    let footer_len = footer.len() as u64;
+    data.extend_from_slice(&footer);
+
+    let anchor = Anchor {
+        version: [1, 0, 1, 0],
+        seek_header: header.0,
+        nbytes_header: header.1,
+        len_header: header.1,
+        seek_footer: footer_at,
+        nbytes_footer: footer_len,
+        len_footer: footer_len,
+        max_key_size: 0,
+    };
+    let src = MemorySource(data);
+    let nt = open_with_anchor(&src, anchor, "quant_def").unwrap();
+    let vals = read::read_field(&src, &nt, "q", 0, 6).unwrap().into_values().unwrap().to_f32_vec().unwrap();
+    assert_eq!(vals, vec![0.0, 0.0, 0.0, 0.0, -5.0, 5.0]);
+}
+
+/// R1 + R1c: Cumulative MAX_ZEROS_PER_READ across read_fields, plus deferred Structure::Streamer
+/// index column must not pre-allocate `Vec::with_capacity(n)` before failing on entry 0.
+#[test]
+fn cumulative_zeros_budget_across_read_fields_and_deferred_streamer_no_oom() {
+    const INDEX64: u16 = 0x0F;
+    const BYTE: u16 = 0x01;
+    const STREAMER: u16 = 4;
+
+    // 3 deferred float fields over a cluster claiming 1 << 40 entries.
+    let fields = [
+        F(0, 0, "a".into(), "float", 0),
+        F(1, 0, "b".into(), "float", 0),
+        F(2, 0, "c".into(), "float", 0),
+        F(3, STREAMER, "obj".into(), "FakeClass", 0),
+    ];
+    let columns = [
+        C(REAL32, 32, 0, 1),
+        C(REAL32, 32, 1, 1),
+        C(REAL32, 32, 2, 1),
+        C(INDEX64, 64, 3, 1),
+        C(BYTE, 8, 3, 1),
+    ];
+    let (src, anchor) = build(&fields, &columns, &[K(1 << 40, Vec::new())]);
+    let nt = open_with_anchor(&src, anchor, "nt").unwrap();
+
+    // Each field requests half the budget + 1 => 3 fields cumulatively exceed MAX_ZEROS_PER_READ!
+    let half = MAX_ZEROS_PER_READ / 2;
+    let res = read::read_fields_with_options(&src, &nt, &["a", "b", "c"], 0, half, None, 1);
+    assert!(
+        matches!(res, Err(Error::Unsupported(ref m)) if m.contains("ask for fewer entries per call")),
+        "expected cumulative zero budget error across 3 fields, got {res:?}"
+    );
+
+    // Deferred Structure::Streamer field over 2_000_000 entries fails on entry 0 cleanly (empty slice)
+    // without trying to preallocate 2_000_000 * sizeof(StreamedObject).
+    let res = read::read_field(&src, &nt, "obj", 0, 2_000_000);
+    assert!(res.is_err(), "deferred streamer field with empty slices must fail cleanly");
+}
+
+/// R4: Overlapping envelopes, non-contiguous footer groups, read_blobs budget, and page deduplication.
+#[test]
+fn overlapping_envelopes_discontinuous_groups_and_page_dedup() {
+    // 1. Overlapping header and footer envelopes rejected before reading.
+    let (src, mut bad_anchor) = build(&[F(0, 0, "x".into(), "float", 0)], &[C(REAL32, 32, 0, 0)], &[K(1, vec![vec![(1, 1.0f32.to_le_bytes().to_vec())]])]);
+    bad_anchor.seek_footer = bad_anchor.seek_header + 1;
+    assert!(matches!(open_with_anchor(&src, bad_anchor, "nt"), Err(Error::Format { ref message, .. }) if message.contains("overlap")));
+
+    // 2. Two cluster groups pointing to the SAME page list (overlapping page-list envelopes) rejected!
+    {
+        let mut w = Writer::default();
+        w.u64(0).string("dup_pl").string("").string("hand");
+        w.list(1, |w| {
+            w.record(|w| {
+                w.u32(0).u32(0).u32(0).u16(0).u16(0);
+                w.string("x").string("float").string("").string("");
+            });
+        });
+        w.list(1, |w| {
+            w.record(|w| { w.u16(REAL32).u16(32).u32(0).u16(0).u16(0); });
+        });
+        w.list(0, |_| {}).list(0, |_| {});
+        let mut data = w.envelope(HEADER);
+        let h_len = data.len() as u64;
+        let checksum = u64::from_le_bytes(data[data.len() - 8..].try_into().unwrap());
+
+        let page_at = data.len() as u64;
+        data.extend_from_slice(&3.5f32.to_le_bytes());
+
+        let mut w = Writer::default();
+        w.u64(checksum);
+        w.list(1, |w| { w.record(|w| { w.u64(0).u64(1); }); });
+        w.list(1, |w| {
+            w.list(1, |w| {
+                w.list(1, |w| {
+                    w.u32(1).u32(4).u64(page_at);
+                    w.u64(0).u32(0);
+                });
+            });
+        });
+        let pl = w.envelope(PAGE_LIST);
+        let pl_at = data.len() as u64;
+        let pl_len = pl.len() as u64;
+        data.extend_from_slice(&pl);
+
+        // Two groups with contiguous entry ranges [0..1) and [1..2), but shifted overlapping page-list locators!
+        let mut w = Writer::default();
+        w.u64(0).u64(checksum).record(|_| {});
+        w.list(2, |w| {
+            w.record(|w| { w.u64(0).u64(1).u32(1).u64(pl_len).u32(pl_len as u32).u64(pl_at); });
+            w.record(|w| { w.u64(1).u64(1).u32(1).u64(pl_len).u32((pl_len - 1) as u32).u64(pl_at + 1); });
+        });
+        let footer = w.envelope(FOOTER);
+        let f_at = data.len() as u64;
+        let f_len = footer.len() as u64;
+        data.extend_from_slice(&footer);
+
+        let anchor = Anchor {
+            version: [1, 0, 1, 0],
+            seek_header: 0,
+            nbytes_header: h_len,
+            len_header: h_len,
+            seek_footer: f_at,
+            nbytes_footer: f_len,
+            len_footer: f_len,
+            max_key_size: 0,
+        };
+        let counting = crate::source::Counting::new(MemorySource(data));
+        let err = open_with_anchor(&counting, anchor, "dup_pl").unwrap_err();
+        assert!(matches!(err, Error::Format { ref message, .. } if message.contains("overlap")), "got {err:?}");
+        // Page lists must NOT have been read at all (only the 1 coalesced header+footer read).
+        assert_eq!(counting.stats().requests, 1);
+    }
+
+    // 3. Discontinuous footer.groups rejected BEFORE reading any page list!
+    {
+        let mut w = Writer::default();
+        w.u64(0).string("gap_grp").string("").string("hand");
+        w.list(0, |_| {}).list(0, |_| {}).list(0, |_| {}).list(0, |_| {});
+        let mut data = w.envelope(HEADER);
+        let h_len = data.len() as u64;
+        let checksum = u64::from_le_bytes(data[data.len() - 8..].try_into().unwrap());
+        let fake_pl0 = data.len() as u64;
+        data.extend_from_slice(&[0u8; 32]);
+        let fake_pl1 = data.len() as u64;
+        data.extend_from_slice(&[0u8; 32]);
+        let mut w = Writer::default();
+        w.u64(0).u64(checksum).record(|_| {});
+        w.list(2, |w| {
+            w.record(|w| { w.u64(0).u64(5).u32(1).u64(32).u32(32).u64(fake_pl0); });
+            // Gap: starts at entry 10 instead of 5!
+            w.record(|w| { w.u64(10).u64(5).u32(1).u64(32).u32(32).u64(fake_pl1); });
+        });
+        let footer = w.envelope(FOOTER);
+        let f_at = data.len() as u64;
+        let f_len = footer.len() as u64;
+        data.extend_from_slice(&footer);
+        let anchor = Anchor {
+            version: [1, 0, 1, 0],
+            seek_header: 0,
+            nbytes_header: h_len,
+            len_header: h_len,
+            seek_footer: f_at,
+            nbytes_footer: f_len,
+            len_footer: f_len,
+            max_key_size: 0,
+        };
+        let counting = crate::source::Counting::new(MemorySource(data));
+        let err = open_with_anchor(&counting, anchor, "gap_grp").unwrap_err();
+        assert!(matches!(err, Error::Format { ref message, .. } if message.contains("expected 5")), "got {err:?}");
+        assert_eq!(counting.stats().requests, 1, "discontinuous groups must fail before fetching page lists");
+    }
+
+    // 4. read_blobs rejects overlapping span budget amplification (> 2 * file_size).
+    let tiny = MemorySource(vec![0u8; 1024]);
+    let many_shifted: Vec<(u64, u64)> = (0..10u64).map(|i| (i, 500)).collect();
+    assert!(matches!(read_blobs(&tiny, &many_shifted, 0, "bomb"), Err(Error::Format { ref message, .. }) if message.contains("budget")));
+
+    // 5. Reader::fetch deduplicates identical page locators across clusters.
+    {
+        let mut w = Writer::default();
+        w.u64(0).string("dedup").string("").string("hand");
+        w.list(1, |w| {
+            w.record(|w| {
+                w.u32(0).u32(0).u32(0).u16(0).u16(0);
+                w.string("x").string("float").string("").string("");
+            });
+        });
+        w.list(1, |w| {
+            w.record(|w| { w.u16(REAL32).u16(32).u32(0).u16(0).u16(0); });
+        });
+        w.list(0, |_| {}).list(0, |_| {});
+        let mut data = w.envelope(HEADER);
+        let h_len = data.len() as u64;
+        let checksum = u64::from_le_bytes(data[data.len() - 8..].try_into().unwrap());
+        let page_at = data.len() as u64;
+        let page_bytes: Vec<u8> = [1.0f32, 2.0].iter().flat_map(|v| v.to_le_bytes()).collect();
+        data.extend_from_slice(&page_bytes);
+
+        // 5 clusters all referencing the exact same page locator!
+        let mut w = Writer::default();
+        w.u64(checksum);
+        w.list(5, |w| {
+            for i in 0..5u64 {
+                w.record(|w| { w.u64(i * 2).u64(2); });
+            }
+        });
+        w.list(5, |w| {
+            for i in 0..5u64 {
+                w.list(1, |w| {
+                    w.list(1, |w| {
+                        w.u32(2).u32(page_bytes.len() as u32).u64(page_at);
+                        w.u64(i * 2).u32(0);
+                    });
+                });
+            }
+        });
+        let pl = w.envelope(PAGE_LIST);
+        let pl_at = data.len() as u64;
+        let pl_len = pl.len() as u64;
+        data.extend_from_slice(&pl);
+
+        let mut w = Writer::default();
+        w.u64(0).u64(checksum).record(|_| {});
+        w.list(1, |w| {
+            w.record(|w| { w.u64(0).u64(10).u32(5).u64(pl_len).u32(pl_len as u32).u64(pl_at); });
+        });
+        let footer = w.envelope(FOOTER);
+        let f_at = data.len() as u64;
+        let f_len = footer.len() as u64;
+        data.extend_from_slice(&footer);
+        let anchor = Anchor {
+            version: [1, 0, 1, 0],
+            seek_header: 0,
+            nbytes_header: h_len,
+            len_header: h_len,
+            seek_footer: f_at,
+            nbytes_footer: f_len,
+            len_footer: f_len,
+            max_key_size: 0,
+        };
+        let counting = crate::source::Counting::new(MemorySource(data));
+        let nt = open_with_anchor(&counting, anchor, "dedup").unwrap();
+        let before = counting.stats().bytes;
+        let vals = read::read_field(&counting, &nt, "x", 0, 10).unwrap().into_values().unwrap().to_f32_vec().unwrap();
+        let bytes_read = counting.stats().bytes - before;
+        assert_eq!(vals, vec![1.0, 2.0, 1.0, 2.0, 1.0, 2.0, 1.0, 2.0, 1.0, 2.0]);
+        assert_eq!(bytes_read, page_bytes.len() as u64, "shared page locator should be fetched once");
+    }
+}
+
+/// R10 + R10b: 65,537 columns on one field returns Error::Format (no u16 overflow panic in debug),
+/// and interleaved representations assign per-representation indices and keep Field::columns sorted.
+#[test]
+fn column_index_u16_overflow_and_interleaved_representations() {
+    // 1. 65,537 columns on field 0 in representation 0: must return Error::Format, never overflow u16!
+    {
+        let fields = [F(0, 0, "x".into(), "float", 0)];
+        let columns: Vec<C> = (0..65_537).map(|_| C(REAL32, 32, 0, 0)).collect();
+        let (src, anchor) = build(&fields, &columns, &[]);
+        let err = open_with_anchor(&src, anchor, "overflow").unwrap_err();
+        assert!(matches!(err, Error::Format { ref message, .. } if message.contains("more than 65536")), "got {err:?}");
+    }
+
+    // 2. Interleaved representations on a string field:
+    // col 0: rep 0 (Index64), col 1: rep 1 (Index32), col 2: rep 0 (Char), col 3: rep 1 (Char).
+    {
+        const INDEX32: u16 = 0x0E;
+        const INDEX64: u16 = 0x0F;
+        const CHAR: u16 = 0x02;
+        let mut w = Writer::default();
+        w.u64(0).string("interleaved").string("").string("hand");
+        w.list(1, |w| {
+            w.record(|w| {
+                w.u32(0).u32(0).u32(0).u16(0).u16(0);
+                w.string("s").string("std::string").string("").string("");
+            });
+        });
+        w.list(4, |w| {
+            w.record(|w| { w.u16(INDEX64).u16(64).u32(0).u16(0).u16(0); });
+            w.record(|w| { w.u16(INDEX32).u16(32).u32(0).u16(0).u16(1); });
+            w.record(|w| { w.u16(CHAR).u16(8).u32(0).u16(0).u16(0); });
+            w.record(|w| { w.u16(CHAR).u16(8).u32(0).u16(0).u16(1); });
+        });
+        w.list(0, |_| {}).list(0, |_| {});
+        let mut data = w.envelope(HEADER);
+        let h_len = data.len() as u64;
+        let checksum = u64::from_le_bytes(data[data.len() - 8..].try_into().unwrap());
+
+        // Cluster 0 uses rep 0 ("hi"), Cluster 1 uses rep 1 ("ok!").
+        let idx0_at = data.len() as u64;
+        data.extend_from_slice(&2u64.to_le_bytes());
+        let chr0_at = data.len() as u64;
+        data.extend_from_slice(b"hi");
+        let idx1_at = data.len() as u64;
+        data.extend_from_slice(&3u32.to_le_bytes());
+        let chr1_at = data.len() as u64;
+        data.extend_from_slice(b"ok!");
+
+        let mut w = Writer::default();
+        w.u64(checksum);
+        w.list(2, |w| {
+            w.record(|w| { w.u64(0).u64(1); });
+            w.record(|w| { w.u64(1).u64(1); });
+        });
+        w.list(2, |w| {
+            // Cluster 0: col 0 & 2 active, col 1 & 3 suppressed (first_element = -1).
+            w.list(4, |w| {
+                w.list(1, |w| { w.u32(1).u32(8).u64(idx0_at).u64(0).u32(0); });
+                w.list(0, |w| { w.u64((-1i64) as u64); });
+                w.list(1, |w| { w.u32(2).u32(2).u64(chr0_at).u64(0).u32(0); });
+                w.list(0, |w| { w.u64((-1i64) as u64); });
+            });
+            // Cluster 1: col 0 & 2 suppressed, col 1 & 3 active.
+            w.list(4, |w| {
+                w.list(0, |w| { w.u64((-1i64) as u64); });
+                w.list(1, |w| { w.u32(1).u32(4).u64(idx1_at).u64(0).u32(0); });
+                w.list(0, |w| { w.u64((-1i64) as u64); });
+                w.list(1, |w| { w.u32(3).u32(3).u64(chr1_at).u64(0).u32(0); });
+            });
+        });
+        let pl = w.envelope(PAGE_LIST);
+        let pl_at = data.len() as u64;
+        let pl_len = pl.len() as u64;
+        data.extend_from_slice(&pl);
+
+        let mut w = Writer::default();
+        w.u64(0).u64(checksum).record(|_| {});
+        w.list(1, |w| {
+            w.record(|w| { w.u64(0).u64(2).u32(2).u64(pl_len).u32(pl_len as u32).u64(pl_at); });
+        });
+        let footer = w.envelope(FOOTER);
+        let f_at = data.len() as u64;
+        let f_len = footer.len() as u64;
+        data.extend_from_slice(&footer);
+        let anchor = Anchor {
+            version: [1, 0, 1, 0],
+            seek_header: 0,
+            nbytes_header: h_len,
+            len_header: h_len,
+            seek_footer: f_at,
+            nbytes_footer: f_len,
+            len_footer: f_len,
+            max_key_size: 0,
+        };
+        let src = MemorySource(data);
+        let nt = open_with_anchor(&src, anchor, "interleaved").unwrap();
+        let f = nt.field("s").unwrap();
+        // Field::columns ordered by representation (0, 0, 1, 1), then index (0, 1, 0, 1).
+        assert_eq!(f.columns, vec![0, 2, 1, 3]);
+        assert_eq!(
+            nt.columns.iter().map(|c| (c.representation, c.index)).collect::<Vec<_>>(),
+            vec![(0, 0), (1, 0), (0, 1), (1, 1)]
+        );
+        let FieldData::Strings { offsets, bytes } = read::read_field(&src, &nt, "s", 0, 2).unwrap() else {
+            panic!("expected Strings");
+        };
+        let got: Vec<&str> = offsets.windows(2).map(|w| std::str::from_utf8(&bytes[w[0] as usize..w[1] as usize]).unwrap()).collect();
+        assert_eq!(got, vec!["hi", "ok!"]);
+    }
+}
+
+/// R13: Writer poisons itself on any error during mutation (e.g. RBlobSink I/O error),
+/// refusing all subsequent fill / fill_batch / commit_cluster / commit_cluster_group / finish_anchor calls.
+#[test]
+fn rntuple_writer_poisons_after_mutation_error() {
+    struct FailAfterSink {
+        remaining: usize,
+        buf: Vec<u8>,
+    }
+    impl crate::write::compress::RBlobSink for FailAfterSink {
+        fn write_rblob(&mut self, payload: &[u8], _uncompressed_len: usize) -> std::result::Result<u64, crate::write::WriteError> {
+            if self.remaining == 0 {
+                return Err(crate::write::WriteError::Io(std::io::Error::new(
+                    std::io::ErrorKind::BrokenPipe,
+                    "simulated disk failure",
+                )));
+            }
+            self.remaining -= 1;
+            let at = self.buf.len() as u64;
+            self.buf.extend_from_slice(payload);
+            Ok(at)
+        }
+    }
+
+    // remaining = 1 allows writing the header envelope, then fails on the first page flush!
+    let schema = RNTupleSchema::new().field("x", FieldSpec::I32);
+    let opts = RNTupleWriteOptions::default().with_page_size(4); // 1 i32 per page => flushes immediately in fill()
+    let mut w = write::RNTupleWriter::new(FailAfterSink { remaining: 1, buf: Vec::new() }, "poison", schema, opts).unwrap();
+    let err = w.fill(&[EntryValue::I32(1)]).unwrap_err();
+    assert!(matches!(err, crate::write::WriteError::Io(_)), "expected simulated Io error, got {err:?}");
+    // Subsequent operations must ALL return WriteError::Invalid("...poisoned...").
+    assert!(matches!(w.fill(&[EntryValue::I32(2)]), Err(crate::write::WriteError::Invalid(ref m)) if m.contains("poisoned")));
+    assert!(matches!(w.commit_cluster(), Err(crate::write::WriteError::Invalid(ref m)) if m.contains("poisoned")));
+    assert!(matches!(w.commit_cluster_group(), Err(crate::write::WriteError::Invalid(ref m)) if m.contains("poisoned")));
+    assert!(matches!(w.finish_anchor(), Err(crate::write::WriteError::Invalid(ref m)) if m.contains("poisoned")));
+}
+
+/// R14: Corrupt extra_type_info streamer list does not abort open or break numeric reads,
+/// surfaces on a Streamed field whose class is missing, and file-level StreamerTable fallback
+/// reuses RootFile's cached StreamerTable across repeated reads without re-reading disk.
+#[test]
+fn r14_corrupt_extra_streamer_info_deferred_and_file_table_cached() {
+    const INDEX64: u16 = 0x0F;
+    const BYTE: u16 = 0x01;
+    const STREAMER: u16 = 4;
+
+    // 1. RNTuple with corrupt extra_type_info (content_id = 0) + numeric field `n` + Streamed field `obj`.
+    {
+        let mut w = Writer::default();
+        w.u64(0).string("corrupt_si").string("").string("hand");
+        w.list(2, |w| {
+            w.record(|w| {
+                w.u32(0).u32(0).u32(0).u16(0).u16(0);
+                w.string("n").string("std::int32_t").string("").string("");
+            });
+            w.record(|w| {
+                w.u32(0).u32(0).u32(1).u16(STREAMER).u16(0);
+                w.string("obj").string("MissingCustomClass").string("").string("");
+            });
+        });
+        w.list(3, |w| {
+            w.record(|w| { w.u16(0x07).u16(32).u32(0).u16(0).u16(0); }); // Int32
+            w.record(|w| { w.u16(INDEX64).u16(64).u32(1).u16(0).u16(0); });
+            w.record(|w| { w.u16(BYTE).u16(8).u32(1).u16(0).u16(0); });
+        });
+        w.list(0, |_| {});
+        // Extra type info list with content_id = 0 (EXTRA_STREAMER_INFO_LIST) and malformed bytes!
+        w.list(1, |w| {
+            w.record(|w| {
+                w.u32(EXTRA_STREAMER_INFO_LIST).u32(0).string("");
+                let bad = [0x40u8, 0, 0, 2, 0, 99];
+                w.u32(bad.len() as u32).bytes(&bad);
+            });
+        });
+        let mut data = w.envelope(HEADER);
+        let h_len = data.len() as u64;
+        let checksum = u64::from_le_bytes(data[data.len() - 8..].try_into().unwrap());
+
+        let n_at = data.len() as u64;
+        data.extend_from_slice(&42i32.to_le_bytes());
+        let idx_at = data.len() as u64;
+        data.extend_from_slice(&6u64.to_le_bytes());
+        let obj_at = data.len() as u64;
+        data.extend_from_slice(&[0x40, 0, 0, 2, 0, 1]);
+
+        let mut w = Writer::default();
+        w.u64(checksum);
+        w.list(1, |w| { w.record(|w| { w.u64(0).u64(1); }); });
+        w.list(1, |w| {
+            w.list(3, |w| {
+                w.list(1, |w| { w.u32(1).u32(4).u64(n_at).u64(0).u32(0); });
+                w.list(1, |w| { w.u32(1).u32(8).u64(idx_at).u64(0).u32(0); });
+                w.list(1, |w| { w.u32(6).u32(6).u64(obj_at).u64(0).u32(0); });
+            });
+        });
+        let pl = w.envelope(PAGE_LIST);
+        let pl_at = data.len() as u64;
+        let pl_len = pl.len() as u64;
+        data.extend_from_slice(&pl);
+
+        let mut w = Writer::default();
+        w.u64(0).u64(checksum).record(|_| {});
+        w.list(1, |w| {
+            w.record(|w| { w.u64(0).u64(1).u32(1).u64(pl_len).u32(pl_len as u32).u64(pl_at); });
+        });
+        let footer = w.envelope(FOOTER);
+        let f_at = data.len() as u64;
+        let f_len = footer.len() as u64;
+        data.extend_from_slice(&footer);
+        let anchor = Anchor {
+            version: [1, 0, 1, 0],
+            seek_header: 0,
+            nbytes_header: h_len,
+            len_header: h_len,
+            seek_footer: f_at,
+            nbytes_footer: f_len,
+            len_footer: f_len,
+            max_key_size: 0,
+        };
+        let src = MemorySource(data);
+        // Open MUST succeed despite corrupt extra_type_info!
+        let nt = open_with_anchor(&src, anchor, "corrupt_si").unwrap();
+        assert!(nt.extra_streamer_info_error.is_some());
+        // Numeric field `n` reads completely cleanly!
+        assert_eq!(read::read_field(&src, &nt, "n", 0, 1).unwrap().into_values().unwrap().to_i32_vec().unwrap(), vec![42]);
+        // Streamed field `obj` surfaces the deferred extra_streamer_info_error!
+        let err = read::read_field(&src, &nt, "obj", 0, 1).unwrap_err();
+        assert!(matches!(err, Error::Format { ref message, .. } if message.contains("TList version 99")), "got {err:?}");
+    }
+
+    // 2. File-level StreamerTable fallback reuses RootFile's cached StreamerTable across calls!
+    {
+        let fixture_path = format!("{}/tests/vectors/rntuple_streamer.root", env!("CARGO_MANIFEST_DIR"));
+        let file = RootFile::open(crate::source::LocalFile::open(&fixture_path).unwrap()).unwrap();
+        let mut nt = file.rntuple_at("streamer").unwrap();
+        // Force fallback to the file's StreamerInfo by clearing nt.streamer_infos (if the file itself holds Streamed,
+        // or even if it doesn't, verify streamer_table is fetched from disk at most once across 20 calls!).
+        nt.streamer_infos.clear();
+        let _ = file.read_field(&nt, "obj", 0, 1);
+        // Populate cache if not already populated; measure reads across 10 subsequent fallback calls vs page reads.
+        let before = file.stats().requests;
+        for _ in 0..5 {
+            let _ = file.read_field(&nt, "obj", 0, 1);
+        }
+        let after = file.stats().requests;
+        // Each read_field reads at most 2 page ranges (index + byte); if StreamerInfo were re-read every call it'd add +5 reads.
+        // Verify streamer_table() itself makes 0 additional disk reads now!
+        let before_st = file.stats().requests;
+        let _ = file.streamer_table().unwrap();
+        assert_eq!(file.stats().requests, before_st, "streamer_table should already be cached by fallback");
+        assert!(after - before <= 10, "expected <= 10 page reads across 5 calls, got {}", after - before);
+    }
+}

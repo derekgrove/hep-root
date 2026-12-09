@@ -215,3 +215,85 @@ fn a_damaged_basket_says_where_it_is() {
     assert!(error.contains(&format!("in basket 0 of branch {name} (entries 0 to ")), "{error}");
     assert!(error.contains(&format!("{nbytes} bytes at byte {seek})")), "{error}");
 }
+
+#[test]
+fn out_of_range_bulk_reads_return_entry_out_of_range() {
+    use hep_root::Error;
+    let file = open("codecs-zlib.root");
+    let tree = file.tree_at("Events").unwrap();
+    let f4 = tree.branch("f4").unwrap();
+    let pt = tree.branch("pt").unwrap();
+
+    assert!(matches!(file.read_range(f4, -1, 2), Err(Error::EntryOutOfRange { entry: -1, entries: 7 })));
+    assert!(matches!(file.read_range(f4, 5, 4), Err(Error::EntryOutOfRange { entry: 5, entries: 7 })));
+    assert!(matches!(file.read_range(f4, 0, 8), Err(Error::EntryOutOfRange { entry: 8, entries: 7 })));
+
+    assert!(matches!(file.read_branches(&[f4, pt], -1, 2), Err(Error::EntryOutOfRange { entry: -1, entries: 7 })));
+    assert!(matches!(file.read_branches(&[f4, pt], 5, 4), Err(Error::EntryOutOfRange { entry: 5, entries: 7 })));
+    assert!(matches!(file.read_branches(&[f4, pt], 0, 8), Err(Error::EntryOutOfRange { entry: 8, entries: 7 })));
+    assert!(matches!(file.read_branches(&[], -1, 0), Err(Error::EntryOutOfRange { entry: -1, entries: 0 })));
+    assert!(matches!(file.read_branches(&[], 5, 3), Err(Error::EntryOutOfRange { entry: 5, entries: 0 })));
+}
+
+#[test]
+fn boundary_basket_cache_avoids_rereads_across_batches_without_churning_full_scans() {
+    use hep_root::source::MemorySource;
+    use hep_root::write::{Column, Compression, Directory, Options, Tree};
+
+    // Build a multi-basket tree (small basket_size => ~5+ baskets per branch, scalar + std::vector).
+    let n = 4000usize;
+    let xs: Vec<f64> = (0..n).map(|i| i as f64 * 0.5).collect();
+    let vs: Vec<Vec<f32>> = (0..n).map(|i| (0..(i % 5)).map(|k| i as f32 + 0.25 * k as f32).collect()).collect();
+    let mut dir = Directory::new();
+    dir.add_tree(Tree::new("Events", vec![("x".into(), Column::F64(xs.clone())), ("v".into(), Column::vec_f32(vs.clone()))]))
+        .unwrap();
+    let mut opts = Options::default();
+    opts.compression = Compression::Lz4(1);
+    opts.basket_size = 4096;
+    let raw_bytes = dir.to_bytes("batched.root", &opts).unwrap();
+
+    // 1. Full scan on a fresh file: streams baskets without churning the LRU basket cache.
+    let full_file = RootFile::open(MemorySource(raw_bytes.clone())).unwrap();
+    let full_tree = full_file.tree("Events").unwrap();
+    let bx = full_tree.branch("x").unwrap();
+    let bv = full_tree.branch("v").unwrap();
+    assert!(bx.write_basket >= 4 && bv.write_basket >= 4, "expected multiple baskets");
+    let before_full = full_file.stats().bytes;
+    let full_vals = full_file.read_branches(&[bx, bv], 0, n as i64).unwrap();
+    let full_io_bytes = full_file.stats().bytes - before_full;
+    assert_eq!(full_vals[0].to_f64_vec().unwrap(), xs);
+    assert_eq!(full_vals[1].jagged_f32().unwrap(), vs);
+    assert_eq!(
+        full_file.basket_cache_stats().2,
+        0,
+        "full-range scan must stream covered baskets without churning the LRU cache"
+    );
+
+    // 2. Small-batch iteration (batch = 73 entries, ~55 batches over ~8 baskets):
+    // Boundary baskets stay cached so total I/O bytes stay near 1x full scan (not 7x!).
+    let batch_file = RootFile::open(MemorySource(raw_bytes)).unwrap();
+    let batch_tree = batch_file.tree("Events").unwrap();
+    let bx = batch_tree.branch("x").unwrap();
+    let bv = batch_tree.branch("v").unwrap();
+    let before_batches = batch_file.stats().bytes;
+    let mut got_x = Vec::with_capacity(n);
+    let mut got_v = Vec::with_capacity(n);
+    let mut pos = 0i64;
+    while pos < n as i64 {
+        let end = (pos + 73).min(n as i64);
+        let cols = batch_file.read_branches(&[bx, bv], pos, end).unwrap();
+        got_x.extend(cols[0].to_f64_vec().unwrap());
+        got_v.extend(cols[1].jagged_f32().unwrap());
+        pos = end;
+    }
+    let batch_io_bytes = batch_file.stats().bytes - before_batches;
+    assert_eq!(got_x, xs);
+    assert_eq!(got_v, vs);
+    let (hits, _, resident) = batch_file.basket_cache_stats();
+    assert!(hits >= 40, "expected many boundary-basket cache hits, got {hits}");
+    assert!(resident > 0);
+    assert!(
+        batch_io_bytes <= full_io_bytes + full_io_bytes / 2,
+        "batched reads transferred {batch_io_bytes} bytes vs single-pass {full_io_bytes} bytes"
+    );
+}
