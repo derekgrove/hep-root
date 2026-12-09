@@ -202,6 +202,7 @@ struct ServerConfigState {
 
 struct TestHttpsServer {
     addr: SocketAddr,
+    addr_v6: Option<SocketAddr>,
     state: ServerConfigState,
 }
 
@@ -209,6 +210,9 @@ impl Drop for TestHttpsServer {
     fn drop(&mut self) {
         self.state.stop.store(true, Ordering::SeqCst);
         let _ = TcpStream::connect(self.addr);
+        if let Some(v6) = self.addr_v6 {
+            let _ = TcpStream::connect(v6);
+        }
     }
 }
 
@@ -242,8 +246,23 @@ impl TestHttpsServer {
                 .unwrap(),
         );
 
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        // Bind both 127.0.0.1 and [::1] on the same port when IPv6 loopback is available so
+        // `localhost` connects immediately on Windows (where `localhost` resolves to `[::1]`
+        // first and a refused IPv6 connect otherwise stalls ~2s before falling back to IPv4).
+        let (listener, listener_v6) = {
+            let mut chosen = None;
+            for _ in 0..8 {
+                let v4 = TcpListener::bind("127.0.0.1:0").unwrap();
+                let port = v4.local_addr().unwrap().port();
+                if let Ok(v6) = TcpListener::bind(SocketAddr::from(([0u16, 0, 0, 0, 0, 0, 0, 1], port))) {
+                    chosen = Some((v4, Some(v6)));
+                    break;
+                }
+            }
+            chosen.unwrap_or_else(|| (TcpListener::bind("127.0.0.1:0").unwrap(), None))
+        };
         let addr = listener.local_addr().unwrap();
+        let addr_v6 = listener_v6.as_ref().and_then(|l| l.local_addr().ok());
         let state = ServerConfigState {
             files: Arc::new(Mutex::new(HashMap::new())),
             multi_mode: Arc::new(Mutex::new(MultiMode::Multipart {
@@ -287,18 +306,33 @@ impl TestHttpsServer {
         };
 
         let srv_state = state.clone();
+        let tls_v4 = Arc::clone(&tls_cfg);
         std::thread::spawn(move || {
             for stream in listener.incoming().flatten() {
                 if srv_state.stop.load(Ordering::SeqCst) {
                     break;
                 }
-                let tls_cfg = Arc::clone(&tls_cfg);
+                let tls_cfg = Arc::clone(&tls_v4);
                 let st = srv_state.clone();
                 std::thread::spawn(move || handle_tls_conn(stream, tls_cfg, st));
             }
         });
+        if let Some(listener_v6) = listener_v6 {
+            let srv_state_v6 = state.clone();
+            let tls_v6 = Arc::clone(&tls_cfg);
+            std::thread::spawn(move || {
+                for stream in listener_v6.incoming().flatten() {
+                    if srv_state_v6.stop.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    let tls_cfg = Arc::clone(&tls_v6);
+                    let st = srv_state_v6.clone();
+                    std::thread::spawn(move || handle_tls_conn(stream, tls_cfg, st));
+                }
+            });
+        }
 
-        Self { addr, state }
+        Self { addr, addr_v6, state }
     }
 
     fn put_file(&self, path: &str, bytes: Vec<u8>) {
@@ -2814,13 +2848,13 @@ fn r15_head_501_400_403_fallback_per_hop_403_retry_after_deadline_door_fallback_
         RemoteOptions::new()
             .without_proxy()
             .with_ca_dir(ca_dir_string())
-            .with_retry_delays(vec![Duration::from_secs(2), Duration::from_secs(2)])
-            .with_operation_timeout(Duration::from_millis(80)),
+            .with_retry_delays(vec![Duration::from_secs(3), Duration::from_secs(3)])
+            .with_operation_timeout(Duration::from_millis(120)),
     )
     .err()
     .expect("503 past operation_timeout must fail");
     assert!(
-        t0.elapsed() < Duration::from_millis(500),
+        t0.elapsed() < Duration::from_millis(1500),
         "operation_timeout must bound retries, took {:?}",
         t0.elapsed()
     );

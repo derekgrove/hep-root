@@ -16,7 +16,9 @@ import os
 import sys
 from typing import Any, Sequence
 
-from . import _hep_root as _ext
+from . import _hep_root as _ext  # type: ignore[attr-defined]
+
+__all__ = ["main"]
 
 
 def _is_windows_drive_split(left: str, right: str) -> bool:

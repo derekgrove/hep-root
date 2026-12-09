@@ -8,7 +8,7 @@ import numpy as np
 
 __version__: str
 
-Library: TypeAlias = Literal[
+_Library: TypeAlias = Literal[
     "np",
     "numpy",
     "arrow",
@@ -636,7 +636,7 @@ class Tree:
         stop: int | None = None,
         entry_start: int | None = None,
         entry_stop: int | None = None,
-        library: Library = "np",
+        library: _Library = "np",
     ) -> Any: ...
     def arrays(
         self,
@@ -646,7 +646,7 @@ class Tree:
         stop: int | None = None,
         entry_start: int | None = None,
         entry_stop: int | None = None,
-        library: Library = "np",
+        library: _Library = "np",
     ) -> Any: ...
     def iterate(
         self,
@@ -657,7 +657,7 @@ class Tree:
         stop: int | None = None,
         entry_start: int | None = None,
         entry_stop: int | None = None,
-        library: Library = "np",
+        library: _Library = "np",
     ) -> Iterator[Any]: ...
 
 class RNTuple:
@@ -685,7 +685,7 @@ class RNTuple:
         stop: int | None = None,
         entry_start: int | None = None,
         entry_stop: int | None = None,
-        library: Library = "np",
+        library: _Library = "np",
     ) -> Any: ...
     def arrays(
         self,
@@ -695,7 +695,7 @@ class RNTuple:
         stop: int | None = None,
         entry_start: int | None = None,
         entry_stop: int | None = None,
-        library: Library = "np",
+        library: _Library = "np",
     ) -> Any: ...
     def iterate(
         self,
@@ -706,7 +706,7 @@ class RNTuple:
         stop: int | None = None,
         entry_start: int | None = None,
         entry_stop: int | None = None,
-        library: Library = "np",
+        library: _Library = "np",
     ) -> Iterator[Any]: ...
 
 class Directory:
@@ -801,7 +801,7 @@ class TreeChain:
         stop: int | None = None,
         entry_start: int | None = None,
         entry_stop: int | None = None,
-        library: Library = "np",
+        library: _Library = "np",
     ) -> Any: ...
     def arrays(
         self,
@@ -811,7 +811,7 @@ class TreeChain:
         stop: int | None = None,
         entry_start: int | None = None,
         entry_stop: int | None = None,
-        library: Library = "np",
+        library: _Library = "np",
     ) -> Any: ...
 
 class LazyTreeChain:
@@ -840,7 +840,7 @@ class LazyTreeChain:
         stop: int | None = None,
         entry_start: int | None = None,
         entry_stop: int | None = None,
-        library: Library = "np",
+        library: _Library = "np",
     ) -> Any: ...
     def arrays(
         self,
@@ -850,7 +850,7 @@ class LazyTreeChain:
         stop: int | None = None,
         entry_start: int | None = None,
         entry_stop: int | None = None,
-        library: Library = "np",
+        library: _Library = "np",
     ) -> Any: ...
     def iterate(self, branches: Sequence[str], *, step_size: int = 100_000, library: Library = "np") -> Iterator[Any]: ...
 
@@ -878,7 +878,7 @@ class RNTupleChain:
         stop: int | None = None,
         entry_start: int | None = None,
         entry_stop: int | None = None,
-        library: Library = "np",
+        library: _Library = "np",
     ) -> Any: ...
     def arrays(
         self,
@@ -888,7 +888,7 @@ class RNTupleChain:
         stop: int | None = None,
         entry_start: int | None = None,
         entry_stop: int | None = None,
-        library: Library = "np",
+        library: _Library = "np",
     ) -> Any: ...
 
 def iterate(
@@ -896,7 +896,7 @@ def iterate(
     branches: Sequence[str] | None = None,
     *,
     step_size: int = 100_000,
-    library: Library = "np",
+    library: _Library = "np",
     max_open: int = 16,
     threads: int = 0,
     storage_options: Mapping[str, Any] | None = None,
@@ -906,7 +906,7 @@ def concatenate(
     files: Any,
     branches: Sequence[str] | None = None,
     *,
-    library: Library = "np",
+    library: _Library = "np",
     max_open: int = 16,
     threads: int = 0,
     storage_options: Mapping[str, Any] | None = None,

@@ -8,7 +8,7 @@ readme = "README.md"
 authors = ["Derek Grove <derek.william.grove@cern.ch>"]
 repository = "https://gitlab.cern.ch/dgrove/hep-root"
 edition = "2021"
-# Default & `cli` features keep MSRV 1.87 (ruzstd 0.8.3). The optional `remote` feature requires Rust 1.91+ (grid-trust/voms-proxy/wlcg-doors).
+# Default & `cli` features keep MSRV 1.87 (ruzstd 0.9.1). The optional `remote` feature requires Rust 1.91+ (grid-trust/voms-proxy/wlcg-doors).
 rust-version = "1.87"
 license = "MIT"
 # The fuzz crate (cargo-fuzz, nightly), Python bindings (maturin), GitHub workflows, and local avatar assets are not part of the crates.io package.
@@ -34,7 +34,7 @@ required-features = ["cli"]
 thiserror = "2"
 flate2 = { version = "1", default-features = false, features = ["zlib-rs"] }
 lz4_flex = { version = "0.11", default-features = false, features = ["safe-decode", "safe-encode", "std"] }
-ruzstd = "0.8.3"
+ruzstd = "0.9.1"
 xxhash-rust = { version = "0.8", features = ["xxh64", "xxh3"] }
 # XZ streams are decoded into a buffer of the size the block gives and with a capped dictionary (src/decompress.rs).
 xz4rust = { version = "0.2.3", default-features = false, features = ["alloc", "crc64", "sha256", "no_unsafe"] }
