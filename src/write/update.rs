@@ -19,12 +19,12 @@ use super::streaming::{
     BranchStreamState, RNTupleStream, RNTupleTarget, RawStreamerList, TreeTarget, TreeWriter, STREAMER_INFO_EXT,
 };
 use super::tree::{
-    append_entry_offsets, basket_header, basket_header_with_cycle, basket_key_len, encode_tree_record, kind_leaf,
-    validate_branch_specs, BranchKind, BranchRecordMeta, BranchSpec, Column, PlacedBasket, Tree,
+    basket_header_with_cycle, basket_key_len, encode_tree_record, kind_leaf, validate_branch_specs, BranchKind,
+    BranchRecordMeta, BranchSpec, Column, PlacedBasket, Tree,
 };
 use super::{
-    check_key, check_name, checked_threshold, datime, Options, WriteError, BEGIN, DEFAULT_BASKET_SIZE, DIR_RECORD,
-    FILE_VERSION, MAX_FILE_SIZE, MAX_OBJECT_SIZE,
+    check_key, check_name, checked_auto_flush, checked_threshold, datime, Options, WriteError, BEGIN,
+    DEFAULT_BASKET_SIZE, DIR_RECORD, FILE_VERSION, MAX_FILE_SIZE, MAX_OBJECT_SIZE,
 };
 use crate::cursor::Cursor;
 use crate::file::{object_from_raw, parse_header, parse_key, FileHeader, Key};
@@ -173,6 +173,38 @@ impl UpdateDirNode {
         self.parsed_keys.push(key);
         self.keys_raw.push(raw);
     }
+
+    /// Recompute `key_index` entry for `name` after deleting one or more cycles of `name`.
+    fn refresh_index_for(&mut self, name: &str) {
+        let mut best: Option<(u16, bool)> = None;
+        for k in &self.parsed_keys {
+            if k.name == name {
+                let is_dir = k.class_name.starts_with("TDirectory");
+                if best.is_none_or(|(c, _)| k.cycle >= c) {
+                    best = Some((k.cycle, is_dir));
+                }
+            }
+        }
+        match best {
+            Some(entry) => {
+                self.key_index.insert(name.to_string(), entry);
+            }
+            None => {
+                self.key_index.remove(name);
+            }
+        }
+    }
+}
+
+/// Which key cycle(s) to target in [`FileUpdater::delete`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CycleSpec {
+    /// Delete every cycle of the named key in the directory.
+    All,
+    /// Delete only the highest-numbered cycle of the named key.
+    Latest,
+    /// Delete only the exact cycle number `c`.
+    Exact(u16),
 }
 
 /// Safe `UPDATE` writer for an existing ROOT file (`Read + Write + Seek`).
@@ -181,12 +213,15 @@ impl UpdateDirNode {
 /// mutating any byte (refusing truncated or unclosed files). New objects, trees, and subdirectories reuse
 /// pre-existing `TFree` space first-fit or append at `fEND`, existing untouched records are never modified,
 /// same-name keys receive `cycle = max_existing_cycle + 1` placed newest-first (matching ROOT's
-/// `TDirectoryFile::AppendKey`), and replaced metadata spans are stamped as negative-`Nbytes` GAPs only after
-/// the updated directory records and file header have been committed and synced.
+/// `TDirectoryFile::AppendKey`) — or can be replaced cleanly with `replace_*` (`kOverwrite`) and deleted with
+/// [`FileUpdater::delete`] — and replaced/deleted spans are stamped as negative-`Nbytes` GAPs (and trailing
+/// free space truncated when supported by the backend) only after the updated directory records and file header
+/// have been committed and synced.
 #[must_use = "call finish() to commit updates to the ROOT file"]
 pub struct FileUpdater<W> {
     io: W,
     sync_fn: Option<fn(&mut W) -> std::io::Result<()>>,
+    truncate_fn: Option<fn(&mut W, u64) -> std::io::Result<()>>,
     stream_pos: Option<u64>,
     write_buf: Vec<u8>,
     file_name: String,
@@ -197,10 +232,14 @@ pub struct FileUpdater<W> {
     setting: i32,
     basket_size: usize,
     large_file_threshold: u64,
+    compression_threads: usize,
+    auto_flush: i64,
     pos: u64,
     is_large: bool,
     /// Pre-existing free gaps (already free when the file was opened); safe to reuse before header commit.
     available_gaps: Vec<(u64, u64)>,
+    /// Spans freed by `delete` / `replace_*` in this session; NEVER reused or stamped as GAPs before header commit.
+    session_freed_gaps: Vec<(u64, u64)>,
     existing_streamer: Option<RawStreamerList>,
     rewrite_streamer_info: bool,
     any_mutated: bool,
@@ -209,7 +248,7 @@ pub struct FileUpdater<W> {
 
 impl FileUpdater<std::fs::File> {
     /// Open an existing ROOT file on disk for safe `UPDATE` modifications (calling `File::sync_data()` at each
-    /// crash-safety barrier in [`FileUpdater::finish`]).
+    /// crash-safety barrier and `File::set_len()` to trim trailing free space in [`FileUpdater::finish`]).
     pub fn open(path: impl AsRef<Path>, options: &Options) -> Result<Self, WriteError> {
         let path = path.as_ref();
         let file = std::fs::OpenOptions::new()
@@ -219,11 +258,46 @@ impl FileUpdater<std::fs::File> {
             .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
         let mut updater = Self::new(file, options)?;
         updater.sync_fn = Some(|f: &mut std::fs::File| f.sync_data());
+        updater.truncate_fn = Some(|f: &mut std::fs::File, len: u64| f.set_len(len));
+        Ok(updater)
+    }
+}
+
+impl FileUpdater<std::io::Cursor<Vec<u8>>> {
+    /// Open an in-memory ROOT file buffer for safe `UPDATE` modifications with trailing free-space
+    /// truncation enabled (`Vec::truncate`).
+    pub fn from_vec(buf: Vec<u8>, options: &Options) -> Result<Self, WriteError> {
+        Self::from_cursor(std::io::Cursor::new(buf), options)
+    }
+
+    /// Open an in-memory [`std::io::Cursor<Vec<u8>>`] for safe `UPDATE` modifications with trailing free-space
+    /// truncation enabled (`Vec::truncate`).
+    pub fn from_cursor(cursor: std::io::Cursor<Vec<u8>>, options: &Options) -> Result<Self, WriteError> {
+        let mut updater = Self::new(cursor, options)?;
+        updater.truncate_fn = Some(|c: &mut std::io::Cursor<Vec<u8>>, len: u64| {
+            let target = usize::try_from(len).map_err(|_| {
+                std::io::Error::new(std::io::ErrorKind::InvalidInput, "truncate length exceeds usize")
+            })?;
+            c.get_mut().truncate(target);
+            if c.position() > len {
+                c.set_position(len);
+            }
+            Ok(())
+        });
         Ok(updater)
     }
 }
 
 impl<W: Read + Write + Seek> FileUpdater<W> {
+    /// Enable trailing free-space truncation on [`FileUpdater::finish`] using a custom truncate callback.
+    ///
+    /// Already enabled automatically by [`FileUpdater::open`], [`FileUpdater::from_vec`], and
+    /// [`FileUpdater::from_cursor`].
+    pub fn with_truncate_fn(mut self, truncate_fn: fn(&mut W, u64) -> std::io::Result<()>) -> Self {
+        self.truncate_fn = Some(truncate_fn);
+        self
+    }
+
     /// Open and validate an existing ROOT file from `io` before mutating any byte.
     pub fn new(mut io: W, options: &Options) -> Result<Self, WriteError> {
         let dt = datime(options.time.unwrap_or_else(|| {
@@ -231,6 +305,7 @@ impl<W: Read + Write + Seek> FileUpdater<W> {
         }))?;
         let setting = options.compression.effective_setting()?;
         let large_file_threshold = checked_threshold(options)?;
+        let auto_flush = checked_auto_flush(options)?;
         let basket_size = if options.basket_size == 0 { DEFAULT_BASKET_SIZE } else { options.basket_size };
 
         let file_len = io.seek(SeekFrom::End(0))?;
@@ -451,6 +526,7 @@ impl<W: Read + Write + Seek> FileUpdater<W> {
         Ok(FileUpdater {
             io,
             sync_fn: None,
+            truncate_fn: None,
             stream_pos: Some(pos),
             write_buf: Vec::new(),
             file_name: top_key.name,
@@ -461,9 +537,12 @@ impl<W: Read + Write + Seek> FileUpdater<W> {
             setting,
             basket_size,
             large_file_threshold,
+            compression_threads: options.compression_threads,
+            auto_flush,
             pos,
             is_large,
             available_gaps,
+            session_freed_gaps: Vec::new(),
             existing_streamer,
             rewrite_streamer_info: false,
             any_mutated: false,
@@ -475,6 +554,130 @@ impl<W: Read + Write + Seek> FileUpdater<W> {
     pub fn mkdir(&mut self, path: &str) -> Result<(), WriteError> {
         self.ensure_dir(path)?;
         Ok(())
+    }
+
+    fn load_existing_subdir(&mut self, parent_id: usize, comp: &str, key: &Key) -> Result<usize, WriteError> {
+        if !key.class_name.starts_with("TDirectory") {
+            return Err(WriteError::Invalid(format!(
+                "directory {comp:?}: existing key of that name is a {}, not a TDirectory",
+                key.class_name
+            )));
+        }
+        if key.seek_key.checked_add(key.nbytes as u64).is_none_or(|e| e > self.orig_header.end) {
+            return Err(WriteError::Invalid(format!(
+                "directory {comp:?}: TDirectory record runs past end of file"
+            )));
+        }
+        self.stream_pos = None;
+        let dir_raw = read_exact_at(&mut self.io, key.seek_key, key.nbytes as usize)?;
+        let (obj, origin) = object_from_raw(key, &dir_raw)
+            .map_err(|e| WriteError::Invalid(format!("directory {comp:?}: corrupted TDirectory record: {e}")))?;
+        let dir_rec_offset = key.seek_key + origin;
+        let parsed_dir = parse_full_dir_record(&obj, dir_rec_offset)?;
+        if (parsed_dir.seek_keys == 0) != (parsed_dir.nbytes_keys == 0) {
+            return Err(WriteError::Invalid(format!(
+                "directory {comp:?}: mismatched key list offset/length"
+            )));
+        }
+        if parsed_dir.nbytes_keys > 0
+            && parsed_dir
+                .seek_keys
+                .checked_add(parsed_dir.nbytes_keys as u64)
+                .is_none_or(|e| e > self.orig_header.end)
+        {
+            return Err(WriteError::Invalid(format!(
+                "directory {comp:?}: key list runs past end of file"
+            )));
+        }
+        let (parsed_keys, keys_raw) = if parsed_dir.nbytes_keys > 0 && parsed_dir.seek_keys > 0 {
+            let kl_bytes = read_exact_at(&mut self.io, parsed_dir.seek_keys, parsed_dir.nbytes_keys as usize)?;
+            parse_raw_key_list(&kl_bytes, parsed_dir.seek_keys, parsed_dir.seek_keys)?
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        // Also verify none of our pre-existing reusable gaps overlap this subdirectory's live metadata or keys.
+        if !self.available_gaps.is_empty() {
+            let mut live_spans = Vec::new();
+            if parsed_dir.seek_keys > 0 && parsed_dir.nbytes_keys > 0 {
+                live_spans.push((parsed_dir.seek_keys, parsed_dir.seek_keys + parsed_dir.nbytes_keys as u64 - 1));
+            }
+            for k in &parsed_keys {
+                if k.nbytes > 0 {
+                    if let Some(end_incl) = k.seek_key.checked_add(k.nbytes as u64 - 1) {
+                        live_spans.push((k.seek_key, end_incl));
+                    }
+                }
+            }
+            for &gap in &self.available_gaps {
+                if live_spans.iter().any(|&live| spans_overlap(gap, live)) {
+                    return Err(WriteError::Invalid(format!(
+                        "directory {comp:?}: TFree gap [{}, {}] overlaps live subdirectory record",
+                        gap.0, gap.1
+                    )));
+                }
+            }
+        }
+        let key_index = build_key_index(&parsed_keys);
+        let new_id = self.dirs.len();
+        self.dirs.push(UpdateDirNode {
+            key_list_class: "TDirectory".to_string(),
+            key_list_name: key.name.clone(),
+            key_list_title: key.title.clone(),
+            seek_dir: parsed_dir.seek_dir,
+            seek_parent: parsed_dir.seek_parent,
+            dir_record_offset: dir_rec_offset,
+            nbytes_name: parsed_dir.nbytes_name,
+            ctime: parsed_dir.ctime,
+            uuid: parsed_dir.uuid,
+            old_seek_keys: parsed_dir.seek_keys,
+            old_nbytes_keys: parsed_dir.nbytes_keys,
+            new_seek_keys: parsed_dir.seek_keys,
+            new_nbytes_keys: parsed_dir.nbytes_keys as usize,
+            parsed_keys,
+            keys_raw,
+            key_index,
+            children_loaded: HashMap::new(),
+            dirty: false,
+        });
+        self.dirs[parent_id].children_loaded.insert(comp.to_string(), new_id);
+        Ok(new_id)
+    }
+
+    /// Resolve an existing directory path without creating any missing subdirectories.
+    fn resolve_existing_dir(&mut self, path: &str) -> Result<Option<usize>, WriteError> {
+        let parts = split_dir_path(path)?;
+        let mut cur = 0usize;
+        for comp in parts {
+            if let Some(&child) = self.dirs[cur].children_loaded.get(comp) {
+                cur = child;
+                continue;
+            }
+            let existing = match self.dirs[cur].key_index.get(comp) {
+                None => return Ok(None),
+                Some(&(_, false)) => {
+                    let cls = self.dirs[cur]
+                        .parsed_keys
+                        .iter()
+                        .filter(|k| k.name == comp)
+                        .max_by_key(|k| k.cycle)
+                        .map_or("unknown", |k| k.class_name.as_str());
+                    return Err(WriteError::Invalid(format!(
+                        "directory {comp:?}: existing key of that name is a {cls}, not a TDirectory"
+                    )));
+                }
+                Some(&(_, true)) => self.dirs[cur]
+                    .parsed_keys
+                    .iter()
+                    .filter(|k| k.name == comp)
+                    .max_by_key(|k| k.cycle)
+                    .cloned(),
+            };
+            let Some(key) = existing else {
+                return Ok(None);
+            };
+            cur = self.load_existing_subdir(cur, comp, &key)?;
+        }
+        Ok(Some(cur))
     }
 
     fn ensure_dir(&mut self, path: &str) -> Result<usize, WriteError> {
@@ -507,90 +710,7 @@ impl<W: Read + Write + Seek> FileUpdater<W> {
                     .cloned(),
             };
             if let Some(key) = existing {
-                if !key.class_name.starts_with("TDirectory") {
-                    return Err(WriteError::Invalid(format!(
-                        "directory {comp:?}: existing key of that name is a {}, not a TDirectory",
-                        key.class_name
-                    )));
-                }
-                if key.seek_key.checked_add(key.nbytes as u64).is_none_or(|e| e > self.orig_header.end) {
-                    return Err(WriteError::Invalid(format!(
-                        "directory {comp:?}: TDirectory record runs past end of file"
-                    )));
-                }
-                self.stream_pos = None;
-                let dir_raw = read_exact_at(&mut self.io, key.seek_key, key.nbytes as usize)?;
-                let (obj, origin) = object_from_raw(&key, &dir_raw)
-                    .map_err(|e| WriteError::Invalid(format!("directory {comp:?}: corrupted TDirectory record: {e}")))?;
-                let dir_rec_offset = key.seek_key + origin;
-                let parsed_dir = parse_full_dir_record(&obj, dir_rec_offset)?;
-                if (parsed_dir.seek_keys == 0) != (parsed_dir.nbytes_keys == 0) {
-                    return Err(WriteError::Invalid(format!(
-                        "directory {comp:?}: mismatched key list offset/length"
-                    )));
-                }
-                if parsed_dir.nbytes_keys > 0
-                    && parsed_dir
-                        .seek_keys
-                        .checked_add(parsed_dir.nbytes_keys as u64)
-                        .is_none_or(|e| e > self.orig_header.end)
-                {
-                    return Err(WriteError::Invalid(format!(
-                        "directory {comp:?}: key list runs past end of file"
-                    )));
-                }
-                let (parsed_keys, keys_raw) = if parsed_dir.nbytes_keys > 0 && parsed_dir.seek_keys > 0 {
-                    let kl_bytes = read_exact_at(&mut self.io, parsed_dir.seek_keys, parsed_dir.nbytes_keys as usize)?;
-                    parse_raw_key_list(&kl_bytes, parsed_dir.seek_keys, parsed_dir.seek_keys)?
-                } else {
-                    (Vec::new(), Vec::new())
-                };
-                // Also verify none of our pre-existing reusable gaps overlap this subdirectory's live metadata or keys.
-                if !self.available_gaps.is_empty() {
-                    let mut live_spans = Vec::new();
-                    if parsed_dir.seek_keys > 0 && parsed_dir.nbytes_keys > 0 {
-                        live_spans.push((parsed_dir.seek_keys, parsed_dir.seek_keys + parsed_dir.nbytes_keys as u64 - 1));
-                    }
-                    for k in &parsed_keys {
-                        if k.nbytes > 0 {
-                            if let Some(end_incl) = k.seek_key.checked_add(k.nbytes as u64 - 1) {
-                                live_spans.push((k.seek_key, end_incl));
-                            }
-                        }
-                    }
-                    for &gap in &self.available_gaps {
-                        if live_spans.iter().any(|&live| spans_overlap(gap, live)) {
-                            return Err(WriteError::Invalid(format!(
-                                "directory {comp:?}: TFree gap [{}, {}] overlaps live subdirectory record",
-                                gap.0, gap.1
-                            )));
-                        }
-                    }
-                }
-                let key_index = build_key_index(&parsed_keys);
-                let new_id = self.dirs.len();
-                self.dirs.push(UpdateDirNode {
-                    key_list_class: "TDirectory".to_string(),
-                    key_list_name: key.name.clone(),
-                    key_list_title: key.title.clone(),
-                    seek_dir: parsed_dir.seek_dir,
-                    seek_parent: parsed_dir.seek_parent,
-                    dir_record_offset: dir_rec_offset,
-                    nbytes_name: parsed_dir.nbytes_name,
-                    ctime: parsed_dir.ctime,
-                    uuid: parsed_dir.uuid,
-                    old_seek_keys: parsed_dir.seek_keys,
-                    old_nbytes_keys: parsed_dir.nbytes_keys,
-                    new_seek_keys: parsed_dir.seek_keys,
-                    new_nbytes_keys: parsed_dir.nbytes_keys as usize,
-                    parsed_keys,
-                    keys_raw,
-                    key_index,
-                    children_loaded: HashMap::new(),
-                    dirty: false,
-                });
-                self.dirs[cur].children_loaded.insert(comp.to_string(), new_id);
-                cur = new_id;
+                cur = self.load_existing_subdir(cur, comp, &key)?;
             } else {
                 // Create brand-new subdirectory (reusing pre-existing free gap or appending at self.pos).
                 check_key("TDirectory", comp, comp)?;
@@ -793,6 +913,234 @@ impl<W: Read + Write + Seek> FileUpdater<W> {
         Ok(())
     }
 
+    /// Delete matching key(s) named `name` in directory `dir` according to `cycle`, returning the number of
+    /// removed keys (`0` if `dir` or a matching key does not exist).
+    ///
+    /// Performs key-level deletion matching ROOT's `TDirectory::Delete`:
+    /// - Removes matching key entries from the directory's key list and marks their on-disk `TKey` spans
+    ///   `[seek_key, seek_key + nbytes - 1]` as session-freed gaps (never reused or overwritten with GAP
+    ///   markers until after the header commit in [`Self::finish`], preserving C8 crash safety).
+    /// - Refuses deleting non-empty subdirectories with [`WriteError::Invalid`]. Deleting an empty
+    ///   subdirectory frees both its `TDirectory` record and its key-list record.
+    /// - For `TTree` / `ROOT::RNTuple` keys, deletes the top-level key record itself (out-of-band `TBasket`
+    ///   and `RBlob` payload spans are not parsed or reclaimed).
+    pub fn delete(&mut self, dir: &str, name: &str, cycle: CycleSpec) -> Result<usize, WriteError> {
+        check_name(name, "key")?;
+        let Some(dir_id) = self.resolve_existing_dir(dir)? else {
+            return Ok(0);
+        };
+
+        let matched_indices: Vec<usize> = match cycle {
+            CycleSpec::All => self.dirs[dir_id]
+                .parsed_keys
+                .iter()
+                .enumerate()
+                .filter_map(|(i, k)| (k.name == name).then_some(i))
+                .collect(),
+            CycleSpec::Latest => {
+                let max_cycle = self.dirs[dir_id]
+                    .parsed_keys
+                    .iter()
+                    .filter(|k| k.name == name)
+                    .map(|k| k.cycle)
+                    .max();
+                match max_cycle {
+                    Some(mc) => self.dirs[dir_id]
+                        .parsed_keys
+                        .iter()
+                        .position(|k| k.name == name && k.cycle == mc)
+                        .into_iter()
+                        .collect(),
+                    None => Vec::new(),
+                }
+            }
+            CycleSpec::Exact(c) => self.dirs[dir_id]
+                .parsed_keys
+                .iter()
+                .enumerate()
+                .filter_map(|(i, k)| (k.name == name && k.cycle == c).then_some(i))
+                .collect(),
+        };
+
+        if matched_indices.is_empty() {
+            return Ok(0);
+        }
+
+        // Validate every matched TDirectory key is empty BEFORE mutating any state.
+        let mut deleted_child_ids: Vec<usize> = Vec::new();
+        for &idx in &matched_indices {
+            let k = self.dirs[dir_id].parsed_keys[idx].clone();
+            if k.class_name.starts_with("TDirectory") {
+                let loaded_id = self.dirs[dir_id]
+                    .children_loaded
+                    .get(name)
+                    .copied()
+                    .filter(|&cid| self.dirs[cid].seek_dir == k.seek_key);
+                let cid = match loaded_id {
+                    Some(cid) => cid,
+                    None => self.load_existing_subdir(dir_id, name, &k)?,
+                };
+                if !self.dirs[cid].parsed_keys.is_empty() {
+                    return Err(WriteError::Invalid(format!(
+                        "cannot delete non-empty directory {name:?} ({} keys remaining)",
+                        self.dirs[cid].parsed_keys.len()
+                    )));
+                }
+                if !deleted_child_ids.contains(&cid) {
+                    deleted_child_ids.push(cid);
+                }
+            }
+        }
+
+        // Detach any deleted empty subdirectory nodes and free their old key-list spans.
+        for &cid in &deleted_child_ids {
+            if self.dirs[cid].old_seek_keys > 0 && self.dirs[cid].old_nbytes_keys > 0 {
+                let first = self.dirs[cid].old_seek_keys;
+                let last = first + self.dirs[cid].old_nbytes_keys as u64 - 1;
+                self.session_freed_gaps.push((first, last));
+                self.dirs[cid].old_seek_keys = 0;
+                self.dirs[cid].old_nbytes_keys = 0;
+            }
+            self.dirs[cid].dirty = false;
+        }
+        if self.dirs[dir_id]
+            .children_loaded
+            .get(name)
+            .is_some_and(|cid| deleted_child_ids.contains(cid))
+        {
+            self.dirs[dir_id].children_loaded.remove(name);
+        }
+
+        // Remove matched keys from parsed_keys and keys_raw and mark their spans as session-freed.
+        let mut remove_mask = vec![false; self.dirs[dir_id].parsed_keys.len()];
+        for &idx in &matched_indices {
+            remove_mask[idx] = true;
+        }
+        let d = &mut self.dirs[dir_id];
+        let mut kept_parsed = Vec::with_capacity(d.parsed_keys.len() - matched_indices.len());
+        let mut kept_raw = Vec::with_capacity(d.keys_raw.len() - matched_indices.len());
+        for ((i, k), raw) in d.parsed_keys.drain(..).enumerate().zip(d.keys_raw.drain(..)) {
+            if remove_mask[i] {
+                if k.nbytes > 0 {
+                    if let Some(last) = k.seek_key.checked_add(k.nbytes as u64 - 1) {
+                        self.session_freed_gaps.push((k.seek_key, last));
+                    }
+                }
+            } else {
+                kept_parsed.push(k);
+                kept_raw.push(raw);
+            }
+        }
+        d.parsed_keys = kept_parsed;
+        d.keys_raw = kept_raw;
+        d.refresh_index_for(name);
+        d.dirty = true;
+        self.any_mutated = true;
+        Ok(matched_indices.len())
+    }
+
+    /// Write `histogram` to `dir`, replacing any existing cycle(s) of the same name (`kOverwrite` semantics).
+    ///
+    /// Writes the new record first (into pre-existing free space or past `fEND`) before removing old cycles
+    /// and marking their spans as session-freed, so a pre-commit crash leaves the prior object untouched.
+    pub fn replace_histogram(&mut self, dir: &str, histogram: &Histogram) -> Result<(), WriteError> {
+        histogram.check()?;
+        let dir_id = self.ensure_dir(dir)?;
+        let cycle = self.replace_cycle(dir_id, &histogram.name)?;
+        let (is_large, kl, pdir) = self.next_object_key_info(dir_id, histogram.class.name(), &histogram.name, &histogram.title)?;
+        let record = histogram.record(kl);
+        self.replace_object_in_dir(dir_id, is_large, histogram.class.name(), &histogram.name, &histogram.title, pdir, cycle, &record)?;
+        self.ensure_histogram_streamers(histogram);
+        Ok(())
+    }
+
+    /// Write `profile` to `dir`, replacing any existing cycle(s) of the same name (`kOverwrite` semantics).
+    pub fn replace_profile(&mut self, dir: &str, profile: &Profile) -> Result<(), WriteError> {
+        profile.check()?;
+        let dir_id = self.ensure_dir(dir)?;
+        let h = &profile.histogram;
+        let cycle = self.replace_cycle(dir_id, &h.name)?;
+        let (is_large, kl, pdir) = self.next_object_key_info(dir_id, profile.class_name(), &h.name, &h.title)?;
+        let record = profile.record(kl);
+        self.replace_object_in_dir(dir_id, is_large, profile.class_name(), &h.name, &h.title, pdir, cycle, &record)?;
+        self.ensure_histogram_streamers(h);
+        let ver = match h.class.dimension() {
+            3 | 2 => 8,
+            _ => 7,
+        };
+        self.ensure_streamer_classes(&[(profile.class_name(), ver)]);
+        Ok(())
+    }
+
+    /// Write `graph` to `dir`, replacing any existing cycle(s) of the same name (`kOverwrite` semantics).
+    pub fn replace_graph(&mut self, dir: &str, graph: &Graph) -> Result<(), WriteError> {
+        graph.check()?;
+        let dir_id = self.ensure_dir(dir)?;
+        let cycle = self.replace_cycle(dir_id, &graph.name)?;
+        let (is_large, kl, pdir) = self.next_object_key_info(dir_id, graph.class.name(), &graph.name, &graph.title)?;
+        let record = graph.record(kl);
+        self.replace_object_in_dir(dir_id, is_large, graph.class.name(), &graph.name, &graph.title, pdir, cycle, &record)?;
+        let mut req = vec![("TGraph", 5), ("TNamed", 1), ("TObject", 1), ("TList", 5)];
+        match graph.class {
+            GraphClass::TGraph => {}
+            GraphClass::TGraphErrors => req.push(("TGraphErrors", 3)),
+            GraphClass::TGraphAsymmErrors => req.push(("TGraphAsymmErrors", 3)),
+        }
+        self.ensure_streamer_classes(&req);
+        Ok(())
+    }
+
+    /// Write `efficiency` to `dir`, replacing any existing cycle(s) of the same name (`kOverwrite` semantics).
+    pub fn replace_efficiency(&mut self, dir: &str, efficiency: &Efficiency) -> Result<(), WriteError> {
+        efficiency.check()?;
+        let dir_id = self.ensure_dir(dir)?;
+        let cycle = self.replace_cycle(dir_id, &efficiency.name)?;
+        let (is_large, kl, pdir) = self.next_object_key_info(dir_id, "TEfficiency", &efficiency.name, &efficiency.title)?;
+        let record = efficiency.record(kl);
+        self.replace_object_in_dir(dir_id, is_large, "TEfficiency", &efficiency.name, &efficiency.title, pdir, cycle, &record)?;
+        self.ensure_histogram_streamers(&efficiency.passed);
+        self.ensure_histogram_streamers(&efficiency.total);
+        self.ensure_streamer_classes(&[("TEfficiency", 2)]);
+        Ok(())
+    }
+
+    /// Write `parameter` to `dir`, replacing any existing cycle(s) of the same name (`kOverwrite` semantics).
+    pub fn replace_parameter(&mut self, dir: &str, parameter: &Parameter) -> Result<(), WriteError> {
+        parameter.check()?;
+        let dir_id = self.ensure_dir(dir)?;
+        let cycle = self.replace_cycle(dir_id, &parameter.name)?;
+        let class = parameter.class_name();
+        let (is_large, _kl, pdir) = self.next_object_key_info(dir_id, class, &parameter.name, "")?;
+        let record = parameter.record();
+        self.replace_object_in_dir(dir_id, is_large, class, &parameter.name, "", pdir, cycle, &record)?;
+        self.ensure_streamer_classes(&[(class, 2), ("TObject", 1)]);
+        Ok(())
+    }
+
+    /// Write `obj` under key `name` in `dir`, replacing any existing cycle(s) of `name` (`kOverwrite` semantics).
+    pub fn replace_obj_string(&mut self, dir: &str, name: &str, obj: &ObjString) -> Result<(), WriteError> {
+        obj.check(name)?;
+        let dir_id = self.ensure_dir(dir)?;
+        let cycle = self.replace_cycle(dir_id, name)?;
+        let (is_large, _kl, pdir) = self.next_object_key_info(dir_id, "TObjString", name, OBJ_STRING_TITLE)?;
+        let record = obj.record();
+        self.replace_object_in_dir(dir_id, is_large, "TObjString", name, OBJ_STRING_TITLE, pdir, cycle, &record)?;
+        self.ensure_streamer_classes(&[("TObjString", 1), ("TObject", 1)]);
+        Ok(())
+    }
+
+    /// Write `named` to `dir`, replacing any existing cycle(s) of the same name (`kOverwrite` semantics).
+    pub fn replace_named(&mut self, dir: &str, named: &Named) -> Result<(), WriteError> {
+        named.check()?;
+        let dir_id = self.ensure_dir(dir)?;
+        let cycle = self.replace_cycle(dir_id, &named.name)?;
+        let (is_large, _kl, pdir) = self.next_object_key_info(dir_id, "TNamed", &named.name, &named.title)?;
+        let record = named.record();
+        self.replace_object_in_dir(dir_id, is_large, "TNamed", &named.name, &named.title, pdir, cycle, &record)?;
+        self.ensure_streamer_classes(&[("TNamed", 1), ("TObject", 1)]);
+        Ok(())
+    }
+
     /// Add an in-memory [`Tree`] to `dir` (bumping cycle if name already exists).
     pub fn add_tree(&mut self, dir: &str, tree: &Tree) -> Result<(), WriteError> {
         let (specs, _, _) = tree.check_streaming()?;
@@ -827,6 +1175,8 @@ impl<W: Read + Write + Seek> FileUpdater<W> {
         let validated = validate_branch_specs(name, title, &branches)?;
         let pdir = self.dirs[dir_id].seek_dir;
         let basket_size = self.basket_size;
+        let compression_threads = self.compression_threads;
+        let auto_flush = self.auto_flush;
         let states = branches
             .iter()
             .enumerate()
@@ -834,6 +1184,7 @@ impl<W: Read + Write + Seek> FileUpdater<W> {
                 is_counter: validated.is_counter[i],
                 max_count: 0,
                 counter_idx: validated.counter_idx[i],
+                basket_size: None,
                 buf: Vec::new(),
                 entry_offsets: Vec::new(),
                 nev_buf: 0,
@@ -851,7 +1202,10 @@ impl<W: Read + Write + Seek> FileUpdater<W> {
             validated,
             states,
             entries: 0,
+            entries_in_cluster: 0,
             basket_size,
+            compression_threads,
+            auto_flush,
             poisoned: false,
         })
     }
@@ -882,6 +1236,9 @@ impl<W: Read + Write + Seek> FileUpdater<W> {
     ///    `TFile` header at offset 0 (commit point), then flush and sync.
     /// 3. Stamp negative-`Nbytes` GAP markers onto freed segments only after the header commit has synced, then
     ///    flush and sync again.
+    /// 4. If a truncation callback is configured (as in [`Self::open`], [`Self::from_vec`], or
+    ///    [`Self::with_truncate_fn`]) and dead free space sits in the trailing region of the file, crash-safely
+    ///    compact trailing metadata into the dead gap, commit the lowered `fEND`, and truncate the file.
     pub fn finish(mut self) -> Result<W, WriteError> {
         if !self.any_mutated && !self.rewrite_streamer_info {
             self.io.flush()?;
@@ -889,19 +1246,20 @@ impl<W: Read + Write + Seek> FileUpdater<W> {
         }
 
         // Spans freed by THIS update session; never reused or overwritten with GAPs until after header commit.
-        let mut newly_freed_gaps: Vec<(u64, u64)> = Vec::new();
+        let mut newly_freed_gaps: Vec<(u64, u64)> = std::mem::take(&mut self.session_freed_gaps);
+        let mut dir_keylist_payloads: Vec<Option<Vec<u8>>> = vec![None; self.dirs.len()];
 
         // Phase 1a: Write updated key lists for every modified directory.
         for id in (0..self.dirs.len()).rev() {
             if !self.dirs[id].dirty {
                 continue;
             }
-            let keys_raw = self.dirs[id].keys_raw.clone();
             let cls = self.dirs[id].key_list_class.clone();
             let name = self.dirs[id].key_list_name.clone();
             let title = self.dirs[id].key_list_title.clone();
             let seek_dir = self.dirs[id].seek_dir;
-            let (new_seek, new_nbytes) = self.write_keys_list(&keys_raw, &cls, &name, &title, seek_dir)?;
+            let payload = build_keys_list_payload(&self.dirs[id].keys_raw, &cls, &name)?;
+            let (new_seek, new_nbytes) = self.write_keys_list_payload(&payload, &cls, &name, &title, seek_dir)?;
             if self.dirs[id].old_seek_keys > 0 && self.dirs[id].old_nbytes_keys > 0 {
                 let first = self.dirs[id].old_seek_keys;
                 let last = first + self.dirs[id].old_nbytes_keys as u64 - 1;
@@ -909,9 +1267,11 @@ impl<W: Read + Write + Seek> FileUpdater<W> {
             }
             self.dirs[id].new_seek_keys = new_seek;
             self.dirs[id].new_nbytes_keys = new_nbytes;
+            dir_keylist_payloads[id] = Some(payload);
         }
 
         // Phase 1b: Merge and rewrite StreamerInfo if new classes were added.
+        let mut rewritten_si_packed: Option<(Vec<u8>, usize)> = None;
         let (new_seek_info, new_nbytes_info) = if self.rewrite_streamer_info {
             let ext = RawStreamerList::parse(STREAMER_INFO_EXT, 64)?;
             let merged = match self.existing_streamer.take() {
@@ -924,15 +1284,24 @@ impl<W: Read + Write + Seek> FileUpdater<W> {
             let si_is_large = self.use_large_key(self.pos, self.orig_header.begin);
             let si_kl = key_len_for(si_is_large, "TList", "StreamerInfo", "Doubly linked list");
             let encoded = merged.encode(si_kl);
-            let (_, si_key) = self.write_object_raw(
+            if encoded.len() > MAX_OBJECT_SIZE {
+                return Err(WriteError::Invalid(format!(
+                    "TList \"StreamerInfo\": its record takes {} bytes; an object holds at most {MAX_OBJECT_SIZE}",
+                    encoded.len()
+                )));
+            }
+            let packed = self.pack(&encoded).into_owned();
+            let (_, si_key) = self.write_prepacked_object_raw(
                 si_is_large,
                 "TList",
                 "StreamerInfo",
                 "Doubly linked list",
                 self.orig_header.begin,
                 1,
-                &encoded,
+                encoded.len(),
+                &packed,
             )?;
+            rewritten_si_packed = Some((packed, encoded.len()));
             if self.orig_header.seek_info > 0 && self.orig_header.nbytes_info > 0 {
                 let first = self.orig_header.seek_info;
                 let last = first + self.orig_header.nbytes_info as u64 - 1;
@@ -1029,8 +1398,37 @@ impl<W: Read + Write + Seek> FileUpdater<W> {
         // Barrier 2: Commit point is now durable before any old metadata span is overwritten with GAP markers.
         self.flush_and_sync()?;
 
-        // Phase 3: Stamp negative-Nbytes GAP headers on freed segments (all strictly unreferenced post-commit).
-        for &(first, last) in &merged_gaps {
+        // Phase 3a: Stamp negative-Nbytes GAP headers on freed segments (all strictly unreferenced post-commit).
+        self.stamp_gaps(&merged_gaps)?;
+
+        // Barrier 3: Final flush + sync for the committed layout.
+        self.flush_and_sync()?;
+
+        // Phase 3b: Optional post-commit trailing free-space compaction & file truncation.
+        let final_end = if let Some(truncate) = self.truncate_fn {
+            self.try_compact_and_truncate(
+                truncate,
+                new_end,
+                seek_free,
+                new_nbytes_free,
+                new_seek_info,
+                new_nbytes_info,
+                root_version,
+                compress,
+                &merged_gaps,
+                &dir_keylist_payloads,
+                rewritten_si_packed.as_ref(),
+            )?
+        } else {
+            new_end
+        };
+
+        self.seek_to(final_end)?;
+        Ok(self.io)
+    }
+
+    fn stamp_gaps(&mut self, gaps: &[(u64, u64)]) -> Result<(), WriteError> {
+        for &(first, last) in gaps {
             let size = last - first + 1;
             if size >= 4 {
                 let size_i32 = i32::try_from(size)
@@ -1041,11 +1439,276 @@ impl<W: Read + Write + Seek> FileUpdater<W> {
                 self.write_at(first, &neg.to_be_bytes())?;
             }
         }
+        Ok(())
+    }
 
-        // Barrier 3: Final flush + sync and position at new_end.
+    /// Crash-safely compact trailing free space and truncate the underlying stream after the main header
+    /// commit has synced.
+    ///
+    /// Walks backwards from `new_end` across contiguous dead gaps and newly written tail metadata (`TFree`,
+    /// dirty directory key lists, and rewritten `StreamerInfo`), relocating only metadata that sits *after*
+    /// a dead gap into `[trim_base, compact_end)` strictly before the earliest live tail record (zero overlap
+    /// with committed metadata!), syncing, updating directory records + header with lowered `fEND`, syncing,
+    /// stamping any newly freed interior `TFree` gap, and invoking `truncate(compact_end)`.
+    #[allow(clippy::too_many_arguments)]
+    fn try_compact_and_truncate(
+        &mut self,
+        truncate: fn(&mut W, u64) -> std::io::Result<()>,
+        new_end: u64,
+        seek_free: u64,
+        new_nbytes_free: usize,
+        new_seek_info: u64,
+        new_nbytes_info: u32,
+        root_version: i32,
+        compress: i32,
+        merged_gaps: &[(u64, u64)],
+        dir_keylist_payloads: &[Option<Vec<u8>>],
+        rewritten_si_packed: Option<&(Vec<u8>, usize)>,
+    ) -> Result<u64, WriteError> {
+        #[derive(Clone, Copy)]
+        enum TailItem {
+            Gap,
+            TFree,
+            DirKeys(usize),
+            StreamerInfo,
+        }
+
+        let mut cursor = new_end;
+        let mut gap_end_idx = merged_gaps.len();
+        let mut seen_tfree = false;
+        let mut seen_si = false;
+        let mut seen_dirs: Vec<usize> = Vec::new();
+        let mut tentative: Vec<(TailItem, u64)> = Vec::new();
+        let mut committed_len = 0usize;
+        let mut committed_gap_end_idx = gap_end_idx;
+        let mut committed_trim_base = new_end;
+
+        loop {
+            if gap_end_idx > 0 && merged_gaps[gap_end_idx - 1].1 + 1 == cursor {
+                let g_idx = gap_end_idx - 1;
+                cursor = merged_gaps[g_idx].0;
+                gap_end_idx -= 1;
+                tentative.push((TailItem::Gap, cursor));
+                committed_len = tentative.len();
+                committed_gap_end_idx = gap_end_idx;
+                committed_trim_base = cursor;
+                continue;
+            }
+            if !seen_tfree && seek_free + (new_nbytes_free as u64) == cursor {
+                cursor = seek_free;
+                seen_tfree = true;
+                tentative.push((TailItem::TFree, cursor));
+                continue;
+            }
+            if let Some(id) = (0..self.dirs.len()).find(|&id| {
+                self.dirs[id].dirty
+                    && !seen_dirs.contains(&id)
+                    && self.dirs[id].new_nbytes_keys > 0
+                    && self.dirs[id].new_seek_keys + (self.dirs[id].new_nbytes_keys as u64) == cursor
+            }) {
+                cursor = self.dirs[id].new_seek_keys;
+                seen_dirs.push(id);
+                tentative.push((TailItem::DirKeys(id), cursor));
+                continue;
+            }
+            if !seen_si
+                && rewritten_si_packed.is_some()
+                && new_nbytes_info > 0
+                && new_seek_info + (new_nbytes_info as u64) == cursor
+            {
+                cursor = new_seek_info;
+                seen_si = true;
+                tentative.push((TailItem::StreamerInfo, cursor));
+                continue;
+            }
+            break;
+        }
+
+        if committed_len == 0 {
+            return Ok(new_end);
+        }
+
+        let tail = &tentative[..committed_len];
+        let tail_has_tfree = tail.iter().any(|(it, _)| matches!(it, TailItem::TFree));
+        let tail_has_si = tail.iter().any(|(it, _)| matches!(it, TailItem::StreamerInfo));
+        let tail_dirs: Vec<usize> = tail
+            .iter()
+            .rev()
+            .filter_map(|&(it, _)| match it {
+                TailItem::DirKeys(id) => Some(id),
+                _ => None,
+            })
+            .collect();
+        let first_live_tail_offset = tail
+            .iter()
+            .filter_map(|&(it, off)| (!matches!(it, TailItem::Gap)).then_some(off))
+            .min()
+            .unwrap_or(new_end);
+
+        // Plan exact relocated offsets starting at committed_trim_base.
+        let mut write_pos = committed_trim_base;
+        let mut planned_dirs: Vec<(usize, u64, usize, bool)> = Vec::with_capacity(tail_dirs.len());
+        for &id in &tail_dirs {
+            let payload = dir_keylist_payloads[id].as_ref().expect("dirty dir payload");
+            let d = &self.dirs[id];
+            let is_large = self.use_large_key(write_pos, d.seek_dir);
+            let kl = key_len_for(is_large, &d.key_list_class, &d.key_list_name, &d.key_list_title);
+            let nbytes = kl
+                .checked_add(payload.len())
+                .filter(|&n| n <= i32::MAX as usize)
+                .ok_or_else(|| WriteError::Invalid("compacted key list record overflows i32".into()))?;
+            planned_dirs.push((id, write_pos, nbytes, is_large));
+            write_pos += nbytes as u64;
+        }
+
+        let planned_si = if tail_has_si {
+            let (packed, _) = rewritten_si_packed.expect("rewritten SI payload");
+            let si_is_large = self.use_large_key(write_pos, self.orig_header.begin);
+            let si_kl = key_len_for(si_is_large, "TList", "StreamerInfo", "Doubly linked list");
+            let si_nbytes = si_kl
+                .checked_add(packed.len())
+                .filter(|&n| n <= i32::MAX as usize)
+                .ok_or_else(|| WriteError::Invalid("compacted StreamerInfo record overflows i32".into()))?;
+            let out = (write_pos, si_nbytes as u32, si_is_large);
+            write_pos += si_nbytes as u64;
+            Some(out)
+        } else {
+            None
+        };
+
+        let mut cand_gaps: Vec<(u64, u64)> = merged_gaps[..committed_gap_end_idx].to_vec();
+        if !tail_has_tfree && new_nbytes_free > 0 {
+            cand_gaps.push((seek_free, seek_free + new_nbytes_free as u64 - 1));
+        }
+        let compact_gaps = coalesce_gaps(cand_gaps);
+
+        let compact_seek_free = write_pos;
+        let compact_free_is_large = self.use_large_key(compact_seek_free, self.orig_header.begin);
+        let compact_free_kl = key_len_for(compact_free_is_large, "TFile", &self.file_name, &self.file_title);
+        let compact_segs_len = tfree_segments_len(&compact_gaps, self.is_large);
+        let compact_nbytes_free = compact_free_kl
+            .checked_add(compact_segs_len)
+            .filter(|&n| n <= i32::MAX as usize)
+            .ok_or_else(|| WriteError::Invalid("compacted TFree record size overflows i32".into()))?;
+        let compact_end = compact_seek_free + compact_nbytes_free as u64;
+
+        // Require BOTH a strict size reduction AND zero overlap with committed live tail metadata.
+        if compact_end >= new_end || compact_end > first_live_tail_offset {
+            return Ok(new_end);
+        }
+
+        // 1. Write relocated metadata + compact TFree strictly inside the dead trailing gap.
+        for &(id, seek, nbytes, is_large) in &planned_dirs {
+            let payload = dir_keylist_payloads[id].as_ref().expect("dirty dir payload");
+            let cls = self.dirs[id].key_list_class.clone();
+            let name = self.dirs[id].key_list_name.clone();
+            let title = self.dirs[id].key_list_title.clone();
+            let seek_dir = self.dirs[id].seek_dir;
+            let h = key_header_for(is_large, nbytes, payload.len(), seek, seek_dir, &cls, &name, &title, self.dt, 1)?;
+            self.write_record_at(seek, &h, payload)?;
+        }
+        if let Some((si_seek, si_nbytes, si_is_large)) = planned_si {
+            let (packed, uncomp_len) = rewritten_si_packed.expect("rewritten SI payload");
+            let h = key_header_for(
+                si_is_large,
+                si_nbytes as usize,
+                *uncomp_len,
+                si_seek,
+                self.orig_header.begin,
+                "TList",
+                "StreamerInfo",
+                "Doubly linked list",
+                self.dt,
+                1,
+            )?;
+            self.write_record_at(si_seek, &h, packed)?;
+        }
+
+        let compact_trailing_last = if self.is_large { compact_end + MAX_FILE_SIZE } else { MAX_FILE_SIZE };
+        let mut compact_segs = Vec::with_capacity(compact_gaps.len() + 1);
+        compact_segs.extend_from_slice(&compact_gaps);
+        compact_segs.push((compact_end, compact_trailing_last));
+        let compact_free_data = tfree_payload(&compact_segs, self.is_large)?;
+        debug_assert_eq!(compact_free_data.len(), compact_segs_len);
+        let compact_nfree = u32::try_from(compact_segs.len())
+            .map_err(|_| WriteError::Invalid("compacted TFree segment count overflows u32".into()))?;
+        let compact_free_key = key_header_for(
+            compact_free_is_large,
+            compact_nbytes_free,
+            compact_free_data.len(),
+            compact_seek_free,
+            self.orig_header.begin,
+            "TFile",
+            &self.file_name,
+            &self.file_title,
+            self.dt,
+            1,
+        )?;
+        self.write_record_at(compact_seek_free, &compact_free_key, &compact_free_data)?;
+
+        // Compaction Barrier 1: Ensure relocated metadata + compact TFree are durable before patching pointers.
         self.flush_and_sync()?;
-        self.seek_to(new_end)?;
-        Ok(self.io)
+
+        // 2. Patch relocated TDirectory records (children before parents), then header with lowered fEND.
+        let mut patch_dirs = planned_dirs;
+        patch_dirs.sort_unstable_by(|a, b| b.0.cmp(&a.0));
+        for &(id, seek, nbytes, _) in &patch_dirs {
+            self.dirs[id].new_seek_keys = seek;
+            self.dirs[id].new_nbytes_keys = nbytes;
+            let d = &self.dirs[id];
+            let d_large = self.is_large
+                || d.seek_dir >= self.large_file_threshold
+                || d.seek_parent >= self.large_file_threshold
+                || d.new_seek_keys >= self.large_file_threshold;
+            let rec = dir_record_for(
+                d_large,
+                d.ctime,
+                self.dt,
+                d.new_nbytes_keys,
+                d.nbytes_name as usize,
+                d.seek_dir,
+                d.seek_parent,
+                d.new_seek_keys,
+                &d.uuid,
+            )?;
+            let offset = d.dir_record_offset;
+            self.write_at(offset, &rec)?;
+        }
+
+        let (final_seek_info, final_nbytes_info) = match planned_si {
+            Some((s, n, _)) => (s, n),
+            None => (new_seek_info, new_nbytes_info),
+        };
+        let hdr2 = file_header_bytes(
+            self.is_large,
+            root_version,
+            self.orig_header.begin as u32,
+            compact_end,
+            compact_seek_free,
+            compact_nbytes_free as u32,
+            compact_nfree,
+            self.orig_header.nbytes_name,
+            compress,
+            final_seek_info,
+            final_nbytes_info,
+            &self.orig_header.uuid,
+        )?;
+        self.write_at(0, &hdr2)?;
+
+        // Compaction Barrier 2: Lowered fEND commit point is durable before stamping freed interior TFree / truncating.
+        self.flush_and_sync()?;
+
+        // 3. If old TFree was interior, re-stamp coalesced interior GAPs so TFile::Map walks every byte cleanly.
+        if !tail_has_tfree {
+            self.stamp_gaps(&compact_gaps)?;
+        }
+
+        // 4. Truncate the underlying file/buffer to compact_end and sync.
+        truncate(&mut self.io, compact_end)?;
+        self.stream_pos = None;
+        self.pos = compact_end;
+        self.flush_and_sync()?;
+        Ok(compact_end)
     }
 
     /// Decide where the new `TFree` record goes: first-fit in a pre-existing gap (exact fit or >= 4 byte remainder,
@@ -1117,6 +1780,12 @@ impl<W: Read + Write + Seek> FileUpdater<W> {
 }
 
 // Write+Seek helpers shared by FileUpdater and TreeWriter (no Read bound required).
+impl<W> FileUpdater<W> {
+    pub(crate) fn compression(&self) -> Compression {
+        self.compression
+    }
+}
+
 impl<W: Write + Seek> FileUpdater<W> {
     fn use_large_key(&self, seek: u64, pdir: u64) -> bool {
         self.is_large || seek >= self.large_file_threshold || pdir >= self.large_file_threshold
@@ -1220,6 +1889,16 @@ impl<W: Write + Seek> FileUpdater<W> {
             .ok_or_else(|| WriteError::Invalid(format!("object {name:?}: cycle number exceeds {}", i16::MAX)))
     }
 
+    fn replace_cycle(&self, dir_id: usize, name: &str) -> Result<u16, WriteError> {
+        match self.dirs[dir_id].key_index.get(name) {
+            Some(&(_, true)) => Err(WriteError::Invalid(format!(
+                "object {name:?}: cannot overwrite existing TDirectory of the same name"
+            ))),
+            Some(&(cycle, false)) => Ok(cycle.max(1)),
+            None => Ok(1),
+        }
+    }
+
     fn next_object_key_info(&self, dir_id: usize, class: &str, name: &str, title: &str) -> Result<(bool, usize, u64), WriteError> {
         let pdir = self.dirs[dir_id].seek_dir;
         let is_large = self.use_large_key(self.pos, pdir);
@@ -1228,6 +1907,44 @@ impl<W: Write + Seek> FileUpdater<W> {
             return Err(WriteError::Invalid(format!("{class} {name:?}: key header exceeds {}", i16::MAX)));
         }
         Ok((is_large, kl, pdir))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_prepacked_object_raw(
+        &mut self,
+        is_large: bool,
+        class: &str,
+        name: &str,
+        title: &str,
+        pdir: u64,
+        cycle: u16,
+        obj_len: usize,
+        packed: &[u8],
+    ) -> Result<(Vec<u8>, Key), WriteError> {
+        let kl = key_len_for(is_large, class, name, title);
+        let nbytes = kl
+            .checked_add(packed.len())
+            .filter(|&n| n <= i32::MAX as usize)
+            .ok_or_else(|| WriteError::Invalid(format!("{class} {name:?}: record size overflows i32")))?;
+        let (at, gap_idx) = self.plan_alloc(nbytes);
+        debug_assert_eq!(is_large, self.use_large_key(at, pdir));
+        let h = key_header_for(is_large, nbytes, obj_len, at, pdir, class, name, title, self.dt, cycle)?;
+        self.write_record_at(at, &h, packed)?;
+        self.commit_alloc(nbytes, gap_idx);
+        let key = Key {
+            nbytes: nbytes as u32,
+            version: if is_large { 1004 } else { 4 },
+            obj_len: obj_len as u32,
+            datime: self.dt,
+            key_len: kl as u16,
+            cycle,
+            seek_key: at,
+            seek_pdir: pdir,
+            class_name: class.to_string(),
+            name: name.to_string(),
+            title: title.to_string(),
+        };
+        Ok((h, key))
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1248,30 +1965,7 @@ impl<W: Write + Seek> FileUpdater<W> {
             )));
         }
         let packed = self.pack(data);
-        let kl = key_len_for(is_large, class, name, title);
-        let nbytes = kl
-            .checked_add(packed.len())
-            .filter(|&n| n <= i32::MAX as usize)
-            .ok_or_else(|| WriteError::Invalid(format!("{class} {name:?}: record size overflows i32")))?;
-        let (at, gap_idx) = self.plan_alloc(nbytes);
-        debug_assert_eq!(is_large, self.use_large_key(at, pdir));
-        let h = key_header_for(is_large, nbytes, data.len(), at, pdir, class, name, title, self.dt, cycle)?;
-        self.write_record_at(at, &h, &packed)?;
-        self.commit_alloc(nbytes, gap_idx);
-        let key = Key {
-            nbytes: nbytes as u32,
-            version: if is_large { 1004 } else { 4 },
-            obj_len: data.len() as u32,
-            datime: self.dt,
-            key_len: kl as u16,
-            cycle,
-            seek_key: at,
-            seek_pdir: pdir,
-            class_name: class.to_string(),
-            name: name.to_string(),
-            title: title.to_string(),
-        };
-        Ok((h, key))
+        self.write_prepacked_object_raw(is_large, class, name, title, pdir, cycle, data.len(), &packed)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1293,94 +1987,72 @@ impl<W: Write + Seek> FileUpdater<W> {
         Ok(())
     }
 
-    fn write_keys_list(&mut self, keys: &[Vec<u8>], class: &str, name: &str, title: &str, pdir: u64) -> Result<(u64, usize), WriteError> {
-        let keys_len_i32 = i32::try_from(keys.len())
-            .map_err(|_| WriteError::Invalid(format!("{class} {name:?}: key list count overflows i32")))?;
-        let payload_len = keys
-            .iter()
-            .try_fold(4usize, |acc, k| acc.checked_add(k.len()))
-            .filter(|&len| len <= MAX_OBJECT_SIZE)
-            .ok_or_else(|| {
-                WriteError::Invalid(format!(
-                    "{class} {name:?}: key list exceeds maximum ROOT object size ({MAX_OBJECT_SIZE} bytes)"
-                ))
-            })?;
-        let mut data = Buf(Vec::with_capacity(payload_len));
-        data.i32(keys_len_i32);
-        for k in keys {
-            data.bytes(k);
+    #[allow(clippy::too_many_arguments)]
+    fn replace_object_in_dir(
+        &mut self,
+        dir_id: usize,
+        is_large: bool,
+        class: &str,
+        name: &str,
+        title: &str,
+        pdir: u64,
+        cycle: u16,
+        data: &[u8],
+    ) -> Result<(), WriteError> {
+        // Write the replacement FIRST (into pre-existing free space or past fEND) so any pre-commit
+        // crash leaves all prior cycles intact on disk.
+        let (h, key) = self.write_object_raw(is_large, class, name, title, pdir, cycle, data)?;
+
+        let d = &mut self.dirs[dir_id];
+        let mut new_parsed = Vec::with_capacity(d.parsed_keys.len() + 1);
+        let mut new_raw = Vec::with_capacity(d.keys_raw.len() + 1);
+        let mut insert_at: Option<usize> = None;
+        for (k, raw) in d.parsed_keys.drain(..).zip(d.keys_raw.drain(..)) {
+            if k.name == name {
+                if insert_at.is_none() {
+                    insert_at = Some(new_parsed.len());
+                }
+                if k.nbytes > 0 {
+                    if let Some(last) = k.seek_key.checked_add(k.nbytes as u64 - 1) {
+                        self.session_freed_gaps.push((k.seek_key, last));
+                    }
+                }
+            } else {
+                new_parsed.push(k);
+                new_raw.push(raw);
+            }
         }
+        let pos = insert_at.unwrap_or(new_parsed.len());
+        new_parsed.insert(pos, key);
+        new_raw.insert(pos, h);
+        d.parsed_keys = new_parsed;
+        d.keys_raw = new_raw;
+        d.key_index.insert(name.to_string(), (cycle, false));
+        d.dirty = true;
+        self.any_mutated = true;
+        Ok(())
+    }
+
+    fn write_keys_list_payload(
+        &mut self,
+        payload: &[u8],
+        class: &str,
+        name: &str,
+        title: &str,
+        pdir: u64,
+    ) -> Result<(u64, usize), WriteError> {
         let is_large = self.use_large_key(self.pos, pdir);
         let kl = key_len_for(is_large, class, name, title);
         let nbytes = kl
-            .checked_add(data.len())
+            .checked_add(payload.len())
             .filter(|&n| n <= i32::MAX as usize)
             .ok_or_else(|| WriteError::Invalid(format!("{class} {name:?}: key list record overflows i32")))?;
         let (at, gap_idx) = self.plan_alloc(nbytes);
         debug_assert_eq!(is_large, self.use_large_key(at, pdir));
-        let h = key_header_for(is_large, nbytes, data.len(), at, pdir, class, name, title, self.dt, 1)?;
-        self.write_record_at(at, &h, &data.0)?;
+        let h = key_header_for(is_large, nbytes, payload.len(), at, pdir, class, name, title, self.dt, 1)?;
+        self.write_record_at(at, &h, payload)?;
         self.commit_alloc(nbytes, gap_idx);
         Ok((at, nbytes))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn write_basket_bytes(
-        &mut self,
-        branch: &str,
-        tree: &str,
-        pdir: u64,
-        buffer_size: usize,
-        nev_buf_size: i32,
-        nev_buf: usize,
-        first_entry: u64,
-        entry_data: &[u8],
-        entry_offsets: Option<&[usize]>,
-    ) -> Result<PlacedBasket, WriteError> {
-        let keylen = basket_key_len(branch, tree);
-        let last = keylen + entry_data.len();
-        let payload: std::borrow::Cow<'_, [u8]> = if let Some(offsets) = entry_offsets {
-            let mut full = Vec::with_capacity(entry_data.len() + 4 * (offsets.len() + 2));
-            full.extend_from_slice(entry_data);
-            append_entry_offsets(&mut full, offsets, keylen);
-            std::borrow::Cow::Owned(full)
-        } else {
-            std::borrow::Cow::Borrowed(entry_data)
-        };
-        if payload.len() > MAX_OBJECT_SIZE {
-            return Err(WriteError::Invalid(format!(
-                "tree {tree:?}: branch {branch:?} basket takes {} bytes; a basket holds at most {MAX_OBJECT_SIZE}",
-                payload.len()
-            )));
-        }
-        let packed = if self.compression.is_compressed() {
-            self.pack(&payload)
-        } else {
-            std::borrow::Cow::Borrowed(&payload[..])
-        };
-        let nbytes = keylen
-            .checked_add(packed.len())
-            .filter(|&n| n <= i32::MAX as usize)
-            .ok_or_else(|| WriteError::Invalid(format!("tree {tree:?}: branch {branch:?} basket nbytes overflow")))?;
-        let (at, gap_idx) = self.plan_alloc(nbytes);
-        let hdr = basket_header(
-            nbytes,
-            payload.len(),
-            self.dt,
-            keylen,
-            at,
-            pdir,
-            branch,
-            tree,
-            buffer_size,
-            nev_buf_size,
-            nev_buf,
-            last,
-        );
-        self.write_record_at(at, &hdr, &packed)?;
-        self.commit_alloc(nbytes, gap_idx);
-        self.any_mutated = true;
-        Ok(PlacedBasket { seek: at, nbytes, tot_bytes: keylen + payload.len(), first_entry })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1445,6 +2117,7 @@ impl<W: Write + Seek> FileUpdater<W> {
         Ok(PlacedBasket { seek: at, nbytes, tot_bytes, first_entry })
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn finish_tree_record(
         &mut self,
         dir_id: usize,
@@ -1453,10 +2126,11 @@ impl<W: Write + Seek> FileUpdater<W> {
         entries: u64,
         metas: &[BranchRecordMeta<'_>],
         uses_branch_element: bool,
+        auto_flush: i64,
     ) -> Result<(), WriteError> {
         let cycle = self.next_cycle(dir_id, name)?;
         let (is_large, kl, pdir) = self.next_object_key_info(dir_id, "TTree", name, title)?;
-        let record = encode_tree_record(name, title, entries, metas, kl, self.setting);
+        let record = encode_tree_record(name, title, entries, metas, kl, self.setting, auto_flush);
         self.write_object_in_dir(dir_id, is_large, "TTree", name, title, pdir, cycle, &record)?;
         let mut req: Vec<(&str, i32)> = vec![
             ("TTree", 20),
@@ -1529,6 +2203,27 @@ impl<W: Write + Seek> RBlobSink for FileUpdater<W> {
         self.any_mutated = true;
         Ok(at + RBLOB_KEY_LEN as u64)
     }
+}
+
+/// Serialize a directory's key-list payload (`i32(n)` followed by each raw `TKey` header).
+fn build_keys_list_payload(keys: &[Vec<u8>], class: &str, name: &str) -> Result<Vec<u8>, WriteError> {
+    let keys_len_i32 = i32::try_from(keys.len())
+        .map_err(|_| WriteError::Invalid(format!("{class} {name:?}: key list count overflows i32")))?;
+    let payload_len = keys
+        .iter()
+        .try_fold(4usize, |acc, k| acc.checked_add(k.len()))
+        .filter(|&len| len <= MAX_OBJECT_SIZE)
+        .ok_or_else(|| {
+            WriteError::Invalid(format!(
+                "{class} {name:?}: key list exceeds maximum ROOT object size ({MAX_OBJECT_SIZE} bytes)"
+            ))
+        })?;
+    let mut data = Buf(Vec::with_capacity(payload_len));
+    data.i32(keys_len_i32);
+    for k in keys {
+        data.bytes(k);
+    }
+    Ok(data.0)
 }
 
 /// Merge overlapping or directly adjacent inclusive `[first, last]` intervals into sorted disjoint spans.

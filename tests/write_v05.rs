@@ -7,14 +7,14 @@
 //! - New object writers (`Efficiency`, `Parameter`, `ObjString`)
 //! - Safe `FileUpdater<W: Read + Write + Seek>` (`UPDATE` mode)
 
-use std::io::{Cursor, Seek, SeekFrom, Write};
+use std::io::{Cursor, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
 use hep_root::columns::Kind;
 use hep_root::source::MemorySource;
 use hep_root::write::{
-    Axis, BranchKind, BranchSpec, Column, Compression, Directory, Efficiency, FileUpdater, FileWriter, Graph,
-    Histogram, HistogramClass, ObjString, Options, Parameter, Profile, Tree, WriteError,
+    Axis, BranchKind, BranchSpec, Column, Compression, CycleSpec, Directory, Efficiency, FileUpdater, FileWriter,
+    Graph, Histogram, HistogramClass, Named, ObjString, Options, Parameter, Profile, Tree, WriteError,
 };
 use hep_root::{EfficiencyStatistic, LocalFile, RootFile, Value};
 
@@ -1473,5 +1473,658 @@ fn w8_repeated_updates_reuse_preexisting_free_space_and_scale_linearly() {
     let rf_bulk = open_mem(bulk_bytes);
     assert_eq!(rf_bulk.keys().len(), 2_000);
     assert_eq!(rf_bulk.parameter_at("k1999").unwrap().value.as_i64(), Some(1999));
+}
+
+#[test]
+fn p6_parallel_tree_compression_is_byte_identical_across_threads_and_codecs() {
+    // 1,600 rich rows (30 branches including scalars, fixed arrays, counted jagged, 11 vectors, strings)
+    // with 8 KiB baskets -> hundreds of KiB uncompressed (well above PARALLEL_MIN_BYTES = 64 KiB) across
+    // many baskets per flush wave!
+    let batch1 = build_rich_batch(0, 900);
+    let batch2 = build_rich_batch(900, 700);
+
+    for codec in [Compression::Zlib(1), Compression::Lz4(1), Compression::Zstd(1)] {
+        for auto_flush in [0i64, 500] {
+            let build_bytes = |threads: usize| -> Vec<u8> {
+                let mut opts = fixed_opts()
+                    .with_compression_threads(threads)
+                    .with_auto_flush(auto_flush);
+                opts.compression = codec;
+                opts.basket_size = 8_000;
+                let mut fw = FileWriter::new(Cursor::new(Vec::new()), "p6_tree.root", &opts).unwrap();
+                {
+                    let mut tw = fw.create_tree("data", "events", "parallel tree", build_rich_specs()).unwrap();
+                    tw.fill_batch(&batch1).unwrap();
+                    tw.fill_batch(&batch2).unwrap();
+                    tw.finish().unwrap();
+                }
+                fw.finish().unwrap().into_inner()
+            };
+
+            let seq = build_bytes(1);
+            let par4 = build_bytes(4);
+            let par_auto = build_bytes(0);
+            assert_eq!(seq, par4, "codec={codec:?} auto_flush={auto_flush}: threads=1 vs 4 must be byte-identical");
+            assert_eq!(seq, par_auto, "codec={codec:?} auto_flush={auto_flush}: threads=1 vs 0 must be byte-identical");
+
+            let rf = open_mem(par4);
+            verify_rich_tree(&rf, "data/events", 1_600, true);
+        }
+    }
+
+    // Also verify FileUpdater::create_tree produces byte-identical output for threads = 1 vs 4.
+    let base = Directory::new().to_bytes("p6_upd.root", &fixed_opts()).unwrap();
+    let run_upd = |threads: usize| -> Vec<u8> {
+        let mut opts = fixed_opts().with_compression_threads(threads).with_auto_flush(500);
+        opts.compression = Compression::Zlib(1);
+        opts.basket_size = 8_000;
+        let mut up = FileUpdater::new(Cursor::new(base.clone()), &opts).unwrap();
+        {
+            let mut tw = up.create_tree("", "events", "updated parallel tree", build_rich_specs()).unwrap();
+            tw.fill_batch(&batch1).unwrap();
+            tw.fill_batch(&batch2).unwrap();
+            tw.finish().unwrap();
+        }
+        up.finish().unwrap().into_inner()
+    };
+    let u1 = run_upd(1);
+    let u4 = run_upd(4);
+    assert_eq!(u1, u4, "FileUpdater TreeWriter compression_threads=1 vs 4 must be byte-identical");
+    verify_rich_tree(&open_mem(u4), "events", 1_600, true);
+}
+
+#[test]
+fn f1_step5_auto_flush_cluster_alignment_and_per_branch_basket_size() {
+    // 1. Irregular batches (300 + 400 + 1500 + 1300 = 3500) with auto_flush = 1000 and default 32 KiB baskets.
+    let mut opts = fixed_opts().with_auto_flush(1000).with_compression_threads(4);
+    opts.compression = Compression::Zlib(1);
+
+    let mut fw = FileWriter::new(Cursor::new(Vec::new()), "auto_flush.root", &opts).unwrap();
+    {
+        let specs = vec![
+            BranchSpec::new("id", BranchKind::Scalar(Kind::I32)),
+            BranchSpec::new("pt", BranchKind::Scalar(Kind::F64)),
+            BranchSpec::new("nJet", BranchKind::Scalar(Kind::U8)),
+            BranchSpec::new("Jet_pt", BranchKind::CountedArray { kind: Kind::F32, counter: "nJet".into() }),
+            BranchSpec::new("v_i32", BranchKind::Vector(Kind::I32)),
+            BranchSpec::new("label", BranchKind::StdString),
+        ];
+        let mut tw = fw.create_tree("", "aligned", "aligned clusters", specs).unwrap();
+
+        let make_batch = |start: usize, count: usize| -> Vec<Column> {
+            let idx: Vec<usize> = (start..start + count).collect();
+            let id: Vec<i32> = idx.iter().map(|&i| i as i32).collect();
+            let pt: Vec<f64> = idx.iter().map(|&i| i as f64 * 1.5).collect();
+            let njet: Vec<u8> = idx.iter().map(|&i| (i % 4) as u8).collect();
+            let jpt: Vec<Vec<f32>> = idx.iter().map(|&i| (0..(i % 4)).map(|j| (i + j) as f32).collect()).collect();
+            let vi: Vec<Vec<i32>> = idx.iter().map(|&i| (0..(i % 3)).map(|j| (i * 10 + j) as i32).collect()).collect();
+            let lbl: Vec<String> = idx.iter().map(|&i| format!("row_{i}")).collect();
+            vec![
+                Column::I32(id),
+                Column::F64(pt),
+                Column::U8(njet),
+                Column::counted_f32("nJet", jpt),
+                Column::vec_i32(vi),
+                Column::StdString(lbl),
+            ]
+        };
+
+        for (start, count) in [(0, 300), (300, 400), (700, 1500), (2200, 1300)] {
+            tw.fill_batch(&make_batch(start, count)).unwrap();
+        }
+        tw.finish().unwrap();
+    }
+
+    // 2. Per-branch basket_size override via TreeWriter::set_branch_basket_size:
+    //    `heavy` gets a small 2_000 B basket_size (splitting within each 1000-entry cluster), while `light`
+    //    keeps 64_000 B (1 basket per cluster). Both branches MUST still align at cluster boundaries 0, 1000, 2000, 2500!
+    {
+        let specs = vec![
+            BranchSpec::new("heavy", BranchKind::Scalar(Kind::F64)),
+            BranchSpec::new("light", BranchKind::Scalar(Kind::I32)),
+        ];
+        let mut tw = fw.create_tree("", "per_branch", "per-branch basket sizes", specs).unwrap();
+        assert!(matches!(tw.set_branch_basket_size("missing", 4096), Err(WriteError::Invalid(_))));
+        tw.set_branch_basket_size("heavy", 2_000).unwrap();
+        tw.set_branch_basket_size("light", 64_000).unwrap();
+        let n = 2_500usize;
+        tw.fill_batch(&[
+            Column::F64((0..n).map(|i| i as f64 * 0.5).collect()),
+            Column::I32((0..n).map(|i| i as i32).collect()),
+        ])
+        .unwrap();
+        tw.finish().unwrap();
+    }
+
+    let bytes = fw.finish().unwrap().into_inner();
+    maybe_dump("f1_auto_flush.root", &bytes);
+
+    let rf = open_mem(bytes);
+    let t = rf.tree("aligned").unwrap();
+    assert_eq!(t.entries, 3_500);
+    assert_eq!(t.auto_flush, 1000);
+    let ranges: Vec<_> = t.cluster_ranges(1).collect();
+    assert_eq!(ranges, vec![0..1000, 1000..2000, 2000..3000, 3000..3500]);
+    for br in &t.branches {
+        assert_eq!(br.write_basket, 4, "branch {} should have 4 cluster-aligned baskets", br.name);
+        assert_eq!(&br.basket_entry[..=4], &[0, 1000, 2000, 3000, 3500], "branch {}", br.name);
+    }
+    // Verify values across cluster boundaries
+    let pt_vals = rf.read_range(t.branch("pt").unwrap(), 0, 3500).unwrap();
+    let got_pt: Vec<f64> = pt_vals.bytes.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect();
+    assert_eq!(got_pt[0], 0.0);
+    assert_eq!(got_pt[999], 999.0 * 1.5);
+    assert_eq!(got_pt[1000], 1000.0 * 1.5);
+    assert_eq!(got_pt[3499], 3499.0 * 1.5);
+    let jp = rf.read_range(t.branch("Jet_pt").unwrap(), 998, 1003).unwrap();
+    assert_eq!(jp.counts, Some(vec![2, 3, 0, 1, 2]));
+    assert_eq!(rf.read_string(t.branch("label").unwrap(), 1000).unwrap(), "row_1000");
+    assert_eq!(rf.read_string(t.branch("label").unwrap(), 3499).unwrap(), "row_3499");
+
+    let tp = rf.tree("per_branch").unwrap();
+    assert_eq!(tp.auto_flush, 1000);
+    assert_eq!(tp.cluster_ranges(1).collect::<Vec<_>>(), vec![0..1000, 1000..2000, 2000..2500]);
+    let b_heavy = tp.branch("heavy").unwrap();
+    let b_light = tp.branch("light").unwrap();
+    assert_eq!(b_heavy.basket_size, 2_000);
+    assert_eq!(b_light.basket_size, 64_000);
+    assert_eq!(b_light.write_basket, 3);
+    assert_eq!(&b_light.basket_entry[..=3], &[0, 1000, 2000, 2500]);
+    // heavy has 250 f64 entries per 2000 B basket -> 4 baskets per 1000-entry cluster + 2 for 500 -> 10 baskets,
+    // with exact boundaries at 0, 1000, 2000, 2500!
+    assert_eq!(b_heavy.write_basket, 10);
+    let heavy_bounds = &b_heavy.basket_entry[..=10];
+    assert!(heavy_bounds.contains(&0) && heavy_bounds.contains(&1000) && heavy_bounds.contains(&2000) && heavy_bounds.contains(&2500));
+    let got_heavy = rf.read_range(b_heavy, 0, 2500).unwrap();
+    let vals_heavy: Vec<f64> = got_heavy.bytes.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect();
+    assert_eq!(vals_heavy[2499], 2499.0 * 0.5);
+
+    // Negative auto_flush is refused everywhere.
+    let bad = fixed_opts().with_auto_flush(-5);
+    assert!(matches!(FileWriter::new(Cursor::new(Vec::new()), "bad.root", &bad), Err(WriteError::Invalid(_))));
+    let base = Directory::new().to_bytes("ok.root", &fixed_opts()).unwrap();
+    assert!(matches!(FileUpdater::new(Cursor::new(base), &bad), Err(WriteError::Invalid(_))));
+}
+
+#[test]
+fn f7_file_updater_delete_cycles_and_directories() {
+    let ax = Axis::Fixed { bins: 2, min: 0.0, max: 2.0 };
+    let mut fw = FileWriter::new(Cursor::new(Vec::new()), "del_base.root", &fixed_opts()).unwrap();
+    fw.add_histogram("", &Histogram::new(HistogramClass::TH1D, "h", "v1", ax.clone()).with_values(&[1.0, 2.0])).unwrap();
+    fw.add_histogram("", &Histogram::new(HistogramClass::TH1D, "keep", "keep", ax.clone()).with_values(&[5.0, 6.0])).unwrap();
+    fw.add_histogram("sub", &Histogram::new(HistogramClass::TH1D, "child", "child", ax.clone()).with_values(&[7.0, 8.0])).unwrap();
+    fw.mkdir("empty_dir").unwrap();
+    fw.add_tree("", &Tree::new("t", vec![("x".into(), Column::F64(vec![1.0, 2.0]))])).unwrap();
+    let base = fw.finish().unwrap().into_inner();
+
+    // Add cycles 2 and 3 of "h" in session 1.
+    let with_cycles = {
+        let mut up = FileUpdater::from_vec(base, &fixed_opts()).unwrap();
+        up.add_histogram("", &Histogram::new(HistogramClass::TH1D, "h", "v2", ax.clone()).with_values(&[10.0, 20.0])).unwrap();
+        up.add_histogram("", &Histogram::new(HistogramClass::TH1D, "h", "v3", ax.clone()).with_values(&[100.0, 200.0])).unwrap();
+        up.finish().unwrap().into_inner()
+    };
+
+    // No-op deletes on missing key / missing cycle / missing dir return Ok(0) and mutate ZERO bytes.
+    {
+        let mut up = FileUpdater::from_vec(with_cycles.clone(), &fixed_opts()).unwrap();
+        assert_eq!(up.delete("", "nope", CycleSpec::All).unwrap(), 0);
+        assert_eq!(up.delete("", "h", CycleSpec::Exact(99)).unwrap(), 0);
+        assert_eq!(up.delete("no_such_dir", "h", CycleSpec::All).unwrap(), 0);
+        assert!(matches!(up.delete("", "", CycleSpec::All), Err(WriteError::Invalid(_))));
+        assert!(matches!(up.delete("", "a/b", CycleSpec::All), Err(WriteError::Invalid(_))));
+        assert!(matches!(up.delete("keep", "x", CycleSpec::All), Err(WriteError::Invalid(_))));
+        let unchanged = up.finish().unwrap().into_inner();
+        assert_eq!(unchanged, with_cycles, "no-op delete must not mutate a single byte");
+    }
+
+    // Delete Exact(2) -> cycles 1 and 3 remain.
+    let after_exact = {
+        let mut up = FileUpdater::from_vec(with_cycles, &fixed_opts()).unwrap();
+        assert_eq!(up.delete("", "h", CycleSpec::Exact(2)).unwrap(), 1);
+        up.finish().unwrap().into_inner()
+    };
+    {
+        let rf = open_mem(after_exact.clone());
+        let cycles: Vec<u16> = rf.keys().iter().filter(|k| k.name == "h").map(|k| k.cycle).collect();
+        assert_eq!(cycles, vec![3, 1]);
+        assert_eq!(rf.histogram_at("h").unwrap().values(), [100.0, 200.0]);
+    }
+
+    // Delete Latest (cycle 3) -> cycle 1 remains.
+    let after_latest = {
+        let mut up = FileUpdater::from_vec(after_exact, &fixed_opts()).unwrap();
+        assert_eq!(up.delete("", "h", CycleSpec::Latest).unwrap(), 1);
+        up.finish().unwrap().into_inner()
+    };
+    {
+        let rf = open_mem(after_latest.clone());
+        let cycles: Vec<u16> = rf.keys().iter().filter(|k| k.name == "h").map(|k| k.cycle).collect();
+        assert_eq!(cycles, vec![1]);
+        assert_eq!(rf.histogram_at("h").unwrap().values(), [1.0, 2.0]);
+    }
+
+    // Non-empty directory refusal, then delete child + empty dir + tree + h(All) in one session.
+    let after_all = {
+        let mut up = FileUpdater::from_vec(after_latest, &fixed_opts()).unwrap();
+        let err = up.delete("", "sub", CycleSpec::All).unwrap_err();
+        assert!(matches!(err, WriteError::Invalid(ref m) if m.contains("non-empty") && m.contains("sub")), "{err:?}");
+        // Deleting pre-existing empty_dir succeeds.
+        assert_eq!(up.delete("", "empty_dir", CycleSpec::All).unwrap(), 1);
+        // Deleting child inside sub makes sub empty, so deleting sub in the same session now succeeds!
+        assert_eq!(up.delete("sub", "child", CycleSpec::All).unwrap(), 1);
+        assert_eq!(up.delete("", "sub", CycleSpec::All).unwrap(), 1);
+        // Deleting tree key and all remaining cycles of h succeeds.
+        assert_eq!(up.delete("", "t", CycleSpec::All).unwrap(), 1);
+        assert_eq!(up.delete("", "h", CycleSpec::All).unwrap(), 1);
+        up.finish().unwrap().into_inner()
+    };
+    maybe_dump("f7_deleted.root", &after_all);
+    let rf = open_mem(after_all);
+    let names: Vec<&str> = rf.keys().iter().map(|k| k.name.as_str()).collect();
+    assert_eq!(names, vec!["keep"]);
+    assert_eq!(rf.histogram_at("keep").unwrap().values(), [5.0, 6.0]);
+}
+
+#[test]
+fn f7_file_updater_replace_all_types_and_bounded_size_across_20_iterations() {
+    let ax = Axis::Fixed { bins: 4, min: 0.0, max: 4.0 };
+    let make_hist = |v: f64| {
+        Histogram::new(HistogramClass::TH1D, "h", format!("iter_{v}"), ax.clone())
+            .with_values(&[v, v + 1.0, v + 2.0, v + 3.0])
+    };
+    let make_prof = |v: f64| {
+        let mut p = Profile::new("prof", format!("p_{v}"), ax.clone());
+        p.histogram.contents[1] = v;
+        p.histogram.sumw2[1] = v * v;
+        p.bin_entries[1] = 1.0;
+        p
+    };
+    let make_eff = |pass: f64| {
+        let hp = Histogram::new(HistogramClass::TH1D, "hp", "p", ax.clone()).with_values(&[pass, 1.0, 1.0, 1.0]);
+        let ht = Histogram::new(HistogramClass::TH1D, "ht", "t", ax.clone()).with_values(&[10.0, 10.0, 10.0, 10.0]);
+        Efficiency::new("eff", format!("e_{pass}"), hp, ht)
+    };
+
+    // 1. Verify all 7 replace_* helpers work both on brand-new keys and replacing existing multi-cycle keys,
+    //    and refuse overwriting an existing TDirectory.
+    let mut fw = FileWriter::new(Cursor::new(Vec::new()), "replace_all.root", &fixed_opts()).unwrap();
+    fw.mkdir("a_dir").unwrap();
+    fw.add_histogram("", &make_hist(1.0)).unwrap();
+    fw.add_profile("", &make_prof(2.0)).unwrap();
+    fw.add_graph("", &Graph::new("g", "g1", vec![1.0, 2.0], vec![3.0, 4.0])).unwrap();
+    fw.add_efficiency("", &make_eff(2.0)).unwrap();
+    fw.add_parameter("", &Parameter::i32("p", 10)).unwrap();
+    fw.add_obj_string("", "os", &ObjString::new("old string")).unwrap();
+    fw.add_named("", &Named::new("nm", "old title")).unwrap();
+    let initial = fw.finish().unwrap().into_inner();
+
+    // Add a second cycle of "h", then replace all 7 objects (plus a brand-new "fresh_p").
+    let replaced = {
+        let mut up = FileUpdater::from_vec(initial, &fixed_opts()).unwrap();
+        up.add_histogram("", &make_hist(2.0)).unwrap();
+        assert!(matches!(
+            up.replace_parameter("", &Parameter::i32("a_dir", 1)),
+            Err(WriteError::Invalid(_))
+        ));
+        up.replace_histogram("", &make_hist(99.0)).unwrap();
+        up.replace_profile("", &make_prof(7.0)).unwrap();
+        up.replace_graph("", &Graph::new("g", "g2", vec![1.0, 2.0], vec![30.0, 40.0])).unwrap();
+        up.replace_efficiency("", &make_eff(8.0)).unwrap();
+        up.replace_parameter("", &Parameter::i32("p", 42)).unwrap();
+        up.replace_obj_string("", "os", &ObjString::new("new string")).unwrap();
+        up.replace_named("", &Named::new("nm", "new title")).unwrap();
+        up.replace_parameter("", &Parameter::i32("fresh_p", 77)).unwrap();
+        up.finish().unwrap().into_inner()
+    };
+    maybe_dump("f7_replaced.root", &replaced);
+    {
+        let rf = open_mem(replaced);
+        // Exactly one cycle per replaced key!
+        for name in ["h", "prof", "g", "eff", "p", "os", "nm", "fresh_p"] {
+            let count = rf.keys().iter().filter(|k| k.name == name).count();
+            assert_eq!(count, 1, "expected 1 cycle for {name}, got {count}");
+        }
+        assert_eq!(rf.histogram_at("h").unwrap().values(), [99.0, 100.0, 101.0, 102.0]);
+        assert_eq!(rf.profile_at("prof").unwrap().histogram.contents[1], 7.0);
+        assert_eq!(rf.graph_at("g").unwrap().y, [30.0, 40.0]);
+        match rf.efficiency_at("eff").unwrap().passed {
+            hep_root::AnyHistogram::One(ref h) => assert_eq!(h.values()[0], 8.0),
+            other => panic!("expected 1D passed histogram, got {other:?}"),
+        }
+        assert_eq!(rf.parameter_at("p").unwrap().value.as_i64(), Some(42));
+        assert_eq!(rf.obj_string_at("os").unwrap().value, "new string");
+        assert_eq!(rf.named_at("nm").unwrap().title, "new title");
+        assert_eq!(rf.parameter_at("fresh_p").unwrap().value.as_i64(), Some(77));
+    }
+
+    // 2. Replace a large (~8 KiB) histogram 20 times in consecutive sessions (both in-memory and on-disk):
+    //    file size MUST stabilize instead of growing unboundedly by 20 * 8 KiB!
+    let big_ax = Axis::Fixed { bins: 1000, min: 0.0, max: 1000.0 };
+    let make_big = |iter: usize| {
+        let vals: Vec<f64> = (0..1000).map(|i| (iter * 1000 + i) as f64).collect();
+        Histogram::new(HistogramClass::TH1D, "big_h", "fixed_title", big_ax.clone()).with_values(&vals)
+    };
+    let mut dir = Directory::new();
+    dir.add_histogram(make_big(0)).unwrap();
+    let mut mem_buf = dir.to_bytes("replace20.root", &fixed_opts()).unwrap();
+    let initial_size = mem_buf.len();
+
+    let mut sizes = Vec::with_capacity(20);
+    for iter in 1..=20 {
+        let mut up = FileUpdater::from_vec(mem_buf, &fixed_opts()).unwrap();
+        up.replace_histogram("", &make_big(iter)).unwrap();
+        mem_buf = up.finish().unwrap().into_inner();
+        sizes.push(mem_buf.len());
+    }
+    maybe_dump("f7_replace20.root", &mem_buf);
+    let max_size = *sizes.iter().max().unwrap();
+    // Bounded to roughly initial_size + ~1 extra copy (ping-pong slot), nowhere near 20x growth (+160 KiB)!
+    assert!(
+        max_size < initial_size + 24_000,
+        "file grew unboundedly across 20 replace_histogram iterations: initial={initial_size}, sizes={sizes:?}"
+    );
+    // Size after initial warm-up alternates between at most 2 fixed sizes (ping-pong slot + trailing truncation),
+    // proving zero monotonic growth across 20 consecutive replacements!
+    assert_eq!(sizes[19], sizes[17], "even iterations should stabilize identically: {sizes:?}");
+    assert_eq!(sizes[18], sizes[16], "odd iterations should stabilize identically: {sizes:?}");
+    let rf20 = open_mem(mem_buf);
+    assert_eq!(rf20.keys().iter().filter(|k| k.name == "big_h").count(), 1);
+    assert_eq!(rf20.histogram_at("big_h").unwrap().values()[0], 20_000.0);
+    assert_eq!(rf20.histogram_at("big_h").unwrap().values()[999], 20_999.0);
+}
+
+#[test]
+fn f7_file_updater_trailing_truncation_shrinks_file_on_disk_and_in_memory() {
+    let small_ax = Axis::Fixed { bins: 2, min: 0.0, max: 2.0 };
+    let big_ax = Axis::Fixed { bins: 20_000, min: 0.0, max: 20_000.0 }; // ~160 KiB uncompressed
+    let big_hist = Histogram::new(HistogramClass::TH1D, "huge", "huge", big_ax)
+        .with_values(&(0..20_000).map(|i| i as f64).collect::<Vec<_>>());
+
+    // 1. On-disk FileUpdater::open -> append 160 KiB object -> close -> reopen, delete huge, close -> shrinks!
+    let path = temp_path("f7-truncate");
+    let _ = std::fs::remove_file(&path);
+    {
+        let mut dir = Directory::new();
+        dir.add_histogram(Histogram::new(HistogramClass::TH1D, "small", "small", small_ax.clone()).with_values(&[3.0, 4.0])).unwrap();
+        dir.write_file(&path, &fixed_opts()).unwrap();
+    }
+    let size_initial = std::fs::metadata(&path).unwrap().len();
+    {
+        let mut up = FileUpdater::open(&path, &fixed_opts()).unwrap();
+        up.add_histogram("", &big_hist).unwrap();
+        let _ = up.finish().unwrap();
+    }
+    let size_grown = std::fs::metadata(&path).unwrap().len();
+    assert!(size_grown > size_initial + 150_000, "expected growth: initial={size_initial}, grown={size_grown}");
+
+    {
+        let mut up = FileUpdater::open(&path, &fixed_opts()).unwrap();
+        assert_eq!(up.delete("", "huge", CycleSpec::All).unwrap(), 1);
+        let _ = up.finish().unwrap();
+    }
+    let size_shrunk = std::fs::metadata(&path).unwrap().len();
+    assert!(
+        size_shrunk < size_initial + 2_000,
+        "expected trailing truncation to shrink file back near initial size: initial={size_initial}, grown={size_grown}, shrunk={size_shrunk}"
+    );
+    let shrunk_bytes = std::fs::read(&path).unwrap();
+    maybe_dump("f7_truncated.root", &shrunk_bytes);
+    {
+        let rf = RootFile::open(LocalFile::open(&path).unwrap()).unwrap();
+        assert_eq!(rf.header().end, size_shrunk);
+        assert_eq!(rf.keys().len(), 1);
+        assert_eq!(rf.histogram_at("small").unwrap().values(), [3.0, 4.0]);
+    }
+    // Re-opening the truncated file in FileUpdater for another update must succeed cleanly!
+    {
+        let mut up = FileUpdater::open(&path, &fixed_opts()).unwrap();
+        up.add_parameter("", &Parameter::i32("after_trunc", 123)).unwrap();
+        let _ = up.finish().unwrap();
+    }
+    {
+        let rf = RootFile::open(LocalFile::open(&path).unwrap()).unwrap();
+        assert_eq!(rf.header().end, std::fs::metadata(&path).unwrap().len());
+        assert_eq!(rf.histogram_at("small").unwrap().values(), [3.0, 4.0]);
+        assert_eq!(rf.parameter_at("after_trunc").unwrap().value.as_i64(), Some(123));
+    }
+    std::fs::remove_file(&path).unwrap();
+
+    // 2. In-memory FileUpdater::from_vec where TFree is placed in an interior gap (triggering !tail_has_tfree path):
+    //    Session 1 rewrites StreamerInfo (freeing old ~7 KiB StreamerInfo as an interior gap).
+    //    Session 2 appends `huge` (~160 KiB) at the tail (past the rewritten StreamerInfo!).
+    //    Session 3 deletes `huge` -> NEW KeysList & NEW TFree land in the interior gap while `huge` sits at the
+    //    tail -> !tail_has_tfree compaction relocates TFree to trim_base, stamps old interior TFree as GAP, and truncates!
+    let orig_ref = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/write_reference.root")).unwrap();
+    let with_interior_gap = {
+        let mut up = FileUpdater::from_vec(orig_ref, &fixed_opts()).unwrap();
+        up.add_parameter("", &Parameter::i32("trigger_si", 1)).unwrap();
+        up.finish().unwrap().into_inner()
+    };
+    let with_gap_and_huge = {
+        let mut up = FileUpdater::from_vec(with_interior_gap, &fixed_opts()).unwrap();
+        up.add_histogram("", &big_hist).unwrap();
+        up.finish().unwrap().into_inner()
+    };
+    let grown_mem = with_gap_and_huge.len();
+    let shrunk_mem_bytes = {
+        let mut up = FileUpdater::from_vec(with_gap_and_huge, &fixed_opts()).unwrap();
+        assert_eq!(up.delete("", "huge", CycleSpec::All).unwrap(), 1);
+        up.finish().unwrap().into_inner()
+    };
+    assert!(
+        shrunk_mem_bytes.len() + 140_000 < grown_mem,
+        "interior-TFree trailing truncation should reclaim ~160 KiB: grown={grown_mem}, shrunk={}",
+        shrunk_mem_bytes.len()
+    );
+    maybe_dump("f7_truncated_interior_tfree.root", &shrunk_mem_bytes);
+    let rf_mem = open_mem(shrunk_mem_bytes.clone());
+    assert_eq!(rf_mem.header().end as usize, shrunk_mem_bytes.len());
+    assert_eq!(rf_mem.parameter_at("trigger_si").unwrap().value.as_i64(), Some(1));
+    assert_eq!(rf_mem.histogram_at("th1f").unwrap().values(), [1.0, 2.5]);
+    assert!(rf_mem.key("huge").is_err());
+}
+
+#[test]
+fn f7_file_updater_crash_injection_across_delete_replace_and_truncation() {
+    let ax = Axis::Fixed { bins: 2, min: 0.0, max: 2.0 };
+    let big_ax = Axis::Fixed { bins: 1000, min: 0.0, max: 1000.0 };
+    let big_h = Histogram::new(HistogramClass::TH1D, "big_del", "big", big_ax)
+        .with_values(&(0..1000).map(|i| i as f64).collect::<Vec<_>>());
+
+    // Build a base file that has an interior pre-existing free gap (from deleting a temporary staging histogram)
+    // followed by `big_del` at the tail — so in the crash-tested update, the replacement histograms reuse the
+    // interior gap while deleting `big_del` genuinely triggers trailing compaction & truncation!
+    let mut fw = FileWriter::new(Cursor::new(Vec::new()), "f7_crash.root", &fixed_opts()).unwrap();
+    fw.add_histogram("", &Histogram::new(HistogramClass::TH1D, "h0", "orig", ax.clone()).with_values(&[1.0, 2.0])).unwrap();
+    fw.add_histogram(
+        "",
+        &Histogram::new(HistogramClass::TH1D, "scratch_gap", "temp", Axis::Fixed { bins: 400, min: 0.0, max: 400.0 })
+            .with_values(&[0.0; 400]),
+    )
+    .unwrap();
+    fw.add_histogram("sub", &Histogram::new(HistogramClass::TH1D, "hs", "orig", ax.clone()).with_values(&[5.0, 6.0])).unwrap();
+    let base0 = fw.finish().unwrap().into_inner();
+    let base_bytes = {
+        let mut up = FileUpdater::from_vec(base0, &fixed_opts()).unwrap();
+        assert_eq!(up.delete("", "scratch_gap", CycleSpec::All).unwrap(), 1);
+        up.add_histogram("", &big_h).unwrap();
+        up.finish().unwrap().into_inner()
+    };
+    let orig_end = base_bytes.len() as u64;
+
+    struct CrashTruncIo {
+        inner: Cursor<Vec<u8>>,
+        writes_seen: usize,
+        fail_on_write: Option<usize>,
+        bytes_written: usize,
+        fail_after_bytes: Option<usize>,
+        write_log: Vec<(u64, usize)>,
+    }
+    impl CrashTruncIo {
+        fn new(bytes: Vec<u8>, fail_on_write: Option<usize>, fail_after_bytes: Option<usize>) -> Self {
+            CrashTruncIo {
+                inner: Cursor::new(bytes),
+                writes_seen: 0,
+                fail_on_write,
+                bytes_written: 0,
+                fail_after_bytes,
+                write_log: Vec::new(),
+            }
+        }
+        fn truncate_cb(io: &mut &mut Self, len: u64) -> std::io::Result<()> {
+            io.inner.get_mut().truncate(len as usize);
+            if io.inner.position() > len {
+                io.inner.set_position(len);
+            }
+            Ok(())
+        }
+    }
+    impl Read for CrashTruncIo {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.inner.read(buf)
+        }
+    }
+    impl Seek for CrashTruncIo {
+        fn seek(&mut self, pos: SeekFrom) -> std::io::Result<u64> {
+            self.inner.seek(pos)
+        }
+    }
+    impl Write for CrashTruncIo {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            if self.fail_on_write == Some(self.writes_seen) {
+                return Err(std::io::Error::other("injected write crash"));
+            }
+            self.writes_seen += 1;
+            let pos = self.inner.position();
+            if let Some(limit) = self.fail_after_bytes {
+                if self.bytes_written >= limit {
+                    return Err(std::io::Error::other("injected byte crash"));
+                }
+                let allow = (limit - self.bytes_written).min(buf.len());
+                let n = self.inner.write(&buf[..allow])?;
+                self.bytes_written += n;
+                if allow < buf.len() {
+                    return Err(std::io::Error::other("injected partial-byte crash"));
+                }
+                return Ok(n);
+            }
+            self.write_log.push((pos, buf.len()));
+            let n = self.inner.write(buf)?;
+            self.bytes_written += n;
+            Ok(n)
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            self.inner.flush()
+        }
+    }
+
+    let run_update = |io: &mut CrashTruncIo, enable_trunc: bool| -> Result<(), WriteError> {
+        let mut up = FileUpdater::new(&mut *io, &fixed_opts())?;
+        if enable_trunc {
+            up = up.with_truncate_fn(CrashTruncIo::truncate_cb);
+        }
+        up.replace_histogram(
+            "",
+            &Histogram::new(HistogramClass::TH1D, "h0", "replaced", ax.clone()).with_values(&[77.0, 88.0]),
+        )?;
+        assert_eq!(up.delete("", "big_del", CycleSpec::All)?, 1);
+        up.replace_histogram(
+            "sub",
+            &Histogram::new(HistogramClass::TH1D, "hs", "replaced_sub", ax.clone()).with_values(&[55.0, 66.0]),
+        )?;
+        let _ = up.finish()?;
+        Ok(())
+    };
+
+    let assert_valid = |label: &str, snapshot: Vec<u8>| {
+        let rf = RootFile::open(MemorySource(snapshot)).unwrap_or_else(|e| panic!("{label}: open failed: {e}"));
+        let h0 = rf.histogram_at("h0").unwrap_or_else(|e| panic!("{label}: h0 unreadable: {e}"));
+        let hs = rf.histogram_at("sub/hs").unwrap_or_else(|e| panic!("{label}: sub/hs unreadable: {e}"));
+        if h0.values() == [1.0, 2.0] {
+            // Old committed state (or mid-Phase-2 where sub updated first while top header still sees old h0).
+            assert!(hs.values() == [5.0, 6.0] || hs.values() == [55.0, 66.0], "{label}: hs={:?}", hs.values());
+            assert!(rf.histogram_at("big_del").is_ok(), "{label}: old big_del must still be readable");
+        } else {
+            // New committed state.
+            assert_eq!(h0.values(), [77.0, 88.0], "{label}");
+            assert_eq!(hs.values(), [55.0, 66.0], "{label}");
+            assert!(rf.key("big_del").is_err(), "{label}: big_del must be deleted in new state");
+        }
+    };
+
+    for enable_trunc in [false, true] {
+        let mut probe = CrashTruncIo::new(base_bytes.clone(), None, None);
+        run_update(&mut probe, enable_trunc).unwrap();
+        let total_writes = probe.writes_seen;
+        let total_bytes = probe.bytes_written;
+        if enable_trunc {
+            assert!(
+                probe.inner.get_ref().len() + 4_000 < base_bytes.len(),
+                "expected truncation to shrink CrashTruncIo buffer"
+            );
+        }
+
+        // 1. Crash on EVERY write call boundary 0..=total_writes.
+        for k in 0..=total_writes {
+            let mut io = CrashTruncIo::new(base_bytes.clone(), Some(k), None);
+            let res = run_update(&mut io, enable_trunc);
+            if k < total_writes {
+                assert!(res.is_err(), "trunc={enable_trunc} fail_on_write={k}: expected Err");
+            } else {
+                res.unwrap();
+            }
+            assert_valid(&format!("trunc={enable_trunc} fail_on_write={k}"), io.inner.into_inner());
+        }
+
+        // 2. Crash at EVERY single byte in Phase 1 (before first 60-byte TDirectory / 100-byte header patch)
+        //    and EVERY single post-commit byte outside atomic 60-byte dir / 100-byte header patches!
+        let mut first_patch_byte = 0usize;
+        let mut first_header_end_byte = 0usize;
+        let mut patch_ranges: Vec<(usize, usize)> = Vec::new();
+        let mut acc = 0usize;
+        for &(off, len) in &probe.write_log {
+            let is_pointer_patch = off == 0 || (off < orig_end && len == 60);
+            if is_pointer_patch {
+                if first_patch_byte == 0 && patch_ranges.is_empty() {
+                    first_patch_byte = acc;
+                }
+                patch_ranges.push((acc, acc + len));
+            }
+            acc += len;
+            if off == 0 && first_header_end_byte == 0 {
+                first_header_end_byte = acc;
+            }
+        }
+        assert!(first_patch_byte > 0 && first_header_end_byte > first_patch_byte);
+
+        for n in 0..=first_patch_byte {
+            let mut io = CrashTruncIo::new(base_bytes.clone(), None, Some(n));
+            assert!(run_update(&mut io, enable_trunc).is_err());
+            let rf = RootFile::open(MemorySource(io.inner.into_inner()))
+                .unwrap_or_else(|e| panic!("trunc={enable_trunc} Phase1 byte={n}: {e}"));
+            assert_eq!(rf.histogram_at("h0").unwrap().values(), [1.0, 2.0]);
+            assert_eq!(rf.histogram_at("sub/hs").unwrap().values(), [5.0, 6.0]);
+            assert_eq!(rf.histogram_at("big_del").unwrap().values()[999], 999.0);
+        }
+        for n in first_header_end_byte..=total_bytes {
+            // Skip mid-write partial bytes strictly inside a 60-byte TDirectory or 100-byte header commit write.
+            if patch_ranges.iter().any(|&(s, e)| n > s && n < e) {
+                continue;
+            }
+            let mut io = CrashTruncIo::new(base_bytes.clone(), None, Some(n));
+            let res = run_update(&mut io, enable_trunc);
+            if n < total_bytes {
+                assert!(res.is_err(), "trunc={enable_trunc} Phase3 byte={n}: expected Err");
+            } else {
+                res.unwrap();
+            }
+            let rf = RootFile::open(MemorySource(io.inner.into_inner()))
+                .unwrap_or_else(|e| panic!("trunc={enable_trunc} Phase3 byte={n}: {e}"));
+            assert_eq!(rf.histogram_at("h0").unwrap().values(), [77.0, 88.0]);
+            assert_eq!(rf.histogram_at("sub/hs").unwrap().values(), [55.0, 66.0]);
+            assert!(rf.key("big_del").is_err());
+        }
+    }
 }
 

@@ -15,6 +15,8 @@ test:
     - cargo test --doc --features remote --locked
     - cargo clippy --all-targets --features cli --locked -- -D warnings
     - cargo clippy --all-targets --features cli,remote --locked -- -D warnings
+    - rustup target add i686-unknown-linux-gnu && cargo check --target i686-unknown-linux-gnu --features cli --locked
+    - cargo check --manifest-path fuzz/Cargo.toml --bins --locked
     - RUSTDOCFLAGS="-D warnings" cargo doc --features remote --no-deps --locked
     - cargo build --release --examples --features cli,remote --bins --locked
   artifacts:
@@ -38,15 +40,18 @@ python:
   stage: test
   image: registry.cern.ch/docker.io/library/rust:1.91-bookworm
   script:
+    - rustup component add clippy
     - apt-get update -qq && apt-get install -y -qq --no-install-recommends python3-pip > /dev/null
     - export PIP_BREAK_SYSTEM_PACKAGES=1 PIP_ROOT_USER_ACTION=ignore
+    - cargo clippy --manifest-path python/Cargo.toml --lib --locked -- -D warnings
     - pip install --quiet maturin==1.15.0 numpy
     - maturin build --release --locked --out python/dist -m python/Cargo.toml
     - pip install --quiet python/dist/*.whl
     - hep-root --version
     - python3 -m unittest discover -v python/tests
-    - pip install --quiet awkward pyarrow polars fsspec
+    - pip install --quiet awkward pyarrow polars fsspec pandas hist mypy
     - python3 -m unittest discover -v python/tests
+    - stubtest hep_root --ignore-missing-stub
 
 oracle-root:
   stage: oracle

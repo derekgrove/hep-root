@@ -30,7 +30,9 @@ Repository = "https://gitlab.cern.ch/dgrove/hep-root"
 Documentation = "https://gitlab.cern.ch/dgrove/hep-root/-/blob/main/python/README.md"
 
 [project.optional-dependencies]
-all = ["awkward", "pyarrow", "polars", "fsspec"]
+all = ["awkward", "pyarrow", "polars", "fsspec", "pandas", "hist"]
+pandas = ["pandas"]
+hist = ["hist"]
 
 [project.scripts]
 hep-root = "hep_root.cli:main"

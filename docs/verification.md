@@ -22,7 +22,7 @@ Builds the release examples and CLI, generates fresh `.root` files across codecs
 ./tests/vectors/verify_all.sh
 ```
 
-[GitHub Actions](../.github/workflows/ci.yml) and [CERN GitLab CI](../.gitlab-ci.yml) run the Rust test suite, `clippy -D warnings`, `rustdoc -D warnings`, Rust `1.87` MSRV verification, Python 3.11–3.14 wheel tests (both NumPy-only and with `awkward`, `pyarrow`, `polars`, and `fsspec`), and `./tests/vectors/verify_all.sh --require-oracles` inside an official CERN ROOT 6.38 container (`rootproject/root:6.38.00-ubuntu25.10`) on every push and pull request.
+[GitHub Actions](../.github/workflows/ci.yml) and [CERN GitLab CI](../.gitlab-ci.yml) run the Rust test suite (across Linux, macOS, and Windows), `clippy -D warnings` (core and Python extension), `rustdoc -D warnings`, Rust `1.87` MSRV verification, a 32-bit `i686-unknown-linux-gnu` compile check, compile checks for all 15 `cargo-fuzz` targets, advisory `cargo audit`, Python 3.11–3.14 wheel tests (NumPy-only, full ecosystem with `awkward`, `pyarrow`, `polars`, `fsspec`, `pandas`, and `hist`, plus `stubtest`), and `./tests/vectors/verify_all.sh --require-oracles` inside an official CERN ROOT 6.38 container (`rootproject/root:6.38.00-ubuntu25.10`) on every push and pull request.
 
 ## 3. Checking against arbitrary `.root` files
 
@@ -40,10 +40,12 @@ python3 tests/vectors/compare_roofit_with_root.py target/release/examples/roofit
 
 Counting-allocator tests (`tests/file_hostile.rs`, `tests/roofit_hostile.rs`, `tests/decompress_memory.rs`, `tests/v05_hostile.rs`, `tests/v06_hostile.rs`) enforce peak-allocation bounds and panic-free error returns across corrupted headers, directory cycles, inflated element counts, cyclic pointer-amplification graphs, truncated compressed blocks, and parallel error paths.
 
-13 `cargo-fuzz` targets live under `fuzz/fuzz_targets/` (`file_tree`, `analysis`, `update`, `rntuple`, `roofit`, `roofit_deep`, `merge`, `convert`, `histogram`, `profile`, `efficiency`, `graph`, `decompress`):
+15 `cargo-fuzz` targets live under `fuzz/fuzz_targets/` (`file_tree`, `analysis`, `update`, `rntuple`, `roofit`, `roofit_deep`, `merge`, `convert`, `histogram`, `profile`, `efficiency`, `graph`, `decompress`, `remote_multipart`, `chain_branches`):
 
 ```sh
 cargo +nightly fuzz run merge -- -max_total_time=60 -rss_limit_mb=1024
 cargo +nightly fuzz run roofit_deep -- -max_total_time=60 -rss_limit_mb=1024
 cargo +nightly fuzz run convert -- -max_total_time=60 -rss_limit_mb=1024
+cargo +nightly fuzz run remote_multipart -- -max_total_time=60 -rss_limit_mb=1024
+cargo +nightly fuzz run chain_branches -- -max_total_time=60 -rss_limit_mb=1024
 ```

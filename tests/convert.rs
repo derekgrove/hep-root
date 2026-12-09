@@ -1059,3 +1059,88 @@ fn convert_atomic_replacement_same_input_refusal_and_threshold_validation() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn tree_to_rntuple_streams_via_branch_batches_fetching_each_basket_once() {
+    // 8 branches (> DEFAULT_BASKET_CACHE = 6), 16 KiB baskets (> 8 KiB coalescing gap),
+    // and small unaligned batch_entries = 100: BranchBatches must fetch each on-disk basket ONCE!
+    let n = 20_000usize;
+    let c0: Vec<f64> = (0..n).map(|i| (i as f64) * 0.25 + ((i * 73) % 97) as f64).collect();
+    let c1: Vec<f32> = (0..n).map(|i| (i as f32) * -0.5 + ((i * 31) % 89) as f32).collect();
+    let c2: Vec<i32> = (0..n).map(|i| (i as i32).wrapping_mul(2654435761u32 as i32)).collect();
+    let c3: Vec<u64> = (0..n).map(|i| (i as u64).wrapping_mul(6364136223846793005).wrapping_add(1)).collect();
+    let c4: Vec<i64> = (0..n).map(|i| -((i as i64).wrapping_mul(1442695040888963407))).collect();
+    let c5: Vec<u32> = (0..n).map(|i| (i as u32).wrapping_mul(1664525).wrapping_add(1013904223)).collect();
+    let c6: Vec<Vec<f32>> = (0..n)
+        .map(|i| (0..(i % 4 + 1)).map(|k| i as f32 + 0.125 * k as f32).collect())
+        .collect();
+    let c7: Vec<Vec<i32>> = (0..n)
+        .map(|i| (0..(i % 3 + 1)).map(|k| (i as i32) * 10 + k as i32).collect())
+        .collect();
+
+    let mut dir = Directory::new();
+    dir.add_tree(WriteTree::new(
+        "Events",
+        vec![
+            ("c0".into(), Column::F64(c0.clone())),
+            ("c1".into(), Column::F32(c1.clone())),
+            ("c2".into(), Column::I32(c2.clone())),
+            ("c3".into(), Column::U64(c3.clone())),
+            ("c4".into(), Column::I64(c4.clone())),
+            ("c5".into(), Column::U32(c5.clone())),
+            ("c6".into(), Column::vec_f32(c6.clone())),
+            ("c7".into(), Column::vec_i32(c7.clone())),
+        ],
+    ))
+    .unwrap();
+    let mut wopts = Options::default();
+    wopts.compression = Compression::Lz4(1);
+    wopts.basket_size = 16_384;
+    let raw = dir.to_bytes("many_baskets_conv.root", &wopts).unwrap();
+
+    let src = open_bytes(raw);
+    let tree = src.tree("Events").unwrap();
+    let mut basket_spans = Vec::new();
+    for b in &tree.branches {
+        assert!(b.write_basket >= 4, "expected multiple baskets on {}", b.name);
+        for i in 0..b.write_basket as usize {
+            basket_spans.push((b.basket_seek[i] as u64, b.basket_bytes[i] as u64));
+        }
+    }
+    let exact_basket_bytes: u64 = basket_spans.iter().map(|&(_, len)| len).sum();
+    let tree_key = src.tree_key("Events").unwrap();
+
+    src.trace_ranges(true);
+    let before_bytes = src.stats().bytes;
+    let before_ranges = src.stats().ranges.len();
+
+    let opts = ConvertOptions::default()
+        .with_compression(Compression::None)
+        .with_batch_entries(100)
+        .with_cluster_entries(5_000);
+    let (dst, rep, _) = convert_in_memory(&src, "Events", "", None, &opts);
+    assert_eq!(rep.entries, n as u64);
+
+    let stats = src.stats();
+    let transferred = stats.bytes - before_bytes;
+    let read_ranges = &stats.ranges[before_ranges..];
+    for &(seek, len) in &basket_spans {
+        let end = seek + len;
+        let hits = read_ranges
+            .iter()
+            .filter(|r| r.offset <= seek && r.offset + r.length >= end)
+            .count();
+        assert_eq!(hits, 1, "convert fetched basket {seek}..{end} {hits} times (expected 1)");
+    }
+    // Total bytes transferred during tree_to_rntuple equals the TTree metadata key + exact basket sum.
+    assert!(
+        transferred <= exact_basket_bytes + u64::from(tree_key.nbytes) + 4096,
+        "convert transferred {transferred} bytes vs exact basket sum {exact_basket_bytes} + tree key {}",
+        tree_key.nbytes
+    );
+
+    let nt = dst.rntuple_at("Events").unwrap();
+    assert_eq!(nt.entries, n as u64);
+    assert_eq!(dst.read_field(&nt, "c0", 0, n as u64).unwrap().into_values().unwrap().to_f64_vec().unwrap(), c0);
+    assert_eq!(dst.read_field(&nt, "c2", 0, n as u64).unwrap().into_values().unwrap().to_i32_vec().unwrap(), c2);
+}

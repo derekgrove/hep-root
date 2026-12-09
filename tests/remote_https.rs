@@ -13,8 +13,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use hep_root::remote::{
-    resolve_url, sanitize_url, AnySource, HeadInfo, RemoteClient, RemoteEvent, RemoteFailure,
-    RemoteFile, RemoteOptions,
+    discover_bearer_token_with, resolve_url, sanitize_url, AnySource, Credential, HeadInfo,
+    RemoteClient, RemoteEvent, RemoteFailure, RemoteFile, RemoteOptions, SecretString,
 };
 use hep_root::{
     chain_to_rntuple_file_with_remote, merge_files_with_remote, tree_to_rntuple_file_with_remote,
@@ -180,6 +180,8 @@ struct ServerConfigState {
     get_redirects: Arc<Mutex<HashMap<String, (u16, String)>>>,
     etag: Arc<Mutex<Option<String>>>,
     last_modified: Arc<Mutex<Option<String>>>,
+    adler32: Arc<Mutex<Option<String>>>,
+    require_bearer: Arc<Mutex<Option<String>>>,
     enforce_preconditions: Arc<AtomicBool>,
     handler_delay_ms: Arc<AtomicUsize>,
     propfind_xml: Arc<Mutex<Option<String>>>,
@@ -264,6 +266,8 @@ impl TestHttpsServer {
             get_redirects: Arc::new(Mutex::new(HashMap::new())),
             etag: Arc::new(Mutex::new(None)),
             last_modified: Arc::new(Mutex::new(None)),
+            adler32: Arc::new(Mutex::new(Some("00cafe42".into()))),
+            require_bearer: Arc::new(Mutex::new(None)),
             enforce_preconditions: Arc::new(AtomicBool::new(false)),
             handler_delay_ms: Arc::new(AtomicUsize::new(0)),
             propfind_xml: Arc::new(Mutex::new(None)),
@@ -388,10 +392,16 @@ fn handle_tls_conn(
     };
     let mut tls = rustls::StreamOwned::new(conn, stream);
     loop {
+        if state.stop.load(Ordering::SeqCst) {
+            return;
+        }
         let mut req_line = String::new();
         {
             let mut br = BufReader::new(&mut tls);
             if br.read_line(&mut req_line).unwrap_or(0) == 0 {
+                return;
+            }
+            if state.stop.load(Ordering::SeqCst) {
                 return;
             }
             let mut headers = HashMap::<String, String>::new();
@@ -533,6 +543,16 @@ fn handle_tls_conn(
                 return;
             }
 
+            // Optional HTTP-layer Bearer token enforcement.
+            if let Some(expected_token) = state.require_bearer.lock().unwrap().clone() {
+                let want = format!("Bearer {expected_token}");
+                if headers.get("authorization").map(String::as_str) != Some(want.as_str()) {
+                    let resp = b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                    let _ = tls.write_all(resp).and_then(|()| tls.flush());
+                    return;
+                }
+            }
+
             // Optional transient failures on first N requests.
             let prev = state
                 .fail_first_n
@@ -606,8 +626,14 @@ fn handle_tls_conn(
                 } else {
                     format!("Content-Length: {}\r\n", data.len())
                 };
+                let digest_line = state
+                    .adler32
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .map_or_else(String::new, |ck| format!("Digest: adler32={ck}\r\n"));
                 let resp = format!(
-                    "HTTP/1.1 200 OK\r\n{cl_line}{validator_hdrs}Accept-Ranges: bytes\r\nDigest: adler32=00cafe42\r\nConnection: keep-alive\r\n\r\n"
+                    "HTTP/1.1 200 OK\r\n{cl_line}{validator_hdrs}Accept-Ranges: bytes\r\n{digest_line}Connection: keep-alive\r\n\r\n"
                 );
                 if tls
                     .write_all(resp.as_bytes())
@@ -663,8 +689,20 @@ fn handle_tls_conn(
                     let s_mode = state.single_range_mode.lock().unwrap().clone();
                     match s_mode {
                         SingleRangeMode::Normal => {
+                            let digest_line = if headers.contains_key("want-digest") {
+                                state
+                                    .adler32
+                                    .lock()
+                                    .unwrap()
+                                    .as_ref()
+                                    .map_or_else(String::new, |ck| {
+                                        format!("Digest: adler32={ck}\r\n")
+                                    })
+                            } else {
+                                String::new()
+                            };
                             let prefix = format!(
-                                "HTTP/1.1 206 Partial Content\r\n{validator_hdrs}Content-Range: bytes {start}-{end}/{}\r\n",
+                                "HTTP/1.1 206 Partial Content\r\n{validator_hdrs}{digest_line}Content-Range: bytes {start}-{end}/{}\r\n",
                                 data.len()
                             );
                             if write_http_body(&mut tls, &prefix, slice, chunked).is_err() {
@@ -2922,4 +2960,666 @@ fn p7_connection_pool_reuses_six_tls_sockets_and_steps_down_200_from_64_to_16() 
             ..
         }
     )));
+}
+
+#[test]
+fn f6_bearer_token_https_only_origin_scoping_redirect_strip_and_redaction() {
+    let dir = temp_test_dir("f6_bearer");
+    let payload: Vec<u8> = (0..4096u32).map(|i| ((i * 19) & 0xFF) as u8).collect();
+
+    // 1. Invalid bearer tokens with control chars/CR/LF/NUL fail fast without echoing secret!
+    for bad in [
+        "SECRET_BEARER_1\r\nX-Injected: 1",
+        "SECRET_BEARER_2\nsecond",
+        "SECRET_BEARER_3\0",
+        "SECRET_BEARER_4\x07",
+        "   \n  ",
+    ] {
+        let err = RemoteClient::new(
+            RemoteOptions::new()
+                .without_proxy()
+                .with_ca_dir(ca_dir_string())
+                .with_bearer_token(bad),
+        )
+        .err()
+        .expect("invalid bearer token must fail");
+        let msg = err.to_string();
+        assert!(!msg.contains("SECRET_BEARER"), "token leaked: {msg}");
+        assert!(!msg.contains("X-Injected"), "injected header leaked: {msg}");
+    }
+
+    // 2. Discover bearer token from synthetic temp file (never touching real env or /tmp/bt_u*)
+    //    and authenticate via `Credential::Bearer` over HTTPS to initial origin only.
+    let token_path = dir.join("scitoken.txt");
+    std::fs::write(&token_path, "  eyJhbGciOiJSUzI1NiJ9.wlcg-test-token \n").unwrap();
+    let discovered: SecretString =
+        discover_bearer_token_with(None, Some(&token_path), None, None, None)
+            .unwrap()
+            .expect("should discover synthetic bearer token");
+    assert_eq!(format!("{discovered:?}"), "<redacted>");
+    assert_eq!(
+        format!("{:?}", SecretString::new("DO_NOT_LEAK_THIS")),
+        "<redacted>"
+    );
+    assert!(
+        RemoteOptions::new()
+            .with_bearer_discovery()
+            .bearer_discovery
+    );
+
+    let door = TestHttpsServer::start(false);
+    let disk_same_host_diff_port = TestHttpsServer::start(false);
+    let evil = TestHttpsServer::start(false);
+
+    door.put_file("/protected.bin", payload.clone());
+    *door.state.require_bearer.lock().unwrap() =
+        Some("eyJhbGciOiJSUzI1NiJ9.wlcg-test-token".into());
+
+    let cred_opts = RemoteOptions::new()
+        .with_credential(Credential::Bearer(discovered))
+        .with_ca_dir(ca_dir_string())
+        .with_retry_delays(vec![]);
+    let client = RemoteClient::new(cred_opts.clone()).unwrap();
+    assert!(client.has_bearer_token());
+    assert!(!client.has_proxy());
+
+    let rf = client.open(&door.https_url("/protected.bin")).unwrap();
+    let mut buf = [0u8; 64];
+    rf.read_at(0, &mut buf).unwrap();
+    assert_eq!(&buf[..], &payload[..64]);
+    assert!(door
+        .state
+        .seen_auth_headers
+        .lock()
+        .unwrap()
+        .iter()
+        .all(|h| h == "Bearer eyJhbGciOiJSUzI1NiJ9.wlcg-test-token"));
+
+    // 3. Wrong bearer token -> 401 error message NEVER echoes the token!
+    let bad_opts = RemoteOptions::new()
+        .without_proxy()
+        .with_ca_dir(ca_dir_string())
+        .with_bearer_token("WRONG_SECRET_TOKEN_XYZ")
+        .with_retry_delays(vec![]);
+    let err401 = RemoteFile::open_with(&door.https_url("/protected.bin"), bad_opts)
+        .err()
+        .expect("wrong bearer token must get 401");
+    let msg401 = err401.to_string();
+    assert!(msg401.contains("401"), "{msg401}");
+    assert!(
+        !msg401.contains("WRONG_SECRET_TOKEN_XYZ"),
+        "401 error leaked bearer token: {msg401}"
+    );
+
+    // 4. Redirect to another origin (even same host, different port!) permanently strips
+    //    `Authorization: Bearer ...`.
+    *door.state.require_bearer.lock().unwrap() = None;
+    disk_same_host_diff_port.put_file("/redir.bin", payload.clone());
+    door.state.path_redirects.lock().unwrap().insert(
+        "/redir.bin".into(),
+        (307, disk_same_host_diff_port.https_url("/redir.bin")),
+    );
+    let rf_redir = RemoteFile::open_with(&door.https_url("/redir.bin"), cred_opts.clone()).unwrap();
+    rf_redir.read_at(0, &mut buf).unwrap();
+    assert_eq!(&buf[..], &payload[..64]);
+    assert!(
+        disk_same_host_diff_port
+            .state
+            .seen_auth_headers
+            .lock()
+            .unwrap()
+            .is_empty(),
+        "Bearer token leaked across redirect to different port!"
+    );
+
+    // 5. Bounce redirect (`door -> evil -> door`) MUST NEVER re-acquire Bearer token (monotonic HopTrust)!
+    door.put_file("/bounced_target.bin", payload.clone());
+    door.state.path_redirects.lock().unwrap().insert(
+        "/bounce_start.bin".into(),
+        (
+            307,
+            format!("https://127.0.0.1:{}/bounce", evil.addr.port()),
+        ),
+    );
+    evil.state.path_redirects.lock().unwrap().insert(
+        "/bounce".into(),
+        (307, door.https_url("/bounced_target.bin")),
+    );
+    let rf_bounce =
+        RemoteFile::open_with(&door.https_url("/bounce_start.bin"), cred_opts.clone()).unwrap();
+    rf_bounce.read_at(128, &mut buf).unwrap();
+    assert_eq!(&buf[..], &payload[128..192]);
+    assert!(evil.state.seen_auth_headers.lock().unwrap().is_empty());
+    let bounced_reqs: Vec<_> = door
+        .state
+        .recorded_requests
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.path == "/bounced_target.bin")
+        .cloned()
+        .collect();
+    assert!(bounced_reqs.len() >= 2);
+    for req in bounced_reqs {
+        assert!(
+            !req.headers.contains_key("authorization"),
+            "monotonic HopTrust broken: bounced request re-acquired Bearer token: {req:?}"
+        );
+    }
+
+    // 6. Explicit HTTPS `header_origins` allows forwarding Bearer token to that opted-in origin.
+    disk_same_host_diff_port
+        .state
+        .seen_auth_headers
+        .lock()
+        .unwrap()
+        .clear();
+    let opt_in_opts = cred_opts
+        .clone()
+        .with_header_origins(vec![disk_same_host_diff_port.origin()]);
+    let rf_opt_in = RemoteFile::open_with(&door.https_url("/redir.bin"), opt_in_opts).unwrap();
+    rf_opt_in.read_at(0, &mut buf).unwrap();
+    assert_eq!(
+        disk_same_host_diff_port
+            .state
+            .seen_auth_headers
+            .lock()
+            .unwrap()
+            .first()
+            .map(String::as_str),
+        Some("Bearer eyJhbGciOiJSUzI1NiJ9.wlcg-test-token")
+    );
+
+    // 7. Plain HTTP MUST NEVER receive `Authorization: Bearer ...`, even if listed in `header_origins`!
+    let plain_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let plain_port = plain_listener.local_addr().unwrap().port();
+    let plain_seen_auth = Arc::new(Mutex::new(Vec::<String>::new()));
+    let plain_seen_clone = Arc::clone(&plain_seen_auth);
+    let plain_payload = payload.clone();
+    std::thread::spawn(move || {
+        for stream in plain_listener.incoming().flatten().take(4) {
+            let mut br = BufReader::new(stream);
+            let mut req_line = String::new();
+            if br.read_line(&mut req_line).unwrap_or(0) == 0 {
+                continue;
+            }
+            let mut headers = HashMap::new();
+            loop {
+                let mut line = String::new();
+                if br.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let trimmed = line.trim_end_matches(&['\r', '\n'][..]);
+                if trimmed.is_empty() {
+                    break;
+                }
+                if let Some((k, v)) = trimmed.split_once(':') {
+                    headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_owned());
+                }
+            }
+            if let Some(auth) = headers.get("authorization") {
+                plain_seen_clone.lock().unwrap().push(auth.clone());
+            }
+            let mut stream = br.into_inner();
+            if req_line.starts_with("HEAD ") {
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    plain_payload.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+            } else {
+                let resp = format!(
+                    "HTTP/1.1 206 Partial Content\r\nContent-Range: bytes 0-63/{}\r\nContent-Length: 64\r\nConnection: close\r\n\r\n",
+                    plain_payload.len()
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(&plain_payload[..64]);
+            }
+        }
+    });
+
+    let plain_origin = format!("http://127.0.0.1:{plain_port}");
+    let plain_opts = RemoteOptions::new()
+        .without_proxy()
+        .with_bearer_token("NEVER_SEND_OVER_HTTP")
+        .with_header_origins(vec![plain_origin.clone()])
+        .with_retry_delays(vec![]);
+    let rf_plain = RemoteFile::open_with(&format!("{plain_origin}/plain.bin"), plain_opts).unwrap();
+    rf_plain.read_at(0, &mut buf).unwrap();
+    assert_eq!(&buf[..], &payload[..64]);
+    assert!(
+        plain_seen_auth.lock().unwrap().is_empty(),
+        "Bearer token MUST NEVER be sent over plain HTTP! Saw: {:?}",
+        plain_seen_auth.lock().unwrap()
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn f6_checksum_want_digest_adler32_on_head_and_range_probe() {
+    let srv = TestHttpsServer::start(false);
+    let payload: Vec<u8> = (0..2048u32).map(|i| (i & 0xFF) as u8).collect();
+    srv.put_file("/ck.bin", payload);
+    *srv.state.adler32.lock().unwrap() = Some("3DA0195".into());
+
+    let client = RemoteClient::new(
+        RemoteOptions::new()
+            .without_proxy()
+            .with_ca_dir(ca_dir_string())
+            .with_retry_delays(vec![]),
+    )
+    .unwrap();
+
+    // 1. HEAD requests `Want-Digest: adler32` and `RemoteFile::checksum()` returns normalized hex.
+    let head = client.head(&srv.https_url("/ck.bin")).unwrap();
+    assert_eq!(head.adler32.as_deref(), Some("03da0195"));
+    let rf = client.open(&srv.https_url("/ck.bin")).unwrap();
+    assert_eq!(rf.checksum(), Some("03da0195"));
+    assert_eq!(rf.adler32(), Some("03da0195"));
+    {
+        let reqs = srv.state.recorded_requests.lock().unwrap();
+        assert!(reqs
+            .iter()
+            .filter(|r| r.method == "HEAD")
+            .all(|r| { r.headers.get("want-digest").map(String::as_str) == Some("adler32") }));
+    }
+
+    // 2. When server omits `Digest`, `checksum()` returns `None`.
+    *srv.state.adler32.lock().unwrap() = None;
+    let rf_none = client.open(&srv.https_url("/ck.bin")).unwrap();
+    assert_eq!(rf_none.checksum(), None);
+
+    // 3. When HEAD is rejected (405), fallback GET Range: 0-0 also sends Want-Digest and captures checksum!
+    *srv.state.adler32.lock().unwrap() = Some("deadbeef".into());
+    srv.state.reject_head_405.store(true, Ordering::SeqCst);
+    let rf_fb = client.open(&srv.https_url("/ck.bin")).unwrap();
+    assert_eq!(rf_fb.checksum(), Some("deadbeef"));
+    let last_get = srv
+        .state
+        .recorded_requests
+        .lock()
+        .unwrap()
+        .iter()
+        .rev()
+        .find(|r| r.method == "GET")
+        .cloned()
+        .expect("range probe GET");
+    assert_eq!(
+        last_get.headers.get("want-digest").map(String::as_str),
+        Some("adler32")
+    );
+}
+
+#[test]
+fn f6_replica_failover_on_503_and_shutdown_and_source_changed_guards() {
+    let payload: Vec<u8> = (0..16_384u32)
+        .map(|i| (i.wrapping_mul(41) & 0xFF) as u8)
+        .collect();
+    let base_opts = RemoteOptions::new()
+        .without_proxy()
+        .with_ca_dir(ca_dir_string())
+        .with_retry_delays(vec![]);
+
+    // 0. Empty replica slice fails cleanly.
+    assert!(RemoteFile::open_replicas_with(&[], base_opts.clone()).is_err());
+
+    // 1. Mid-read 503 failover (with distinct per-replica ETags, matching len + adler32).
+    let r1 = TestHttpsServer::start(false);
+    let r2 = TestHttpsServer::start(false);
+    r1.put_file("/data.bin", payload.clone());
+    r2.put_file("/data.bin", payload.clone());
+    *r1.state.adler32.lock().unwrap() = Some("aabbccdd".into());
+    *r2.state.adler32.lock().unwrap() = Some("aabbccdd".into());
+    *r1.state.etag.lock().unwrap() = Some("\"replica-1-etag\"".into());
+    *r2.state.etag.lock().unwrap() = Some("\"replica-2-etag\"".into());
+    r1.state.enforce_preconditions.store(true, Ordering::SeqCst);
+    r2.state.enforce_preconditions.store(true, Ordering::SeqCst);
+
+    let u1 = r1.https_url("/data.bin");
+    let u2 = r2.https_url("/data.bin");
+    let rf = RemoteFile::open_replicas_with(&[&u1, &u2], base_opts.clone()).unwrap();
+    assert_eq!(rf.active_replica_index(), 0);
+    assert_eq!(rf.checksum(), Some("aabbccdd"));
+
+    let mut buf = [0u8; 256];
+    rf.read_at(0, &mut buf).unwrap();
+    assert_eq!(&buf[..], &payload[..256]);
+    assert_eq!(r2.state.requests.load(Ordering::SeqCst), 0);
+
+    // Replica 1 starts returning 503 -> next read seamlessly fails over to Replica 2!
+    r1.state.fail_status.store(503, Ordering::SeqCst);
+    r1.state.fail_first_n.store(100, Ordering::SeqCst);
+    rf.read_at(1024, &mut buf).unwrap();
+    assert_eq!(&buf[..], &payload[1024..1280]);
+    assert_eq!(rf.active_replica_index(), 1);
+
+    // Multi-range read on Replica 2 works directly without touching failed Replica 1 again.
+    let r1_reqs_after_failover = r1.state.requests.load(Ordering::SeqCst);
+    let multi = rf.read_ranges(&[(500, 64), (8_000, 64)]).unwrap();
+    assert_eq!(multi[0], payload[500..564]);
+    assert_eq!(multi[1], payload[8_000..8_064]);
+    assert_eq!(
+        r1.state.requests.load(Ordering::SeqCst),
+        r1_reqs_after_failover,
+        "subsequent reads must go directly to replica 2"
+    );
+
+    // 2. Failover when Replica 1 shuts down completely mid-read (transport error).
+    let s1 = TestHttpsServer::start(false);
+    let s2 = TestHttpsServer::start(false);
+    s1.put_file("/shut.bin", payload.clone());
+    s2.put_file("/shut.bin", payload.clone());
+    let su1 = s1.https_url("/shut.bin");
+    let su2 = s2.https_url("/shut.bin");
+    let rf_shut = RemoteFile::open_replicas_with(&[&su1, &su2], base_opts.clone()).unwrap();
+    rf_shut.read_at(0, &mut buf).unwrap();
+    assert_eq!(&buf[..], &payload[..256]);
+    drop(s1); // Shut down replica 1!
+    rf_shut.read_at(4096, &mut buf).unwrap();
+    assert_eq!(&buf[..], &payload[4096..4352]);
+    assert_eq!(rf_shut.active_replica_index(), 1);
+
+    // 3. Initial open skips unreachable/503 replica 1 and opens replica 2.
+    let dead1 = TestHttpsServer::start(false);
+    dead1.state.fail_status.store(503, Ordering::SeqCst);
+    dead1.state.fail_first_n.store(10, Ordering::SeqCst);
+    let du1 = dead1.https_url("/shut.bin");
+    let rf_skip = RemoteFile::open_replicas_with(&[&du1, &su2], base_opts.clone()).unwrap();
+    assert_eq!(rf_skip.active_replica_index(), 1);
+    rf_skip.read_at(0, &mut buf).unwrap();
+    assert_eq!(&buf[..], &payload[..256]);
+
+    // 4. Refuses failover with `Error::SourceChanged` when Replica 2 has a different length!
+    let len_r1 = TestHttpsServer::start(false);
+    let len_r2 = TestHttpsServer::start(false);
+    len_r1.put_file("/len.bin", payload.clone());
+    len_r2.put_file("/len.bin", vec![0xAAu8; payload.len() + 512]);
+    *len_r1.state.adler32.lock().unwrap() = None;
+    *len_r2.state.adler32.lock().unwrap() = None;
+    let lu1 = len_r1.https_url("/len.bin");
+    let lu2 = len_r2.https_url("/len.bin");
+    let rf_len = RemoteFile::open_replicas_with(&[&lu1, &lu2], base_opts.clone()).unwrap();
+    len_r1.state.fail_status.store(503, Ordering::SeqCst);
+    len_r1.state.fail_first_n.store(10, Ordering::SeqCst);
+    let err_len = rf_len.read_at(0, &mut buf).unwrap_err();
+    assert!(
+        matches!(err_len, Error::SourceChanged(ref m) if m.contains("length mismatch")),
+        "expected SourceChanged on replica length mismatch, got {err_len:?}"
+    );
+
+    // 5. Refuses failover with `Error::SourceChanged` when Replica 2 has a different Adler-32!
+    let ck_r1 = TestHttpsServer::start(false);
+    let ck_r2 = TestHttpsServer::start(false);
+    ck_r1.put_file("/ck.bin", payload.clone());
+    ck_r2.put_file("/ck.bin", payload.clone());
+    *ck_r1.state.adler32.lock().unwrap() = Some("11111111".into());
+    *ck_r2.state.adler32.lock().unwrap() = Some("22222222".into());
+    let cu1 = ck_r1.https_url("/ck.bin");
+    let cu2 = ck_r2.https_url("/ck.bin");
+    let rf_ck = RemoteFile::open_replicas_with(&[&cu1, &cu2], base_opts.clone()).unwrap();
+    ck_r1.state.fail_status.store(503, Ordering::SeqCst);
+    ck_r1.state.fail_first_n.store(10, Ordering::SeqCst);
+    let err_ck = rf_ck.read_at(0, &mut buf).unwrap_err();
+    assert!(
+        matches!(err_ck, Error::SourceChanged(ref m) if m.contains("Adler-32 checksum mismatch")),
+        "expected SourceChanged on replica checksum mismatch, got {err_ck:?}"
+    );
+
+    // 6. Does NOT fail over when Replica 1 returns `Error::SourceChanged` (e.g., 412 ETag changed)!
+    let mut_r1 = TestHttpsServer::start(false);
+    let mut_r2 = TestHttpsServer::start(false);
+    mut_r1.put_file("/mut.bin", payload.clone());
+    mut_r2.put_file("/mut.bin", payload.clone());
+    *mut_r1.state.etag.lock().unwrap() = Some("\"v1\"".into());
+    mut_r1
+        .state
+        .enforce_preconditions
+        .store(true, Ordering::SeqCst);
+    let mu1 = mut_r1.https_url("/mut.bin");
+    let mu2 = mut_r2.https_url("/mut.bin");
+    let rf_mut = RemoteFile::open_replicas_with(&[&mu1, &mu2], base_opts.clone()).unwrap();
+    *mut_r1.state.etag.lock().unwrap() = Some("\"v2\"".into());
+    let err_mut = rf_mut.read_at(0, &mut buf).unwrap_err();
+    assert!(matches!(err_mut, Error::SourceChanged(_)), "{err_mut:?}");
+    assert_eq!(
+        mut_r2.state.requests.load(Ordering::SeqCst),
+        0,
+        "SourceChanged on replica 1 must NEVER silently fail over to replica 2"
+    );
+
+    // 7. Failover succeeds when only one replica reports Adler-32 and lengths match.
+    let opt_r1 = TestHttpsServer::start(false);
+    let opt_r2 = TestHttpsServer::start(false);
+    opt_r1.put_file("/opt.bin", payload.clone());
+    opt_r2.put_file("/opt.bin", payload.clone());
+    *opt_r1.state.adler32.lock().unwrap() = Some("feedface".into());
+    *opt_r2.state.adler32.lock().unwrap() = None;
+    let ou1 = opt_r1.https_url("/opt.bin");
+    let ou2 = opt_r2.https_url("/opt.bin");
+    let rf_opt = RemoteFile::open_replicas_with(&[&ou1, &ou2], base_opts.clone()).unwrap();
+    opt_r1.state.fail_status.store(503, Ordering::SeqCst);
+    opt_r1.state.fail_first_n.store(10, Ordering::SeqCst);
+    rf_opt.read_at(512, &mut buf).unwrap();
+    assert_eq!(&buf[..], &payload[512..768]);
+    assert_eq!(rf_opt.active_replica_index(), 1);
+
+    // 8. Concurrent `read_ranges` failover with 3 replicas: when replica 1 fails under parallel
+    //    workers, `failover_lock` + generation guard fail over ONCE to replica 2 (never skipping to replica 3)!
+    let c1 = TestHttpsServer::start(false);
+    let c2 = TestHttpsServer::start(false);
+    let c3 = TestHttpsServer::start(false);
+    c1.put_file("/conc.bin", payload.clone());
+    c2.put_file("/conc.bin", payload.clone());
+    c3.put_file("/conc.bin", payload.clone());
+    let cu1 = c1.https_url("/conc.bin");
+    let cu2 = c2.https_url("/conc.bin");
+    let cu3 = c3.https_url("/conc.bin");
+    let rf_conc = RemoteFile::open_replicas_with(
+        &[&cu1, &cu2, &cu3],
+        base_opts
+            .clone()
+            .with_max_concurrency(4)
+            .with_max_ranges_per_request(1)
+            .with_join_gap(0),
+    )
+    .unwrap();
+    c1.state.fail_status.store(503, Ordering::SeqCst);
+    c1.state.fail_first_n.store(100, Ordering::SeqCst);
+    let conc_ranges = vec![(0, 64), (4096, 64), (8192, 64), (12288, 64)];
+    let got_conc = rf_conc.read_ranges(&conc_ranges).unwrap();
+    for (got, &(off, len)) in got_conc.iter().zip(&conc_ranges) {
+        assert_eq!(got.as_slice(), &payload[off as usize..off as usize + len]);
+    }
+    assert_eq!(rf_conc.active_replica_index(), 1);
+    assert_eq!(
+        c3.state.requests.load(Ordering::SeqCst),
+        0,
+        "concurrent failover must advance once to replica 2 without skipping to replica 3"
+    );
+
+    // 9. Failover skips dead replica 2 (503) and lands on healthy replica 3.
+    let t1 = TestHttpsServer::start(false);
+    let t2 = TestHttpsServer::start(false);
+    let t3 = TestHttpsServer::start(false);
+    t1.put_file("/three.bin", payload.clone());
+    t2.put_file("/three.bin", payload.clone());
+    t3.put_file("/three.bin", payload.clone());
+    t2.state.fail_status.store(503, Ordering::SeqCst);
+    t2.state.fail_first_n.store(100, Ordering::SeqCst);
+    let tu1 = t1.https_url("/three.bin");
+    let tu2 = t2.https_url("/three.bin");
+    let tu3 = t3.https_url("/three.bin");
+    let rf_three = RemoteFile::open_replicas_with(&[&tu1, &tu2, &tu3], base_opts).unwrap();
+    t1.state.fail_status.store(503, Ordering::SeqCst);
+    t1.state.fail_first_n.store(100, Ordering::SeqCst);
+    rf_three.read_at(2048, &mut buf).unwrap();
+    assert_eq!(&buf[..], &payload[2048..2304]);
+    assert_eq!(rf_three.active_replica_index(), 2);
+}
+
+#[test]
+fn f6_bounded_block_cache_coalescing_lru_eviction_and_invalidation() {
+    let srv = TestHttpsServer::start(false);
+    let payload: Vec<u8> = (0..200_000u32)
+        .map(|i| (i.wrapping_mul(23) ^ (i >> 5)) as u8)
+        .collect();
+    srv.put_file("/cached.bin", payload.clone());
+
+    // 1. Repeated and nearby small `read_at` calls within a 64 KiB block take strictly 1 HTTP GET!
+    let cache_opts = RemoteOptions::new()
+        .without_proxy()
+        .with_ca_dir(ca_dir_string())
+        .with_block_cache_bytes(128 * 1024)
+        .with_read_ahead_bytes(64 * 1024)
+        .with_retry_delays(vec![]);
+    let rf = RemoteFile::open_with(&srv.https_url("/cached.bin"), cache_opts).unwrap();
+
+    let mut small = [0u8; 64];
+    for &off in &[
+        0u64, 0, 16, 128, 1024, 4096, 10_000, 32_768, 60_000, 65_472, 16, 128,
+    ] {
+        rf.read_at(off, &mut small).unwrap();
+        assert_eq!(&small[..], &payload[off as usize..off as usize + 64]);
+    }
+    assert_eq!(
+        rf.requests(),
+        1,
+        "12 small reads within first 64 KiB block must issue only 1 HTTP GET"
+    );
+    assert_eq!(rf.block_cache_misses(), 1);
+    assert_eq!(rf.block_cache_hits(), 11);
+
+    // 2. Straddling read across block 0 / block 1 fetches only block 1 (1 extra GET) and `read_ranges`
+    //    hits both cached blocks with 0 extra HTTP requests!
+    let mut straddle = [0u8; 128];
+    rf.read_at(65_500, &mut straddle).unwrap();
+    assert_eq!(&straddle[..], &payload[65_500..65_628]);
+    assert_eq!(rf.requests(), 2);
+
+    let cached_ranges = rf
+        .read_ranges(&[(100, 32), (65_600, 48), (65_520, 40)])
+        .unwrap();
+    assert_eq!(cached_ranges[0], payload[100..132]);
+    assert_eq!(cached_ranges[1], payload[65_600..65_648]);
+    assert_eq!(cached_ranges[2], payload[65_520..65_560]);
+    assert_eq!(
+        rf.requests(),
+        2,
+        "read_ranges inside cached blocks must perform 0 HTTP requests"
+    );
+
+    // 3. Bounded LRU eviction: 2048-byte budget with 1024-byte blocks holds at most 2 blocks.
+    let lru_opts = RemoteOptions::new()
+        .without_proxy()
+        .with_ca_dir(ca_dir_string())
+        .with_block_cache_bytes(2048)
+        .with_read_ahead_bytes(1024)
+        .with_retry_delays(vec![]);
+    let rf_lru = RemoteFile::open_with(&srv.https_url("/cached.bin"), lru_opts).unwrap();
+    let mut b = [0u8; 16];
+    rf_lru.read_at(0, &mut b).unwrap(); // miss block 0 -> req 1
+    rf_lru.read_at(1024, &mut b).unwrap(); // miss block 1 -> req 2
+    rf_lru.read_at(10, &mut b).unwrap(); // hit block 0 (block 1 is now LRU!) -> req 2
+    assert_eq!(rf_lru.requests(), 2);
+    rf_lru.read_at(2048, &mut b).unwrap(); // miss block 2 -> evicts block 1, keeps block 0 -> req 3
+    assert_eq!(rf_lru.requests(), 3);
+    rf_lru.read_at(20, &mut b).unwrap(); // block 0 STILL cached -> req 3!
+    assert_eq!(rf_lru.requests(), 3);
+    rf_lru.read_at(1040, &mut b).unwrap(); // block 1 was evicted -> miss -> req 4!
+    assert_eq!(rf_lru.requests(), 4);
+    assert_eq!(&b[..], &payload[1040..1056]);
+
+    // 4. Cache invalidates cleanly on replica failover!
+    let r1 = TestHttpsServer::start(false);
+    let r2 = TestHttpsServer::start(false);
+    r1.put_file("/inv.bin", payload.clone());
+    r2.put_file("/inv.bin", payload.clone());
+    let u1 = r1.https_url("/inv.bin");
+    let u2 = r2.https_url("/inv.bin");
+    let rf_rep = RemoteFile::open_replicas_with(
+        &[&u1, &u2],
+        RemoteOptions::new()
+            .without_proxy()
+            .with_ca_dir(ca_dir_string())
+            .with_block_cache_bytes(64 * 1024)
+            .with_read_ahead_bytes(4096)
+            .with_retry_delays(vec![]),
+    )
+    .unwrap();
+    rf_rep.read_at(0, &mut b).unwrap(); // caches block 0 from r1
+    assert_eq!(r1.state.get_requests.load(Ordering::SeqCst), 1);
+    assert_eq!(r2.state.get_requests.load(Ordering::SeqCst), 0);
+
+    // Fail r1 and read uncached block at offset 20_000 -> fails over to r2 AND invalidates cache!
+    r1.state.fail_status.store(503, Ordering::SeqCst);
+    r1.state.fail_first_n.store(100, Ordering::SeqCst);
+    rf_rep.read_at(20_000, &mut b).unwrap();
+    assert_eq!(&b[..], &payload[20_000..20_016]);
+    assert_eq!(rf_rep.active_replica_index(), 1);
+    let r2_gets_after_failover = r2.state.get_requests.load(Ordering::SeqCst);
+    assert_eq!(r2_gets_after_failover, 1);
+
+    // Re-reading offset 0 MUST miss cache (invalidated on failover!) and hit r2!
+    rf_rep.read_at(0, &mut b).unwrap();
+    assert_eq!(&b[..], &payload[0..16]);
+    assert_eq!(
+        r2.state.get_requests.load(Ordering::SeqCst),
+        r2_gets_after_failover + 1,
+        "block cache must invalidate cached blocks from replica 1 upon failover"
+    );
+
+    // 5. Cache invalidates cleanly on `Error::SourceChanged` (ETag mutation)!
+    let sc_srv = TestHttpsServer::start(false);
+    sc_srv.put_file("/sc.bin", payload.clone());
+    *sc_srv.state.etag.lock().unwrap() = Some("\"v1\"".into());
+    sc_srv
+        .state
+        .enforce_preconditions
+        .store(true, Ordering::SeqCst);
+    let rf_sc = RemoteFile::open_with(
+        &sc_srv.https_url("/sc.bin"),
+        RemoteOptions::new()
+            .without_proxy()
+            .with_ca_dir(ca_dir_string())
+            .with_block_cache_bytes(64 * 1024)
+            .with_read_ahead_bytes(4096)
+            .with_retry_delays(vec![]),
+    )
+    .unwrap();
+    rf_sc.read_at(0, &mut b).unwrap(); // populates block 0 in cache
+    *sc_srv.state.etag.lock().unwrap() = Some("\"v2\"".into());
+    // Uncached block triggers 412 SourceChanged and clears the cache.
+    let err1 = rf_sc.read_at(20_000, &mut b).unwrap_err();
+    assert!(matches!(err1, Error::SourceChanged(_)), "{err1:?}");
+    // Re-reading previously cached offset 0 must ALSO hit server (not stale cache) and return SourceChanged!
+    let err2 = rf_sc.read_at(0, &mut b).unwrap_err();
+    assert!(matches!(err2, Error::SourceChanged(_)), "{err2:?}");
+
+    // 6. End-to-end RootFile read with block cache enabled matches local file identically.
+    srv.put_vector("/root_cached.root", "stl_vectors.root");
+    let rf_root = RootFile::open_url_with(
+        &srv.https_url("/root_cached.root"),
+        RemoteOptions::new()
+            .without_proxy()
+            .with_ca_dir(ca_dir_string())
+            .with_block_cache_bytes(256 * 1024)
+            .with_read_ahead_bytes(64 * 1024)
+            .with_retry_delays(vec![]),
+    )
+    .unwrap();
+    let rf_local =
+        RootFile::open(LocalFile::open(fixture_path("stl_vectors.root")).unwrap()).unwrap();
+    let t_rem = rf_root.tree_at("ntuple/Events").unwrap();
+    let t_loc = rf_local.tree_at("ntuple/Events").unwrap();
+    assert_eq!(t_rem.entries, t_loc.entries);
+    let v_r = rf_root
+        .read_range(t_rem.branch("jet_pt").unwrap(), 0, t_rem.entries)
+        .unwrap();
+    let v_l = rf_local
+        .read_range(t_loc.branch("jet_pt").unwrap(), 0, t_loc.entries)
+        .unwrap();
+    assert_eq!(v_r.bytes, v_l.bytes);
+    assert_eq!(v_r.counts, v_l.counts);
+    assert!(rf_root.source().inner().block_cache_hits() > 0);
 }

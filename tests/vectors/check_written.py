@@ -655,6 +655,8 @@ def check_pyroot_v05(directory):
     same("ROOT updated_by_hep_root:hep_added/h_new", [hupd.Get("hep_added/h_new").GetBinContent(1), hupd.Get("hep_added/h_new").GetBinContent(2)], [7, 9])
     assert hupd.Get("hep_added/scale").GetVal() == 2.5
     same("ROOT updated_by_hep_root:th2f;2", [hupd.Get("th2f;2").GetBinContent(1, 1), hupd.Get("th2f;2").GetBinContent(2, 2)], [11, 14])
+    same("ROOT updated_by_hep_root:th2f (bare GetKey cycle)", hupd.GetKey("th2f").GetCycle(), 2)
+    same("ROOT updated_by_hep_root:th2f (bare Get)", [hupd.Get("th2f").GetBinContent(1, 1), hupd.Get("th2f").GetBinContent(2, 2)], [11, 14])
     same("ROOT updated_by_hep_root:eff_added", [hupd.Get("eff_added").GetEfficiency(1), hupd.Get("eff_added").GetEfficiency(2)], [0.6, 0.5])
     if has_rntuple_v1:
         rupd = ROOT.RNTupleReader.Open("nt_added", hupd_path)

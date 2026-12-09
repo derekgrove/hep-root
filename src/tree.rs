@@ -101,6 +101,8 @@ pub struct Leaf {
     pub class: String,
     /// Fixed array length per value (`fLen`), 1 for a scalar.
     pub len: i32,
+    /// Byte offset of this leaf inside a multi-leaf branch buffer (`TLeaf::fOffset`).
+    pub offset: i32,
     pub unsigned: bool,
     /// `TLeafElement::fType` (TStreamerInfo type code), -1 for other leaves.
     pub element_type: i32,
@@ -451,6 +453,11 @@ impl Iterator for ClusterCursor<'_> {
 impl FusedIterator for ClusterCursor<'_> {}
 
 impl Branch {
+    /// Find a leaf on this branch by exact name.
+    pub fn leaf(&self, name: &str) -> Option<&Leaf> {
+        self.leaves.iter().find(|l| l.name == name)
+    }
+
     /// Where basket `index` starts in the file (0 when it has no on-disk location): the basket cache's key.
     pub fn basket_position(&self, index: usize) -> u64 {
         self.basket_seek.get(index).map_or(0, |s| (*s).max(0) as u64)
@@ -1150,7 +1157,7 @@ fn read_leaf(c: &mut Cursor, refs: &mut Refs, depth: usize) -> Result<Option<Lea
     let (name, title) = c.tnamed()?;
     let len = c.i32()?;
     let _len_type = c.i32()?;
-    let _offset = c.i32()?;
+    let offset = c.i32()?;
     let _is_range = c.u8()?;
     let unsigned = c.u8()? != 0;
     // fLeafCount: the counter leaf, written in full the first time and as a reference after that.
@@ -1168,7 +1175,7 @@ fn read_leaf(c: &mut Cursor, refs: &mut Refs, depth: usize) -> Result<Option<Lea
         element_type = c.i32()?;
     }
     c.seek(end)?;
-    let leaf = Leaf { name, title, class, len, unsigned, element_type, count, at, leaf_count_at };
+    let leaf = Leaf { name, title, class, len, offset, unsigned, element_type, count, at, leaf_count_at };
     refs.leaves.insert(at, leaf.clone());
     Ok(Some(leaf))
 }

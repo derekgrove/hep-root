@@ -12,6 +12,7 @@ libfuzzer-sys = "0.4"
 
 [dependencies.hep-root]
 path = ".."
+features = ["remote"]
 
 # Not part of the hep-root workspace: `cargo test` at the top level never builds this crate.
 [workspace]
@@ -104,6 +105,20 @@ bench = false
 [[bin]]
 name = "convert"
 path = "fuzz_targets/convert.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "remote_multipart"
+path = "fuzz_targets/remote_multipart.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "chain_branches"
+path = "fuzz_targets/chain_branches.rs"
 test = false
 doc = false
 bench = false

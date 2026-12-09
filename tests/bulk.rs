@@ -637,3 +637,165 @@ fn branch_batches_fetches_every_basket_once_across_batch_sizes_100_1000_10000() 
     assert!(f.iter_branches_in_range(&tree, &[b0], std::ops::Range { start: 5, end: 4 }, 100).is_err());
     assert!(f.iter_branches_in_range(&tree, &[b0], 0..(n as i64 + 1), 100).is_err());
 }
+
+/// F8: Genuine ROOT 6.38.04 multi-basket leaf-list branches:
+/// - `p`: `x/F:y/D:n/I:ok/O` (6 baskets, 12 entries, stride 17, offsets 0/4/12/16)
+/// - `q`: `a[3]/F:b/S:c[2]/l:flag/O` (6 baskets, 12 entries, stride 31, offsets 0/12/14/30)
+/// - `v`: `n/I:arr[n]/F` (variable-counter leaf-list, must be refused cleanly)
+#[test]
+fn root_638_leaf_list_branches_read_exact_values_and_offsets() {
+    use hep_root::columns::fixed_leaf_layout;
+    use hep_root::source::MemorySource;
+    use hep_root::Error;
+
+    let hex = concat!(
+        "726f6f740000f93c0000006400000a060000000000000000000000000000004804000001f900000000000000000001e7f73826f3f811f1b68e7800a8",
+        "c0beef00000000000000000000000000000000000000000000000000000000000000000000000000000000840004000000507f12bc67003400010000",
+        "006400000000055446696c65122f746d702f6c6c5f6d756c74692e726f6f7400122f746d702f6c6c5f6d756c74692e726f6f740000057f12bc677f12",
+        "bc6700000063000000480000006400000000000009a30001e7f73826f3f811f1b68e7800a8c0beef0000000000000000000000000000006303ec0000",
+        "00227f12bc670041000000000000000000e8000000000000006407544261736b657401700174000300000064000000110000000200000063003fc000",
+        "00c024800000000000ffffff9c0140200000c01f000000000000ffffffa3000000007f03ec0000003e7f12bc6700410000000000000000014b000000",
+        "000000006407544261736b6574017101740003000000800000001f000000020000007f003e8000003f0000003f400000fed400000002540be4000000",
+        "0004a817c800013fa000003fc000003fe00000fed500000002540be40100000004a817c801000000006303ec000000227f12bc670041000100000000",
+        "000001ca000000000000006407544261736b6574017001740003000000640000001100000002000000630040600000c015000000000000ffffffaa01",
+        "40900000c006000000000000ffffffb1000000007f03ec0000003e7f12bc6700410001000000000000022d000000000000006407544261736b657401",
+        "7101740003000000800000001f000000020000007f00401000004020000040300000fed600000002540be40200000004a817c8020040500000406000",
+        "0040700000fed700000002540be40300000004a817c803010000006303ec000000227f12bc670041000200000000000002ac00000000000000640754",
+        "4261736b6574017001740003000000640000001100000002000000630040b00000bfd0000000000000ffffffb80140d000004002000000000000ffff",
+        "ffbf000000007f03ec0000003e7f12bc6700410002000000000000030f000000000000006407544261736b6574017101740003000000800000001f00",
+        "0000020000007f00408800004090000040980000fed800000002540be40400000004a817c8040040a8000040b0000040b80000fed900000002540be4",
+        "0500000004a817c805000000006303ec000000227f12bc6700410003000000000000038e000000000000006407544261736b65740170017400030000",
+        "00640000001100000002000000630040f000004013000000000000ffffffc60141080000401d000000000000ffffffcd000000007f03ec0000003e7f",
+        "12bc670041000300000000000003f1000000000000006407544261736b6574017101740003000000800000001f000000020000007f0040c8000040d0",
+        "000040d80000feda00000002540be40600000004a817c8060140e8000040f0000040f80000fedb00000002540be40700000004a817c8070000000063",
+        "03ec000000227f12bc67004100040000000000000470000000000000006407544261736b657401700174000300000064000000110000000200000063",
+        "00411800004023800000000000ffffffd401412800004028800000000000ffffffdb000000007f03ec0000003e7f12bc670041000400000000000004",
+        "d3000000000000006407544261736b6574017101740003000000800000001f000000020000007f004104000041080000410c0000fedc00000002540b",
+        "e40800000004a817c808004114000041180000411c0000fedd00000002540be40900000004a817c809010000006303ec000000227f12bc6700410005",
+        "0000000000000552000000000000006407544261736b6574017001740003000000640000001100000002000000630041380000402d800000000000ff",
+        "ffffe201414800004031400000000000ffffffe9000000007f03ec0000003e7f12bc670041000500000000000005b500000000000000640754426173",
+        "6b6574017101740003000000800000001f000000020000007f004124000041280000412c0000fede00000002540be40a00000004a817c80a00413400",
+        "0041380000413c0000fedf00000002540be40b00000004a817c80b000000009e03ec000000987f12bc67004100000000000000000634000000000000",
+        "006407544261736b657401760174000300007d00000003e80000000c000000a1005a530154000098000028b52ffd20985d0200e4030000013f023fc0",
+        "00000d00000041000000450000004d000000590000005d0000006500000071000000750000007d000000890000008d00000095000000000400b81309",
+        "acbb82b80558000002d100040000093e7f12bc67002b0001000006d2000000640554547265650174086c6561666c6973745a53019d02003e090028b5",
+        "2ffd603e089d140096985a45009393c6a9a314c90b9ba68ba769fd5dff2b41e9e92c900010fa52032358116152a9984d8d21886d72002cf5836cc10c",
+        "6bd70cc61453ca7f459a74e3493427961042a44c01430045004f00f22eca48f09c972f533c1c4a868c467eb45aad56378386f5ac4b0408ca3eb21d68",
+        "dc21ca75e7a5cdf5bbf672c4eedb4b19152750a60983da64745bd73f2f0bec015806faad6c2b5d9da88058a52abd7bb943280999260c4b8731135d1a",
+        "78e9b2dfe13412bf10fd96784a792bf1f354e2ca0b455517a32f19bc0c708d89d237c11411362baf3fdb0102b0128825c4cb2529e905844d252061c3",
+        "4b1a3d0469b8b9094b4c94c943c51189a8e4bd4492178a230ca28920c5834e0f7bec72972c067371d1d81ccae2b62dcdb9d09d527b4aed8008242d20",
+        "ee0b3c3830b2f790fd668f03fb1afb28f645f67568e70cdadc330b5e70d640705e9f68f26d8c67aed9028b501c7d22109cdc0a050d26d8d811c47351",
+        "d80fda62043b50e1c61e9ee8018095a0f158ca663429278574d0021a11227a0c30c69a471e82471fd35605a1a8b925931c788410645ffc8ebf539856",
+        "88a111010f71b721f428f3b86299d40e28c5ec7f3c2487037b6e6260a3a89c95b9114471033f6f32437474ca19e60302a9af1b25e8c800dc97adb06e",
+        "baa56841937501611e734cd98a62b9b091153693e14ab494a1d56627eaf34c35b3c2d562030b8366979925187826e228e8a44060c06dd0e003c62812",
+        "080a0a81fd0d62342d37edc83e7cd5d1595013912190d92f0c4ed9b916e2604153c54764073328e5b3160c63565832a477c2ca10776b1cff59b9f158",
+        "1b609b8f64a6b9746f9197c083a1504e10e632cb1364945bf797a3ea73a2ddc39d83b6e11906f978860cae481b0c3eb40431d00fc636b6941808d2dd",
+        "8994305083f1030000006300040000002f7f12bc6700340001000009a300000064055446696c65122f746d702f6c6c5f6d756c74692e726f6f740000",
+        "000001000002d100040000093e7f12bc67002b0001000006d2000000640554547265650174086c6561666c697374"
+    );
+    let raw: Vec<u8> = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16).unwrap())
+        .collect();
+
+    let file = RootFile::open(MemorySource(raw)).unwrap();
+    let tree = file.tree("t").unwrap();
+    assert_eq!(tree.entries, 12);
+
+    // 1. Scalar mixed-width leaf-list `p` ("x/F:y/D:n/I:ok/O", 6 baskets).
+    let bp = tree.branch("p").unwrap();
+    assert_eq!(bp.write_basket, 6);
+    assert_eq!(
+        bp.leaves.iter().map(|l| (l.name.as_str(), l.offset, l.len)).collect::<Vec<_>>(),
+        vec![("x", 0, 1), ("y", 4, 1), ("n", 12, 1), ("ok", 16, 1)]
+    );
+    for (lname, expected_off, expected_len) in [("x", 0, 4), ("y", 4, 8), ("n", 12, 4), ("ok", 16, 1)] {
+        let ll = fixed_leaf_layout(bp, bp.leaf(lname).unwrap()).unwrap();
+        assert_eq!((ll.byte_offset, ll.byte_len, ll.entry_stride), (expected_off, expected_len, 17));
+    }
+
+    let expected_x: Vec<f32> = (0..12).map(|i| 1.5f32 + i as f32).collect();
+    let expected_y: Vec<f64> = (0..12).map(|i| -10.25 + (i as f64) * 2.5).collect();
+    let expected_n: Vec<i32> = (0..12).map(|i| -100 + i * 7).collect();
+    let expected_ok: Vec<bool> = (0..12).map(|i| i % 2 == 0).collect();
+
+    let got_x = file.read_leaf_by_name(&tree, "p", "x", 0, 12).unwrap();
+    assert_eq!(got_x.counts, None);
+    assert_eq!(got_x.to_f32_vec().unwrap(), expected_x);
+    assert_eq!(file.read_leaf_by_name(&tree, "p", "y", 0, 12).unwrap().to_f64_vec().unwrap(), expected_y);
+    assert_eq!(file.read_leaf_by_name(&tree, "p", "n", 0, 12).unwrap().to_i32_vec().unwrap(), expected_n);
+    assert_eq!(file.read_leaf_by_name(&tree, "p", "ok", 0, 12).unwrap().to_bool_vec().unwrap(), expected_ok);
+
+    // Partial ranges crossing basket boundaries (2 entries per basket) + empty range.
+    for (first, last) in [(0, 1), (1, 5), (3, 11), (10, 12), (6, 6)] {
+        let lo = first as usize;
+        let hi = last as usize;
+        assert_eq!(
+            file.read_leaf_range(bp, bp.leaf("x").unwrap(), first, last).unwrap().to_f32_vec().unwrap(),
+            expected_x[lo..hi]
+        );
+        assert_eq!(
+            file.read_leaf_range(bp, bp.leaf("y").unwrap(), first, last).unwrap().to_f64_vec().unwrap(),
+            expected_y[lo..hi]
+        );
+        assert_eq!(
+            file.read_leaf_range(bp, bp.leaf("n").unwrap(), first, last).unwrap().to_i32_vec().unwrap(),
+            expected_n[lo..hi]
+        );
+        assert_eq!(
+            file.read_leaf_range(bp, bp.leaf("ok").unwrap(), first, last).unwrap().to_bool_vec().unwrap(),
+            expected_ok[lo..hi]
+        );
+    }
+
+    // 2. Fixed-array multi-leaf branch `q` ("a[3]/F:b/S:c[2]/l:flag/O", 6 baskets, stride 31).
+    let bq = tree.branch("q").unwrap();
+    assert_eq!(bq.write_basket, 6);
+    assert_eq!(
+        bq.leaves.iter().map(|l| (l.name.as_str(), l.offset, l.len)).collect::<Vec<_>>(),
+        vec![("a", 0, 3), ("b", 12, 1), ("c", 14, 2), ("flag", 30, 1)]
+    );
+    let got_a = file.read_leaf_by_name(&tree, "q", "a", 0, 12).unwrap();
+    assert_eq!(got_a.counts, Some(vec![3; 12]));
+    let expected_a: Vec<Vec<f32>> = (0..12)
+        .map(|i| vec![i as f32 + 0.25, i as f32 + 0.5, i as f32 + 0.75])
+        .collect();
+    assert_eq!(got_a.jagged_f32().unwrap(), expected_a);
+
+    let got_b = file.read_leaf_by_name(&tree, "q", "b", 0, 12).unwrap();
+    assert_eq!(got_b.counts, None);
+    assert_eq!(got_b.to_i16_vec().unwrap(), (0..12i16).map(|i| -300 + i).collect::<Vec<_>>());
+
+    let got_c = file.read_leaf_by_name(&tree, "q", "c", 0, 12).unwrap();
+    assert_eq!(got_c.counts, Some(vec![2; 12]));
+    let expected_c: Vec<Vec<u64>> = (0..12u64)
+        .map(|i| vec![10_000_000_000 + i, 20_000_000_000 + i])
+        .collect();
+    assert_eq!(got_c.jagged_u64().unwrap(), expected_c);
+
+    let got_flag = file.read_leaf_by_name(&tree, "q", "flag", 0, 12).unwrap();
+    assert_eq!(got_flag.to_bool_vec().unwrap(), (0..12).map(|i| i % 3 == 0).collect::<Vec<_>>());
+
+    // 3. Variable-counter leaf-list `v` ("n/I:arr[n]/F") must be refused cleanly with Error::Unsupported.
+    let bv = tree.branch("v").unwrap();
+    assert!(matches!(file.read_leaf_range(bv, &bv.leaves[0], 0, 12), Err(Error::Unsupported(_))));
+    assert!(matches!(file.read_leaf_by_name(&tree, "v", "arr", 0, 12), Err(Error::Unsupported(_))));
+
+    // 4. Out-of-range, missing leaf/branch, and hostile negative fOffset checks.
+    assert!(matches!(file.read_leaf_by_name(&tree, "p", "x", -1, 2), Err(Error::EntryOutOfRange { .. })));
+    assert!(matches!(file.read_leaf_by_name(&tree, "p", "x", 0, 13), Err(Error::EntryOutOfRange { .. })));
+    assert!(matches!(file.read_leaf_by_name(&tree, "p", "missing", 0, 1), Err(Error::BranchNotFound(_))));
+    assert!(matches!(file.read_leaf_by_name(&tree, "missing", "x", 0, 1), Err(Error::BranchNotFound(_))));
+
+    let mut hostile_branch = bp.clone();
+    hostile_branch.leaves[1].offset = -4;
+    assert!(matches!(fixed_leaf_layout(&hostile_branch, &hostile_branch.leaves[1]), Err(Error::Format { .. })));
+
+    // 5. Single-leaf branch delegates cleanly through `read_leaf_by_name`.
+    let single = open("codecs-zlib.root");
+    let stree = single.tree("Events").unwrap();
+    assert_eq!(
+        single.read_leaf_by_name(&stree, "f8", "f8", 0, 7).unwrap(),
+        single.read_range(stree.branch("f8").unwrap(), 0, 7).unwrap()
+    );
+}

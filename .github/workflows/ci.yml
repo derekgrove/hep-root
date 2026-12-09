@@ -1,7 +1,10 @@
 # Continuous integration for `hep-root`:
-#   - Pure-Rust tests, CLI tests, doctests, clippy, rustdoc, and release oracle/CLI binaries
+#   - Pure-Rust tests, CLI tests, doctests, clippy, rustdoc, 32-bit check, fuzz compile check,
+#     Python-binding clippy, and release oracle/CLI binaries
+#   - Cross-OS Rust tests on macOS and Windows
 #   - MSRV (Rust 1.87) check & library tests
-#   - Python abi3 wheel build + Python 3.11-3.14 test matrix (NumPy-only and full ecosystem)
+#   - Advisory `cargo audit` across core, Python, and fuzz lockfiles
+#   - Python abi3 wheel build + Python 3.11-3.14 test matrix (NumPy-only, full ecosystem, stubtest)
 #   - Live cross-tool oracle suite against official CERN ROOT 6.38 and uproot
 name: ci
 
@@ -34,6 +37,9 @@ jobs:
       - run: cargo test --doc --features remote --locked
       - run: cargo clippy --all-targets --features cli --locked -- -D warnings
       - run: cargo clippy --all-targets --features cli,remote --locked -- -D warnings
+      - run: cargo clippy --manifest-path python/Cargo.toml --lib --locked -- -D warnings
+      - run: rustup target add i686-unknown-linux-gnu && cargo check --target i686-unknown-linux-gnu --features cli --locked
+      - run: cargo check --manifest-path fuzz/Cargo.toml --bins --locked
       - run: RUSTDOCFLAGS="-D warnings" cargo doc --features remote --no-deps --locked
       - run: cargo build --release --examples --features cli,remote --bins --locked
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
@@ -52,6 +58,18 @@ jobs:
           retention-days: 1
           path: target/release/hep-root
 
+  rust-cross-os:
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-15, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
+      - run: cargo test --all-targets --features cli,remote --locked
+
   msrv:
     runs-on: ubuntu-24.04
     steps:
@@ -60,6 +78,18 @@ jobs:
       - run: rustup toolchain install $MSRV --profile minimal && rustup default $MSRV
       - run: cargo check --all-targets --features cli --locked
       - run: cargo test --lib --locked
+
+  audit:
+    runs-on: ubuntu-24.04
+    continue-on-error: true
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with: { persist-credentials: false }
+      - run: rustup toolchain install $RUST --profile minimal && rustup default $RUST
+      - run: cargo install --locked cargo-audit
+      - run: cargo audit -f Cargo.lock
+      - run: cargo audit -f python/Cargo.lock
+      - run: cargo audit -f fuzz/Cargo.lock
 
   python-wheel:
     runs-on: ubuntu-24.04
@@ -99,10 +129,11 @@ jobs:
       - run: hep-root --version
       - run: python -m unittest discover -v tests
         working-directory: python
-      # Then install optional ecosystem packages and run the full interop suite.
-      - run: pip install awkward pyarrow polars fsspec
+      # Then install optional ecosystem packages and run the full interop suite + stub verification.
+      - run: pip install awkward pyarrow polars fsspec pandas hist mypy
       - run: python -m unittest discover -v tests
         working-directory: python
+      - run: stubtest hep_root --ignore-missing-stub
 
   oracle-root:
     needs: [rust]

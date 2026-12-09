@@ -22,18 +22,21 @@ designed to interoperate with NumPy, PyArrow, Awkward Array, Polars, and Scikit-
 
 from __future__ import annotations
 
+import glob as _glob
 import math as _math
 import os as _os
 import struct as _struct
+import tempfile as _tempfile
 import urllib.parse as _urlparse
 import urllib.request as _urlrequest
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace as _dc_replace
 from typing import Any, Iterable, Iterator, Mapping, NamedTuple, Sequence
 
 import numpy as _np
 
 from . import _hep_root as _ext
 from ._hep_root import __version__, classify
+from .cli import _split_spec as _split_object_spec
 
 
 # ---------------------------------------------------------------------------
@@ -132,7 +135,8 @@ def resolve_url(url: str, *, door: str | None = None) -> dict[str, Any]:
     return dict(_ext.resolve_url(url, door))
 
 
-class JaggedArray(NamedTuple):
+@dataclass(frozen=True, slots=True)
+class JaggedArray:
     """1D variable-length numeric array: ``int64`` ``offsets`` (length ``n + 1``) + flat ``values``."""
 
     offsets: _np.ndarray
@@ -141,17 +145,42 @@ class JaggedArray(NamedTuple):
     def __len__(self) -> int:
         return max(0, len(self.offsets) - 1)
 
-    def __getitem__(self, index: int) -> _np.ndarray:
+    def __getitem__(self, index: int | slice) -> Any:
         n = len(self)
-        if index < 0:
-            index += n
-        if index < 0 or index >= n:
-            raise IndexError(index)
-        return self.values[int(self.offsets[index]) : int(self.offsets[index + 1])]
+        if isinstance(index, slice):
+            start, stop, step = index.indices(n)
+            if step == 1:
+                if start >= stop:
+                    return JaggedArray(_np.zeros(1, dtype=_np.int64), self.values[:0])
+                base = int(self.offsets[start])
+                end = int(self.offsets[stop])
+                sub_offs = _np.asarray(self.offsets[start : stop + 1], dtype=_np.int64) - base
+                return JaggedArray(sub_offs, self.values[base:end])
+            rows = [self[i] for i in range(start, stop, step)]
+            offs = _np.zeros(len(rows) + 1, dtype=_np.int64)
+            pos = 0
+            for i, row in enumerate(rows):
+                pos += len(row)
+                offs[i + 1] = pos
+            flat = _np.concatenate(rows) if rows and pos > 0 else self.values[:0]
+            return JaggedArray(offs, flat)
+        if not isinstance(index, (int, _np.integer)) or isinstance(index, bool):
+            raise TypeError(f"JaggedArray indices must be integers or slices, not {type(index).__name__}")
+        idx = int(index)
+        if idx < 0:
+            idx += n
+        if idx < 0 or idx >= n:
+            raise IndexError(idx)
+        return self.values[int(self.offsets[idx]) : int(self.offsets[idx + 1])]
 
     def __iter__(self) -> Iterator[_np.ndarray]:
         for i in range(len(self)):
             yield self.values[int(self.offsets[i]) : int(self.offsets[i + 1])]
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, JaggedArray):
+            return NotImplemented
+        return bool(_np.array_equal(self.offsets, other.offsets) and _np.array_equal(self.values, other.values))
 
     def to_list(self) -> list[list[Any]]:
         return [self[i].tolist() for i in range(len(self))]
@@ -172,7 +201,8 @@ class JaggedArray(NamedTuple):
         return pl.from_arrow(self.to_arrow())
 
 
-class NestedArray(NamedTuple):
+@dataclass(frozen=True, slots=True)
+class NestedArray:
     """Multi-level jagged numeric array (``std::vector<std::vector<T>>`` and deeper)."""
 
     offsets: list[_np.ndarray]
@@ -184,6 +214,62 @@ class NestedArray(NamedTuple):
 
     def __len__(self) -> int:
         return max(0, len(self.offsets[0]) - 1) if self.offsets else 0
+
+    def _entry(self, idx: int) -> Any:
+        lo = int(self.offsets[0][idx])
+        hi = int(self.offsets[0][idx + 1])
+        if len(self.offsets) == 1:
+            return self.values[lo:hi]
+        sub_offsets: list[_np.ndarray] = []
+        cur_lo, cur_hi = lo, hi
+        for level_offs in self.offsets[1:]:
+            base = int(level_offs[cur_lo])
+            next_hi = int(level_offs[cur_hi])
+            sub_offsets.append(_np.asarray(level_offs[cur_lo : cur_hi + 1], dtype=_np.int64) - base)
+            cur_lo, cur_hi = base, next_hi
+        sub_vals = self.values[cur_lo:cur_hi]
+        if len(sub_offsets) == 1:
+            return JaggedArray(sub_offsets[0], sub_vals)
+        return NestedArray(sub_offsets, sub_vals)
+
+    def __getitem__(self, index: int | slice) -> Any:
+        n = len(self)
+        if isinstance(index, slice):
+            start, stop, step = index.indices(n)
+            if step == 1 and self.offsets:
+                if start >= stop:
+                    return NestedArray([_np.zeros(1, dtype=_np.int64) for _ in self.offsets], self.values[:0])
+                sub_offsets: list[_np.ndarray] = []
+                cur_lo, cur_hi = start, stop
+                for level_offs in self.offsets:
+                    base = int(level_offs[cur_lo])
+                    next_hi = int(level_offs[cur_hi])
+                    sub_offsets.append(_np.asarray(level_offs[cur_lo : cur_hi + 1], dtype=_np.int64) - base)
+                    cur_lo, cur_hi = base, next_hi
+                return NestedArray(sub_offsets, self.values[cur_lo:cur_hi])
+            return [self._entry(i) for i in range(start, stop, step)]
+        if not isinstance(index, (int, _np.integer)) or isinstance(index, bool):
+            raise TypeError(f"NestedArray indices must be integers or slices, not {type(index).__name__}")
+        idx = int(index)
+        if idx < 0:
+            idx += n
+        if idx < 0 or idx >= n:
+            raise IndexError(idx)
+        return self._entry(idx)
+
+    def __iter__(self) -> Iterator[Any]:
+        for i in range(len(self)):
+            yield self._entry(i)
+
+    def __eq__(self, other: object) -> bool:
+        if not isinstance(other, NestedArray):
+            return NotImplemented
+        if len(self.offsets) != len(other.offsets):
+            return False
+        return bool(
+            all(_np.array_equal(a, b) for a, b in zip(self.offsets, other.offsets))
+            and _np.array_equal(self.values, other.values)
+        )
 
     def to_list(self) -> list[Any]:
         def _slice(level: int, start: int, stop: int) -> list[Any]:
@@ -986,6 +1072,17 @@ def _reshape_cells(flat: _np.ndarray, axes: list[Axis], dim: int, flow: bool) ->
     return grid if flow else grid[1:-1, 1:-1, 1:-1]
 
 
+def _default_bin_range(axis: Axis, flow: bool) -> tuple[int, int]:
+    return (0, axis.bins + 1) if flow else (1, axis.bins)
+
+
+def _coerce_bin_range(rng: tuple[int, int] | None, axis: Axis, flow: bool) -> tuple[int, int]:
+    if rng is None:
+        return _default_bin_range(axis, flow)
+    lo, hi = rng
+    return (int(lo), int(hi))
+
+
 @dataclass(frozen=True)
 class Histogram:
     """A ``TH1``, ``TH2``, or ``TH3`` histogram."""
@@ -1012,6 +1109,188 @@ class Histogram:
 
     def errors(self, *, flow: bool = False) -> _np.ndarray:
         return _np.sqrt(self.variances(flow=flow))
+
+    def find_bin(
+        self,
+        x: float,
+        y: float | None = None,
+        z: float | None = None,
+    ) -> int | tuple[int, int] | tuple[int, int, int]:
+        """1-based bin index (or tuple of indices) containing ``x`` / ``(x, y)`` / ``(x, y, z)``.
+
+        Matches ROOT's ``TAxis::FindFixBin`` (``0`` = underflow, ``1..=bins`` = in-range,
+        ``bins + 1`` = overflow).
+        """
+        return _ext.hist_find_bin(self, float(x), None if y is None else float(y), None if z is None else float(z))
+
+    def _resolve_integral_ranges(
+        self,
+        x_bins: int | tuple[int, int] | None,
+        y_bins: int | tuple[int, int] | None,
+        z_bins: tuple[int, int] | None,
+        flow: bool,
+    ) -> tuple[tuple[int, int], tuple[int, int] | None, tuple[int, int] | None]:
+        if self.dimension == 1:
+            if isinstance(x_bins, int) and not isinstance(x_bins, bool):
+                last = self.axes[0].bins if y_bins is None else int(y_bins)  # type: ignore[arg-type]
+                return ((x_bins, last), None, None)
+            xb = _coerce_bin_range(x_bins, self.axes[0], flow)  # type: ignore[arg-type]
+            return (xb, None, None)
+        if self.dimension == 2:
+            xb = _coerce_bin_range(x_bins, self.axes[0], flow)  # type: ignore[arg-type]
+            yb = _coerce_bin_range(y_bins, self.axes[1], flow)  # type: ignore[arg-type]
+            return (xb, yb, None)
+        xb = _coerce_bin_range(x_bins, self.axes[0], flow)  # type: ignore[arg-type]
+        yb = _coerce_bin_range(y_bins, self.axes[1], flow)  # type: ignore[arg-type]
+        zb = _coerce_bin_range(z_bins, self.axes[2], flow)
+        return (xb, yb, zb)
+
+    def integral_and_error(
+        self,
+        x_bins: int | tuple[int, int] | None = None,
+        y_bins: int | tuple[int, int] | None = None,
+        z_bins: tuple[int, int] | None = None,
+        *,
+        flow: bool = False,
+    ) -> tuple[float, float]:
+        """Return ``(integral, error)`` over the inclusive 1-based bin range(s), matching ROOT's ``IntegralAndError``."""
+        xb, yb, zb = self._resolve_integral_ranges(x_bins, y_bins, z_bins, flow)
+        return _ext.hist_integral_and_error(self, xb, yb, zb)
+
+    def integral(
+        self,
+        x_bins: int | tuple[int, int] | None = None,
+        y_bins: int | tuple[int, int] | None = None,
+        z_bins: tuple[int, int] | None = None,
+        *,
+        flow: bool = False,
+    ) -> float:
+        """Sum of bin contents over the inclusive 1-based bin range(s), matching ROOT's ``Integral``."""
+        return self.integral_and_error(x_bins, y_bins, z_bins, flow=flow)[0]
+
+    def mean(self) -> float:
+        """Mean of a 1D histogram, matching ROOT's ``TH1::GetMean``."""
+        return float(_ext.hist_mean_std(self)[0])
+
+    def std_dev(self) -> float:
+        """Standard deviation of a 1D histogram, matching ROOT's ``TH1::GetStdDev``."""
+        return float(_ext.hist_mean_std(self)[1])
+
+    def rebin(self, group: int) -> Histogram1D:
+        """Merge consecutive groups of ``group`` in-range bins, matching ROOT's ``TH1::Rebin``."""
+        h = _dict_to_hist(_ext.hist_rebin(self, int(group)))
+        assert isinstance(h, Histogram1D)
+        return h
+
+    def errors_poisson(self, level: float = 0.682689492) -> tuple[_np.ndarray, _np.ndarray]:
+        """Asymmetric Garwood Poisson confidence errors ``(errors_low, errors_high)`` for 1D in-range bins."""
+        return _ext.hist_errors_poisson(self, float(level))
+
+    def projection_x(
+        self,
+        y_bins: tuple[int, int] | None = None,
+        z_bins: tuple[int, int] | None = None,
+        *,
+        flow: bool = False,
+    ) -> Histogram1D:
+        """Project a 2D or 3D histogram onto its x axis (matching ROOT's ``TH2::ProjectionX`` / ``TH3::Project3D("x")``)."""
+        if self.dimension < 2:
+            raise ValueError("projection_x() requires a 2D or 3D histogram")
+        yb = _coerce_bin_range(y_bins, self.axes[1], flow)
+        zb = _coerce_bin_range(z_bins, self.axes[2], flow) if self.dimension >= 3 else None
+        h = _dict_to_hist(_ext.hist_projection_x(self, yb, zb))
+        assert isinstance(h, Histogram1D)
+        return h
+
+    def projection_y(
+        self,
+        x_bins: tuple[int, int] | None = None,
+        z_bins: tuple[int, int] | None = None,
+        *,
+        flow: bool = False,
+    ) -> Histogram1D:
+        """Project a 2D or 3D histogram onto its y axis (matching ROOT's ``TH2::ProjectionY`` / ``TH3::Project3D("y")``)."""
+        if self.dimension < 2:
+            raise ValueError("projection_y() requires a 2D or 3D histogram")
+        xb = _coerce_bin_range(x_bins, self.axes[0], flow)
+        zb = _coerce_bin_range(z_bins, self.axes[2], flow) if self.dimension >= 3 else None
+        h = _dict_to_hist(_ext.hist_projection_y(self, xb, zb))
+        assert isinstance(h, Histogram1D)
+        return h
+
+    def projection_z(
+        self,
+        x_bins: tuple[int, int] | None = None,
+        y_bins: tuple[int, int] | None = None,
+        *,
+        flow: bool = False,
+    ) -> Histogram1D:
+        """Project a 3D histogram onto its z axis (matching ROOT's ``TH3::Project3D("z")``)."""
+        if self.dimension != 3:
+            raise ValueError("projection_z() requires a 3D histogram")
+        xb = _coerce_bin_range(x_bins, self.axes[0], flow)
+        yb = _coerce_bin_range(y_bins, self.axes[1], flow)
+        h = _dict_to_hist(_ext.hist_projection_z(self, xb, yb))
+        assert isinstance(h, Histogram1D)
+        return h
+
+    def project_xy(
+        self,
+        z_bins: tuple[int, int] | None = None,
+        *,
+        flow: bool = False,
+    ) -> Histogram2D:
+        """Project a 3D histogram onto its ``(x, y)`` plane."""
+        if self.dimension != 3:
+            raise ValueError("project_xy() requires a 3D histogram")
+        zb = _coerce_bin_range(z_bins, self.axes[2], flow)
+        h = _dict_to_hist(_ext.hist_project_xy(self, zb))
+        assert isinstance(h, Histogram2D)
+        return h
+
+    def to_hist(self) -> Any:
+        """Convert to a Scikit-HEP ``hist.Hist`` object (requires optional ``hist``)."""
+        try:
+            import hist as _hist
+        except ImportError as exc:
+            raise ImportError("Histogram.to_hist() requires hist: pip install hist") from exc
+
+        default_names = ("x", "y", "z")
+        hist_axes = []
+        for idx in range(self.dimension):
+            ax = self.axes[idx]
+            ax_name = ax.name or default_names[idx]
+            ax_label = ax.title or ax_name
+            if ax.variable_edges:
+                hist_axes.append(_hist.axis.Variable(ax.edges, name=ax_name, label=ax_label))
+            else:
+                hist_axes.append(_hist.axis.Regular(ax.bins, ax.min, ax.max, name=ax_name, label=ax_label))
+
+        has_weights = self.sumw2.size == self.contents.size and self.contents.size > 0
+        storage = _hist.storage.Weight() if has_weights else _hist.storage.Double()
+        out = _hist.Hist(*hist_axes, storage=storage, name=self.name, label=self.title or self.name)
+        view = out.view(flow=True)
+        if has_weights:
+            view["value"][...] = self.values(flow=True)
+            view["variance"][...] = self.variances(flow=True)
+        else:
+            view[...] = self.values(flow=True)
+        return out
+
+
+@dataclass(frozen=True)
+class Histogram1D(Histogram):
+    """A one-dimensional ``TH1*`` histogram."""
+
+
+@dataclass(frozen=True)
+class Histogram2D(Histogram):
+    """A two-dimensional ``TH2*`` histogram."""
+
+
+@dataclass(frozen=True)
+class Histogram3D(Histogram):
+    """A three-dimensional ``TH3*`` histogram."""
 
 
 @dataclass(frozen=True)
@@ -1163,11 +1442,13 @@ def _dict_to_axis(d: dict[str, Any]) -> Axis:
 
 
 def _dict_to_hist(d: dict[str, Any]) -> Histogram:
-    return Histogram(
+    dim = d["dimension"]
+    cls: type[Histogram] = Histogram1D if dim == 1 else (Histogram2D if dim == 2 else (Histogram3D if dim == 3 else Histogram))
+    return cls(
         class_name=d["class_name"],
         name=d["name"],
         title=d["title"],
-        dimension=d["dimension"],
+        dimension=dim,
         entries=d["entries"],
         axes=[_dict_to_axis(a) for a in d["axes"]],
         contents=d["contents"],
@@ -1332,64 +1613,179 @@ def _dict_to_workspace_diff(d: dict[str, Any]) -> WorkspaceDiff:
     )
 
 
+_LIBRARY_ALIASES: dict[str, str] = {
+    "np": "np",
+    "numpy": "np",
+    "arrow": "arrow",
+    "pyarrow": "arrow",
+    "ak": "ak",
+    "awkward": "ak",
+    "polars": "polars",
+    "pl": "polars",
+    "pd": "pd",
+    "pandas": "pd",
+    "py": "py",
+    "python": "py",
+}
+
+
+def _normalize_library(library: str) -> str:
+    if not isinstance(library, str):
+        raise ValueError(f"unsupported library {library!r} (expected 'np', 'arrow', 'ak', 'polars', 'pd', or 'py')")
+    norm = _LIBRARY_ALIASES.get(library.lower())
+    if norm is None:
+        raise ValueError(f"unsupported library {library!r} (expected 'np', 'arrow', 'ak', 'polars', 'pd', or 'py')")
+    return norm
+
+
+def _compact_strings_for_lib(lib: str) -> bool:
+    return lib in ("arrow", "ak", "polars")
+
+
+def _resolve_entry_slice(
+    n_entries: int,
+    start: int | None,
+    stop: int | None,
+    entry_start: int | None,
+    entry_stop: int | None,
+) -> tuple[int, int]:
+    if start is not None and entry_start is not None:
+        raise TypeError("specify either 'start' or 'entry_start', not both")
+    if stop is not None and entry_stop is not None:
+        raise TypeError("specify either 'stop' or 'entry_stop', not both")
+    lo = entry_start if entry_start is not None else (0 if start is None else start)
+    hi = entry_stop if entry_stop is not None else stop
+    s, e, _ = slice(lo, hi).indices(max(0, int(n_entries)))
+    if e < s:
+        e = s
+    return s, e
+
+
+def _arrow_from_utf8_buffers(offsets: _np.ndarray, raw: bytes) -> Any:
+    import pyarrow as pa
+
+    return pa.Array.from_buffers(
+        pa.large_string(),
+        max(0, len(offsets) - 1),
+        [None, pa.py_buffer(offsets), pa.py_buffer(raw)],
+    )
+
+
 def _convert_tree_branch(tagged: tuple[str, Any], library: str) -> Any:
     tag, payload = tagged
-    lib = library.lower()
-    if lib not in ("np", "numpy", "arrow", "pyarrow", "ak", "awkward", "polars", "pl", "py", "python"):
-        raise ValueError(f"unsupported library {library!r} (expected 'np', 'arrow', 'ak', 'polars', or 'py')")
+    lib = _normalize_library(library)
 
     if tag == "flat":
-        if lib in ("np", "numpy"):
+        if lib == "np":
             return payload
-        if lib in ("py", "python"):
+        if lib == "py":
             return payload.tolist()
-        if lib in ("arrow", "pyarrow"):
+        if lib == "arrow":
             import pyarrow as pa
 
             return pa.array(payload)
-        if lib in ("ak", "awkward"):
+        if lib == "ak":
             import awkward as ak
 
             return ak.from_numpy(payload)
+        if lib == "pd":
+            import pandas as pd
+
+            return pd.Series(payload)
         import polars as pl
 
         return pl.Series(values=payload)
 
     if tag == "jagged":
         jag = JaggedArray(payload[0], payload[1])
-        if lib in ("np", "numpy"):
+        if lib == "np":
             return jag
-        if lib in ("py", "python"):
+        if lib == "py":
             return jag.to_list()
-        if lib in ("arrow", "pyarrow"):
+        if lib == "arrow":
             return jag.to_arrow()
-        if lib in ("ak", "awkward"):
+        if lib == "ak":
             return jag.to_awkward()
+        if lib == "pd":
+            import pandas as pd
+
+            return pd.Series(jag.to_list())
         return jag.to_polars()
 
     if tag == "nested":
         nested = NestedArray(payload[0], payload[1])
-        if lib in ("np", "numpy"):
+        if lib == "np":
             return nested
-        if lib in ("py", "python"):
+        if lib == "py":
             return nested.to_list()
-        if lib in ("arrow", "pyarrow"):
+        if lib == "arrow":
             return nested.to_arrow()
-        if lib in ("ak", "awkward"):
+        if lib == "ak":
             return nested.to_awkward()
+        if lib == "pd":
+            import pandas as pd
+
+            return pd.Series(nested.to_list())
         return nested.to_polars()
 
+    if tag == "strings_utf8":
+        offs, raw = payload
+        if lib == "arrow":
+            return _arrow_from_utf8_buffers(offs, raw)
+        if lib == "ak":
+            import awkward as ak
+
+            return ak.from_arrow(_arrow_from_utf8_buffers(offs, raw))
+        if lib == "polars":
+            import polars as pl
+
+            return pl.from_arrow(_arrow_from_utf8_buffers(offs, raw))
+        decoded = _decode_rntuple_strings(offs, raw)
+        if lib == "pd":
+            import pandas as pd
+
+            return pd.Series(decoded)
+        return decoded
+
+    if tag == "string_vectors_utf8":
+        list_offs, str_offs, raw = payload
+        if lib in ("arrow", "ak", "polars"):
+            import pyarrow as pa
+
+            inner = _arrow_from_utf8_buffers(str_offs, raw)
+            arr = pa.LargeListArray.from_arrays(pa.array(list_offs, type=pa.int64()), inner)
+            if lib == "arrow":
+                return arr
+            if lib == "ak":
+                import awkward as ak
+
+                return ak.from_arrow(arr)
+            import polars as pl
+
+            return pl.from_arrow(arr)
+        flat_strs = _decode_rntuple_strings(str_offs, raw)
+        rows = [flat_strs[int(list_offs[i]) : int(list_offs[i + 1])] for i in range(len(list_offs) - 1)]
+        if lib == "pd":
+            import pandas as pd
+
+            return pd.Series(rows)
+        return rows
+
     if tag in ("strings", "string_vectors", "objects"):
-        if lib in ("np", "numpy", "py", "python"):
+        if lib in ("np", "py"):
             return payload
-        if lib in ("arrow", "pyarrow"):
+        if lib == "arrow":
             import pyarrow as pa
 
             return pa.array(payload)
-        if lib in ("ak", "awkward"):
+        if lib == "ak":
             import awkward as ak
 
             return ak.Array(payload)
+        if lib == "pd":
+            import pandas as pd
+
+            return pd.Series(payload)
         import polars as pl
 
         return pl.Series(values=payload)
@@ -1495,10 +1891,10 @@ def _rntuple_to_arrow(tagged: tuple[str, Any]) -> Any:
 
 def _convert_rntuple_field(tagged: tuple[str, Any], library: str) -> Any:
     tag, payload = tagged
-    lib = library.lower()
-    if lib in ("py", "python"):
+    lib = _normalize_library(library)
+    if lib == "py":
         return _rntuple_to_py(tagged)
-    if lib in ("np", "numpy"):
+    if lib == "np":
         if tag == "values":
             return payload
         if tag == "strings":
@@ -1511,9 +1907,9 @@ def _convert_rntuple_field(tagged: tuple[str, Any], library: str) -> Any:
         if tag == "streamed":
             return payload
         return _rntuple_to_py(tagged)
-    if lib in ("arrow", "pyarrow"):
+    if lib == "arrow":
         return _rntuple_to_arrow(tagged)
-    if lib in ("ak", "awkward"):
+    if lib == "ak":
         import awkward as ak
 
         if tag == "values":
@@ -1523,23 +1919,37 @@ def _convert_rntuple_field(tagged: tuple[str, Any], library: str) -> Any:
         if tag in ("variant", "streamed"):
             return ak.Array(_rntuple_to_py(tagged))
         return ak.from_arrow(_rntuple_to_arrow(tagged))
-    if lib in ("polars", "pl"):
-        import polars as pl
+    if lib == "pd":
+        import pandas as pd
 
-        return pl.from_arrow(_rntuple_to_arrow(tagged))
-    raise ValueError(f"unsupported library {library!r} (expected 'np', 'arrow', 'ak', 'polars', or 'py')")
+        if tag == "values":
+            return pd.Series(payload)
+        return pd.Series(_rntuple_to_py(tagged))
+    import polars as pl
+
+    return pl.from_arrow(_rntuple_to_arrow(tagged))
 
 
 def _wrap_table(columns: dict[str, Any], library: str) -> Any:
-    lib = library.lower()
-    if lib in ("arrow", "pyarrow"):
+    lib = _normalize_library(library)
+    if lib == "arrow":
         import pyarrow as pa
 
         return pa.table(columns)
-    if lib in ("polars", "pl"):
+    if lib == "polars":
         import polars as pl
 
         return pl.DataFrame(columns)
+    if lib == "pd":
+        import pandas as pd
+
+        return pd.DataFrame(columns)
+    if lib == "ak":
+        import awkward as ak
+
+        if not columns:
+            return ak.Array([])
+        return ak.Array(columns)
     return columns
 
 
@@ -1564,8 +1974,13 @@ class _HttpRangeFile:
     _COALESCE_GAP = 16 * 1024
     _MAX_COALESCED = 16 * 1024 * 1024
 
+    _KNOWN_OPTIONS = frozenset({"headers", "timeout", "ssl_context", "proxies"})
+
     def __init__(self, url: str, storage_options: Mapping[str, Any] | None = None) -> None:
         opts = dict(storage_options) if storage_options else {}
+        for k in opts:
+            if k not in self._KNOWN_OPTIONS:
+                raise ValueError(f"unknown storage_options key {k!r}")
         self.url = url
         self.description = _sanitize_url(url)
         self._headers: dict[str, str] = {str(k): str(v) for k, v in dict(opts.get("headers", {})).items()}
@@ -1727,6 +2142,20 @@ class Tree:
 
     def __init__(self, inner: _ext._Tree) -> None:
         self._inner = inner
+        self._owned_file: RootFile | None = None
+
+    def close(self) -> None:
+        if self._owned_file is not None:
+            rf = self._owned_file
+            self._owned_file = None
+            rf.close()
+
+    def __enter__(self) -> Tree:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+        return None
 
     @property
     def name(self) -> str:
@@ -1747,47 +2176,93 @@ class Tree:
     def branch_names(self) -> list[str]:
         return [b["path"] for b in self._inner.branches()]
 
-    def array(self, branch: str, *, start: int = 0, stop: int | None = None, library: str = "np") -> Any:
-        """Read one branch over ``start..stop`` with the Python GIL released."""
-        return _convert_tree_branch(self._inner.read_branch(branch, start, stop), library)
+    def array(
+        self,
+        branch: str,
+        *,
+        start: int | None = None,
+        stop: int | None = None,
+        entry_start: int | None = None,
+        entry_stop: int | None = None,
+        library: str = "np",
+    ) -> Any:
+        """Read one branch over ``start..stop`` (or ``entry_start..entry_stop``) with the Python GIL released."""
+        lib = _normalize_library(library)
+        s, e = _resolve_entry_slice(self.entries, start, stop, entry_start, entry_stop)
+        raw = self._inner.read_branch(branch, s, e, _compact_strings_for_lib(lib))
+        return _convert_tree_branch(raw, lib)
 
     def arrays(
         self,
         branches: Sequence[str] | None = None,
         *,
-        start: int = 0,
+        start: int | None = None,
         stop: int | None = None,
+        entry_start: int | None = None,
+        entry_stop: int | None = None,
         library: str = "np",
     ) -> Any:
         """Read multiple branches over ``start..stop`` in one GIL-detached coalesced pass.
 
-        Returns a ``dict`` for ``library='np'|'ak'|'py'``, a ``pyarrow.Table`` for
-        ``library='arrow'``, and a ``polars.DataFrame`` for ``library='polars'``.
+        Returns a ``dict`` for ``library='np'|'py'``, an ``awkward.Array`` record for
+        ``library='ak'``, a ``pyarrow.Table`` for ``library='arrow'``, a ``pandas.DataFrame``
+        for ``library='pd'``, and a ``polars.DataFrame`` for ``library='polars'``.
         """
+        lib = _normalize_library(library)
+        s, e = _resolve_entry_slice(self.entries, start, stop, entry_start, entry_stop)
         names = (
             list(branches)
             if branches is not None
             else [b["path"] for b in self._inner.branches() if not b["has_subbranches"]]
         )
-        raw = self._inner.read_branches(names, start, stop)
-        cols = {name: _convert_tree_branch(raw[name], library) for name in names}
-        return _wrap_table(cols, library)
+        raw = self._inner.read_branches(names, s, e, _compact_strings_for_lib(lib))
+        cols = {name: _convert_tree_branch(raw[name], lib) for name in names}
+        return _wrap_table(cols, lib)
 
     def iterate(
         self,
         branches: Sequence[str] | None = None,
         *,
         step_size: int = 100_000,
-        start: int = 0,
+        start: int | None = None,
         stop: int | None = None,
+        entry_start: int | None = None,
+        entry_stop: int | None = None,
         library: str = "np",
     ) -> Iterator[Any]:
-        """Yield chunks of ``step_size`` entries over ``start..stop``."""
-        end = self.entries if stop is None else min(stop, self.entries)
-        pos = start
-        while pos < end:
-            nxt = min(pos + max(1, step_size), end)
-            yield self.arrays(branches, start=pos, stop=nxt, library=library)
+        """Yield chunks of ``step_size`` entries over ``start..stop`` using ``BranchBatches`` when possible."""
+        lib = _normalize_library(library)
+        s, e = _resolve_entry_slice(self.entries, start, stop, entry_start, entry_stop)
+        if s >= e:
+            return
+        all_meta = {b["path"]: b for b in self._inner.branches()}
+        names = (
+            list(branches)
+            if branches is not None
+            else [p for p, b in all_meta.items() if not b["has_subbranches"]]
+        )
+        step = max(1, int(step_size))
+        all_numeric = bool(names) and all(
+            (m := all_meta.get(n)) is not None
+            and not m["is_string"]
+            and not m["is_string_vector"]
+            and not m["is_nested"]
+            and not m["is_object"]
+            for n in names
+        )
+        if all_numeric:
+            it = self._inner.iter_numeric_batches(names, s, e, step, True)
+            try:
+                for raw in it:
+                    cols = {name: _convert_tree_branch(raw[name], lib) for name in names}
+                    yield _wrap_table(cols, lib)
+            finally:
+                it.close()
+            return
+        pos = s
+        while pos < e:
+            nxt = min(pos + step, e)
+            yield self.arrays(names, start=pos, stop=nxt, library=lib)
             pos = nxt
 
 
@@ -1796,6 +2271,20 @@ class RNTuple:
 
     def __init__(self, inner: _ext._RNTuple) -> None:
         self._inner = inner
+        self._owned_file: RootFile | None = None
+
+    def close(self) -> None:
+        if self._owned_file is not None:
+            rf = self._owned_file
+            self._owned_file = None
+            rf.close()
+
+    def __enter__(self) -> RNTuple:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+        return None
 
     @property
     def name(self) -> str:
@@ -1821,47 +2310,114 @@ class RNTuple:
     def top_fields(self) -> list[str]:
         return self._inner.top_fields()
 
-    def array(self, field: str, *, start: int = 0, stop: int | None = None, library: str = "np") -> Any:
+    def array(
+        self,
+        field: str,
+        *,
+        start: int | None = None,
+        stop: int | None = None,
+        entry_start: int | None = None,
+        entry_stop: int | None = None,
+        library: str = "np",
+    ) -> Any:
         """Read one field (or dotted subfield) over ``start..stop`` with the GIL released."""
-        return _convert_rntuple_field(self._inner.read_field(field, start, stop), library)
+        lib = _normalize_library(library)
+        s, e = _resolve_entry_slice(self.entries, start, stop, entry_start, entry_stop)
+        return _convert_rntuple_field(self._inner.read_field(field, s, e), lib)
 
     def arrays(
         self,
         fields: Sequence[str] | None = None,
         *,
-        start: int = 0,
+        start: int | None = None,
         stop: int | None = None,
+        entry_start: int | None = None,
+        entry_stop: int | None = None,
         library: str = "np",
     ) -> Any:
         """Read multiple fields over ``start..stop`` in one GIL-detached coalesced pass."""
+        lib = _normalize_library(library)
+        s, e = _resolve_entry_slice(self.entries, start, stop, entry_start, entry_stop)
         names = list(fields) if fields is not None else self.top_fields
-        raw = self._inner.read_fields(names, start, stop)
-        cols = {name: _convert_rntuple_field(raw[name], library) for name in names}
-        return _wrap_table(cols, library)
+        raw = self._inner.read_fields(names, s, e)
+        cols = {name: _convert_rntuple_field(raw[name], lib) for name in names}
+        return _wrap_table(cols, lib)
 
     def iterate(
         self,
         fields: Sequence[str] | None = None,
         *,
         step_size: int = 100_000,
-        start: int = 0,
+        start: int | None = None,
         stop: int | None = None,
+        entry_start: int | None = None,
+        entry_stop: int | None = None,
         library: str = "np",
     ) -> Iterator[Any]:
-        end = self.entries if stop is None else min(stop, self.entries)
-        pos = start
-        while pos < end:
-            nxt = min(pos + max(1, step_size), end)
-            yield self.arrays(fields, start=pos, stop=nxt, library=library)
+        lib = _normalize_library(library)
+        s, e = _resolve_entry_slice(self.entries, start, stop, entry_start, entry_stop)
+        step = max(1, int(step_size))
+        pos = s
+        while pos < e:
+            nxt = min(pos + step, e)
+            yield self.arrays(fields, start=pos, stop=nxt, library=lib)
             pos = nxt
+
+
+class Directory:
+    """View of a ``TDirectory`` inside an opened :class:`RootFile`."""
+
+    def __init__(self, file: RootFile, path: str) -> None:
+        self._file = file
+        self._path = path.strip("/")
+        self._owned_file: RootFile | None = None
+
+    def close(self) -> None:
+        if self._owned_file is not None:
+            rf = self._owned_file
+            self._owned_file = None
+            rf.close()
+
+    def __enter__(self) -> Directory:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+        return None
+
+    @property
+    def path(self) -> str:
+        return self._path
+
+    def _join(self, sub: str) -> str:
+        sub = sub.lstrip("/")
+        return f"{self._path}/{sub}" if self._path else sub
+
+    def keys(self, *, latest: bool = True, recursive: bool = False, max_depth: int = 32) -> list[KeyInfo]:
+        return self._file.keys(self._path, latest=latest, recursive=recursive, max_depth=max_depth)
+
+    def __getitem__(self, key: str) -> Any:
+        return self._file[self._join(key)]
+
+    def __contains__(self, key: object) -> bool:
+        if not isinstance(key, str):
+            return False
+        return self._join(key) in self._file
+
+    def __repr__(self) -> str:
+        return f"Directory({self._path!r})"
 
 
 class RootFile:
     """An opened ROOT ``TFile`` (32-bit or 64-bit) with GIL-free readers.
 
     Supports local paths, in-memory byte buffers (``bytes``/``bytearray``/``memoryview``),
-    Python file-like objects, ``http://``/``https://`` range URLs, and ``fsspec`` URLs/files.
+    Python file-like objects, ``root://``/``davs://``/``http://``/``https://`` range URLs,
+    and ``fsspec`` URLs/files.
     """
+
+    _inner: _ext._RootFile
+    _owned_handle: Any
 
     def __init__(
         self,
@@ -1869,13 +2425,8 @@ class RootFile:
         *,
         threads: int = 0,
         storage_options: Mapping[str, Any] | None = None,
-        _inner: _ext._RootFile | None = None,
-        _owned_handle: Any = None,
     ) -> None:
-        self._owned_handle = _owned_handle
-        if _inner is not None:
-            self._inner = _inner
-            return
+        self._owned_handle = None
         if isinstance(source, (bytes, bytearray, memoryview)):
             self._inner = _ext._RootFile.from_bytes(source, threads, "memory")
             return
@@ -1895,31 +2446,39 @@ class RootFile:
                         http_file, http_file.size, http_file.description, threads
                     )
                     return
-                try:
-                    self._inner = _ext._RootFile.from_url(source, threads, opts_dict)
-                    return
-                except NotImplementedError as native_err:
-                    # For binary-only XRootD redirectors not in WLCG CRIC WebDAV doors
-                    # (e.g. root://cms-xrd-global.cern.ch//...), fall back to fsspec-xrootd if installed.
-                    if not lower.startswith("root://"):
-                        raise
+                if lower.startswith("root://"):
+                    door_override: str | None = None
+                    if opts_dict is not None:
+                        raw_door = opts_dict.get("door_override")
+                        if raw_door is None:
+                            raw_door = opts_dict.get("door")
+                        if raw_door is not None:
+                            door_override = str(raw_door)
+                    # Determine whether native remote handles this `root://` URL BEFORE validating
+                    # native `storage_options`, so `fsspec`-specific kwargs (e.g. `anon`,
+                    # `client_kwargs`) fall through cleanly for non-CRIC redirectors.
                     try:
-                        import fsspec
-                    except ImportError:
-                        raise native_err from None
-                    try:
-                        of = fsspec.open(source, "rb", **(opts_dict or {}))
-                        handle = of.open()
-                    except Exception:
-                        raise native_err from None
-                    try:
-                        size = _detect_file_like_size(handle)
-                        self._inner = _ext._RootFile.from_file_like(handle, size, _sanitize_url(source), threads)
-                    except Exception:
-                        handle.close()
-                        raise
-                    self._owned_handle = handle
-                    return
+                        _ext.resolve_url(source, door_override)
+                    except NotImplementedError as native_err:
+                        try:
+                            import fsspec
+                        except ImportError:
+                            raise native_err from None
+                        try:
+                            of = fsspec.open(source, "rb", **(opts_dict or {}))
+                            handle = of.open()
+                        except Exception:
+                            raise native_err from None
+                        try:
+                            size = _detect_file_like_size(handle)
+                            self._inner = _ext._RootFile.from_file_like(handle, size, _sanitize_url(source), threads)
+                        except Exception:
+                            handle.close()
+                            raise
+                        self._owned_handle = handle
+                        return
+                self._inner = _ext._RootFile.from_url(source, threads, opts_dict)
+                return
             if lower.startswith("file://"):
                 parsed = _urlparse.urlparse(source)
                 local_path = _urlrequest.url2pathname(parsed.path)
@@ -1959,7 +2518,10 @@ class RootFile:
         name: str = "memory",
     ) -> RootFile:
         """Open a ROOT file directly from an in-memory ``bytes``/``bytearray``/``memoryview``."""
-        return cls(None, _inner=_ext._RootFile.from_bytes(data, threads, name))
+        obj = cls.__new__(cls)
+        obj._owned_handle = None
+        obj._inner = _ext._RootFile.from_bytes(data, threads, name)
+        return obj
 
     @classmethod
     def from_file_like(
@@ -1973,15 +2535,23 @@ class RootFile:
         """Open a ROOT file from any Python file-like or range-readable object."""
         byte_len = _detect_file_like_size(obj) if size is None else int(size)
         desc = _file_like_description(obj) if description is None else description
-        return cls(None, _inner=_ext._RootFile.from_file_like(obj, byte_len, desc, threads))
+        rf = cls.__new__(cls)
+        rf._owned_handle = None
+        rf._inner = _ext._RootFile.from_file_like(obj, byte_len, desc, threads)
+        return rf
 
     def close(self) -> None:
+        self._inner.close()
         handle = self._owned_handle
         if handle is not None:
             self._owned_handle = None
             close_fn = getattr(handle, "close", None)
             if callable(close_fn):
                 close_fn()
+
+    @property
+    def closed(self) -> bool:
+        return bool(self._inner.closed)
 
     def __enter__(self) -> RootFile:
         return self
@@ -2006,11 +2576,111 @@ class RootFile:
     def decompression_threads(self, threads: int) -> None:
         self._inner.decompression_threads = threads
 
+    def trace_ranges(self, enabled: bool = True) -> None:
+        """Enable or disable per-range history recording on this file."""
+        self._inner.trace_ranges(bool(enabled))
+
+    def traced_ranges(self) -> list[tuple[int, int]]:
+        """Return ``[(offset, length), ...]`` recorded while :meth:`trace_ranges` was enabled."""
+        return self._inner.traced_ranges()
+
     def stats(self) -> ReadStats:
         return ReadStats(*self._inner.stats())
 
-    def keys(self, directory: str = "", *, latest: bool = True) -> list[KeyInfo]:
-        return [KeyInfo(**k) for k in self._inner.keys(directory, latest)]
+    def keys(
+        self,
+        directory: str = "",
+        *,
+        latest: bool = True,
+        recursive: bool = False,
+        max_depth: int = 32,
+    ) -> list[KeyInfo]:
+        if not recursive:
+            return [KeyInfo(**k) for k in self._inner.keys(directory, latest)]
+        if max_depth < 0:
+            raise ValueError(f"max_depth must be non-negative, got {max_depth}")
+        start_dir = directory.strip("/")
+        visited: set[int] = set()
+        out: list[KeyInfo] = []
+
+        def _walk(cur_dir: str, depth: int) -> None:
+            for kdict in self._inner.keys(cur_dir, latest):
+                info = KeyInfo(**kdict)
+                full = f"{cur_dir}/{info.name}" if cur_dir else info.name
+                out.append(_dc_replace(info, name=full))
+                if info.kind == "Directory" and info.seek_key not in visited and depth < max_depth:
+                    visited.add(info.seek_key)
+                    _walk(full, depth + 1)
+
+        _walk(start_dir, 0)
+        return out
+
+    def __contains__(self, key: object) -> bool:
+        if not isinstance(key, str):
+            return False
+        try:
+            self._inner.key_at(key)
+            return True
+        except KeyError:
+            return False
+
+    def __getitem__(self, key: str) -> Any:
+        """Read an object at ``key`` (e.g. ``f['dir/h1']`` or ``f['dir/h1;1']``)."""
+        info = KeyInfo(**self._inner.key_at(key))
+        kind = info.kind
+        if kind == "Tree":
+            return self.tree(key)
+        if kind == "RNTuple":
+            return self.rntuple(key)
+        if kind == "Directory":
+            return Directory(self, key.split(";", 1)[0])
+        if kind in ("Histogram1D", "Histogram2D", "Histogram3D"):
+            return self.histogram(key)
+        if kind in ("Profile1D", "Profile2D", "Profile3D"):
+            return self.profile(key)
+        if kind == "Efficiency":
+            return self.efficiency(key)
+        if kind in ("Graph", "Graph2D"):
+            return self.graph(key)
+        if kind == "FitResult":
+            return self.fit_result(key)
+        if kind == "Variables":
+            return self.variables(key)
+        if kind == "Workspace":
+            return self.workspace(key)
+        if kind == "DataHist":
+            return self.data_hist(key)
+        if kind == "DataSet":
+            return self.data_set(key)
+        if kind == "HistPdf":
+            return self.hist_pdf(key)
+        if kind == "FormulaVar":
+            return self.formula_var(key)
+        if kind == "ModelConfig":
+            return self.model_config(key)
+        if kind == "HypoTestResult":
+            return self.hypo_test_result(key)
+        if kind == "HypoTestInverterResult":
+            return self.hypo_test_inverter_result(key)
+        if kind == "Parameter":
+            return self.parameter(key)
+        if kind == "ObjString":
+            return self.obj_string(key)
+        if kind == "Named":
+            return self.named(key)
+        if kind == "Vector":
+            return self.vector(key)
+        if kind == "Matrix":
+            return self.matrix(key)
+        if kind == "Collection":
+            return self.collection(key)
+        if kind == "Map":
+            return self.map(key)
+        if kind == "SparseHistogram":
+            return self.sparse_histogram(key)
+        if kind == "NdHistogram":
+            return self.nd_histogram(key)
+        return self.streamed(key)
 
     def list_trees(self) -> dict[str, Any]:
         return self._inner.list_trees()
@@ -2203,15 +2873,69 @@ class RootFile:
         return self._inner.streamed(path)
 
 
+def _split_open_spec(spec: str) -> tuple[str, str | None]:
+    """Split ``<file.root>:<object>`` for :func:`open`, allowing ``/`` in ``<object>``.
+
+    Returns ``(spec, None)`` when ``spec`` has no object suffix (or exists literally on disk).
+    """
+    if not spec:
+        return spec, None
+    search_start = 0
+    search_end = len(spec)
+    scheme_pos = spec.find("://")
+    is_url = scheme_pos != -1
+    if is_url:
+        after_scheme = scheme_pos + 3
+        slash = spec.find("/", after_scheme)
+        if slash == -1:
+            return spec, None
+        search_start = slash
+        qpos = spec.find("?", search_start)
+        if qpos != -1:
+            search_end = qpos
+    elif _os.path.exists(spec):
+        return spec, None
+
+    rel = spec[search_start:search_end].rfind(":")
+    if rel == -1:
+        return spec, None
+    idx = search_start + rel
+    left = spec[:idx]
+    right = spec[idx + 1 :]
+    if search_start == 0 and len(left) == 1 and left[0].isalpha() and right.startswith(("\\", "/")):
+        return spec, None
+    if not left or not right:
+        return spec, None
+    # Guard against a colon inside a non-existent directory component like `/nonexistent/dir:1/missing.root`.
+    if not is_url and ("/" in right or "\\" in right):
+        if _os.path.isdir(left) or (not _os.path.isfile(left) and right.lower().endswith(".root")):
+            return spec, None
+    return left, right
+
+
 def open(
     source: Any,
     *,
     threads: int = 0,
     storage_options: Mapping[str, Any] | None = None,
-) -> RootFile:
-    """Open a ROOT file from a local path, ``root://``/``davs://``/``https://``/``http://`` URL
-    (natively in Rust with automatic local VOMS proxy auth), bytes/memoryview, file-like object,
-    or ``fsspec`` URL."""
+) -> Any:
+    """Open a ROOT file (or ``file.root:object`` directly) from a local path,
+    ``root://``/``davs://``/``https://``/``http://`` URL (natively in Rust with automatic
+    local VOMS proxy auth), bytes/memoryview, file-like object, or ``fsspec`` URL."""
+    if isinstance(source, str):
+        file_part, obj_path = _split_open_spec(source)
+        if obj_path is not None:
+            rf = RootFile(file_part, threads=threads, storage_options=storage_options)
+            try:
+                obj = rf[obj_path]
+            except BaseException:
+                rf.close()
+                raise
+            if isinstance(obj, (Tree, RNTuple, Directory)):
+                obj._owned_file = rf
+                return obj
+            rf.close()
+            return obj
     return RootFile(source, threads=threads, storage_options=storage_options)
 
 
@@ -2229,6 +2953,20 @@ class TreeChain:
         opts = dict(storage_options) if storage_options else None
         self._inner = _ext._TreeChain([_os.fspath(p) for p in paths], tree_path, threads, opts)
 
+    def close(self) -> None:
+        self._inner.close()
+
+    @property
+    def closed(self) -> bool:
+        return bool(self._inner.closed)
+
+    def __enter__(self) -> TreeChain:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+        return None
+
     @property
     def entries(self) -> int:
         return self._inner.entries
@@ -2248,21 +2986,141 @@ class TreeChain:
     def stats(self) -> ReadStats:
         return ReadStats(*self._inner.stats())
 
-    def array(self, branch: str, *, start: int = 0, stop: int | None = None, library: str = "np") -> Any:
-        return _convert_tree_branch(self._inner.read_branch(branch, start, stop), library)
+    def array(
+        self,
+        branch: str,
+        *,
+        start: int | None = None,
+        stop: int | None = None,
+        entry_start: int | None = None,
+        entry_stop: int | None = None,
+        library: str = "np",
+    ) -> Any:
+        lib = _normalize_library(library)
+        s, e = _resolve_entry_slice(self.entries, start, stop, entry_start, entry_stop)
+        raw = self._inner.read_branch(branch, s, e, _compact_strings_for_lib(lib))
+        return _convert_tree_branch(raw, lib)
 
     def arrays(
         self,
         branches: Sequence[str],
         *,
-        start: int = 0,
+        start: int | None = None,
         stop: int | None = None,
+        entry_start: int | None = None,
+        entry_stop: int | None = None,
         library: str = "np",
     ) -> Any:
+        lib = _normalize_library(library)
+        s, e = _resolve_entry_slice(self.entries, start, stop, entry_start, entry_stop)
         names = list(branches)
-        raw = self._inner.read_branches(names, start, stop)
-        cols = {b: _convert_tree_branch(raw[b], library) for b in names}
-        return _wrap_table(cols, library)
+        raw = self._inner.read_branches(names, s, e, _compact_strings_for_lib(lib))
+        cols = {b: _convert_tree_branch(raw[b], lib) for b in names}
+        return _wrap_table(cols, lib)
+
+
+class LazyTreeChain:
+    """FD-bounded, lazily opened multi-file ``TTree`` chain backed by ``hep_root::LazyTreeChain``."""
+
+    def __init__(
+        self,
+        paths: Sequence[str | _os.PathLike[str]],
+        tree_path: str,
+        *,
+        max_open: int = 16,
+        threads: int = 0,
+        storage_options: Mapping[str, Any] | None = None,
+    ) -> None:
+        opts = dict(storage_options) if storage_options else None
+        self._inner = _ext._LazyTreeChain([_os.fspath(p) for p in paths], tree_path, int(max_open), threads, opts)
+
+    def close(self) -> None:
+        self._inner.close()
+
+    @property
+    def closed(self) -> bool:
+        return bool(self._inner.closed)
+
+    def __enter__(self) -> LazyTreeChain:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+        return None
+
+    @property
+    def entries(self) -> int:
+        return self._inner.entries()
+
+    @property
+    def max_open(self) -> int:
+        return self._inner.max_open
+
+    @property
+    def open_count(self) -> int:
+        return self._inner.open_count
+
+    @property
+    def decompression_threads(self) -> int:
+        return self._inner.decompression_threads
+
+    @decompression_threads.setter
+    def decompression_threads(self, threads: int) -> None:
+        self._inner.decompression_threads = threads
+
+    def stats(self) -> ReadStats:
+        return ReadStats(*self._inner.stats())
+
+    def array(
+        self,
+        branch: str,
+        *,
+        start: int | None = None,
+        stop: int | None = None,
+        entry_start: int | None = None,
+        entry_stop: int | None = None,
+        library: str = "np",
+    ) -> Any:
+        lib = _normalize_library(library)
+        s, e = _resolve_entry_slice(self.entries, start, stop, entry_start, entry_stop)
+        raw = self._inner.read_branches([branch], s, e)
+        return _convert_tree_branch(raw[branch], lib)
+
+    def arrays(
+        self,
+        branches: Sequence[str],
+        *,
+        start: int | None = None,
+        stop: int | None = None,
+        entry_start: int | None = None,
+        entry_stop: int | None = None,
+        library: str = "np",
+    ) -> Any:
+        lib = _normalize_library(library)
+        s, e = _resolve_entry_slice(self.entries, start, stop, entry_start, entry_stop)
+        names = list(branches)
+        raw = self._inner.read_branches(names, s, e)
+        cols = {b: _convert_tree_branch(raw[b], lib) for b in names}
+        return _wrap_table(cols, lib)
+
+    def iterate(
+        self,
+        branches: Sequence[str],
+        *,
+        step_size: int = 100_000,
+        library: str = "np",
+    ) -> Iterator[Any]:
+        lib = _normalize_library(library)
+        names = list(branches)
+        if not names:
+            return
+        it = self._inner.iter_branches(names, max(1, int(step_size)))
+        try:
+            for raw in it:
+                cols = {b: _convert_tree_branch(raw[b], lib) for b in names}
+                yield _wrap_table(cols, lib)
+        finally:
+            it.close()
 
 
 class RNTupleChain:
@@ -2279,6 +3137,20 @@ class RNTupleChain:
         opts = dict(storage_options) if storage_options else None
         self._inner = _ext._RNTupleChain([_os.fspath(p) for p in paths], ntuple_path, threads, opts)
 
+    def close(self) -> None:
+        self._inner.close()
+
+    @property
+    def closed(self) -> bool:
+        return bool(self._inner.closed)
+
+    def __enter__(self) -> RNTupleChain:
+        return self
+
+    def __exit__(self, *exc: object) -> None:
+        self.close()
+        return None
+
     @property
     def entries(self) -> int:
         return self._inner.entries
@@ -2298,21 +3170,249 @@ class RNTupleChain:
     def stats(self) -> ReadStats:
         return ReadStats(*self._inner.stats())
 
-    def array(self, field: str, *, start: int = 0, stop: int | None = None, library: str = "np") -> Any:
-        return _convert_rntuple_field(self._inner.read_field(field, start, stop), library)
+    def array(
+        self,
+        field: str,
+        *,
+        start: int | None = None,
+        stop: int | None = None,
+        entry_start: int | None = None,
+        entry_stop: int | None = None,
+        library: str = "np",
+    ) -> Any:
+        lib = _normalize_library(library)
+        s, e = _resolve_entry_slice(self.entries, start, stop, entry_start, entry_stop)
+        return _convert_rntuple_field(self._inner.read_field(field, s, e), lib)
 
     def arrays(
         self,
         fields: Sequence[str],
         *,
-        start: int = 0,
+        start: int | None = None,
         stop: int | None = None,
+        entry_start: int | None = None,
+        entry_stop: int | None = None,
         library: str = "np",
     ) -> Any:
+        lib = _normalize_library(library)
+        s, e = _resolve_entry_slice(self.entries, start, stop, entry_start, entry_stop)
         names = list(fields)
-        raw = self._inner.read_fields(names, start, stop)
-        cols = {f: _convert_rntuple_field(raw[f], library) for f in names}
-        return _wrap_table(cols, library)
+        raw = self._inner.read_fields(names, s, e)
+        cols = {f: _convert_rntuple_field(raw[f], lib) for f in names}
+        return _wrap_table(cols, lib)
+
+
+def _expand_file_pattern(path: str) -> list[str]:
+    if "://" in path:
+        return [path]
+    if any(ch in path for ch in ("*", "?", "[")):
+        matches = sorted(_glob.glob(path, recursive=True))
+        if not matches:
+            raise FileNotFoundError(f"glob pattern matched no files: {path!r}")
+        return matches
+    return [path]
+
+
+def _parse_files_spec(files: Any) -> list[tuple[str, str]]:
+    """Parse uproot-style file/tree specifications into ``[(file_path, tree_path), ...]``."""
+    out: list[tuple[str, str]] = []
+    if isinstance(files, Mapping):
+        for k, tree_path in files.items():
+            fpath = _os.fspath(k)
+            for expanded in _expand_file_pattern(fpath):
+                out.append((expanded, str(tree_path)))
+        return out
+    items: Sequence[Any]
+    if isinstance(files, (str, _os.PathLike)):
+        items = [files]
+    elif isinstance(files, Iterable):
+        items = list(files)
+    else:
+        raise TypeError(f"unsupported files specification type: {type(files).__name__}")
+    for item in items:
+        raw = _os.fspath(item)
+        fpath, tpath = _split_object_spec(raw, require_key=True)
+        assert tpath is not None
+        for expanded in _expand_file_pattern(fpath):
+            out.append((expanded, tpath))
+    return out
+
+
+def _concat_np_values(values: list[Any]) -> Any:
+    if not values:
+        return _np.empty(0)
+    first = values[0]
+    if isinstance(first, _np.ndarray):
+        return _np.concatenate(values)
+    if isinstance(first, JaggedArray):
+        offs_parts = [_np.zeros(1, dtype=_np.int64)]
+        total = 0
+        val_parts = []
+        for jag in values:
+            if len(jag) > 0:
+                offs_parts.append(_np.asarray(jag.offsets[1:], dtype=_np.int64) + total)
+                total += len(jag.values)
+                val_parts.append(jag.values)
+        offs = _np.concatenate(offs_parts)
+        flat = _np.concatenate(val_parts) if val_parts else first.values[:0]
+        return JaggedArray(offs, flat)
+    if isinstance(first, NestedArray):
+        depth = first.depth
+        level_parts: list[list[_np.ndarray]] = [[_np.zeros(1, dtype=_np.int64)] for _ in range(depth)]
+        totals = [0] * depth
+        val_parts = []
+        for nested in values:
+            if len(nested) > 0:
+                for lvl in range(depth):
+                    lo = _np.asarray(nested.offsets[lvl][1:], dtype=_np.int64) + totals[lvl]
+                    level_parts[lvl].append(lo)
+                    totals[lvl] = int(lo[-1]) if lo.size > 0 else totals[lvl]
+                val_parts.append(nested.values)
+        offs = [_np.concatenate(parts) for parts in level_parts]
+        flat = _np.concatenate(val_parts) if val_parts else first.values[:0]
+        return NestedArray(offs, flat)
+    if isinstance(first, list):
+        merged: list[Any] = []
+        for v in values:
+            merged.extend(v)
+        return merged
+    return values
+
+
+def _concat_chunks(chunks: list[Any], names: list[str], lib: str) -> Any:
+    if lib == "arrow":
+        import pyarrow as pa
+
+        if not chunks:
+            return pa.table({})
+        return pa.concat_tables(chunks)
+    if lib == "polars":
+        import polars as pl
+
+        if not chunks:
+            return pl.DataFrame()
+        return pl.concat(chunks)
+    if lib == "pd":
+        import pandas as pd
+
+        if not chunks:
+            return pd.DataFrame()
+        return pd.concat(chunks, ignore_index=True)
+    if lib == "ak":
+        import awkward as ak
+
+        if not chunks:
+            return ak.Array([])
+        return ak.concatenate(chunks, axis=0)
+    if not chunks:
+        return {}
+    return {name: _concat_np_values([c[name] for c in chunks]) for name in names}
+
+
+def _inspect_branch_selection(
+    first_file: str,
+    first_tree: str,
+    branches: Sequence[str] | None,
+    threads: int,
+    storage_options: Mapping[str, Any] | None,
+) -> tuple[list[str], bool]:
+    with RootFile(first_file, threads=threads, storage_options=storage_options) as rf:
+        t = rf.tree(first_tree)
+        all_meta = {b.path: b for b in t.branches}
+        names = (
+            list(branches)
+            if branches is not None
+            else [p for p, b in all_meta.items() if not b.has_subbranches]
+        )
+        all_numeric = bool(names) and all(
+            (m := all_meta.get(n)) is not None
+            and not m.is_string
+            and not m.is_string_vector
+            and not m.is_nested
+            and not m.is_object
+            for n in names
+        )
+        return names, all_numeric
+
+
+def iterate(
+    files: Any,
+    branches: Sequence[str] | None = None,
+    *,
+    step_size: int = 100_000,
+    library: str = "np",
+    max_open: int = 16,
+    threads: int = 0,
+    storage_options: Mapping[str, Any] | None = None,
+) -> Iterator[Any]:
+    """Lazily iterate over batches of ``TTree`` entries across one or more files.
+
+    Accepts ``'file.root:Events'``, globs (``'data/*.root:Events'``), sequences of
+    ``'file:tree'`` specs, or ``{file: tree}`` mappings. Uses :class:`LazyTreeChain`
+    and ``BranchBatches`` (cluster-aligned, tail-basket reuse, FD-bounded) for numeric
+    branches sharing a tree path, and streams file-by-file otherwise.
+    """
+    lib = _normalize_library(library)
+    pairs = _parse_files_spec(files)
+    if not pairs:
+        return
+    step = max(1, int(step_size))
+    same_tree = len({tpath for _, tpath in pairs}) == 1
+    first_path, first_tree = pairs[0]
+    names, all_numeric = _inspect_branch_selection(first_path, first_tree, branches, threads, storage_options)
+    if same_tree and all_numeric:
+        paths = [p for p, _ in pairs]
+        with LazyTreeChain(
+            paths,
+            first_tree,
+            max_open=max_open,
+            threads=threads,
+            storage_options=storage_options,
+        ) as chain:
+            yield from chain.iterate(names, step_size=step, library=lib)
+        return
+    for fpath, tpath in pairs:
+        with RootFile(fpath, threads=threads, storage_options=storage_options) as rf:
+            yield from rf.tree(tpath).iterate(names, step_size=step, library=lib)
+
+
+def concatenate(
+    files: Any,
+    branches: Sequence[str] | None = None,
+    *,
+    library: str = "np",
+    max_open: int = 16,
+    threads: int = 0,
+    storage_options: Mapping[str, Any] | None = None,
+) -> Any:
+    """Read and concatenate ``TTree`` branches across multiple files with bounded open FDs.
+
+    Accepts the same ``files`` specifications as :func:`iterate`.
+    """
+    lib = _normalize_library(library)
+    pairs = _parse_files_spec(files)
+    if not pairs:
+        return _wrap_table({}, lib)
+    same_tree = len({tpath for _, tpath in pairs}) == 1
+    first_path, first_tree = pairs[0]
+    names, all_numeric = _inspect_branch_selection(first_path, first_tree, branches, threads, storage_options)
+    if same_tree and all_numeric:
+        paths = [p for p, _ in pairs]
+        with LazyTreeChain(
+            paths,
+            first_tree,
+            max_open=max_open,
+            threads=threads,
+            storage_options=storage_options,
+        ) as chain:
+            return chain.arrays(names, library=lib)
+    chunks: list[Any] = []
+    for fpath, tpath in pairs:
+        with RootFile(fpath, threads=threads, storage_options=storage_options) as rf:
+            t = rf.tree(tpath)
+            if t.entries > 0 or not chunks:
+                chunks.append(t.arrays(names, library=lib))
+    return _concat_chunks(chunks, names, lib)
 
 
 # ---------------------------------------------------------------------------
@@ -2414,6 +3514,137 @@ def tree_to_rntuple(
     return ConvertReport(**d)
 
 
+def _atomic_temp_path(target_path: str) -> str:
+    abs_target = _os.path.abspath(target_path)
+    parent = _os.path.dirname(abs_target) or "."
+    base = _os.path.basename(abs_target)
+    fd, tmp_path = _tempfile.mkstemp(prefix=f".{base}.", suffix=".tmp", dir=parent)
+    _os.close(fd)
+    return tmp_path
+
+
+def _arrow_field_from_tagged(name: str, tagged: tuple[str, Any]) -> Any:
+    import pyarrow as pa
+
+    tag, payload = tagged
+    if tag == "values":
+        return pa.field(name, pa.from_numpy_dtype(payload.dtype), nullable=False)
+    if tag == "strings":
+        return pa.field(name, pa.large_string(), nullable=False)
+    if tag == "collection":
+        _, inner = payload
+        child = _arrow_field_from_tagged("item", inner)
+        return pa.field(name, pa.large_list(child), nullable=False)
+    if tag == "array":
+        size, inner = payload
+        child = _arrow_field_from_tagged("item", inner)
+        return pa.field(name, pa.list_(child, int(size)), nullable=False)
+    if tag == "optional":
+        _, inner = payload
+        inner_field = _arrow_field_from_tagged(name, inner)
+        return pa.field(name, inner_field.type, nullable=True)
+    if tag == "record":
+        _, fields = payload
+        sub = [_arrow_field_from_tagged(fn, fd) for fn, fd in fields]
+        return pa.field(name, pa.struct(sub), nullable=False)
+    if tag == "variant":
+        _, alts = payload
+        alt_fields = [_arrow_field_from_tagged(f"_{i}", a) for i, a in enumerate(alts)]
+        if not alt_fields:
+            return pa.field(name, pa.null(), nullable=True)
+        first_type = alt_fields[0].type
+        if all(af.type == first_type for af in alt_fields[1:]):
+            return pa.field(name, first_type, nullable=True)
+        struct_fields = [pa.field("tag", pa.int32(), nullable=False)] + [
+            pa.field(f"_{i}", af.type, nullable=True) for i, af in enumerate(alt_fields)
+        ]
+        return pa.field(name, pa.struct(struct_fields), nullable=True)
+    if tag == "streamed":
+        raise TypeError(f"RNTuple streamer field {name!r} cannot be exported to Parquet")
+    raise ValueError(f"unexpected RNTuple FieldData tag {tag!r}")
+
+
+def _rntuple_to_arrow_typed(tagged: tuple[str, Any], expected_type: Any) -> Any:
+    import pyarrow as pa
+
+    tag, payload = tagged
+    if tag == "values":
+        return pa.array(payload, type=expected_type)
+    if tag == "strings":
+        offs, raw = payload
+        return _arrow_from_utf8_buffers(offs, raw)
+    if tag == "collection":
+        offs, inner = payload
+        return pa.LargeListArray.from_arrays(
+            pa.array(offs, type=pa.int64()),
+            _rntuple_to_arrow_typed(inner, expected_type.value_type),
+        )
+    if tag == "array":
+        size, inner = payload
+        return pa.FixedSizeListArray.from_arrays(
+            _rntuple_to_arrow_typed(inner, expected_type.value_type),
+            int(size),
+        )
+    if tag == "optional":
+        valid, inner = payload
+        inner_arr = _rntuple_to_arrow_typed(inner, expected_type)
+        held_py = inner_arr.to_pylist()
+        out_py: list[Any] = []
+        idx = 0
+        for ok in valid:
+            if ok:
+                out_py.append(held_py[idx])
+                idx += 1
+            else:
+                out_py.append(None)
+        return pa.array(out_py, type=expected_type)
+    if tag == "record":
+        n, fields = payload
+        if not fields:
+            return pa.array([{} for _ in range(n)], type=expected_type)
+        arrays = [
+            _rntuple_to_arrow_typed(fd, expected_type.field(i).type)
+            for i, (_, fd) in enumerate(fields)
+        ]
+        struct_fields = [expected_type.field(i) for i in range(len(fields))]
+        return pa.StructArray.from_arrays(arrays, fields=struct_fields)
+    if tag == "variant":
+        tags, alts = payload
+        if (
+            pa.types.is_struct(expected_type)
+            and expected_type.num_fields == len(alts) + 1
+            and expected_type.field(0).name == "tag"
+        ):
+            decoded_alts = [
+                _rntuple_to_arrow_typed(a, expected_type.field(i + 1).type).to_pylist()
+                for i, a in enumerate(alts)
+            ]
+            pos = [0] * len(alts)
+            n = len(tags)
+            tag_vals: list[int] = []
+            alt_cols: list[list[Any]] = [[None] * n for _ in alts]
+            valid_mask = _np.empty(n, dtype=bool)
+            for row_idx, t in enumerate(tags):
+                ti = int(t)
+                tag_vals.append(ti)
+                if ti == 0:
+                    valid_mask[row_idx] = False
+                else:
+                    valid_mask[row_idx] = True
+                    k = ti - 1
+                    alt_cols[k][row_idx] = decoded_alts[k][pos[k]]
+                    pos[k] += 1
+            arrays = [pa.array(tag_vals, type=pa.int32())] + [
+                pa.array(alt_cols[i], type=expected_type.field(i + 1).type)
+                for i in range(len(alts))
+            ]
+            struct_fields = [expected_type.field(i) for i in range(expected_type.num_fields)]
+            mask = pa.array(~valid_mask, type=pa.bool_()) if not bool(_np.all(valid_mask)) else None
+            return pa.StructArray.from_arrays(arrays, fields=struct_fields, mask=mask)
+        return pa.array(_rntuple_to_py(tagged), type=expected_type)
+    return pa.array(_rntuple_to_py(tagged), type=expected_type)
+
+
 def rntuple_to_parquet(
     input_path: Any,
     ntuple_path: str,
@@ -2427,6 +3658,8 @@ def rntuple_to_parquet(
 ) -> int:
     """Streamingly export a Format 1.0 ``ROOT::RNTuple`` to an Apache Parquet file.
 
+    Derives the Arrow schema upfront from the RNTuple field metadata (including variant
+    nullability) and writes atomically via a sibling temporary file + ``os.replace``.
     Requires optional ``pyarrow`` (``pip install pyarrow``). Returns the number of entries written.
     """
     try:
@@ -2437,50 +3670,209 @@ def rntuple_to_parquet(
 
     out_path = _os.fspath(output_parquet)
     step = max(1, int(batch_size))
-    with open(input_path, threads=threads, storage_options=storage_options) as rf:
+    with RootFile(input_path, threads=threads, storage_options=storage_options) as rf:
         nt = rf.rntuple(ntuple_path)
         names = list(fields) if fields is not None else nt.top_fields
+        # Derive Arrow schema upfront from zero-entry typed field probe + RNTuple field tree.
+        _ = nt.fields
+        probe = nt._inner.read_fields(names, 0, 0)
+        pa_fields = [_arrow_field_from_tagged(name, probe[name]) for name in names]
+        pa_schema = pa.schema(pa_fields)
 
         def _read_arrow_batch(start: int, stop: int) -> Any:
             raw = nt._inner.read_fields(names, start, stop)
-            pa_fields = []
-            pa_arrays = []
-            for name in names:
-                tagged = raw[name]
-                arr = _rntuple_to_arrow(tagged)
-                pa_fields.append(pa.field(name, arr.type, nullable=(tagged[0] == "optional")))
-                pa_arrays.append(arr)
-            return pa.Table.from_arrays(pa_arrays, schema=pa.schema(pa_fields))
+            pa_arrays = [
+                _rntuple_to_arrow_typed(raw[name], pa_schema.field(i).type)
+                for i, name in enumerate(names)
+            ]
+            return pa.Table.from_arrays(pa_arrays, schema=pa_schema)
 
-        if nt.entries == 0:
-            tbl = _read_arrow_batch(0, 0)
-            with pq.ParquetWriter(out_path, tbl.schema, compression=compression) as writer:
-                writer.write_table(tbl)
-            return 0
-
-        total = 0
+        tmp_path = _atomic_temp_path(out_path)
         writer = None
         try:
-            pos = 0
-            while pos < nt.entries:
-                nxt = min(pos + step, nt.entries)
-                tbl = _read_arrow_batch(pos, nxt)
-                if writer is None:
-                    writer = pq.ParquetWriter(out_path, tbl.schema, compression=compression)
+            writer = pq.ParquetWriter(tmp_path, pa_schema, compression=compression)
+            if nt.entries == 0:
+                tbl = _read_arrow_batch(0, 0)
                 writer.write_table(tbl)
-                total += tbl.num_rows
-                pos = nxt
-        finally:
+                total = 0
+            else:
+                total = 0
+                pos = 0
+                while pos < nt.entries:
+                    nxt = min(pos + step, nt.entries)
+                    tbl = _read_arrow_batch(pos, nxt)
+                    writer.write_table(tbl)
+                    total += tbl.num_rows
+                    pos = nxt
+            writer.close()
+            writer = None
+            _os.replace(tmp_path, out_path)
+            return total
+        except BaseException:
             if writer is not None:
-                writer.close()
-        return total
+                try:
+                    writer.close()
+                except Exception:
+                    pass
+            try:
+                if _os.path.exists(tmp_path):
+                    _os.unlink(tmp_path)
+            except OSError:
+                pass
+            raise
 
 
-def _arrow_type_to_rntuple_spec(pa_type: Any, *, nullable: bool) -> Any:
+def _is_arrow_nested_type(pa_type: Any) -> bool:
     import pyarrow as pa
 
     if pa.types.is_dictionary(pa_type):
-        return _arrow_type_to_rntuple_spec(pa_type.value_type, nullable=nullable)
+        return _is_arrow_nested_type(pa_type.value_type)
+    return bool(
+        pa.types.is_list(pa_type)
+        or pa.types.is_large_list(pa_type)
+        or getattr(pa.types, "is_list_view", lambda _: False)(pa_type)
+        or getattr(pa.types, "is_large_list_view", lambda _: False)(pa_type)
+        or pa.types.is_fixed_size_list(pa_type)
+        or pa.types.is_struct(pa_type)
+    )
+
+
+def _collect_schema_nullable_paths(pa_field: Any, path: tuple[str, ...], out: set[tuple[str, ...]]) -> None:
+    import pyarrow as pa
+
+    if pa_field.nullable:
+        out.add(path)
+    t = pa_field.type
+    if pa.types.is_dictionary(t):
+        t = t.value_type
+    if (
+        pa.types.is_list(t)
+        or pa.types.is_large_list(t)
+        or getattr(pa.types, "is_list_view", lambda _: False)(t)
+        or getattr(pa.types, "is_large_list_view", lambda _: False)(t)
+        or pa.types.is_fixed_size_list(t)
+    ):
+        _collect_schema_nullable_paths(t.value_field, path + ("item",), out)
+    elif pa.types.is_struct(t):
+        for i in range(t.num_fields):
+            sub = t.field(i)
+            _collect_schema_nullable_paths(sub, path + (sub.name,), out)
+
+
+def _inspect_arrow_nulls(col: Any, path: tuple[str, ...], null_paths: set[tuple[str, ...]]) -> None:
+    import pyarrow as pa
+    import pyarrow.compute as pc
+
+    if isinstance(col, pa.ChunkedArray):
+        col = col.combine_chunks()
+    if pa.types.is_dictionary(col.type):
+        col = col.dictionary_decode()
+    if col.null_count > 0:
+        null_paths.add(path)
+        col = col.filter(pc.is_valid(col))
+    t = col.type
+    if (
+        pa.types.is_list(t)
+        or pa.types.is_large_list(t)
+        or getattr(pa.types, "is_list_view", lambda _: False)(t)
+        or getattr(pa.types, "is_large_list_view", lambda _: False)(t)
+    ):
+        if getattr(pa.types, "is_list_view", lambda _: False)(t) or getattr(
+            pa.types, "is_large_list_view", lambda _: False
+        )(t):
+            col = col.cast(pa.large_list(t.value_type))
+        if len(col) > 0:
+            offs = _np.asarray(col.offsets.to_numpy(zero_copy_only=False), dtype=_np.int64)
+            base = int(offs[0])
+            end = int(offs[-1])
+            vals = col.values.slice(base, end - base)
+        else:
+            vals = col.values.slice(0, 0)
+        _inspect_arrow_nulls(vals, path + ("item",), null_paths)
+    elif pa.types.is_fixed_size_list(t):
+        size = int(t.list_size)
+        vals = col.values
+        if col.offset != 0 or len(vals) != len(col) * size:
+            vals = vals.slice(col.offset * size, len(col) * size)
+        _inspect_arrow_nulls(vals, path + ("item",), null_paths)
+    elif pa.types.is_struct(t):
+        for i in range(t.num_fields):
+            sub = t.field(i)
+            _inspect_arrow_nulls(col.field(i), path + (sub.name,), null_paths)
+
+
+def _detect_parquet_null_paths(pf: Any) -> set[tuple[str, ...]]:
+    arrow_schema = pf.schema_arrow
+    meta = pf.metadata
+    null_paths: set[tuple[str, ...]] = set()
+    if meta.num_rows == 0:
+        for i in range(len(arrow_schema)):
+            f = arrow_schema.field(i)
+            _collect_schema_nullable_paths(f, (f.name,), null_paths)
+        return null_paths
+
+    for i in range(len(arrow_schema)):
+        f = arrow_schema.field(i)
+        is_nested = _is_arrow_nested_type(f.type)
+        if not is_nested and not f.nullable:
+            continue
+        found_null = False
+        stats_missing = False
+        prefix = f"{f.name}."
+        for rg in range(meta.num_row_groups):
+            rg_meta = meta.row_group(rg)
+            matched_any = False
+            for c_idx in range(rg_meta.num_columns):
+                col_meta = rg_meta.column(c_idx)
+                p = col_meta.path_in_schema
+                if p == f.name or p.startswith(prefix):
+                    matched_any = True
+                    st = col_meta.statistics
+                    if st is None or not st.has_null_count:
+                        stats_missing = True
+                    elif st.null_count > 0:
+                        found_null = True
+            if not matched_any:
+                stats_missing = True
+        if is_nested:
+            # For nested types, leaf stats combine ancestor & element nulls, so inspect Arrow chunks
+            # whenever any leaf reported nulls or missing stats to pinpoint the exact nullable level(s).
+            if found_null or stats_missing:
+                for rg in range(meta.num_row_groups):
+                    col = pf.read_row_group(rg, columns=[f.name]).column(0)
+                    _inspect_arrow_nulls(col, (f.name,), null_paths)
+        else:
+            if found_null:
+                null_paths.add((f.name,))
+            elif stats_missing:
+                for rg in range(meta.num_row_groups):
+                    if pf.read_row_group(rg, columns=[f.name]).column(0).null_count > 0:
+                        null_paths.add((f.name,))
+                        break
+    return null_paths
+
+
+def _arrow_type_to_rntuple_spec(
+    pa_type: Any,
+    *,
+    nullable: bool = False,
+    path: tuple[str, ...] = (),
+    null_paths: set[tuple[str, ...]] | None = None,
+    need_cpp_type: bool = False,
+) -> Any:
+    import pyarrow as pa
+
+    if pa.types.is_dictionary(pa_type):
+        return _arrow_type_to_rntuple_spec(
+            pa_type.value_type,
+            nullable=nullable,
+            path=path,
+            null_paths=null_paths,
+            need_cpp_type=need_cpp_type,
+        )
+
+    is_nullable = (path in null_paths) if null_paths is not None else nullable
+    child_need_cpp_type = need_cpp_type or is_nullable
 
     spec: Any
     if pa.types.is_boolean(pa_type):
@@ -2517,21 +3909,52 @@ def _arrow_type_to_rntuple_spec(pa_type: Any, *, nullable: bool) -> Any:
         or getattr(pa.types, "is_list_view", lambda _: False)(pa_type)
         or getattr(pa.types, "is_large_list_view", lambda _: False)(pa_type)
     ):
-        inner = _arrow_type_to_rntuple_spec(pa_type.value_type, nullable=False)
+        inner = _arrow_type_to_rntuple_spec(
+            pa_type.value_type,
+            nullable=False,
+            path=path + ("item",),
+            null_paths=null_paths,
+            need_cpp_type=child_need_cpp_type,
+        )
         spec = ("vector", inner)
     elif pa.types.is_fixed_size_list(pa_type):
-        inner = _arrow_type_to_rntuple_spec(pa_type.value_type, nullable=False)
+        inner = _arrow_type_to_rntuple_spec(
+            pa_type.value_type,
+            nullable=False,
+            path=path + ("item",),
+            null_paths=null_paths,
+            need_cpp_type=child_need_cpp_type,
+        )
         spec = ("array", int(pa_type.list_size), inner)
     elif pa.types.is_struct(pa_type):
         sub_specs = [
-            (pa_type.field(i).name, _arrow_type_to_rntuple_spec(pa_type.field(i).type, nullable=False))
+            (
+                pa_type.field(i).name,
+                _arrow_type_to_rntuple_spec(
+                    pa_type.field(i).type,
+                    nullable=False,
+                    path=path + (pa_type.field(i).name,),
+                    null_paths=null_paths,
+                    need_cpp_type=False,
+                ),
+            )
             for i in range(pa_type.num_fields)
         ]
-        spec = ("record", "", sub_specs)
+        # RNTuple Format 1.0 requires a non-empty C++ type name inside `std::optional<T>`
+        # (so readers distinguish optional collections from untyped collections); keep
+        # non-optional structs untyped (`""`) so ROOT reads them without a C++ dictionary.
+        rec_type = ""
+        if child_need_cpp_type:
+            sanitized = "_".join(
+                "".join(ch if (ch.isalnum() or ch == "_") else "_" for ch in part)
+                for part in path
+            ).strip("_") or "anon"
+            rec_type = f"hep_root_record_{sanitized}"
+        spec = ("record", rec_type, sub_specs)
     else:
         raise TypeError(f"unsupported Arrow/Parquet type for RNTuple: {pa_type}")
 
-    if nullable:
+    if is_nullable:
         return ("optional", spec)
     return spec
 
@@ -2539,6 +3962,10 @@ def _arrow_type_to_rntuple_spec(pa_type: Any, *, nullable: bool) -> Any:
 def _pack_arrow_for_spec(col: Any, spec: Any) -> tuple[Any, ...]:
     import pyarrow as pa
     import pyarrow.compute as pc
+
+    spec = _canonical_field_spec(spec)
+    if isinstance(spec, tuple) and spec[0] == "encoded":
+        return _pack_arrow_for_spec(col, spec[1])
 
     if isinstance(col, pa.ChunkedArray):
         col = col.combine_chunks()
@@ -2556,9 +3983,19 @@ def _pack_arrow_for_spec(col: Any, spec: Any) -> tuple[Any, ...]:
             held = col.filter(valid_mask)
         return ("optional", valid, _pack_arrow_for_spec(held, inner_spec))
 
-    if isinstance(spec, tuple) and spec[0] == "vector":
+    if col.null_count > 0:
+        raise ValueError(f"unexpected null value(s) ({col.null_count}) in non-optional RNTuple field {spec!r}")
+
+    if isinstance(spec, tuple) and spec[0] in ("vector", "rvec"):
         inner_spec = spec[1]
         t = col.type
+        if not (
+            pa.types.is_list(t)
+            or pa.types.is_large_list(t)
+            or getattr(pa.types, "is_list_view", lambda _: False)(t)
+            or getattr(pa.types, "is_large_list_view", lambda _: False)(t)
+        ):
+            raise TypeError(f"expected Arrow list array for {spec!r}, got {t}")
         if getattr(pa.types, "is_list_view", lambda _: False)(t) or getattr(
             pa.types, "is_large_list_view", lambda _: False
         )(t):
@@ -2574,6 +4011,8 @@ def _pack_arrow_for_spec(col: Any, spec: Any) -> tuple[Any, ...]:
     if isinstance(spec, tuple) and spec[0] == "array":
         size = int(spec[1])
         inner_spec = spec[2]
+        if not pa.types.is_fixed_size_list(col.type) or int(col.type.list_size) != size:
+            raise TypeError(f"expected Arrow fixed_size_list({size}) for {spec!r}, got {col.type}")
         vals = col.values
         if col.offset != 0 or len(vals) != len(col) * size:
             vals = vals.slice(col.offset * size, len(col) * size)
@@ -2581,6 +4020,12 @@ def _pack_arrow_for_spec(col: Any, spec: Any) -> tuple[Any, ...]:
 
     if isinstance(spec, tuple) and spec[0] == "record":
         sub_specs = spec[2]
+        if not pa.types.is_struct(col.type):
+            raise TypeError(f"expected Arrow struct array for {spec!r}, got {col.type}")
+        if col.type.num_fields != len(sub_specs):
+            raise ValueError(
+                f"Arrow struct has {col.type.num_fields} fields, expected {len(sub_specs)}"
+            )
         sub_data = [
             (fname, _pack_arrow_for_spec(col.field(idx), fspec))
             for idx, (fname, fspec) in enumerate(sub_specs)
@@ -2588,10 +4033,32 @@ def _pack_arrow_for_spec(col: Any, spec: Any) -> tuple[Any, ...]:
         return ("record", len(col), sub_data)
 
     if spec == "string":
-        return ("strings", [str(s) for s in col.to_pylist()])
+        t = col.type
+        if not (
+            pa.types.is_string(t)
+            or pa.types.is_large_string(t)
+            or getattr(pa.types, "is_string_view", lambda _: False)(t)
+        ):
+            raise TypeError(f"expected Arrow string array for 'string', got {t}")
+        vals = col.to_pylist()
+        if any(not isinstance(s, str) for s in vals):
+            raise ValueError("unexpected non-string/null value in non-optional string column")
+        return ("strings", vals)
 
+    target_dt = _RNTUPLE_SCALAR_DTYPES.get(spec)
+    if target_dt is None:
+        raise ValueError(f"unsupported RNTuple field spec {spec!r}")
+    t = col.type
+    if not (pa.types.is_boolean(t) or pa.types.is_integer(t) or pa.types.is_floating(t)):
+        raise TypeError(f"expected Arrow numeric/bool array for {spec!r}, got {t}")
+    if spec == "bool" and not pa.types.is_boolean(t):
+        raise TypeError(f"expected Arrow bool array for 'bool', got {t}")
+    if target_dt.kind in ("i", "u") and (pa.types.is_floating(t) or pa.types.is_boolean(t)):
+        raise TypeError(f"cannot pack Arrow {t} array into integer RNTuple field {spec!r}")
+    if target_dt.kind == "f" and pa.types.is_boolean(t):
+        raise TypeError(f"cannot pack Arrow {t} array into floating RNTuple field {spec!r}")
     arr = _np.ascontiguousarray(col.to_numpy(zero_copy_only=False))
-    return ("values", arr)
+    return ("values", _coerce_scalar_ndarray(arr, spec, target_dt))
 
 
 def parquet_to_rntuple(
@@ -2608,6 +4075,8 @@ def parquet_to_rntuple(
 ) -> int:
     """Streamingly import an Apache Parquet file into a Format 1.0 ``ROOT::RNTuple``.
 
+    Preserves nullability across both top-level and nested list/array/struct fields and writes
+    atomically via a sibling temporary file + ``os.replace``.
     Requires optional ``pyarrow`` (``pip install pyarrow``). Returns the number of entries written.
     """
     try:
@@ -2617,64 +4086,52 @@ def parquet_to_rntuple(
 
     pf = pq.ParquetFile(_os.fspath(input_parquet))
     arrow_schema = pf.schema_arrow
-    meta = pf.metadata
-
-    # Determine which top-level columns actually have nulls across row groups (or are marked nullable on 0-row files).
-    col_has_nulls: dict[str, bool] = {}
-    for i in range(len(arrow_schema)):
-        f = arrow_schema.field(i)
-        if not f.nullable:
-            col_has_nulls[f.name] = False
-        elif meta.num_rows == 0:
-            col_has_nulls[f.name] = True
-        else:
-            found_null = False
-            stats_missing = False
-            for rg in range(meta.num_row_groups):
-                rg_meta = meta.row_group(rg)
-                for c_idx in range(rg_meta.num_columns):
-                    col_meta = rg_meta.column(c_idx)
-                    if col_meta.path_in_schema == f.name:
-                        st = col_meta.statistics
-                        if st is None or not st.has_null_count:
-                            stats_missing = True
-                        elif st.null_count > 0:
-                            found_null = True
-                        break
-            if not found_null and stats_missing:
-                # Fall back to scanning just this column's null count when Parquet statistics were omitted.
-                for rg in range(meta.num_row_groups):
-                    if pf.read_row_group(rg, columns=[f.name]).column(0).null_count > 0:
-                        found_null = True
-                        break
-            col_has_nulls[f.name] = found_null
+    null_paths = _detect_parquet_null_paths(pf)
 
     field_specs: list[tuple[str, Any]] = [
-        (f.name, _arrow_type_to_rntuple_spec(f.type, nullable=col_has_nulls[f.name]))
+        (f.name, _arrow_type_to_rntuple_spec(f.type, path=(f.name,), null_paths=null_paths))
         for f in arrow_schema
     ]
 
-    total = 0
-    writer = _ext._RNTupleWriter(
-        _os.fspath(output_root),
-        ntuple_name,
-        field_specs,
-        description,
-        compression,
-        level,
-        page_size,
-        cluster_entries,
-        checksums,
-    )
-    for rg in range(pf.num_row_groups):
-        tbl = pf.read_row_group(rg)
-        if tbl.num_rows == 0:
-            continue
-        packed = [_pack_arrow_for_spec(tbl.column(fname), fspec) for fname, fspec in field_specs]
-        writer.fill_batch(packed)
-        total += tbl.num_rows
-    writer.finish()
-    return total
+    out_path = _os.fspath(output_root)
+    tmp_path = _atomic_temp_path(out_path)
+    writer = None
+    try:
+        total = 0
+        writer = _ext._RNTupleWriter(
+            tmp_path,
+            ntuple_name,
+            field_specs,
+            description,
+            compression,
+            level,
+            page_size,
+            cluster_entries,
+            checksums,
+        )
+        for rg in range(pf.num_row_groups):
+            tbl = pf.read_row_group(rg)
+            if tbl.num_rows == 0:
+                continue
+            packed = [_pack_arrow_for_spec(tbl.column(fname), fspec) for fname, fspec in field_specs]
+            writer.fill_batch(packed)
+            total += tbl.num_rows
+        writer.finish()
+        writer = None
+        _os.replace(tmp_path, out_path)
+        return total
+    except BaseException:
+        if writer is not None:
+            try:
+                del writer
+            except Exception:
+                pass
+        try:
+            if _os.path.exists(tmp_path):
+                _os.unlink(tmp_path)
+        except OSError:
+            pass
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -2807,6 +4264,330 @@ def _encode_tree_column(col: Any) -> tuple[Any, ...]:
             return ("vector", counts, flat)
         return ("scalar", _np.ascontiguousarray(items))
     raise TypeError(f"unsupported TTree column type: {type(col).__name__}")
+
+
+_RNTUPLE_SCALAR_DTYPES: dict[str, _np.dtype[Any]] = {
+    "bool": _np.dtype(bool),
+    "char": _np.dtype(_np.int8),
+    "byte": _np.dtype(_np.uint8),
+    "i8": _np.dtype(_np.int8),
+    "u8": _np.dtype(_np.uint8),
+    "i16": _np.dtype(_np.int16),
+    "u16": _np.dtype(_np.uint16),
+    "i32": _np.dtype(_np.int32),
+    "u32": _np.dtype(_np.uint32),
+    "i64": _np.dtype(_np.int64),
+    "u64": _np.dtype(_np.uint64),
+    "f32": _np.dtype(_np.float32),
+    "f64": _np.dtype(_np.float64),
+}
+
+_RNTUPLE_SCALAR_ALIASES: dict[str, str] = {
+    "bool": "bool",
+    "char": "char",
+    "byte": "byte",
+    "i8": "i8",
+    "int8": "i8",
+    "u8": "u8",
+    "uint8": "u8",
+    "i16": "i16",
+    "int16": "i16",
+    "u16": "u16",
+    "uint16": "u16",
+    "i32": "i32",
+    "int32": "i32",
+    "int": "i32",
+    "u32": "u32",
+    "uint32": "u32",
+    "i64": "i64",
+    "int64": "i64",
+    "u64": "u64",
+    "uint64": "u64",
+    "f32": "f32",
+    "float32": "f32",
+    "float": "f32",
+    "f64": "f64",
+    "float64": "f64",
+    "double": "f64",
+    "str": "string",
+    "string": "string",
+    "std::string": "string",
+}
+
+
+def _canonical_field_spec(spec: Any) -> Any:
+    if isinstance(spec, str):
+        t = spec.strip()
+        if t.startswith("vector<") and t.endswith(">"):
+            return ("vector", _canonical_field_spec(t[7:-1]))
+        if t.startswith("rvec<") and t.endswith(">"):
+            return ("rvec", _canonical_field_spec(t[5:-1]))
+        if t.startswith("optional<") and t.endswith(">"):
+            return ("optional", _canonical_field_spec(t[9:-1]))
+        alias = _RNTUPLE_SCALAR_ALIASES.get(t.lower())
+        if alias is not None:
+            return alias
+        raise ValueError(f"unknown RNTuple field type {spec!r}")
+    if isinstance(spec, tuple) and len(spec) >= 2:
+        tag = spec[0]
+        if tag in ("vector", "rvec", "optional"):
+            if len(spec) != 2:
+                raise ValueError(f"RNTuple field spec {tag!r} expects 2 elements")
+            return (tag, _canonical_field_spec(spec[1]))
+        if tag == "array":
+            if len(spec) != 3:
+                raise ValueError("RNTuple 'array' field spec expects ('array', size, inner)")
+            return ("array", int(spec[1]), _canonical_field_spec(spec[2]))
+        if tag == "record":
+            if len(spec) != 3:
+                raise ValueError("RNTuple 'record' field spec expects ('record', type_name, fields)")
+            return ("record", str(spec[1]), [(str(fn), _canonical_field_spec(fs)) for fn, fs in spec[2]])
+        if tag == "encoded":
+            if len(spec) != 3:
+                raise ValueError("RNTuple 'encoded' field spec expects ('encoded', inner, encoding)")
+            return ("encoded", _canonical_field_spec(spec[1]), str(spec[2]))
+        raise ValueError(f"unknown RNTuple field spec tag {tag!r}")
+    raise TypeError(f"RNTuple field spec must be a type string or tagged tuple, got {type(spec).__name__}")
+
+
+def _coerce_scalar_ndarray(arr: _np.ndarray, spec: str, target_dt: _np.dtype[Any]) -> _np.ndarray:
+    if arr.ndim != 1:
+        raise ValueError(f"expected 1D array for scalar RNTuple field {spec!r}, got {arr.ndim}D")
+    if arr.size == 0:
+        return _np.empty(0, dtype=target_dt)
+    if arr.dtype.kind in ("U", "S", "V", "c"):
+        raise TypeError(f"cannot pack array of dtype {arr.dtype} into RNTuple field {spec!r}")
+    if arr.dtype == _np.dtype(object):
+        items = arr.tolist()
+        return _pack_scalar_sequence(items, spec, target_dt)
+    if spec == "bool":
+        if arr.dtype != _np.dtype(bool):
+            raise TypeError(f"cannot pack array of dtype {arr.dtype} into 'bool' RNTuple field")
+        return _np.ascontiguousarray(arr, dtype=bool)
+    if target_dt.kind in ("i", "u"):
+        if arr.dtype.kind in ("f", "b"):
+            raise TypeError(f"cannot pack array of dtype {arr.dtype} into integer RNTuple field {spec!r}")
+        if arr.dtype != target_dt:
+            info = _np.iinfo(target_dt)
+            lo = int(arr.min())
+            hi = int(arr.max())
+            if lo < info.min or hi > info.max:
+                raise ValueError(
+                    f"values [{lo}, {hi}] out of range for RNTuple field {spec!r} ([{info.min}, {info.max}])"
+                )
+        return _np.ascontiguousarray(arr, dtype=target_dt)
+    # Floating target (f32/f64)
+    if arr.dtype.kind == "b":
+        raise TypeError(f"cannot pack bool array into floating RNTuple field {spec!r}")
+    return _np.ascontiguousarray(arr, dtype=target_dt)
+
+
+def _pack_scalar_sequence(items: list[Any], spec: str, target_dt: _np.dtype[Any]) -> _np.ndarray:
+    if not items:
+        return _np.empty(0, dtype=target_dt)
+    if any(x is None for x in items):
+        raise ValueError(f"unexpected None value in non-optional RNTuple field {spec!r}")
+    if spec == "bool":
+        if not all(isinstance(x, (bool, _np.bool_)) for x in items):
+            raise TypeError(f"expected bool values for RNTuple field 'bool'")
+        return _np.asarray(items, dtype=bool)
+    if target_dt.kind in ("i", "u"):
+        info = _np.iinfo(target_dt)
+        for x in items:
+            if isinstance(x, bool) or not isinstance(x, (int, _np.integer)):
+                raise TypeError(
+                    f"expected integer values for RNTuple field {spec!r}, got {type(x).__name__}"
+                )
+            iv = int(x)
+            if iv < info.min or iv > info.max:
+                raise ValueError(
+                    f"value {iv} out of range for RNTuple field {spec!r} ([{info.min}, {info.max}])"
+                )
+        return _np.asarray(items, dtype=target_dt)
+    for x in items:
+        if isinstance(x, bool) or not isinstance(x, (int, float, _np.integer, _np.floating)):
+            raise TypeError(
+                f"expected numeric values for RNTuple field {spec!r}, got {type(x).__name__}"
+            )
+    return _np.asarray(items, dtype=target_dt)
+
+
+def _pack_rntuple_for_spec(col: Any, spec: Any) -> tuple[Any, ...]:
+    """Pack a columnar batch against an explicit RNTuple field specification."""
+    canon = _canonical_field_spec(spec)
+    if isinstance(canon, tuple) and canon[0] == "encoded":
+        return _pack_rntuple_for_spec(col, canon[1])
+
+    mod = type(col).__module__
+    if mod.startswith("polars"):
+        return _pack_arrow_for_spec(col.to_arrow(), canon)
+    if mod.startswith("awkward"):
+        import awkward as ak
+
+        return _pack_arrow_for_spec(ak.to_arrow(col), canon)
+    if mod.startswith("pyarrow"):
+        return _pack_arrow_for_spec(col, canon)
+
+    if isinstance(canon, tuple) and canon[0] == "optional":
+        inner_spec = canon[1]
+        if isinstance(col, _np.ndarray):
+            if col.dtype == _np.dtype(object):
+                items = col.tolist()
+                valid = _np.array([x is not None for x in items], dtype=bool)
+                held: Any = [x for x in items if x is not None]
+            else:
+                valid = _np.ones(len(col), dtype=bool)
+                held = col
+            return ("optional", valid, _pack_rntuple_for_spec(held, inner_spec))
+        if isinstance(col, (JaggedArray, NestedArray)):
+            valid = _np.ones(len(col), dtype=bool)
+            return ("optional", valid, _pack_rntuple_for_spec(col, inner_spec))
+        if isinstance(col, Sequence) and not isinstance(col, (str, bytes, bytearray)):
+            items = list(col)
+            valid = _np.array([x is not None for x in items], dtype=bool)
+            held = [x for x in items if x is not None]
+            return ("optional", valid, _pack_rntuple_for_spec(held, inner_spec))
+        raise TypeError(f"unsupported column type {type(col).__name__} for optional field {spec!r}")
+
+    if isinstance(canon, tuple) and canon[0] in ("vector", "rvec"):
+        inner_spec = canon[1]
+        if isinstance(col, JaggedArray):
+            offs = _np.ascontiguousarray(col.offsets, dtype=_np.int64)
+            return ("collection", offs, _pack_rntuple_for_spec(col.values, inner_spec))
+        if isinstance(col, NestedArray):
+            if col.depth == 0:
+                raise ValueError("empty NestedArray has depth 0")
+            offs = _np.ascontiguousarray(col.offsets[0], dtype=_np.int64)
+            inner_obj: Any = col.values if col.depth == 1 else NestedArray(col.offsets[1:], col.values)
+            return ("collection", offs, _pack_rntuple_for_spec(inner_obj, inner_spec))
+        if isinstance(col, _np.ndarray):
+            if col.ndim == 2:
+                n_rows, width = int(col.shape[0]), int(col.shape[1])
+                offs = _np.arange(0, (n_rows + 1) * width, width, dtype=_np.int64)
+                return ("collection", offs, _pack_rntuple_for_spec(col.reshape(-1), inner_spec))
+            if col.ndim == 1 and col.size == 0:
+                return ("collection", _np.zeros(1, dtype=_np.int64), _pack_rntuple_for_spec([], inner_spec))
+            raise TypeError(f"cannot pack {col.ndim}D ndarray into collection field {spec!r}")
+        if isinstance(col, Sequence) and not isinstance(col, (str, bytes, bytearray)):
+            items = list(col)
+            offs = _np.zeros(len(items) + 1, dtype=_np.int64)
+            flat_items: list[Any] = []
+            for i, row in enumerate(items):
+                if row is None:
+                    raise ValueError(f"unexpected None row in non-optional collection field {spec!r}")
+                if isinstance(row, (str, bytes, bytearray)) or not isinstance(row, (Sequence, _np.ndarray, JaggedArray, NestedArray)):
+                    raise TypeError(
+                        f"expected sequence element in collection field {spec!r}, got {type(row).__name__}"
+                    )
+                r = row.tolist() if isinstance(row, _np.ndarray) else list(row)
+                flat_items.extend(r)
+                offs[i + 1] = len(flat_items)
+            return ("collection", offs, _pack_rntuple_for_spec(flat_items, inner_spec))
+        raise TypeError(f"unsupported column type {type(col).__name__} for collection field {spec!r}")
+
+    if isinstance(canon, tuple) and canon[0] == "array":
+        size = int(canon[1])
+        inner_spec = canon[2]
+        if isinstance(col, _np.ndarray):
+            if col.ndim >= 2:
+                if int(col.shape[1]) != size:
+                    raise ValueError(f"array field {spec!r} expects width {size}, got {col.shape[1]}")
+                flat_arr = _np.ascontiguousarray(col).reshape((col.shape[0] * size, *col.shape[2:]))
+                return ("array", size, _pack_rntuple_for_spec(flat_arr, inner_spec))
+            if col.ndim == 1 and col.size == 0:
+                return ("array", size, _pack_rntuple_for_spec([], inner_spec))
+            raise ValueError(f"array field {spec!r} expects 2D+ array, got {col.ndim}D")
+        if isinstance(col, Sequence) and not isinstance(col, (str, bytes, bytearray)):
+            items = list(col)
+            flat_items = []
+            for row in items:
+                if row is None:
+                    raise ValueError(f"unexpected None row in non-optional array field {spec!r}")
+                if isinstance(row, (str, bytes, bytearray)) or not isinstance(row, (Sequence, _np.ndarray)):
+                    raise TypeError(
+                        f"expected fixed-size sequence for array field {spec!r}, got {type(row).__name__}"
+                    )
+                r = row.tolist() if isinstance(row, _np.ndarray) else list(row)
+                if len(r) != size:
+                    raise ValueError(f"array field {spec!r} expects length {size}, got {len(r)}")
+                flat_items.extend(r)
+            return ("array", size, _pack_rntuple_for_spec(flat_items, inner_spec))
+        raise TypeError(f"unsupported column type {type(col).__name__} for array field {spec!r}")
+
+    if isinstance(canon, tuple) and canon[0] == "record":
+        sub_specs = canon[2]
+        if isinstance(col, Mapping):
+            sub_data = []
+            n_rows: int | None = None
+            for fname, fspec in sub_specs:
+                if fname not in col:
+                    raise ValueError(f"missing record field {fname!r}")
+                sub_col = col[fname]
+                sub_len = len(sub_col)
+                if n_rows is None:
+                    n_rows = sub_len
+                elif sub_len != n_rows:
+                    raise ValueError(f"record field {fname!r} length {sub_len} != {n_rows}")
+                sub_data.append((fname, _pack_rntuple_for_spec(sub_col, fspec)))
+            return ("record", n_rows or 0, sub_data)
+        if isinstance(col, Sequence) and not isinstance(col, (str, bytes, bytearray)):
+            items = list(col)
+            sub_cols: list[list[Any]] = [[] for _ in sub_specs]
+            for row in items:
+                if isinstance(row, Mapping):
+                    for idx, (fname, _) in enumerate(sub_specs):
+                        if fname not in row:
+                            raise ValueError(f"missing record field {fname!r}")
+                        sub_cols[idx].append(row[fname])
+                elif isinstance(row, Sequence) and not isinstance(row, (str, bytes, bytearray)):
+                    if len(row) != len(sub_specs):
+                        raise ValueError(f"record expects {len(sub_specs)} fields, got {len(row)}")
+                    for idx, val in enumerate(row):
+                        sub_cols[idx].append(val)
+                else:
+                    raise TypeError(
+                        f"expected dict or sequence for record entry, got {type(row).__name__}"
+                    )
+            sub_data = [
+                (fname, _pack_rntuple_for_spec(sub_cols[idx], fspec))
+                for idx, (fname, fspec) in enumerate(sub_specs)
+            ]
+            return ("record", len(items), sub_data)
+        raise TypeError(f"unsupported column type {type(col).__name__} for record field {spec!r}")
+
+    if canon == "string":
+        if isinstance(col, _np.ndarray):
+            if col.ndim != 1:
+                raise ValueError(f"expected 1D array for 'string' field, got {col.ndim}D")
+            if col.size == 0:
+                return ("strings", [])
+            if col.dtype.kind == "U":
+                return ("strings", col.tolist())
+            if col.dtype.kind == "S":
+                return ("strings", [b.decode("utf-8") for b in col.tolist()])
+            if col.dtype == _np.dtype(object):
+                col = col.tolist()
+            else:
+                raise TypeError(f"cannot pack array of dtype {col.dtype} into 'string' field")
+        if isinstance(col, Sequence) and not isinstance(col, (str, bytes, bytearray)):
+            items = list(col)
+            for x in items:
+                if x is None:
+                    raise ValueError("unexpected None value in non-optional 'string' field")
+                if not isinstance(x, str):
+                    raise TypeError(f"expected str values for 'string' field, got {type(x).__name__}")
+            return ("strings", items)
+        raise TypeError(f"unsupported column type {type(col).__name__} for 'string' field")
+
+    target_dt = _RNTUPLE_SCALAR_DTYPES.get(canon)
+    if target_dt is not None:
+        if isinstance(col, _np.ndarray):
+            return ("values", _coerce_scalar_ndarray(col, canon, target_dt))
+        if isinstance(col, Sequence) and not isinstance(col, (str, bytes, bytearray)):
+            return ("values", _pack_scalar_sequence(list(col), canon, target_dt))
+        raise TypeError(f"unsupported column type {type(col).__name__} for scalar field {spec!r}")
+
+    raise ValueError(f"unsupported RNTuple field spec {spec!r}")
 
 
 def _dtype_to_rntuple_type(dt: _np.dtype[Any]) -> str:
@@ -3186,7 +4967,7 @@ class _BaseWriter:
         *,
         schema: Mapping[str, Any] | Sequence[tuple[str, Any]] | None = None,
         description: str | None = None,
-        compression: str | None = None,
+        compression: str | None = "zstd",
         level: int | None = None,
         page_size: int | None = None,
         cluster_entries: int | None = None,
@@ -3196,9 +4977,17 @@ class _BaseWriter:
         fields_spec: list[tuple[str, Any]] = []
         packed: list[tuple[Any, ...]] = []
         schema_map = dict(schema) if isinstance(schema, Mapping) else (dict(schema) if schema is not None else {})
+        unknown_schema = [k for k in schema_map if k not in cols]
+        if unknown_schema:
+            raise ValueError(f"schema names unknown column(s) not in data: {unknown_schema!r}")
         for fname, col in cols.items():
-            inferred_spec, packed_col = _infer_and_pack_rntuple(col)
-            fields_spec.append((fname, schema_map.get(fname, inferred_spec)))
+            if fname in schema_map:
+                spec = schema_map[fname]
+                packed_col = _pack_rntuple_for_spec(col, spec)
+                fields_spec.append((fname, spec))
+            else:
+                inferred_spec, packed_col = _infer_and_pack_rntuple(col)
+                fields_spec.append((fname, inferred_spec))
             packed.append(packed_col)
         self._inner.write_rntuple_stream(
             directory,
@@ -3265,7 +5054,7 @@ class RNTupleWriter:
         schema: Mapping[str, Any] | Sequence[tuple[str, Any]],
         *,
         description: str | None = None,
-        compression: str = "zstd",
+        compression: str | None = "zstd",
         level: int | None = None,
         page_size: int | None = None,
         cluster_entries: int | None = None,
@@ -3273,6 +5062,7 @@ class RNTupleWriter:
     ) -> None:
         fields = list(schema.items()) if isinstance(schema, Mapping) else list(schema)
         self._field_names = [n for n, _ in fields]
+        self._field_specs = [(n, s) for n, s in fields]
         self._inner = _ext._RNTupleWriter(
             _os.fspath(path), name, fields, description, compression, level, page_size, cluster_entries, checksums
         )
@@ -3294,9 +5084,9 @@ class RNTupleWriter:
         self._inner.fill(vals)
 
     def fill_batch(self, batch: Any) -> None:
-        """Append a columnar batch (dict, ``pyarrow.Table``, or ``polars.DataFrame``)."""
+        """Append a columnar batch (dict, ``pyarrow.Table``, or ``polars.DataFrame``) packed against the declared schema."""
         cols = _normalize_rntuple_columns(batch)
-        packed = [_infer_and_pack_rntuple(cols[n])[1] for n in self._field_names]
+        packed = [_pack_rntuple_for_spec(cols[n], spec) for n, spec in self._field_specs]
         self._inner.fill_batch(packed)
 
     def commit_cluster(self) -> None:
@@ -3318,7 +5108,7 @@ def write_rntuple(
     *,
     schema: Mapping[str, Any] | Sequence[tuple[str, Any]] | None = None,
     description: str | None = None,
-    compression: str = "zstd",
+    compression: str | None = "zstd",
     level: int | None = None,
     page_size: int | None = None,
     cluster_entries: int | None = None,
@@ -3327,11 +5117,19 @@ def write_rntuple(
     """Write a Format 1.0 ``ROOT::RNTuple`` file in one call from a dict, ``pyarrow.Table``, or ``polars.DataFrame``."""
     cols = _normalize_rntuple_columns(data)
     schema_map = dict(schema) if isinstance(schema, Mapping) else (dict(schema) if schema is not None else {})
+    unknown_schema = [k for k in schema_map if k not in cols]
+    if unknown_schema:
+        raise ValueError(f"schema names unknown column(s) not in data: {unknown_schema!r}")
     fields_spec: list[tuple[str, Any]] = []
     packed: list[tuple[Any, ...]] = []
     for fname, col in cols.items():
-        inferred_spec, packed_col = _infer_and_pack_rntuple(col)
-        fields_spec.append((fname, schema_map.get(fname, inferred_spec)))
+        if fname in schema_map:
+            spec = schema_map[fname]
+            packed_col = _pack_rntuple_for_spec(col, spec)
+            fields_spec.append((fname, spec))
+        else:
+            inferred_spec, packed_col = _infer_and_pack_rntuple(col)
+            fields_spec.append((fname, inferred_spec))
         packed.append(packed_col)
     writer = _ext._RNTupleWriter(
         _os.fspath(path),
@@ -3361,6 +5159,7 @@ __all__ = [
     "DataSetData",
     "Dataset",
     "DatasetDiff",
+    "Directory",
     "Efficiency",
     "FileUpdater",
     "FileWriter",
@@ -3369,11 +5168,15 @@ __all__ = [
     "Graph",
     "HistPdf",
     "Histogram",
+    "Histogram1D",
+    "Histogram2D",
+    "Histogram3D",
     "HypoTestInverterPoint",
     "HypoTestInverterResult",
     "HypoTestResult",
     "JaggedArray",
     "KeyInfo",
+    "LazyTreeChain",
     "Matrix",
     "MergeReport",
     "ModelConfig",
@@ -3401,7 +5204,9 @@ __all__ = [
     "Workspace",
     "WorkspaceDiff",
     "classify",
+    "concatenate",
     "counted",
+    "iterate",
     "merge",
     "open",
     "parquet_to_rntuple",

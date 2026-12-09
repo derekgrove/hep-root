@@ -184,6 +184,18 @@ enum BranchPlanKind {
     StringVector,
 }
 
+impl BranchPlanKind {
+    fn is_numeric_values(&self) -> bool {
+        matches!(
+            self,
+            BranchPlanKind::Scalar(_)
+                | BranchPlanKind::FixedArray { .. }
+                | BranchPlanKind::JaggedOrVector(_)
+                | BranchPlanKind::JaggedFixed { .. }
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 struct PlannedField {
     source_path: String,
@@ -530,19 +542,14 @@ fn build_plan<S: ByteSource>(
 // Direct columnar batch reading into FieldData (zero per-row EntryValue boxing)
 // ---------------------------------------------------------------------------
 
-fn read_branch_batch<S: ByteSource>(
-    file: &RootFile<S>,
-    branch: &Branch,
+fn values_to_field_data(
+    values: Values,
     source_path: &str,
     plan_kind: &BranchPlanKind,
-    first: i64,
-    last: i64,
+    expected_entries: usize,
 ) -> Result<FieldData> {
-    let expected_entries = usize::try_from(last - first)
-        .map_err(|_| Error::format(0, format!("branch {source_path}: invalid batch range {first}..{last}")))?;
     match plan_kind {
         BranchPlanKind::Scalar(kind) => {
-            let values = file.read_range(branch, first, last)?;
             if values.kind != *kind {
                 return Err(Error::Unsupported(format!(
                     "branch {source_path}: expected {:?}, found {:?}",
@@ -572,7 +579,6 @@ fn read_branch_batch<S: ByteSource>(
             Ok(FieldData::Values(Values { kind: values.kind, bytes: values.bytes, counts: None }))
         }
         BranchPlanKind::FixedArray { kind, size } => {
-            let values = file.read_range(branch, first, last)?;
             if values.kind != *kind {
                 return Err(Error::Unsupported(format!(
                     "branch {source_path}: expected {:?}, found {:?}",
@@ -611,7 +617,6 @@ fn read_branch_batch<S: ByteSource>(
             })
         }
         BranchPlanKind::JaggedOrVector(kind) => {
-            let values = file.read_range(branch, first, last)?;
             if values.kind != *kind {
                 return Err(Error::Unsupported(format!(
                     "branch {source_path}: expected {:?}, found {:?}",
@@ -662,7 +667,6 @@ fn read_branch_batch<S: ByteSource>(
             })
         }
         BranchPlanKind::JaggedFixed { kind, len } => {
-            let values = file.read_range(branch, first, last)?;
             if values.kind != *kind {
                 return Err(Error::Unsupported(format!(
                     "branch {source_path}: expected {:?}, found {:?}",
@@ -724,6 +728,21 @@ fn read_branch_batch<S: ByteSource>(
                 }),
             })
         }
+        _ => unreachable!("values_to_field_data called on non-numeric branch kind"),
+    }
+}
+
+fn read_other_branch_batch<S: ByteSource>(
+    file: &RootFile<S>,
+    branch: &Branch,
+    source_path: &str,
+    plan_kind: &BranchPlanKind,
+    first: i64,
+    last: i64,
+) -> Result<FieldData> {
+    let expected_entries = usize::try_from(last - first)
+        .map_err(|_| Error::format(0, format!("branch {source_path}: invalid batch range {first}..{last}")))?;
+    match plan_kind {
         BranchPlanKind::NestedVector { kind, depth } => {
             let nv = file.read_nested_range(branch, first, last)?;
             if nv.kind != *kind {
@@ -776,6 +795,7 @@ fn read_branch_batch<S: ByteSource>(
                 items: Box::new(FieldData::Strings { offsets: str_offsets, bytes }),
             })
         }
+        _ => unreachable!("read_other_branch_batch called on numeric branch kind"),
     }
 }
 
@@ -918,14 +938,38 @@ fn stream_tree_into<S: ByteSource, W: Write + Seek>(
         return Ok(());
     }
 
-    let step = i64::try_from(batch_entries).unwrap_or(i64::MAX).max(1);
-    let mut first = 0i64;
-    let mut batch_cols: Vec<FieldData> = Vec::with_capacity(resolved.len());
-    while first < total {
-        let last = first.saturating_add(step).min(total);
-        batch_cols.clear();
-        for &(branch, pf) in &resolved {
-            batch_cols.push(read_branch_batch(
+    let mut numeric_indices: Vec<usize> = Vec::new();
+    let mut numeric_branches: Vec<&Branch> = Vec::new();
+    let mut other_indices: Vec<usize> = Vec::new();
+    for (idx, &(branch, pf)) in resolved.iter().enumerate() {
+        if pf.plan_kind.is_numeric_values() {
+            numeric_indices.push(idx);
+            numeric_branches.push(branch);
+        } else {
+            other_indices.push(idx);
+        }
+    }
+
+    let min_entries = i64::try_from(batch_entries).unwrap_or(i64::MAX).max(1);
+    let mut batches = file.iter_branches(tree, &numeric_branches, min_entries)?;
+    while let Some(res) = batches.next_with_range() {
+        let (range, numeric_vals) = res?;
+        let (first, last) = (range.start, range.end);
+        let expected_entries = usize::try_from(last - first)
+            .map_err(|_| Error::format(0, format!("tree {}: invalid batch range {first}..{last}", tree.name)))?;
+        let mut col_slots: Vec<Option<FieldData>> = vec![None; resolved.len()];
+        for (&idx, values) in numeric_indices.iter().zip(numeric_vals) {
+            let (_, pf) = resolved[idx];
+            col_slots[idx] = Some(values_to_field_data(
+                values,
+                &pf.source_path,
+                &pf.plan_kind,
+                expected_entries,
+            )?);
+        }
+        for &idx in &other_indices {
+            let (branch, pf) = resolved[idx];
+            col_slots[idx] = Some(read_other_branch_batch(
                 file,
                 branch,
                 &pf.source_path,
@@ -934,8 +978,8 @@ fn stream_tree_into<S: ByteSource, W: Write + Seek>(
                 last,
             )?);
         }
+        let batch_cols: Vec<FieldData> = col_slots.into_iter().map(|c| c.expect("every field populated")).collect();
         stream.fill_batch(&batch_cols).map_err(map_write_error)?;
-        first = last;
     }
     Ok(())
 }

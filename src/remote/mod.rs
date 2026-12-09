@@ -18,8 +18,9 @@
 
 pub mod multipart;
 
+use std::collections::{HashMap, VecDeque};
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
@@ -48,6 +49,12 @@ const MAX_TEXT_RESPONSE_BYTES: u64 = 64 * 1024 * 1024;
 const KEEPALIVE_DRAIN_BYTES: u64 = 1024;
 /// Upper bound on server-supplied `Retry-After` delays (seconds).
 const MAX_RETRY_AFTER: Duration = Duration::from_secs(60);
+/// Maximum accepted WLCG Bearer token payload size (64 KiB).
+const MAX_BEARER_TOKEN_BYTES: usize = 64 * 1024;
+/// Default aligned block size for [`RemoteFile`]'s optional bounded LRU block cache (64 KiB).
+const DEFAULT_READ_AHEAD_BYTES: usize = 64 * 1024;
+/// Upper bound on a single read-ahead cache block size (16 MiB).
+const MAX_READ_AHEAD_BYTES: usize = 16 * 1024 * 1024;
 
 /// Structured classification of a remote HTTP, TLS, redirect, or transport failure.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -796,6 +803,315 @@ fn is_strong_etag(etag: &str) -> bool {
     trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"')
 }
 
+/// Wrapper around a sensitive credential string (such as a WLCG Bearer / SciToken) whose
+/// [`std::fmt::Debug`] representation always prints `<redacted>` and whose backing heap buffer
+/// is zeroed on drop.
+#[derive(Clone, PartialEq, Eq)]
+pub struct SecretString(String);
+
+impl SecretString {
+    /// Wrap a sensitive string value.
+    pub fn new(secret: impl Into<String>) -> Self {
+        Self(secret.into())
+    }
+
+    /// Expose the underlying secret string slice (intended strictly for wire transmission; never log).
+    pub fn expose(&self) -> &str {
+        &self.0
+    }
+
+    /// Byte length of the underlying secret string.
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// Returns `true` if the underlying secret string is empty.
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl From<String> for SecretString {
+    fn from(secret: String) -> Self {
+        Self(secret)
+    }
+}
+
+impl From<&str> for SecretString {
+    fn from(secret: &str) -> Self {
+        Self(secret.to_owned())
+    }
+}
+
+impl std::fmt::Debug for SecretString {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("<redacted>")
+    }
+}
+
+impl Drop for SecretString {
+    fn drop(&mut self) {
+        let mut bytes = std::mem::take(&mut self.0).into_bytes();
+        voms_proxy::wipe(&mut bytes);
+    }
+}
+
+/// Authentication credential for remote HTTPS/WebDAV/WLCG access.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Credential {
+    /// Unauthenticated access (no grid proxy certificate and no bearer token).
+    None,
+    /// Explicit RFC 3820 X.509 VOMS proxy certificate file path.
+    Proxy(PathBuf),
+    /// WLCG Bearer / SciToken sent as `Authorization: Bearer <token>` over HTTPS only.
+    Bearer(SecretString),
+}
+
+/// Return the effective numeric user ID of the current process on Unix without `unsafe` code,
+/// delegating to [`voms_proxy::Places::here`].
+#[cfg(unix)]
+fn current_uid() -> Option<u32> {
+    voms_proxy::Places::here()
+        .usual_proxy
+        .as_deref()
+        .and_then(|p| p.strip_prefix("/tmp/x509up_u"))
+        .and_then(|s| s.parse::<u32>().ok())
+}
+
+#[cfg(not(unix))]
+fn current_uid() -> Option<u32> {
+    None
+}
+
+/// Trim leading/trailing ASCII whitespace (`' '`, `'\t'`, `'\n'`, `'\r'`) from a raw bearer token.
+fn trim_bearer_whitespace(raw: &str) -> &str {
+    raw.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r'))
+}
+
+/// Trim and validate a bearer token without ever echoing the token value in errors.
+fn normalize_and_validate_bearer_token(raw: &str, source: &str) -> Result<SecretString> {
+    let trimmed = trim_bearer_whitespace(raw);
+    if trimmed.is_empty() {
+        return Err(Error::Remote(format!(
+            "invalid bearer token from {source}: token must not be empty"
+        )));
+    }
+    if trimmed.len() > MAX_BEARER_TOKEN_BYTES {
+        return Err(Error::Remote(format!(
+            "invalid bearer token from {source}: token exceeds {MAX_BEARER_TOKEN_BYTES} byte limit"
+        )));
+    }
+    if !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
+        return Err(Error::Remote(format!(
+            "invalid bearer token from {source} (contains whitespace, control, or non-ASCII characters)"
+        )));
+    }
+    Ok(SecretString::new(trimmed))
+}
+
+fn read_bearer_token_file(
+    path: &Path,
+    default_location: bool,
+    source_label: &str,
+) -> Result<Option<SecretString>> {
+    #[cfg(unix)]
+    let lstat = if default_location {
+        match std::fs::symlink_metadata(path) {
+            Ok(meta) => Some(meta),
+            Err(_) => return Ok(None),
+        }
+    } else {
+        None
+    };
+
+    #[cfg(not(unix))]
+    if default_location {
+        if std::fs::symlink_metadata(path).is_err() {
+            return Ok(None);
+        }
+    }
+
+    #[cfg(unix)]
+    if let Some(ref ls) = lstat {
+        use std::os::unix::fs::MetadataExt;
+        if ls.file_type().is_symlink() || !ls.is_file() {
+            return Err(Error::Remote(format!(
+                "refusing bearer token from {source_label}: not an ordinary regular file"
+            )));
+        }
+        if current_uid().is_some_and(|me| ls.uid() != me) {
+            return Err(Error::Remote(format!(
+                "refusing bearer token from {source_label}: file is not owned by the current user"
+            )));
+        }
+    }
+
+    let file = match std::fs::File::open(path) {
+        Ok(f) => f,
+        Err(_) if default_location => {
+            return Ok(None);
+        }
+        Err(err) => {
+            return Err(Error::Remote(format!(
+                "failed to open bearer token from {source_label} '{}': {}",
+                path.display(),
+                err.kind()
+            )));
+        }
+    };
+
+    let fstat = file.metadata().map_err(|err| {
+        Error::Remote(format!(
+            "failed to inspect bearer token from {source_label}: {}",
+            err.kind()
+        ))
+    })?;
+    if !fstat.is_file() {
+        return Err(Error::Remote(format!(
+            "refusing bearer token from {source_label}: not an ordinary regular file"
+        )));
+    }
+
+    #[cfg(unix)]
+    if let Some(ref ls) = lstat {
+        use std::os::unix::fs::MetadataExt;
+        if fstat.dev() != ls.dev()
+            || fstat.ino() != ls.ino()
+            || current_uid().is_some_and(|me| fstat.uid() != me)
+        {
+            return Err(Error::Remote(format!(
+                "refusing bearer token from {source_label}: file identity or ownership changed"
+            )));
+        }
+    }
+
+    let mut raw = Vec::new();
+    let read_res = file
+        .take((MAX_BEARER_TOKEN_BYTES + 1) as u64)
+        .read_to_end(&mut raw);
+    if let Err(err) = read_res {
+        voms_proxy::wipe(&mut raw);
+        return Err(Error::Remote(format!(
+            "failed to read bearer token from {source_label}: {}",
+            err.kind()
+        )));
+    }
+    if raw.len() > MAX_BEARER_TOKEN_BYTES {
+        voms_proxy::wipe(&mut raw);
+        return Err(Error::Remote(format!(
+            "invalid bearer token from {source_label}: file exceeds {MAX_BEARER_TOKEN_BYTES} byte limit"
+        )));
+    }
+    let text = match String::from_utf8(raw) {
+        Ok(s) => s,
+        Err(err) => {
+            let mut bad = err.into_bytes();
+            voms_proxy::wipe(&mut bad);
+            return Err(Error::Remote(format!(
+                "invalid bearer token from {source_label}: file is not valid UTF-8"
+            )));
+        }
+    };
+    let res = if default_location && trim_bearer_whitespace(&text).is_empty() {
+        Ok(None)
+    } else {
+        normalize_and_validate_bearer_token(&text, source_label).map(Some)
+    };
+    let mut text_bytes = text.into_bytes();
+    voms_proxy::wipe(&mut text_bytes);
+    res
+}
+
+/// Discover a WLCG Bearer / SciToken using explicit environment values, search directories, and
+/// numeric UID (avoiding process environment variables and `/tmp` for deterministic testing).
+///
+/// Follows the WLCG Bearer Token Discovery specification precedence:
+/// 1. `bearer_token` (`$BEARER_TOKEN`), if non-empty after trimming ASCII whitespace;
+/// 2. `bearer_token_file` (`$BEARER_TOKEN_FILE`), if set and non-empty;
+/// 3. `<xdg_runtime_dir>/bt_u<uid>` (when both are `Some`);
+/// 4. `<tmp_dir>/bt_u<uid>` (when both are `Some`).
+pub fn discover_bearer_token_with(
+    bearer_token: Option<&str>,
+    bearer_token_file: Option<&Path>,
+    xdg_runtime_dir: Option<&Path>,
+    tmp_dir: Option<&Path>,
+    uid: Option<u32>,
+) -> Result<Option<SecretString>> {
+    // 1. $BEARER_TOKEN
+    if let Some(raw) = bearer_token {
+        if !trim_bearer_whitespace(raw).is_empty() {
+            return normalize_and_validate_bearer_token(raw, "$BEARER_TOKEN").map(Some);
+        }
+    }
+
+    // 2. $BEARER_TOKEN_FILE
+    if let Some(path) = bearer_token_file {
+        let is_blank = path.as_os_str().is_empty()
+            || path
+                .to_str()
+                .is_some_and(|s| trim_bearer_whitespace(s).is_empty());
+        if !is_blank {
+            return read_bearer_token_file(path, false, "$BEARER_TOKEN_FILE");
+        }
+    }
+
+    // 3. $XDG_RUNTIME_DIR/bt_u<uid>
+    if let (Some(xdg), Some(u)) = (xdg_runtime_dir, uid) {
+        let is_blank = xdg.as_os_str().is_empty()
+            || xdg
+                .to_str()
+                .is_some_and(|s| trim_bearer_whitespace(s).is_empty());
+        if !is_blank {
+            let candidate = xdg.join(format!("bt_u{u}"));
+            if let Some(tok) =
+                read_bearer_token_file(&candidate, true, "$XDG_RUNTIME_DIR/bt_u<uid>")?
+            {
+                return Ok(Some(tok));
+            }
+        }
+    }
+
+    // 4. /tmp/bt_u<uid>
+    if let (Some(tmp), Some(u)) = (tmp_dir, uid) {
+        if !tmp.as_os_str().is_empty() {
+            let candidate = tmp.join(format!("bt_u{u}"));
+            if let Some(tok) = read_bearer_token_file(&candidate, true, "/tmp/bt_u<uid>")? {
+                return Ok(Some(tok));
+            }
+        }
+    }
+
+    Ok(None)
+}
+
+/// Discover a WLCG Bearer / SciToken following the WLCG Bearer Token Discovery specification:
+///
+/// 1. `$BEARER_TOKEN` environment variable (non-empty after trimming);
+/// 2. `$BEARER_TOKEN_FILE` path;
+/// 3. `$XDG_RUNTIME_DIR/bt_u<uid>` (on Unix);
+/// 4. `/tmp/bt_u<uid>` (on Unix).
+pub fn discover_bearer_token() -> Result<Option<SecretString>> {
+    let env_token = std::env::var("BEARER_TOKEN").ok();
+    let env_file = std::env::var_os("BEARER_TOKEN_FILE")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    let xdg_dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    #[cfg(unix)]
+    let (tmp_dir, uid) = (Some(Path::new("/tmp")), current_uid());
+    #[cfg(not(unix))]
+    let (tmp_dir, uid): (Option<&Path>, Option<u32>) = (None, None);
+
+    discover_bearer_token_with(
+        env_token.as_deref(),
+        env_file.as_deref(),
+        xdg_dir.as_deref(),
+        tmp_dir,
+        uid,
+    )
+}
+
 /// Inspect the local (or explicitly specified) RFC 3820 VOMS proxy certificate without opening any
 /// network connection.
 pub fn inspect_proxy(proxy: Option<&str>) -> voms_proxy::Status {
@@ -812,6 +1128,12 @@ pub struct RemoteOptions {
     /// Whether to present a discovered/configured grid proxy on trusted HTTPS storage doors.
     /// Defaults to `true`.
     pub use_proxy: bool,
+    /// Optional explicit WLCG Bearer / SciToken sent as `Authorization: Bearer <token>` strictly
+    /// over HTTPS to the exact initial origin (plus any HTTPS [`Self::header_origins`]).
+    pub bearer_token: Option<SecretString>,
+    /// Whether to automatically discover a WLCG Bearer token via [`discover_bearer_token`] when
+    /// [`Self::bearer_token`] is `None`. Defaults to `false`.
+    pub bearer_discovery: bool,
     /// Optional extra CA certificate directory (e.g. `/etc/grid-security/certificates`).
     /// When `None`, checks `$X509_CERT_DIR` then `/etc/grid-security/certificates` if present.
     /// Embedded WebPKI + CERN + IGTF CAs are always included.
@@ -835,6 +1157,12 @@ pub struct RemoteOptions {
     pub max_concurrency: usize,
     /// Gap threshold (bytes) when joining adjacent ranges in single-range fallback (default `64 KiB`).
     pub join_gap: u64,
+    /// Maximum memory budget (bytes) for [`RemoteFile`]'s bounded LRU block cache (`0` disables
+    /// caching, which is the default).
+    pub block_cache_bytes: usize,
+    /// Aligned block size (bytes) used to fill the bounded LRU block cache when enabled
+    /// (default `64 KiB`).
+    pub read_ahead_bytes: usize,
     /// TCP connect timeout (default `15s`).
     pub connect_timeout: Duration,
     /// Socket read/write timeout (default `120s`).
@@ -851,6 +1179,8 @@ impl std::fmt::Debug for RemoteOptions {
         f.debug_struct("RemoteOptions")
             .field("proxy", &self.proxy)
             .field("use_proxy", &self.use_proxy)
+            .field("bearer_token", &self.bearer_token)
+            .field("bearer_discovery", &self.bearer_discovery)
             .field("ca_dir", &self.ca_dir)
             .field("headers", &self.headers.len())
             .field("header_origins", &self.header_origins)
@@ -860,6 +1190,8 @@ impl std::fmt::Debug for RemoteOptions {
             .field("max_batch_bytes", &self.max_batch_bytes)
             .field("max_concurrency", &self.max_concurrency)
             .field("join_gap", &self.join_gap)
+            .field("block_cache_bytes", &self.block_cache_bytes)
+            .field("read_ahead_bytes", &self.read_ahead_bytes)
             .field("connect_timeout", &self.connect_timeout)
             .field("read_timeout", &self.read_timeout)
             .field("operation_timeout", &self.operation_timeout)
@@ -873,6 +1205,8 @@ impl Default for RemoteOptions {
         Self {
             proxy: None,
             use_proxy: true,
+            bearer_token: None,
+            bearer_discovery: false,
             ca_dir: None,
             headers: Vec::new(),
             header_origins: Vec::new(),
@@ -887,6 +1221,8 @@ impl Default for RemoteOptions {
             max_batch_bytes: DEFAULT_MAX_BATCH_BYTES,
             max_concurrency: DEFAULT_CONCURRENCY,
             join_gap: DEFAULT_JOIN_GAP,
+            block_cache_bytes: 0,
+            read_ahead_bytes: DEFAULT_READ_AHEAD_BYTES,
             connect_timeout: grid_trust::DEFAULT_CONNECT_TIMEOUT,
             read_timeout: grid_trust::DEFAULT_IO_TIMEOUT,
             operation_timeout: None,
@@ -901,6 +1237,31 @@ impl RemoteOptions {
         Self::default()
     }
 
+    /// Select an explicit [`Credential`] (`None`, `Proxy(PathBuf)`, or `Bearer(SecretString)`).
+    pub fn with_credential(mut self, credential: Credential) -> Self {
+        match credential {
+            Credential::None => {
+                self.proxy = None;
+                self.use_proxy = false;
+                self.bearer_token = None;
+                self.bearer_discovery = false;
+            }
+            Credential::Proxy(path) => {
+                self.proxy = Some(path.to_string_lossy().into_owned());
+                self.use_proxy = true;
+                self.bearer_token = None;
+                self.bearer_discovery = false;
+            }
+            Credential::Bearer(secret) => {
+                self.proxy = None;
+                self.use_proxy = false;
+                self.bearer_token = Some(secret);
+                self.bearer_discovery = false;
+            }
+        }
+        self
+    }
+
     /// Use an explicit RFC 3820 proxy file path instead of auto-discovery.
     pub fn with_proxy(mut self, path: impl Into<String>) -> Self {
         self.proxy = Some(path.into());
@@ -911,6 +1272,21 @@ impl RemoteOptions {
     /// Disable X.509 client-certificate presentation even if a local proxy exists.
     pub fn without_proxy(mut self) -> Self {
         self.use_proxy = false;
+        self
+    }
+
+    /// Use an explicit WLCG Bearer / SciToken sent as `Authorization: Bearer <token>` strictly
+    /// over HTTPS to the exact initial origin (plus any HTTPS [`Self::header_origins`]).
+    pub fn with_bearer_token(mut self, token: impl Into<String>) -> Self {
+        self.bearer_token = Some(SecretString::new(token));
+        self.bearer_discovery = false;
+        self
+    }
+
+    /// Enable automatic WLCG Bearer Token Discovery (`$BEARER_TOKEN`, `$BEARER_TOKEN_FILE`,
+    /// `$XDG_RUNTIME_DIR/bt_u<uid>`, `/tmp/bt_u<uid>`) when constructing [`RemoteClient`].
+    pub fn with_bearer_discovery(mut self) -> Self {
+        self.bearer_discovery = true;
         self
     }
 
@@ -972,6 +1348,20 @@ impl RemoteOptions {
     /// Set the byte gap threshold for single-range coalescing fallback.
     pub fn with_join_gap(mut self, gap: u64) -> Self {
         self.join_gap = gap;
+        self
+    }
+
+    /// Enable a bounded in-memory LRU block cache of at most `max_bytes` bytes on [`RemoteFile`]
+    /// (`0` disables caching).
+    pub fn with_block_cache_bytes(mut self, max_bytes: usize) -> Self {
+        self.block_cache_bytes = max_bytes;
+        self
+    }
+
+    /// Set the aligned block size (bytes) used to fill the bounded LRU block cache when enabled
+    /// (default `64 KiB`, clamped to `1..=16 MiB`).
+    pub fn with_read_ahead_bytes(mut self, block_bytes: usize) -> Self {
+        self.read_ahead_bytes = block_bytes.clamp(1, MAX_READ_AHEAD_BYTES);
         self
     }
 
@@ -1054,6 +1444,7 @@ struct RemoteClientInner {
     proxy_state: Mutex<ProxyState>,
     initial_proxy_status: voms_proxy::Status,
     explicit_proxy: bool,
+    bearer_token: Option<SecretString>,
     header_origins: Vec<Origin>,
     options: RemoteOptions,
 }
@@ -1083,6 +1474,17 @@ impl RemoteClient {
             .iter()
             .map(|raw| Origin::parse(raw))
             .collect::<Result<Vec<_>>>()?;
+
+        let bearer_token = if let Some(ref secret) = options.bearer_token {
+            Some(normalize_and_validate_bearer_token(
+                secret.expose(),
+                "RemoteOptions::bearer_token",
+            )?)
+        } else if options.bearer_discovery {
+            discover_bearer_token()?
+        } else {
+            None
+        };
 
         let explicit_proxy = options.proxy.is_some();
         let creds = voms_proxy::Credentials::chosen(options.proxy.clone(), options.ca_dir.clone());
@@ -1138,6 +1540,7 @@ impl RemoteClient {
                 }),
                 initial_proxy_status,
                 explicit_proxy,
+                bearer_token,
                 header_origins,
                 options,
             }),
@@ -1169,6 +1572,11 @@ impl RemoteClient {
     /// Returns `true` if a valid RFC 3820 grid proxy is loaded and ready for WLCG doors.
     pub fn has_proxy(&self) -> bool {
         self.current_proxy_agent().is_some()
+    }
+
+    /// Returns `true` if a WLCG Bearer token is configured or discovered on this client.
+    pub fn has_bearer_token(&self) -> bool {
+        self.inner.bearer_token.is_some()
     }
 
     fn current_proxy_agent(&self) -> Option<ureq::Agent> {
@@ -1215,23 +1623,76 @@ impl RemoteClient {
             .map(|budget| Instant::now() + budget)
     }
 
-    /// Open a remote ROOT file at `url`, probing its byte length via `HEAD` (with `Range: bytes=0-0`
-    /// fallback if the server omits `Content-Length` or rejects `HEAD` with `400`/`403`/`405`/`501`).
-    pub fn open(&self, url: &str) -> Result<RemoteFile> {
-        let deadline = self.operation_deadline();
+    fn open_single_replica(
+        &self,
+        url: &str,
+        deadline: Option<Instant>,
+    ) -> Result<(ResolvedUrl, Hop, TrustScope, ProbeInfo)> {
         let resolved = resolve_url(url, self.inner.options.door_override.as_deref())?;
         let door_hop = Hop::parse_http(&resolved.url)?;
         let use_proxy = self.should_use_proxy(&resolved);
         let scope =
             TrustScope::from_resolved(&resolved, use_proxy, self.inner.header_origins.clone());
         let probe = self.probe_length(&resolved, &door_hop, &scope, deadline)?;
+        Ok((resolved, door_hop, scope, probe))
+    }
+
+    /// Open a remote ROOT file at `url`, probing its byte length via `HEAD` (with `Range: bytes=0-0`
+    /// fallback if the server omits `Content-Length` or rejects `HEAD` with `400`/`403`/`405`/`501`).
+    pub fn open(&self, url: &str) -> Result<RemoteFile> {
+        let deadline = self.operation_deadline();
+        let (resolved, door_hop, scope, probe) = self.open_single_replica(url, deadline)?;
         Ok(RemoteFile::from_parts(
             self.clone(),
+            vec![url.to_owned()],
+            0,
             resolved,
             door_hop,
             probe,
             scope,
         ))
+    }
+
+    /// Open a remote ROOT file from an ordered slice of replica URLs for the same file.
+    ///
+    /// Probes replicas in order and opens the first reachable replica, recording its byte length
+    /// and (when reported) Adler-32 checksum as identity invariants. If a subsequent read fails
+    /// with a transport or server error (never [`Error::SourceChanged`]), reads transparently fail
+    /// over to the next replica after verifying that its length and (when both replicas report
+    /// one) Adler-32 checksum match.
+    pub fn open_replicas(&self, urls: &[&str]) -> Result<RemoteFile> {
+        if urls.is_empty() {
+            return Err(Error::Remote(
+                "open_replicas requires at least one replica URL".into(),
+            ));
+        }
+        let deadline = self.operation_deadline();
+        let replica_urls: Vec<String> = urls.iter().map(|&u| u.to_owned()).collect();
+        let mut last_err: Option<Error> = None;
+        for (idx, &url) in urls.iter().enumerate() {
+            if deadline.is_some_and(|dl| Instant::now() >= dl) {
+                return Err(
+                    last_err.unwrap_or_else(|| Error::Remote("open_replicas timed out".into()))
+                );
+            }
+            match self.open_single_replica(url, deadline) {
+                Ok((resolved, door_hop, scope, probe)) => {
+                    return Ok(RemoteFile::from_parts(
+                        self.clone(),
+                        replica_urls,
+                        idx,
+                        resolved,
+                        door_hop,
+                        probe,
+                        scope,
+                    ));
+                }
+                Err(err) => {
+                    last_err = Some(err);
+                }
+            }
+        }
+        Err(last_err.expect("urls is non-empty"))
     }
 
     /// Open a remote ROOT file whose exact `len` in bytes is already known, avoiding an initial
@@ -1253,6 +1714,8 @@ impl RemoteClient {
         };
         Ok(RemoteFile::from_parts(
             self.clone(),
+            vec![url.to_owned()],
+            0,
             resolved,
             door_hop,
             probe,
@@ -1325,7 +1788,7 @@ impl RemoteClient {
                         let active_body = if switched_to_get { None } else { body };
                         let mut req = self.apply_headers(
                             agent.request_url(active_method, &hop.0),
-                            hop_trust.headers,
+                            hop_trust,
                             switched_to_get,
                         );
                         for &(k, v) in headers {
@@ -1482,10 +1945,20 @@ impl RemoteClient {
     fn apply_headers(
         &self,
         mut req: ureq::Request,
-        send_custom_headers: bool,
+        hop_trust: HopTrust,
         switched_to_get: bool,
     ) -> ureq::Request {
-        if send_custom_headers {
+        if hop_trust.bearer {
+            if let Some(ref tok) = self.inner.bearer_token {
+                let mut auth = String::with_capacity(7 + tok.len());
+                auth.push_str("Bearer ");
+                auth.push_str(tok.expose());
+                req = req.set("Authorization", &auth);
+                let mut auth_bytes = auth.into_bytes();
+                voms_proxy::wipe(&mut auth_bytes);
+            }
+        }
+        if hop_trust.headers {
             for (k, v) in &self.inner.options.headers {
                 if !(switched_to_get && is_body_header(k)) {
                     req = req.set(k, v);
@@ -1519,7 +1992,7 @@ impl RemoteClient {
                         let (agent, used_proxy) = self.agent_for_hop(hop_trust);
                         let req = self.apply_headers(
                             agent.request_url("HEAD", &hop.0),
-                            hop_trust.headers,
+                            hop_trust,
                             switched_to_get,
                         );
                         let call_res = self.call_hop(hop, "HEAD", 0, 0, || {
@@ -1552,7 +2025,10 @@ impl RemoteClient {
         } else {
             None
         };
-        let adler32 = resp.header("Digest").and_then(parse_adler32_digest);
+        let adler32 = resp
+            .all("Digest")
+            .into_iter()
+            .find_map(parse_adler32_digest);
         let etag = resp.header("ETag").and_then(parse_validator_header);
         let last_modified = resp
             .header("Last-Modified")
@@ -1658,11 +2134,14 @@ impl RemoteClient {
                         let (agent, used_proxy) = self.agent_for_hop(hop_trust);
                         let req = self.apply_headers(
                             agent.request_url("GET", &hop.0),
-                            hop_trust.headers,
+                            hop_trust,
                             switched_to_get,
                         );
-                        let call_res = self
-                            .call_hop(hop, "GET", 1, 1, || req.set("Range", "bytes=0-0").call());
+                        let call_res = self.call_hop(hop, "GET", 1, 1, || {
+                            req.set("Range", "bytes=0-0")
+                                .set("Want-Digest", "adler32")
+                                .call()
+                        });
                         (used_proxy, call_res)
                     },
                 );
@@ -1693,7 +2172,10 @@ impl RemoteClient {
         match res {
             Ok((final_hop, final_trust, resp)) => {
                 let status = resp.status();
-                let adler32 = resp.header("Digest").and_then(parse_adler32_digest);
+                let adler32 = resp
+                    .all("Digest")
+                    .into_iter()
+                    .find_map(parse_adler32_digest);
                 let etag = resp.header("ETag").and_then(parse_validator_header);
                 let last_modified = resp
                     .header("Last-Modified")
@@ -1749,6 +2231,10 @@ impl RemoteClient {
                 if let Some(ContentRange::Unsatisfied { total: Some(0) }) =
                     resp.header("Content-Range").and_then(parse_content_range)
                 {
+                    let adler32 = resp
+                        .all("Digest")
+                        .into_iter()
+                        .find_map(parse_adler32_digest);
                     let etag = resp.header("ETag").and_then(parse_validator_header);
                     let last_modified = resp
                         .header("Last-Modified")
@@ -1757,7 +2243,7 @@ impl RemoteClient {
                         hop: door_hop.clone(),
                         trust: start_trust,
                         len: 0,
-                        adler32: None,
+                        adler32,
                         etag,
                         last_modified,
                     });
@@ -1795,6 +2281,11 @@ impl RemoteClient {
             )),
             ureq::Error::Status(code @ (401 | 403), _) => {
                 if !used_proxy {
+                    if self.inner.bearer_token.is_some() {
+                        return Error::Remote(format!(
+                            "{shown}: access refused (HTTP {code}); bearer token was rejected or lacks authorization"
+                        ));
+                    }
                     let st = self
                         .inner
                         .proxy_state
@@ -1879,6 +2370,7 @@ impl RemoteClient {
 struct HopTrust {
     proxy: bool,
     headers: bool,
+    bearer: bool,
     require_https: bool,
 }
 
@@ -1916,6 +2408,7 @@ impl TrustScope {
         HopTrust {
             proxy: self.allow_proxy,
             headers: true,
+            bearer: self.initial_is_https,
             require_https: self.require_https,
         }
     }
@@ -2255,9 +2748,11 @@ fn follow_redirects(
             trust.require_https = true;
         }
         // Monotonic trust latch: once any hop is untrusted (or downgraded), later hops can never
-        // re-acquire proxy certificates or custom headers, even if redirected back to initial_host.
+        // re-acquire proxy certificates, bearer tokens, or custom headers, even if redirected back
+        // to initial_host.
         trust.proxy = trust.proxy && scope.allows_proxy(&hop);
         trust.headers = trust.headers && scope.allows_headers(&hop);
+        trust.bearer = trust.bearer && hop.is_https() && scope.allows_headers(&hop);
 
         let (used_proxy, raw_res) = send(&hop, trust, switched_to_get);
         let checked = match (raw_res, upgraded_from.as_deref()) {
@@ -2309,6 +2804,7 @@ fn follow_redirects(
                     // Downgrade attempt: permanently latch trust lost and probe over HTTPS.
                     trust.proxy = false;
                     trust.headers = false;
+                    trust.bearer = false;
                     upgraded_from = Some(next.origin_string());
                     next = match next.upgrade_to_https() {
                         Some(upgraded) => upgraded,
@@ -2505,7 +3001,11 @@ fn parse_adler32_digest(header: &str) -> Option<String> {
         if !k.trim().eq_ignore_ascii_case("adler32") {
             return None;
         }
-        let val = u32::from_str_radix(v.trim(), 16).ok()?;
+        let hex = v.trim();
+        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let val = u32::from_str_radix(hex, 16).ok()?;
         Some(format!("{val:08x}"))
     })
 }
@@ -2539,27 +3039,47 @@ fn run_concurrent<T: Sync, R: Send>(
     out.into_iter().map(|(_, val)| val).collect()
 }
 
-enum StepError {
-    Retryable(Error, Option<Duration>),
-    Fatal(Error),
+fn is_failover_eligible_failure(kind: &RemoteFailure) -> bool {
+    matches!(
+        kind,
+        RemoteFailure::Transport
+            | RemoteFailure::Timeout
+            | RemoteFailure::Dns
+            | RemoteFailure::RetryableStatus(_)
+            | RemoteFailure::UnexpectedStatus(500..=599)
+    )
+}
+
+struct StepError {
+    err: Error,
+    retryable: bool,
+    retry_after: Option<Duration>,
+    failover_eligible: bool,
 }
 
 impl StepError {
+    fn new(
+        err: Error,
+        retryable: bool,
+        retry_after: Option<Duration>,
+        kind: &RemoteFailure,
+    ) -> Self {
+        let failover_eligible =
+            !matches!(err, Error::SourceChanged(_)) && is_failover_eligible_failure(kind);
+        Self {
+            err,
+            retryable,
+            retry_after,
+            failover_eligible,
+        }
+    }
+
     fn is_retryable(&self) -> bool {
-        matches!(self, Self::Retryable(_, _))
+        self.retryable
     }
 
     fn retry_after(&self) -> Option<Duration> {
-        match self {
-            Self::Retryable(_, ra) => *ra,
-            Self::Fatal(_) => None,
-        }
-    }
-
-    fn into_error(self) -> Error {
-        match self {
-            Self::Retryable(e, _) | Self::Fatal(e) => e,
-        }
+        self.retry_after
     }
 }
 
@@ -2643,27 +3163,146 @@ struct CachedTarget {
     trust: HopTrust,
 }
 
-struct RemoteFileInner {
-    client: RemoteClient,
+#[derive(Clone)]
+struct ActiveReplica {
+    generation: u64,
+    index: usize,
     shown: String,
     door_hop: Hop,
     door_trust: HopTrust,
-    resolved_sanitized: String,
-    cached_target: Mutex<CachedTarget>,
-    len: u64,
-    adler32: Option<String>,
+    cached_target: CachedTarget,
+    scope: TrustScope,
     etag: Option<String>,
     last_modified: Option<String>,
-    scope: TrustScope,
+    adler32: Option<String>,
+}
+
+/// Bounded in-memory LRU cache of aligned fixed-size blocks (`Arc<[u8]>`).
+struct BlockCache {
+    block_size: usize,
+    max_bytes: usize,
+    total_bytes: usize,
+    epoch: u64,
+    tick: u64,
+    entries: HashMap<u64, (Arc<[u8]>, u64)>,
+    order: VecDeque<(u64, u64)>,
+}
+
+impl BlockCache {
+    fn new(max_bytes: usize, read_ahead_bytes: usize) -> Self {
+        let block_size = read_ahead_bytes.max(1).min(max_bytes.max(1));
+        Self {
+            block_size,
+            max_bytes,
+            total_bytes: 0,
+            epoch: 0,
+            tick: 0,
+            entries: HashMap::new(),
+            order: VecDeque::new(),
+        }
+    }
+
+    fn get(&mut self, block_idx: u64) -> Option<Arc<[u8]>> {
+        let entry = self.entries.get_mut(&block_idx)?;
+        self.tick = self.tick.wrapping_add(1);
+        entry.1 = self.tick;
+        let data = Arc::clone(&entry.0);
+        self.order.push_back((block_idx, self.tick));
+        self.maybe_compact_order();
+        Some(data)
+    }
+
+    fn get_all_present(&mut self, first_block: u64, last_block: u64) -> Option<Vec<Arc<[u8]>>> {
+        for b in first_block..=last_block {
+            if !self.entries.contains_key(&b) {
+                return None;
+            }
+        }
+        let count = usize::try_from(last_block.checked_sub(first_block)?.checked_add(1)?).ok()?;
+        let mut out = Vec::with_capacity(count);
+        for b in first_block..=last_block {
+            out.push(self.get(b)?);
+        }
+        Some(out)
+    }
+
+    fn insert_if_epoch(&mut self, epoch: u64, block_idx: u64, data: Arc<[u8]>) {
+        if epoch != self.epoch || data.is_empty() || data.len() > self.max_bytes {
+            return;
+        }
+        if let Some((old, _)) = self.entries.remove(&block_idx) {
+            self.total_bytes = self.total_bytes.saturating_sub(old.len());
+        }
+        while self.total_bytes.saturating_add(data.len()) > self.max_bytes {
+            let mut evicted = false;
+            while let Some((old_key, old_tick)) = self.order.pop_front() {
+                if self.entries.get(&old_key).is_some_and(|e| e.1 == old_tick) {
+                    if let Some((old_data, _)) = self.entries.remove(&old_key) {
+                        self.total_bytes = self.total_bytes.saturating_sub(old_data.len());
+                        evicted = true;
+                        break;
+                    }
+                }
+            }
+            if !evicted {
+                if let Some((&min_key, _)) = self.entries.iter().min_by_key(|(_, (_, t))| *t) {
+                    if let Some((old_data, _)) = self.entries.remove(&min_key) {
+                        self.total_bytes = self.total_bytes.saturating_sub(old_data.len());
+                    }
+                } else {
+                    break;
+                }
+            }
+        }
+        self.tick = self.tick.wrapping_add(1);
+        self.total_bytes = self.total_bytes.saturating_add(data.len());
+        self.entries.insert(block_idx, (data, self.tick));
+        self.order.push_back((block_idx, self.tick));
+        self.maybe_compact_order();
+    }
+
+    fn invalidate(&mut self, new_epoch: u64) {
+        self.epoch = new_epoch;
+        self.entries.clear();
+        self.order.clear();
+        self.total_bytes = 0;
+    }
+
+    fn maybe_compact_order(&mut self) {
+        let cap = self.entries.len().saturating_mul(4).max(64);
+        if self.order.len() > cap {
+            self.order
+                .retain(|&(k, t)| self.entries.get(&k).is_some_and(|e| e.1 == t));
+        }
+    }
+}
+
+struct RemoteFileInner {
+    client: RemoteClient,
+    replica_urls: Vec<String>,
+    failover_lock: Mutex<()>,
+    active: Mutex<ActiveReplica>,
+    resolved_sanitized: String,
+    len: u64,
+    adler32: Option<String>,
+    initial_etag: Option<String>,
+    initial_last_modified: Option<String>,
     spans: AtomicUsize,
     wire_bytes: AtomicU64,
     requests: AtomicU64,
     multipart_fallbacks: AtomicU64,
+    cache_epoch: AtomicU64,
+    block_cache: Option<Mutex<BlockCache>>,
+    cache_block_size: usize,
+    cache_max_bytes: usize,
+    cache_hits: AtomicU64,
+    cache_misses: AtomicU64,
     last_failure: Mutex<Option<RemoteFailure>>,
 }
 
 /// Remote ROOT file implementing [`ByteSource`] over HTTPS/WebDAV (including WLCG `root://` and
-/// `davs://` doors with automatic local VOMS proxy authentication).
+/// `davs://` doors with automatic local VOMS proxy authentication, optional WLCG Bearer tokens,
+/// replica failover, and an optional bounded LRU block cache).
 pub struct RemoteFile {
     inner: Box<RemoteFileInner>,
 }
@@ -2679,8 +3318,21 @@ impl RemoteFile {
         RemoteClient::new(options)?.open(url)
     }
 
+    /// Open a remote ROOT file from an ordered slice of replica URLs using default
+    /// [`RemoteOptions`].
+    pub fn open_replicas(urls: &[&str]) -> Result<Self> {
+        RemoteClient::default_client()?.open_replicas(urls)
+    }
+
+    /// Open a remote ROOT file from an ordered slice of replica URLs with custom [`RemoteOptions`].
+    pub fn open_replicas_with(urls: &[&str], options: RemoteOptions) -> Result<Self> {
+        RemoteClient::new(options)?.open_replicas(urls)
+    }
+
     fn from_parts(
         client: RemoteClient,
+        replica_urls: Vec<String>,
+        replica_index: usize,
         resolved: ResolvedUrl,
         door_hop: Hop,
         probe: ProbeInfo,
@@ -2689,28 +3341,70 @@ impl RemoteFile {
         let initial_spans = client.inner.options.max_ranges_per_request.max(1);
         let resolved_sanitized = sanitize_url(&resolved.url);
         let door_trust = scope.initial_trust();
+        let cache_max_bytes = client.inner.options.block_cache_bytes;
+        let (block_cache, cache_block_size) = if cache_max_bytes > 0 {
+            let cache = BlockCache::new(cache_max_bytes, client.inner.options.read_ahead_bytes);
+            let bs = cache.block_size;
+            (Some(Mutex::new(cache)), bs)
+        } else {
+            (None, 0)
+        };
+        let active = ActiveReplica {
+            generation: 0,
+            index: replica_index,
+            shown: resolved.original,
+            door_hop,
+            door_trust,
+            cached_target: CachedTarget {
+                hop: probe.hop,
+                trust: probe.trust,
+            },
+            scope,
+            etag: probe.etag.clone(),
+            last_modified: probe.last_modified.clone(),
+            adler32: probe.adler32.clone(),
+        };
         Self {
             inner: Box::new(RemoteFileInner {
                 client,
-                shown: resolved.original,
-                door_hop,
-                door_trust,
+                replica_urls,
+                failover_lock: Mutex::new(()),
+                active: Mutex::new(active),
                 resolved_sanitized,
-                cached_target: Mutex::new(CachedTarget {
-                    hop: probe.hop,
-                    trust: probe.trust,
-                }),
                 len: probe.len,
                 adler32: probe.adler32,
-                etag: probe.etag,
-                last_modified: probe.last_modified,
-                scope,
+                initial_etag: probe.etag,
+                initial_last_modified: probe.last_modified,
                 spans: AtomicUsize::new(initial_spans),
                 wire_bytes: AtomicU64::new(0),
                 requests: AtomicU64::new(0),
                 multipart_fallbacks: AtomicU64::new(0),
+                cache_epoch: AtomicU64::new(0),
+                block_cache,
+                cache_block_size,
+                cache_max_bytes,
+                cache_hits: AtomicU64::new(0),
+                cache_misses: AtomicU64::new(0),
                 last_failure: Mutex::new(None),
             }),
+        }
+    }
+
+    fn snapshot_active(&self) -> ActiveReplica {
+        self.inner.active.lock().expect("active mutex").clone()
+    }
+
+    fn active_generation(&self) -> u64 {
+        self.inner.active.lock().expect("active mutex").generation
+    }
+
+    fn invalidate_cache(&self) {
+        let new_epoch = self.inner.cache_epoch.fetch_add(1, Ordering::AcqRel) + 1;
+        if let Some(ref cache_mutex) = self.inner.block_cache {
+            cache_mutex
+                .lock()
+                .expect("block_cache mutex")
+                .invalidate(new_epoch);
         }
     }
 
@@ -2719,9 +3413,20 @@ impl RemoteFile {
         &self.inner.resolved_sanitized
     }
 
+    /// Zero-based index of the currently active replica URL (always `0` for single-URL files).
+    pub fn active_replica_index(&self) -> usize {
+        self.inner.active.lock().expect("active mutex").index
+    }
+
     /// Returns `true` if this file is configured to present a loaded VOMS proxy certificate.
     pub fn uses_proxy(&self) -> bool {
-        self.inner.scope.allow_proxy && self.inner.client.has_proxy()
+        self.inner
+            .active
+            .lock()
+            .expect("active mutex")
+            .scope
+            .allow_proxy
+            && self.inner.client.has_proxy()
     }
 
     /// Optional Adler-32 checksum reported by the storage door in `Digest: adler32=...` on `HEAD`.
@@ -2729,14 +3434,19 @@ impl RemoteFile {
         self.inner.adler32.as_deref()
     }
 
+    /// Optional Adler-32 checksum reported by the storage door at open (alias for [`Self::adler32`]).
+    pub fn checksum(&self) -> Option<&str> {
+        self.adler32()
+    }
+
     /// Optional `ETag` validator captured when the remote file was opened.
     pub fn etag(&self) -> Option<&str> {
-        self.inner.etag.as_deref()
+        self.inner.initial_etag.as_deref()
     }
 
     /// Optional `Last-Modified` validator captured when the remote file was opened.
     pub fn last_modified(&self) -> Option<&str> {
-        self.inner.last_modified.as_deref()
+        self.inner.initial_last_modified.as_deref()
     }
 
     /// Total HTTP response body bytes pulled off the wire so far.
@@ -2752,6 +3462,16 @@ impl RemoteFile {
     /// Total number of times multi-range reads fell back to single-range requests.
     pub fn multipart_fallbacks(&self) -> u64 {
         self.inner.multipart_fallbacks.load(Ordering::Relaxed)
+    }
+
+    /// Total block-cache hits served from memory when [`RemoteOptions::block_cache_bytes`] is enabled.
+    pub fn block_cache_hits(&self) -> u64 {
+        self.inner.cache_hits.load(Ordering::Relaxed)
+    }
+
+    /// Total block-cache misses fetched from storage when [`RemoteOptions::block_cache_bytes`] is enabled.
+    pub fn block_cache_misses(&self) -> u64 {
+        self.inner.cache_misses.load(Ordering::Relaxed)
     }
 
     /// Structured classification of the most recent remote read failure on this file, cleared
@@ -2774,14 +3494,11 @@ impl RemoteFile {
 
     fn check_deadline(&self, deadline: Option<Instant>) -> Result<()> {
         if deadline.is_some_and(|dl| Instant::now() >= dl) {
-            let url = self
-                .inner
-                .cached_target
-                .lock()
-                .expect("cached_target mutex")
-                .hop
-                .sanitized();
-            let err = Error::Remote(format!("{}: operation timed out", self.inner.shown));
+            let (url, shown) = {
+                let guard = self.inner.active.lock().expect("active mutex");
+                (guard.cached_target.hop.sanitized(), guard.shown.clone())
+            };
+            let err = Error::Remote(format!("{shown}: operation timed out"));
             self.inner.client.emit(RemoteEvent::Failure {
                 url,
                 kind: RemoteFailure::Timeout,
@@ -2794,12 +3511,100 @@ impl RemoteFile {
         Ok(())
     }
 
+    /// Attempt to fail over to the next replica URL after a transport or server error on
+    /// `failed_generation`. Returns `Ok(true)` if the active replica advanced (either by this call
+    /// or concurrently by another worker), `Ok(false)` if no remaining replica is reachable, or
+    /// `Err(Error::SourceChanged)` if a reachable replica serves a different file length or
+    /// Adler-32 checksum.
+    fn try_failover(&self, failed_generation: u64, deadline: Option<Instant>) -> Result<bool> {
+        if self.inner.replica_urls.len() <= 1 {
+            return Ok(false);
+        }
+        let _failover_guard = self
+            .inner
+            .failover_lock
+            .lock()
+            .expect("failover_lock mutex");
+        let (start_idx, expected_adler32) = {
+            let active = self.inner.active.lock().expect("active mutex");
+            if active.generation != failed_generation {
+                return Ok(true);
+            }
+            (active.index + 1, active.adler32.clone())
+        };
+        if start_idx >= self.inner.replica_urls.len() {
+            return Ok(false);
+        }
+
+        for next_idx in start_idx..self.inner.replica_urls.len() {
+            self.check_deadline(deadline)?;
+            let url = &self.inner.replica_urls[next_idx];
+            match self.inner.client.open_single_replica(url, deadline) {
+                Ok((resolved, door_hop, scope, probe)) => {
+                    if probe.len != self.inner.len {
+                        self.invalidate_cache();
+                        return Err(Error::SourceChanged(format!(
+                            "{}: failover replica {} length mismatch (got {} bytes, expected {} bytes)",
+                            resolved.original, next_idx, probe.len, self.inner.len
+                        )));
+                    }
+                    if let (Some(expected), Some(got)) =
+                        (expected_adler32.as_deref(), probe.adler32.as_deref())
+                    {
+                        if got != expected {
+                            self.invalidate_cache();
+                            return Err(Error::SourceChanged(format!(
+                                "{}: failover replica {} Adler-32 checksum mismatch (got {got}, expected {expected})",
+                                resolved.original, next_idx
+                            )));
+                        }
+                    }
+                    let door_trust = scope.initial_trust();
+                    let merged_adler32 = expected_adler32.or(probe.adler32);
+                    {
+                        let mut active = self.inner.active.lock().expect("active mutex");
+                        active.generation = active.generation.wrapping_add(1);
+                        active.index = next_idx;
+                        active.shown = resolved.original;
+                        active.door_hop = door_hop;
+                        active.door_trust = door_trust;
+                        active.cached_target = CachedTarget {
+                            hop: probe.hop,
+                            trust: probe.trust,
+                        };
+                        active.scope = scope;
+                        active.etag = probe.etag;
+                        active.last_modified = probe.last_modified;
+                        active.adler32 = merged_adler32;
+                    }
+                    self.inner.spans.store(
+                        self.inner
+                            .client
+                            .inner
+                            .options
+                            .max_ranges_per_request
+                            .max(1),
+                        Ordering::Relaxed,
+                    );
+                    self.invalidate_cache();
+                    return Ok(true);
+                }
+                Err(_) => {
+                    // Replica unreachable or missing; try the next replica in the list.
+                    continue;
+                }
+            }
+        }
+        Ok(false)
+    }
+
     fn check_response_validators(
         &self,
+        active: &ActiveReplica,
         hop: &Hop,
         resp: &ureq::Response,
     ) -> std::result::Result<(), StepError> {
-        if let Some(ref expected_etag) = self.inner.etag {
+        if let Some(ref expected_etag) = active.etag {
             if let Some(got_etag) = resp.header("ETag").and_then(parse_validator_header) {
                 if got_etag != *expected_etag {
                     return Err(self.record_failure(
@@ -2808,12 +3613,12 @@ impl RemoteFile {
                         false,
                         Error::SourceChanged(format!(
                             "{}: remote file ETag changed during reading",
-                            self.inner.shown
+                            active.shown
                         )),
                     ));
                 }
             }
-        } else if let Some(ref expected_lm) = self.inner.last_modified {
+        } else if let Some(ref expected_lm) = active.last_modified {
             if let Some(got_lm) = resp
                 .header("Last-Modified")
                 .and_then(parse_validator_header)
@@ -2825,7 +3630,7 @@ impl RemoteFile {
                         false,
                         Error::SourceChanged(format!(
                             "{}: remote file Last-Modified changed during reading",
-                            self.inner.shown
+                            active.shown
                         )),
                     ));
                 }
@@ -2840,13 +3645,14 @@ impl RemoteFile {
     #[allow(clippy::result_large_err)]
     fn get_range_once(
         &self,
+        active: &ActiveReplica,
         range_header: &str,
         range_count: usize,
         requested_bytes: u64,
     ) -> std::result::Result<(Hop, HopTrust, ureq::Response), HopFailure> {
-        let strong_etag = self.inner.etag.as_deref().filter(|t| is_strong_etag(t));
-        let unmodified_since = if self.inner.etag.is_none() {
-            self.inner.last_modified.as_deref()
+        let strong_etag = active.etag.as_deref().filter(|t| is_strong_etag(t));
+        let unmodified_since = if active.etag.is_none() {
+            active.last_modified.as_deref()
         } else {
             None
         };
@@ -2855,12 +3661,12 @@ impl RemoteFile {
             follow_redirects(
                 &target.hop,
                 target.trust,
-                &self.inner.scope,
+                &active.scope,
                 |hop, hop_trust, switched_to_get| {
                     let (agent, used_proxy) = self.inner.client.agent_for_hop(hop_trust);
                     let mut req = self.inner.client.apply_headers(
                         agent.request_url("GET", &hop.0),
-                        hop_trust.headers,
+                        hop_trust,
                         switched_to_get,
                     );
                     req = req.set("Range", range_header);
@@ -2881,12 +3687,7 @@ impl RemoteFile {
             )
         };
 
-        let start = self
-            .inner
-            .cached_target
-            .lock()
-            .expect("cached_target mutex")
-            .clone();
+        let start = active.cached_target.clone();
         let res = ask(&start);
         let is_412 = matches!(
             &res,
@@ -2907,7 +3708,7 @@ impl RemoteFile {
                     ..
                 })
             );
-        let should_fallback_to_door = start.hop != self.inner.door_hop
+        let should_fallback_to_door = start.hop != active.door_hop
             && !matches!(&res, Ok((_, _, r)) if matches!(r.status(), 206 | 200))
             && !is_412
             && !is_416_changed
@@ -2915,11 +3716,10 @@ impl RemoteFile {
         if should_fallback_to_door {
             if let Err(ref fail) = res {
                 let kind = classify_ureq_error(&fail.err, fail.used_proxy);
-                let mapped = self.inner.client.format_ureq_error(
-                    &self.inner.shown,
-                    &fail.err,
-                    fail.used_proxy,
-                );
+                let mapped =
+                    self.inner
+                        .client
+                        .format_ureq_error(&active.shown, &fail.err, fail.used_proxy);
                 self.inner.client.emit(RemoteEvent::Failure {
                     url: fail.hop.sanitized(),
                     kind,
@@ -2928,18 +3728,14 @@ impl RemoteFile {
                 });
             }
             let door_target = CachedTarget {
-                hop: self.inner.door_hop.clone(),
-                trust: self.inner.door_trust,
+                hop: active.door_hop.clone(),
+                trust: active.door_trust,
             };
             let fallback = ask(&door_target);
             if !matches!(&fallback, Ok((_, _, r)) if r.status() == 206) {
-                let mut guard = self
-                    .inner
-                    .cached_target
-                    .lock()
-                    .expect("cached_target mutex");
-                if *guard == start {
-                    *guard = door_target;
+                let mut guard = self.inner.active.lock().expect("active mutex");
+                if guard.generation == active.generation && guard.cached_target == start {
+                    guard.cached_target = door_target;
                 }
             }
             return fallback;
@@ -2947,28 +3743,21 @@ impl RemoteFile {
         res
     }
 
-    fn cache_target(&self, hop: Hop, trust: HopTrust) {
-        *self
-            .inner
-            .cached_target
-            .lock()
-            .expect("cached_target mutex") = CachedTarget { hop, trust };
+    fn cache_target(&self, expected_generation: u64, hop: Hop, trust: HopTrust) {
+        let mut guard = self.inner.active.lock().expect("active mutex");
+        if guard.generation == expected_generation {
+            guard.cached_target = CachedTarget { hop, trust };
+        }
     }
 
-    fn map_hop_failure(&self, fail: HopFailure) -> StepError {
+    fn map_hop_failure(&self, shown: &str, fail: HopFailure) -> StepError {
         let retry_after = retry_after_from_ureq(&fail.err);
-        let (kind, retryable, mapped) = self.inner.client.emit_ureq_failure(
-            &fail.hop,
-            &self.inner.shown,
-            &fail.err,
-            fail.used_proxy,
-        );
-        self.set_last_failure(kind);
-        if retryable {
-            StepError::Retryable(mapped, retry_after)
-        } else {
-            StepError::Fatal(mapped)
-        }
+        let (kind, retryable, mapped) =
+            self.inner
+                .client
+                .emit_ureq_failure(&fail.hop, shown, &fail.err, fail.used_proxy);
+        self.set_last_failure(kind.clone());
+        StepError::new(mapped, retryable, retry_after, &kind)
     }
 
     fn record_failure(
@@ -2984,18 +3773,16 @@ impl RemoteFile {
             retryable,
             message: err.to_string(),
         });
-        self.set_last_failure(kind);
-        if retryable {
-            StepError::Retryable(err, None)
-        } else {
-            StepError::Fatal(err)
-        }
+        self.set_last_failure(kind.clone());
+        StepError::new(err, retryable, None, &kind)
     }
 
-    fn read_at_once(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<(), StepError> {
+    fn read_at_once(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<u64, StepError> {
+        let epoch = self.inner.cache_epoch.load(Ordering::Acquire);
+        let active = self.snapshot_active();
         let last = offset + buf.len() as u64 - 1;
         let range = format!("bytes={offset}-{last}");
-        let (to, to_trust, resp) = match self.get_range_once(&range, 1, buf.len() as u64) {
+        let (to, to_trust, resp) = match self.get_range_once(&active, &range, 1, buf.len() as u64) {
             Ok(ok) => ok,
             Err(fail) => {
                 if let Some(t) = status_416_changed_len(&fail.err, self.inner.len) {
@@ -3005,17 +3792,17 @@ impl RemoteFile {
                         false,
                         Error::SourceChanged(format!(
                             "{}: remote file length changed (HTTP 416 reports total {t}, expected {})",
-                            self.inner.shown, self.inner.len
+                            active.shown, self.inner.len
                         )),
                     ));
                 }
-                return Err(self.map_hop_failure(fail));
+                return Err(self.map_hop_failure(&active.shown, fail));
             }
         };
         let status = resp.status();
         let full_file_ok = status == 200 && offset == 0 && buf.len() as u64 == self.inner.len;
         if status == 206 || full_file_ok {
-            self.check_response_validators(&to, &resp)?;
+            self.check_response_validators(&active, &to, &resp)?;
             let mut expect_exact_eof_check = false;
             if status == 206 {
                 let Some(cr_raw) = resp.header("Content-Range") else {
@@ -3025,7 +3812,7 @@ impl RemoteFile {
                         false,
                         Error::Remote(format!(
                             "{}: missing Content-Range header on HTTP 206 for {range}",
-                            self.inner.shown
+                            active.shown
                         )),
                     ));
                 };
@@ -3044,7 +3831,7 @@ impl RemoteFile {
                                     false,
                                     Error::SourceChanged(format!(
                                         "{}: remote file shrank (Content-Range reports total {t}, requested {range})",
-                                        self.inner.shown
+                                        active.shown
                                     )),
                                 ));
                             }
@@ -3056,7 +3843,7 @@ impl RemoteFile {
                                 true,
                                 Error::Remote(format!(
                                     "{}: Content-Range mismatch for {range}: server returned bytes {got_off}..{}",
-                                    self.inner.shown,
+                                    active.shown,
                                     got_off.saturating_add(got_len)
                                 )),
                             ));
@@ -3069,7 +3856,7 @@ impl RemoteFile {
                                     false,
                                     Error::SourceChanged(format!(
                                         "{}: remote file length changed (Content-Range reports total {t}, expected {})",
-                                        self.inner.shown, self.inner.len
+                                        active.shown, self.inner.len
                                     )),
                                 ));
                             }
@@ -3084,7 +3871,7 @@ impl RemoteFile {
                                     false,
                                     Error::SourceChanged(format!(
                                         "{}: remote file length changed (Content-Range reports total {t}, requested {range})",
-                                        self.inner.shown
+                                        active.shown
                                     )),
                                 ));
                             }
@@ -3095,7 +3882,7 @@ impl RemoteFile {
                             true,
                             Error::Remote(format!(
                                 "{}: server returned unsatisfied Content-Range '{cr_raw}' on HTTP 206 for {range}",
-                                self.inner.shown
+                                active.shown
                             )),
                         ));
                     }
@@ -3106,12 +3893,12 @@ impl RemoteFile {
                             true,
                             Error::Remote(format!(
                                 "{}: invalid Content-Range header '{cr_raw}' on HTTP 206 for {range}",
-                                self.inner.shown
+                                active.shown
                             )),
                         ));
                     }
                 }
-                self.cache_target(to.clone(), to_trust);
+                self.cache_target(active.generation, to.clone(), to_trust);
             } else {
                 // Full-file HTTP 200: enforce exact length match with opened file size.
                 if let Some(cl_raw) = resp.header("Content-Length") {
@@ -3123,7 +3910,7 @@ impl RemoteFile {
                                 false,
                                 Error::SourceChanged(format!(
                                     "{}: remote file length changed (HTTP 200 Content-Length reports {cl}, expected {})",
-                                    self.inner.shown, self.inner.len
+                                    active.shown, self.inner.len
                                 )),
                             ));
                         }
@@ -3135,7 +3922,7 @@ impl RemoteFile {
                                 false,
                                 Error::Remote(format!(
                                     "{}: invalid Content-Length header on HTTP 200 for {range}",
-                                    self.inner.shown
+                                    active.shown
                                 )),
                             ));
                         }
@@ -3159,7 +3946,7 @@ impl RemoteFile {
                             false,
                             Error::SourceChanged(format!(
                                 "{}: remote file grew beyond {} bytes on HTTP 200 response",
-                                self.inner.shown, self.inner.len
+                                active.shown, self.inner.len
                             )),
                         ));
                     }
@@ -3179,11 +3966,11 @@ impl RemoteFile {
                     true,
                     Error::Remote(format!(
                         "{}: failed reading range {range} ({})",
-                        self.inner.shown, cause
+                        active.shown, cause
                     )),
                 )
             })?;
-            Ok(())
+            Ok(epoch)
         } else {
             Err(self.record_failure(
                 &to,
@@ -3191,10 +3978,168 @@ impl RemoteFile {
                 false,
                 Error::Remote(format!(
                     "{}: requested {range}, got HTTP {status} (server ignored Range header)",
-                    self.inner.shown
+                    active.shown
                 )),
             ))
         }
+    }
+
+    fn read_at_uncached(
+        &self,
+        offset: u64,
+        buf: &mut [u8],
+        deadline: Option<Instant>,
+    ) -> Result<u64> {
+        loop {
+            self.check_deadline(deadline)?;
+            let active_gen = self.active_generation();
+            let res = retry_remote(
+                &self.inner.client.inner.options.retry_delays,
+                deadline,
+                StepError::retry_after,
+                StepError::is_retryable,
+                || self.read_at_once(offset, buf),
+            );
+            match res {
+                Ok(epoch) => return Ok(epoch),
+                Err(step) => {
+                    if matches!(step.err, Error::SourceChanged(_)) {
+                        self.invalidate_cache();
+                        return Err(step.err);
+                    }
+                    if step.failover_eligible && self.try_failover(active_gen, deadline)? {
+                        continue;
+                    }
+                    return Err(step.err);
+                }
+            }
+        }
+    }
+
+    fn read_at_cached(&self, offset: u64, buf: &mut [u8], deadline: Option<Instant>) -> Result<()> {
+        let Some(ref cache_mutex) = self.inner.block_cache else {
+            return self.read_at_uncached(offset, buf, deadline).map(|_| ());
+        };
+        let block_size = self.inner.cache_block_size;
+        let block_size_u64 = block_size as u64;
+        let first_block = offset / block_size_u64;
+        let last_block = (offset + buf.len() as u64 - 1) / block_size_u64;
+        let block_count = (last_block - first_block + 1) as usize;
+
+        let mut blocks: Vec<Option<Arc<[u8]>>> = Vec::with_capacity(block_count);
+        let mut hits = 0u64;
+        {
+            let mut cache = cache_mutex.lock().expect("block_cache mutex");
+            for blk_idx in first_block..=last_block {
+                let hit = cache.get(blk_idx);
+                if hit.is_some() {
+                    hits += 1;
+                }
+                blocks.push(hit);
+            }
+        }
+        if hits > 0 {
+            self.inner.cache_hits.fetch_add(hits, Ordering::Relaxed);
+        }
+
+        // Fetch contiguous runs of missing aligned blocks in a single HTTP request per run.
+        let mut i = 0usize;
+        while i < blocks.len() {
+            if blocks[i].is_some() {
+                i += 1;
+                continue;
+            }
+            let run_start = i;
+            while i < blocks.len() && blocks[i].is_none() {
+                i += 1;
+            }
+            let run_end = i - 1;
+            let first_missing = first_block + run_start as u64;
+            let last_missing = first_block + run_end as u64;
+            let run_off = first_missing * block_size_u64;
+            let run_end_byte = last_missing
+                .saturating_add(1)
+                .saturating_mul(block_size_u64)
+                .min(self.inner.len);
+            let run_len = (run_end_byte - run_off) as usize;
+            let mut run_buf = vec![0u8; run_len];
+            let fetched_epoch = self.read_at_uncached(run_off, &mut run_buf, deadline)?;
+            let missing_count = (run_end - run_start + 1) as u64;
+            self.inner
+                .cache_misses
+                .fetch_add(missing_count, Ordering::Relaxed);
+
+            let fetched_blocks: Vec<(u64, Arc<[u8]>)> = if run_start == run_end {
+                vec![(first_missing, Arc::<[u8]>::from(run_buf))]
+            } else {
+                let mut v = Vec::with_capacity(run_end - run_start + 1);
+                let mut pos = 0usize;
+                for offset_idx in 0..=(run_end - run_start) {
+                    let take = block_size.min(run_buf.len() - pos);
+                    let arc = Arc::<[u8]>::from(&run_buf[pos..pos + take]);
+                    v.push((first_missing + offset_idx as u64, arc));
+                    pos += take;
+                }
+                v
+            };
+
+            let current_epoch = self.inner.cache_epoch.load(Ordering::Acquire);
+            if fetched_epoch == current_epoch {
+                let mut cache = cache_mutex.lock().expect("block_cache mutex");
+                for (blk_idx, ref arc) in &fetched_blocks {
+                    cache.insert_if_epoch(fetched_epoch, *blk_idx, Arc::clone(arc));
+                }
+            }
+            for (offset_idx, (_, arc)) in fetched_blocks.into_iter().enumerate() {
+                blocks[run_start + offset_idx] = Some(arc);
+            }
+        }
+
+        let mut written = 0usize;
+        for (idx, blk_opt) in blocks.into_iter().enumerate() {
+            let blk = blk_opt.expect("every requested block fetched or cached");
+            let blk_start = (first_block + idx as u64) * block_size_u64;
+            let cur_off = offset + written as u64;
+            let in_blk_start = (cur_off - blk_start) as usize;
+            let remain = buf.len() - written;
+            let take = remain.min(blk.len() - in_blk_start);
+            buf[written..written + take].copy_from_slice(&blk[in_blk_start..in_blk_start + take]);
+            written += take;
+        }
+        debug_assert_eq!(written, buf.len());
+        Ok(())
+    }
+
+    fn try_read_range_from_cache(&self, offset: u64, len: usize) -> Option<Vec<u8>> {
+        if len == 0 {
+            return Some(Vec::new());
+        }
+        let cache_mutex = self.inner.block_cache.as_ref()?;
+        if len > self.inner.cache_max_bytes {
+            return None;
+        }
+        let block_size_u64 = self.inner.cache_block_size as u64;
+        let first_block = offset / block_size_u64;
+        let last_block = (offset + len as u64 - 1) / block_size_u64;
+        let blocks = {
+            let mut cache = cache_mutex.lock().expect("block_cache mutex");
+            cache.get_all_present(first_block, last_block)?
+        };
+        self.inner
+            .cache_hits
+            .fetch_add(blocks.len() as u64, Ordering::Relaxed);
+        let mut out = vec![0u8; len];
+        let mut written = 0usize;
+        for (idx, blk) in blocks.into_iter().enumerate() {
+            let blk_start = (first_block + idx as u64) * block_size_u64;
+            let cur_off = offset + written as u64;
+            let in_blk_start = (cur_off - blk_start) as usize;
+            let remain = len - written;
+            let take = remain.min(blk.len() - in_blk_start);
+            out[written..written + take].copy_from_slice(&blk[in_blk_start..in_blk_start + take]);
+            written += take;
+        }
+        Some(out)
     }
 
     fn read_at_inner(&self, offset: u64, buf: &mut [u8], deadline: Option<Instant>) -> Result<()> {
@@ -3205,25 +4150,21 @@ impl RemoteFile {
             .checked_add(buf.len() as u64)
             .filter(|&e| e <= self.inner.len);
         if end.is_none() {
+            let shown = self.describe();
             return Err(Error::format(
                 offset,
                 format!(
-                    "read of {} bytes at byte {offset} runs past end of {} ({} bytes)",
+                    "read of {} bytes at byte {offset} runs past end of {shown} ({} bytes)",
                     buf.len(),
-                    self.inner.shown,
                     self.inner.len
                 ),
             ));
         }
         self.check_deadline(deadline)?;
-        retry_remote(
-            &self.inner.client.inner.options.retry_delays,
-            deadline,
-            StepError::retry_after,
-            StepError::is_retryable,
-            || self.read_at_once(offset, buf),
-        )
-        .map_err(StepError::into_error)
+        if self.inner.block_cache.is_some() && buf.len() <= self.inner.cache_max_bytes {
+            return self.read_at_cached(offset, buf, deadline);
+        }
+        self.read_at_uncached(offset, buf, deadline).map(|_| ())
     }
 
     fn fetch_many_once(
@@ -3260,6 +4201,7 @@ impl RemoteFile {
             return Ok(MultiOutcome::Done(vec![buf]));
         }
 
+        let active = self.snapshot_active();
         let asked_total: u64 = ranges.iter().map(|&(_, len)| len as u64).sum();
         if asked_total > self.inner.client.inner.options.max_batch_bytes {
             return Ok(MultiOutcome::TooWide);
@@ -3272,30 +4214,35 @@ impl RemoteFile {
                 .collect::<Vec<_>>()
                 .join(",")
         );
-        let (to, to_trust, resp) = match self.get_range_once(&header, ranges.len(), asked_total) {
+        let (to, to_trust, resp) = match self.get_range_once(
+            &active,
+            &header,
+            ranges.len(),
+            asked_total,
+        ) {
             Ok(ok) => ok,
             Err(fail) => {
                 if let Some(t) = status_416_changed_len(&fail.err, self.inner.len) {
                     return Err(self.record_failure(
-                        &fail.hop,
-                        RemoteFailure::UnexpectedStatus(416),
-                        false,
-                        Error::SourceChanged(format!(
-                            "{}: remote file length changed (HTTP 416 reports total {t}, expected {})",
-                            self.inner.shown, self.inner.len
-                        )),
-                    ));
+                            &fail.hop,
+                            RemoteFailure::UnexpectedStatus(416),
+                            false,
+                            Error::SourceChanged(format!(
+                                "{}: remote file length changed (HTTP 416 reports total {t}, expected {})",
+                                active.shown, self.inner.len
+                            )),
+                        ));
                 }
                 if matches!(fail.err, ureq::Error::Status(400 | 416, _)) {
                     return Ok(MultiOutcome::TooMany);
                 }
-                return Err(self.map_hop_failure(fail));
+                return Err(self.map_hop_failure(&active.shown, fail));
             }
         };
 
         let status = resp.status();
         if status == 206 || status == 200 {
-            self.check_response_validators(&to, &resp)?;
+            self.check_response_validators(&active, &to, &resp)?;
         }
 
         let boundary = resp
@@ -3321,13 +4268,13 @@ impl RemoteFile {
                                         false,
                                         Error::SourceChanged(format!(
                                             "{}: remote file length changed (multipart Content-Range reports total {t}, expected {})",
-                                            self.inner.shown, self.inner.len
+                                            active.shown, self.inner.len
                                         )),
                                     ));
                                 }
                             }
                         }
-                        self.cache_target(to.clone(), to_trust);
+                        self.cache_target(active.generation, to.clone(), to_trust);
                         parts
                     }
                     (Err(_), Some(io_err)) => {
@@ -3338,7 +4285,7 @@ impl RemoteFile {
                             true,
                             Error::Remote(format!(
                                 "{}: connection interrupted during multipart range read ({io_err})",
-                                self.inner.shown
+                                active.shown
                             )),
                         ));
                     }
@@ -3347,7 +4294,7 @@ impl RemoteFile {
                             &to,
                             RemoteFailure::Transport,
                             true,
-                            Error::Remote(format!("{}: {msg}", self.inner.shown)),
+                            Error::Remote(format!("{}: {msg}", active.shown)),
                         ));
                     }
                     (Err(_), None) => return Ok(MultiOutcome::Unsupported),
@@ -3361,7 +4308,7 @@ impl RemoteFile {
                         false,
                         Error::Remote(format!(
                             "{}: missing Content-Range header on HTTP 206 multi-range response",
-                            self.inner.shown
+                            active.shown
                         )),
                     ));
                 };
@@ -3380,7 +4327,7 @@ impl RemoteFile {
                                     false,
                                     Error::SourceChanged(format!(
                                         "{}: remote file length changed (Content-Range reports total {t}, expected {})",
-                                        self.inner.shown, self.inner.len
+                                        active.shown, self.inner.len
                                     )),
                                 ));
                             }
@@ -3394,7 +4341,7 @@ impl RemoteFile {
                             true,
                             Error::Remote(format!(
                                 "{}: invalid Content-Range header '{cr_raw}' on HTTP 206 multi-range response",
-                                self.inner.shown
+                                active.shown
                             )),
                         ));
                     }
@@ -3417,7 +4364,7 @@ impl RemoteFile {
                             false,
                             Error::SourceChanged(format!(
                                 "{}: remote file length changed (Content-Range reports total {t}, expected {})",
-                                self.inner.shown, self.inner.len
+                                active.shown, self.inner.len
                             )),
                         ));
                     }
@@ -3440,7 +4387,7 @@ impl RemoteFile {
                         true,
                         Error::Remote(format!(
                             "{}: connection interrupted during coalesced range read ({cause})",
-                            self.inner.shown
+                            active.shown
                         )),
                     )
                 })?;
@@ -3451,12 +4398,12 @@ impl RemoteFile {
                         true,
                         Error::Remote(format!(
                             "{}: coalesced range body truncated (expected {len_usize} bytes, got {})",
-                            self.inner.shown,
+                            active.shown,
                             bytes.len()
                         )),
                     ));
                 }
-                self.cache_target(to.clone(), to_trust);
+                self.cache_target(active.generation, to.clone(), to_trust);
                 vec![Part {
                     offset,
                     total,
@@ -3476,7 +4423,7 @@ impl RemoteFile {
                                 false,
                                 Error::SourceChanged(format!(
                                     "{}: remote file length changed (HTTP 200 Content-Length reports {cl}, expected {})",
-                                    self.inner.shown, self.inner.len
+                                    active.shown, self.inner.len
                                 )),
                             ));
                         }
@@ -3527,15 +4474,30 @@ impl RemoteFile {
         ranges: &[(u64, usize)],
         deadline: Option<Instant>,
     ) -> Result<MultiOutcome> {
-        self.check_deadline(deadline)?;
-        retry_remote(
-            &self.inner.client.inner.options.retry_delays,
-            deadline,
-            StepError::retry_after,
-            StepError::is_retryable,
-            || self.fetch_many_once(ranges),
-        )
-        .map_err(StepError::into_error)
+        loop {
+            self.check_deadline(deadline)?;
+            let active_gen = self.active_generation();
+            let res = retry_remote(
+                &self.inner.client.inner.options.retry_delays,
+                deadline,
+                StepError::retry_after,
+                StepError::is_retryable,
+                || self.fetch_many_once(ranges),
+            );
+            match res {
+                Ok(outcome) => return Ok(outcome),
+                Err(step) => {
+                    if matches!(step.err, Error::SourceChanged(_)) {
+                        self.invalidate_cache();
+                        return Err(step.err);
+                    }
+                    if step.failover_eligible && self.try_failover(active_gen, deadline)? {
+                        continue;
+                    }
+                    return Err(step.err);
+                }
+            }
+        }
     }
 
     fn one_at_a_time(
@@ -3603,9 +4565,10 @@ impl RemoteFile {
         let requested_bytes: u64 = ranges.iter().map(|&(_, len)| len as u64).sum();
         let url = self
             .inner
-            .cached_target
+            .active
             .lock()
-            .expect("cached_target mutex")
+            .expect("active mutex")
+            .cached_target
             .hop
             .sanitized();
         self.inner.client.emit(RemoteEvent::MultipartFallback {
@@ -3614,6 +4577,73 @@ impl RemoteFile {
             requested_bytes,
         });
         self.one_at_a_time(ranges, deadline)
+    }
+
+    fn read_ranges_uncached(
+        &self,
+        ranges: &[(u64, usize)],
+        deadline: Option<Instant>,
+    ) -> Result<Vec<Vec<u8>>> {
+        if ranges.len() <= 1 {
+            return self.one_at_a_time(ranges, deadline);
+        }
+        let limit = self.inner.spans.load(Ordering::Relaxed);
+        if limit <= 1 {
+            return if self.inner.client.inner.options.max_ranges_per_request > 1 {
+                self.fallback_one_at_a_time(ranges, deadline)
+            } else {
+                self.one_at_a_time(ranges, deadline)
+            };
+        }
+
+        let batches = chunk_ranges(
+            ranges,
+            limit,
+            self.inner.client.inner.options.max_batch_bytes,
+        );
+        let answers = run_concurrent(
+            &batches,
+            self.inner.client.inner.options.max_concurrency,
+            |batch| self.fetch_many(batch, deadline),
+        );
+        let mut out: Vec<Option<Vec<u8>>> = Vec::with_capacity(ranges.len());
+        let mut too_many_missing: Vec<usize> = Vec::new();
+        let (mut max_too_many, mut saw_unsupported) = (0usize, false);
+        for (batch, answer) in batches.iter().zip(answers) {
+            let base = out.len();
+            match answer? {
+                MultiOutcome::Done(read) => out.extend(read.into_iter().map(Some)),
+                MultiOutcome::TooMany => {
+                    max_too_many = max_too_many.max(batch.len());
+                    too_many_missing.extend(base..base + batch.len());
+                    out.extend(batch.iter().map(|_| None));
+                }
+                MultiOutcome::TooWide => out.extend(batch.iter().map(|_| None)),
+                MultiOutcome::Unsupported => {
+                    saw_unsupported = true;
+                    out.extend(batch.iter().map(|_| None));
+                }
+            }
+        }
+        if saw_unsupported {
+            self.inner.spans.store(1, Ordering::Relaxed);
+        } else if !too_many_missing.is_empty() {
+            self.step_down_missing(ranges, max_too_many, &too_many_missing, &mut out, deadline)?;
+        }
+        let remaining: Vec<usize> = (0..ranges.len()).filter(|&i| out[i].is_none()).collect();
+        if !remaining.is_empty() {
+            let asked: Vec<(u64, usize)> = remaining.iter().map(|&i| ranges[i]).collect();
+            for (idx, bytes) in remaining
+                .into_iter()
+                .zip(self.fallback_one_at_a_time(&asked, deadline)?)
+            {
+                out[idx] = Some(bytes);
+            }
+        }
+        Ok(out
+            .into_iter()
+            .map(|slot| slot.expect("every requested range filled"))
+            .collect())
     }
 
     fn step_down_missing(
@@ -3725,7 +4755,12 @@ impl ByteSource for RemoteFile {
     }
 
     fn describe(&self) -> String {
-        self.inner.shown.clone()
+        self.inner
+            .active
+            .lock()
+            .expect("active mutex")
+            .shown
+            .clone()
     }
 
     fn read_ranges(&self, ranges: &[(u64, usize)]) -> Result<Vec<Vec<u8>>> {
@@ -3738,84 +4773,59 @@ impl ByteSource for RemoteFile {
                 .checked_add(len as u64)
                 .is_none_or(|e| e > self.inner.len)
             {
+                let shown = self.describe();
                 return Err(Error::format(
                     offset,
                     format!(
-                        "read of {len} bytes at byte {offset} runs past end of {} ({} bytes)",
-                        self.inner.shown, self.inner.len
+                        "read of {len} bytes at byte {offset} runs past end of {shown} ({} bytes)",
+                        self.inner.len
                     ),
                 ));
             }
         }
-        if ranges.len() <= 1 {
-            let res = self.one_at_a_time(ranges, deadline);
-            if res.is_ok() {
-                self.clear_last_failure();
-            }
-            return res;
-        }
-        let limit = self.inner.spans.load(Ordering::Relaxed);
-        if limit <= 1 {
-            let res = if self.inner.client.inner.options.max_ranges_per_request > 1 {
-                self.fallback_one_at_a_time(ranges, deadline)
-            } else {
-                self.one_at_a_time(ranges, deadline)
-            };
-            if res.is_ok() {
-                self.clear_last_failure();
-            }
-            return res;
-        }
-
-        let batches = chunk_ranges(
-            ranges,
-            limit,
-            self.inner.client.inner.options.max_batch_bytes,
-        );
-        let answers = run_concurrent(
-            &batches,
-            self.inner.client.inner.options.max_concurrency,
-            |batch| self.fetch_many(batch, deadline),
-        );
-        let mut out: Vec<Option<Vec<u8>>> = Vec::with_capacity(ranges.len());
-        let mut too_many_missing: Vec<usize> = Vec::new();
-        let (mut max_too_many, mut saw_unsupported) = (0usize, false);
-        for (batch, answer) in batches.iter().zip(answers) {
-            let base = out.len();
-            match answer? {
-                MultiOutcome::Done(read) => out.extend(read.into_iter().map(Some)),
-                MultiOutcome::TooMany => {
-                    max_too_many = max_too_many.max(batch.len());
-                    too_many_missing.extend(base..base + batch.len());
-                    out.extend(batch.iter().map(|_| None));
+        if self.inner.block_cache.is_some() {
+            if let &[(offset, len)] = ranges {
+                let mut buf = vec![0u8; len];
+                let res = self.read_at_inner(offset, &mut buf, deadline);
+                if res.is_ok() {
+                    self.clear_last_failure();
                 }
-                MultiOutcome::TooWide => out.extend(batch.iter().map(|_| None)),
-                MultiOutcome::Unsupported => {
-                    saw_unsupported = true;
-                    out.extend(batch.iter().map(|_| None));
+                return res.map(|()| vec![buf]);
+            }
+            let mut slots: Vec<Option<Vec<u8>>> = Vec::with_capacity(ranges.len());
+            let mut missing_indices = Vec::new();
+            for (idx, &(offset, len)) in ranges.iter().enumerate() {
+                if let Some(hit) = self.try_read_range_from_cache(offset, len) {
+                    slots.push(Some(hit));
+                } else {
+                    slots.push(None);
+                    missing_indices.push(idx);
                 }
             }
-        }
-        if saw_unsupported {
-            self.inner.spans.store(1, Ordering::Relaxed);
-        } else if !too_many_missing.is_empty() {
-            self.step_down_missing(ranges, max_too_many, &too_many_missing, &mut out, deadline)?;
-        }
-        let remaining: Vec<usize> = (0..ranges.len()).filter(|&i| out[i].is_none()).collect();
-        if !remaining.is_empty() {
-            let asked: Vec<(u64, usize)> = remaining.iter().map(|&i| ranges[i]).collect();
-            for (idx, bytes) in remaining
+            if missing_indices.is_empty() {
+                self.clear_last_failure();
+                return Ok(slots
+                    .into_iter()
+                    .map(|s| s.expect("all ranges satisfied from block cache"))
+                    .collect());
+            }
+            let missing_ranges: Vec<(u64, usize)> =
+                missing_indices.iter().map(|&i| ranges[i]).collect();
+            let fetched = self.read_ranges_uncached(&missing_ranges, deadline)?;
+            for (idx, data) in missing_indices.into_iter().zip(fetched) {
+                slots[idx] = Some(data);
+            }
+            self.clear_last_failure();
+            return Ok(slots
                 .into_iter()
-                .zip(self.fallback_one_at_a_time(&asked, deadline)?)
-            {
-                out[idx] = Some(bytes);
-            }
+                .map(|s| s.expect("every requested range filled"))
+                .collect());
         }
-        self.clear_last_failure();
-        Ok(out
-            .into_iter()
-            .map(|slot| slot.expect("every requested range filled"))
-            .collect())
+        let res = self.read_ranges_uncached(ranges, deadline);
+        if res.is_ok() {
+            self.clear_last_failure();
+        }
+        res
     }
 }
 
@@ -4259,6 +5269,9 @@ mod tests {
             Some("00ff12ab")
         );
         assert_eq!(parse_adler32_digest("md5=1234"), None);
+        assert_eq!(parse_adler32_digest("adler32=+1234"), None);
+        assert_eq!(parse_adler32_digest("adler32="), None);
+        assert_eq!(parse_adler32_digest("adler32=123456789"), None);
     }
 
     #[test]
@@ -4445,5 +5458,228 @@ mod tests {
         assert_eq!(chunks[1], &ranges[2..3]);
         assert_eq!(chunks[2], &ranges[3..4]);
         assert_eq!(chunks[3], &ranges[4..5]);
+    }
+
+    #[test]
+    fn secret_string_and_credential_redact_debug() {
+        let secret = SecretString::new("SUPER_SECRET_WLCG_JWT_TOKEN_999");
+        assert_eq!(format!("{secret:?}"), "<redacted>");
+        assert!(!format!("{secret:?}").contains("SUPER_SECRET"));
+        assert_eq!(secret.expose(), "SUPER_SECRET_WLCG_JWT_TOKEN_999");
+        assert_eq!(secret.len(), "SUPER_SECRET_WLCG_JWT_TOKEN_999".len());
+        assert!(!secret.is_empty());
+
+        let cred = Credential::Bearer(secret.clone());
+        let cred_dbg = format!("{cred:?}");
+        assert!(cred_dbg.contains("<redacted>"), "{cred_dbg}");
+        assert!(!cred_dbg.contains("SUPER_SECRET"), "{cred_dbg}");
+
+        let opts = RemoteOptions::new().with_bearer_token("SUPER_SECRET_WLCG_JWT_TOKEN_999");
+        let opts_dbg = format!("{opts:?}");
+        assert!(opts_dbg.contains("<redacted>"), "{opts_dbg}");
+        assert!(!opts_dbg.contains("SUPER_SECRET"), "{opts_dbg}");
+
+        let opts_none = RemoteOptions::new().with_credential(Credential::None);
+        assert!(!opts_none.use_proxy);
+        assert!(opts_none.proxy.is_none());
+        assert!(opts_none.bearer_token.is_none());
+
+        let opts_proxy =
+            RemoteOptions::new().with_credential(Credential::Proxy(PathBuf::from("/tmp/p")));
+        assert!(opts_proxy.use_proxy);
+        assert_eq!(opts_proxy.proxy.as_deref(), Some("/tmp/p"));
+        assert!(opts_proxy.bearer_token.is_none());
+
+        let opts_bearer = RemoteOptions::new().with_credential(Credential::Bearer(secret));
+        assert!(!opts_bearer.use_proxy);
+        assert_eq!(
+            opts_bearer.bearer_token.as_ref().map(SecretString::expose),
+            Some("SUPER_SECRET_WLCG_JWT_TOKEN_999")
+        );
+    }
+
+    #[test]
+    fn wlcg_bearer_token_discovery_precedence_and_validation() {
+        let dir = std::env::temp_dir().join(format!(
+            "hep_root_bt_unit_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(SystemTime::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let xdg_dir = dir.join("xdg");
+        let tmp_dir = dir.join("tmp");
+        std::fs::create_dir_all(&xdg_dir).unwrap();
+        std::fs::create_dir_all(&tmp_dir).unwrap();
+
+        let uid = 42424u32;
+        let file_tok_path = dir.join("explicit_token");
+        let xdg_tok_path = xdg_dir.join(format!("bt_u{uid}"));
+        let tmp_tok_path = tmp_dir.join(format!("bt_u{uid}"));
+
+        std::fs::write(&file_tok_path, "  file.token.step2\r\n").unwrap();
+        std::fs::write(&xdg_tok_path, "xdg.token.step3\n").unwrap();
+        std::fs::write(&tmp_tok_path, "tmp.token.step4\n").unwrap();
+
+        // 1. $BEARER_TOKEN wins over all file sources and trims leading/trailing whitespace.
+        let t1 = discover_bearer_token_with(
+            Some("  env.token.step1 \n"),
+            Some(&file_tok_path),
+            Some(&xdg_dir),
+            Some(&tmp_dir),
+            Some(uid),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(t1.expose(), "env.token.step1");
+
+        // 2. Empty/whitespace $BEARER_TOKEN falls through to $BEARER_TOKEN_FILE.
+        let t2 = discover_bearer_token_with(
+            Some("   \n\t "),
+            Some(&file_tok_path),
+            Some(&xdg_dir),
+            Some(&tmp_dir),
+            Some(uid),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(t2.expose(), "file.token.step2");
+
+        // 3. Absent $BEARER_TOKEN_FILE falls through to $XDG_RUNTIME_DIR/bt_u<uid>.
+        let t3 = discover_bearer_token_with(None, None, Some(&xdg_dir), Some(&tmp_dir), Some(uid))
+            .unwrap()
+            .unwrap();
+        assert_eq!(t3.expose(), "xdg.token.step3");
+
+        // 4. Missing or blank $XDG_RUNTIME_DIR/bt_u<uid> falls through to /tmp/bt_u<uid>.
+        std::fs::write(&xdg_tok_path, "   \n").unwrap();
+        let t4 = discover_bearer_token_with(None, None, Some(&xdg_dir), Some(&tmp_dir), Some(uid))
+            .unwrap()
+            .unwrap();
+        assert_eq!(t4.expose(), "tmp.token.step4");
+
+        // 5. All absent -> Ok(None).
+        let missing_dir = dir.join("absent");
+        let none = discover_bearer_token_with(
+            None,
+            None,
+            Some(&missing_dir),
+            Some(&missing_dir),
+            Some(uid),
+        )
+        .unwrap();
+        assert!(none.is_none());
+
+        // 6. Explicit $BEARER_TOKEN_FILE pointing to nonexistent or empty file returns Err (no silent fallback).
+        assert!(discover_bearer_token_with(
+            None,
+            Some(&dir.join("does_not_exist")),
+            Some(&xdg_dir),
+            Some(&tmp_dir),
+            Some(uid),
+        )
+        .is_err());
+        let empty_file = dir.join("empty_token");
+        std::fs::write(&empty_file, "  \n ").unwrap();
+        assert!(discover_bearer_token_with(
+            None,
+            Some(&empty_file),
+            Some(&xdg_dir),
+            Some(&tmp_dir),
+            Some(uid),
+        )
+        .is_err());
+
+        // 7. Rejects CR/LF/control/whitespace/non-ASCII without ever echoing the token!
+        for bad in [
+            "SECRET_TOK_1\r\nX-Evil: 1",
+            "SECRET_TOK_2\nsecondline",
+            "SECRET_TOK_3\rfoo",
+            "SECRET_TOK_4\0null",
+            "SECRET_TOK_5\x07bell",
+            "SECRET_TOK_6\x0bvtab",
+            "SECRET_TOK_7\x7fdel",
+            "SECRET_TOK_8 with_space",
+            "SECRET_TOK_9_caf\u{00e9}",
+        ] {
+            let err = discover_bearer_token_with(Some(bad), None, None, None, None)
+                .unwrap_err()
+                .to_string();
+            assert!(!err.contains("SECRET_TOK"), "token leaked in error: {err}");
+            assert!(!err.contains("X-Evil"), "injected text leaked: {err}");
+        }
+
+        // 8. Rejects invalid token inside $BEARER_TOKEN_FILE without echoing its contents.
+        let bad_file = dir.join("bad_token_file");
+        std::fs::write(&bad_file, "FILE_SECRET_ABC\r\nX-Injected: yes\n").unwrap();
+        let file_err = discover_bearer_token_with(None, Some(&bad_file), None, None, None)
+            .unwrap_err()
+            .to_string();
+        assert!(
+            !file_err.contains("FILE_SECRET_ABC") && !file_err.contains("X-Injected"),
+            "file token leaked: {file_err}"
+        );
+
+        // 9. Rejects oversized token file (> 64 KiB) without unbounded allocation.
+        let huge_file = dir.join("huge_token");
+        std::fs::write(&huge_file, vec![b'A'; MAX_BEARER_TOKEN_BYTES + 128]).unwrap();
+        assert!(discover_bearer_token_with(None, Some(&huge_file), None, None, None).is_err());
+
+        // 10. On Unix, rejects symlink planted at default /tmp/bt_u<uid> location.
+        #[cfg(unix)]
+        {
+            let sym_tmp = dir.join("sym_tmp");
+            std::fs::create_dir_all(&sym_tmp).unwrap();
+            let sym_path = sym_tmp.join(format!("bt_u{uid}"));
+            std::os::unix::fs::symlink(&tmp_tok_path, &sym_path).unwrap();
+            let sym_err = discover_bearer_token_with(None, None, None, Some(&sym_tmp), Some(uid))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                sym_err.contains("not an ordinary regular file"),
+                "{sym_err}"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn block_cache_lru_eviction_and_epoch_invalidation() {
+        let mut cache = BlockCache::new(30, 10);
+        assert_eq!(cache.block_size, 10);
+
+        cache.insert_if_epoch(0, 0, Arc::from([0u8; 10]));
+        cache.insert_if_epoch(0, 1, Arc::from([1u8; 10]));
+        cache.insert_if_epoch(0, 2, Arc::from([2u8; 10]));
+        assert_eq!(cache.total_bytes, 30);
+
+        // Access block 0 so block 1 becomes least recently used.
+        assert_eq!(cache.get(0).as_deref(), Some(&[0u8; 10][..]));
+        // Inserting block 3 must evict block 1, keeping 0, 2, 3.
+        cache.insert_if_epoch(0, 3, Arc::from([3u8; 10]));
+        assert_eq!(cache.total_bytes, 30);
+        assert!(cache.get(1).is_none());
+        assert_eq!(cache.get(0).as_deref(), Some(&[0u8; 10][..]));
+        assert_eq!(cache.get(2).as_deref(), Some(&[2u8; 10][..]));
+        assert_eq!(cache.get(3).as_deref(), Some(&[3u8; 10][..]));
+
+        // Stale epoch inserts are silently ignored.
+        cache.insert_if_epoch(99, 4, Arc::from([4u8; 10]));
+        assert!(cache.get(4).is_none());
+
+        // get_all_present requires every block in the range to be present.
+        assert!(cache.get_all_present(0, 3).is_none());
+        assert_eq!(cache.get_all_present(2, 3).unwrap().len(), 2);
+
+        // Invalidation clears everything and advances epoch.
+        cache.invalidate(1);
+        assert_eq!(cache.total_bytes, 0);
+        assert!(cache.get(0).is_none());
+        cache.insert_if_epoch(0, 0, Arc::from([9u8; 10]));
+        assert!(cache.get(0).is_none(), "old epoch insert must be ignored");
+        cache.insert_if_epoch(1, 0, Arc::from([7u8; 10]));
+        assert_eq!(cache.get(0).as_deref(), Some(&[7u8; 10][..]));
     }
 }

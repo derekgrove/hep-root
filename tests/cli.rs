@@ -1055,7 +1055,7 @@ fn cli_merge_and_to_rntuple_threshold_filters_skip_and_inherit_compression() {
     assert!(rf_exc.key_at("Events").is_err());
     assert_eq!(rf_exc.tree_entries("Runs").unwrap(), 2);
 
-    // --skip-unsupported skips unmergeable tree in tree_v05.root while merging added histogram
+    // F2 schema-agnostic fast-copy now merges tree_v05.root's nested-vector/split-struct Events tree directly!
     let v05_mix = tmp.str_path("v05_mix.root");
     std::fs::copy(fixture("tree_v05.root"), &v05_mix).unwrap();
     let mut upd = hep_root::write::FileUpdater::open(&v05_mix, &write_opts(Compression::None)).unwrap();
@@ -1067,8 +1067,18 @@ fn cli_merge_and_to_rntuple_threshold_filters_skip_and_inherit_compression() {
     .unwrap();
     upd.finish().unwrap();
 
+    let out_v05_f2 = tmp.str_path("v05_f2.root");
+    let res_v05_f2 = run_cli(&["merge", &out_v05_f2, &v05_mix, &v05_mix]);
+    assert!(res_v05_f2.status.success(), "stderr: {}", stderr_str(&res_v05_f2));
+    assert!(stdout_str(&res_v05_f2).contains("1 fast-copied"), "stdout:\n{}", stdout_str(&res_v05_f2));
+    let rf_v05_f2 = RootFile::open(LocalFile::open(&out_v05_f2).unwrap()).unwrap();
+    assert_eq!(rf_v05_f2.histogram_at("h").unwrap().values(), &[8.0]);
+    assert_eq!(rf_v05_f2.tree_entries("Events").unwrap(), 20);
+
+    // With --no-fast-copy, the re-encode path cannot rebuild nested-vector/split-struct branches,
+    // so --skip-unsupported skips Events while merging the added histogram.
     let out_v05_skip = tmp.str_path("v05_skip.root");
-    let res_v05 = run_cli(&["merge", &out_v05_skip, &v05_mix, &v05_mix, "--skip-unsupported"]);
+    let res_v05 = run_cli(&["merge", &out_v05_skip, &v05_mix, &v05_mix, "--no-fast-copy", "--skip-unsupported"]);
     assert!(res_v05.status.success(), "stderr: {}", stderr_str(&res_v05));
     assert!(stdout_str(&res_v05).contains("skipped:     1"), "stdout:\n{}", stdout_str(&res_v05));
     let rf_v05 = RootFile::open(LocalFile::open(&out_v05_skip).unwrap()).unwrap();

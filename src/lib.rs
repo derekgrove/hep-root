@@ -104,8 +104,8 @@ pub use objects::{classify, ObjectKind};
 pub use profile::{Profile, Profile2D, Profile3D, ProfileBins, ProfileErrorMode};
 #[cfg(feature = "remote")]
 pub use remote::{
-    AnySource, HeadInfo, RemoteClient, RemoteEvent, RemoteFailure, RemoteFile, RemoteObserver,
-    RemoteOptions, RemoteScheme, ResolvedUrl,
+    AnySource, Credential, HeadInfo, RemoteClient, RemoteEvent, RemoteFailure, RemoteFile, RemoteObserver,
+    RemoteOptions, RemoteScheme, ResolvedUrl, SecretString,
 };
 pub use rntuple::{FieldData, RNTuple, RNTupleBatches, RNTupleStorageReport};
 pub use roofit::{

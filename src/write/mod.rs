@@ -61,7 +61,7 @@ pub use objects::{Efficiency, Named, ObjString, Parameter, ParameterValue};
 pub use profile::Profile;
 pub use streaming::{FileWriter, RNTupleStream, TreeWriter};
 pub use tree::{BranchKind, BranchSpec, Column, Tree};
-pub use update::FileUpdater;
+pub use update::{CycleSpec, FileUpdater};
 
 /// Where the 32-bit file layout ends: ROOT's `kStartBigFile` (`2_000_000_000`), where ROOT and [`FileWriter`]
 /// switch to 64-bit positions.
@@ -96,7 +96,8 @@ pub enum WriteError {
     Io(#[from] std::io::Error),
 }
 
-/// File-level writer options: UUID, timestamp, compression codec, basket size, and 64-bit file threshold.
+/// File-level writer options: UUID, timestamp, compression codec, basket size, 64-bit file threshold,
+/// compression parallelism, and `TTree` cluster flushing.
 ///
 /// With both `uuid` and `time` given the output is a function of the content alone, byte for byte.
 #[derive(Debug, Clone)]
@@ -114,6 +115,13 @@ pub struct Options {
     /// Byte offset at which the writer upgrades the file layout to 64-bit `TFile`/`TKey`/`TDirectory`/`TFree`
     /// records (default `2_000_000_000`, ROOT's `kStartBigFile`).
     pub large_file_threshold: u64,
+    /// Worker threads used for parallel `TTree` basket compression (`0` = automatic via
+    /// `available_parallelism()`, capped at 8; `1` = single-threaded inline compression).
+    pub compression_threads: usize,
+    /// `TTree` cluster flush interval in entries (`0` = legacy per-branch basket flush with ROOT's default
+    /// `fAutoFlush = -30_000_000`; positive `N` = flush all branches synchronously every `N` entries and record
+    /// `fAutoFlush = N` in the written `TTree` header). Negative values are rejected with [`WriteError::Invalid`].
+    pub auto_flush: i64,
 }
 
 impl Default for Options {
@@ -124,7 +132,24 @@ impl Default for Options {
             compression: Compression::None,
             basket_size: DEFAULT_BASKET_SIZE,
             large_file_threshold: MAX_FILE_SIZE,
+            compression_threads: 0,
+            auto_flush: 0,
         }
+    }
+}
+
+impl Options {
+    /// Set the worker thread count for parallel `TTree` basket compression (`0` = auto, `1` = single-threaded).
+    pub fn with_compression_threads(mut self, threads: usize) -> Self {
+        self.compression_threads = threads;
+        self
+    }
+
+    /// Set the `TTree` cluster flush interval in entries (`0` = legacy per-branch flush, positive `N` = aligned
+    /// clusters of `N` entries with `fAutoFlush = N`).
+    pub fn with_auto_flush(mut self, auto_flush: i64) -> Self {
+        self.auto_flush = auto_flush;
+        self
     }
 }
 
@@ -336,8 +361,19 @@ pub(crate) fn checked_threshold(options: &Options) -> Result<u64, WriteError> {
     Ok(options.large_file_threshold)
 }
 
-/// Upfront validation of file-level options (`TFile` key name, `TDatime`, compression setting, and
-/// `large_file_threshold`) before creating or truncating any output file.
+/// Validate that `options.auto_flush >= 0` (`0` = legacy per-branch flush, positive = entries per cluster).
+pub(crate) fn checked_auto_flush(options: &Options) -> Result<i64, WriteError> {
+    if options.auto_flush < 0 {
+        return Err(WriteError::Invalid(format!(
+            "auto_flush {} must be >= 0 (0 = legacy per-branch flushing, positive = entries per cluster)",
+            options.auto_flush
+        )));
+    }
+    Ok(options.auto_flush)
+}
+
+/// Upfront validation of file-level options (`TFile` key name, `TDatime`, compression setting,
+/// `large_file_threshold`, and `auto_flush`) before creating or truncating any output file.
 pub(crate) fn validate_file_options(file_name: &str, options: &Options) -> Result<(u32, i32, u64), WriteError> {
     check_key("TFile", file_name, "")?;
     let dt = datime(options.time.unwrap_or_else(|| {
@@ -345,6 +381,7 @@ pub(crate) fn validate_file_options(file_name: &str, options: &Options) -> Resul
     }))?;
     let setting = options.compression.effective_setting()?;
     let threshold = checked_threshold(options)?;
+    let _ = checked_auto_flush(options)?;
     Ok((dt, setting, threshold))
 }
 
@@ -596,6 +633,19 @@ mod tests {
         );
         assert!(matches!(
             checked_threshold(&Options { large_file_threshold: MAX_FILE_SIZE + 1, ..Options::default() }),
+            Err(WriteError::Invalid(_))
+        ));
+    }
+
+    #[test]
+    fn options_builders_and_auto_flush_validation() {
+        let o = Options::default().with_compression_threads(4).with_auto_flush(1000);
+        assert_eq!(o.compression_threads, 4);
+        assert_eq!(o.auto_flush, 1000);
+        assert_eq!(checked_auto_flush(&o).unwrap(), 1000);
+        assert_eq!(checked_auto_flush(&Options::default()).unwrap(), 0);
+        assert!(matches!(
+            checked_auto_flush(&Options::default().with_auto_flush(-1)),
             Err(WriteError::Invalid(_))
         ));
     }

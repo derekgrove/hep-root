@@ -653,7 +653,8 @@ fn merge_trees_fast_copy_all_codecs_and_reencode_fallback() {
     assert_eq!(rep_comp.trees_reencoded, 1);
     verify_rich_merged(&open_mem(buf_comp.into_inner()), 80);
 
-    // Embedded basket fixture fallback: embedded_basket.root has in-record baskets -> must fall back cleanly!
+    // Embedded basket fixture: F2 schema-agnostic fast copy materializes embedded baskets onto disk
+    // compressed with the target codec instead of needing full row-by-row re-encoding.
     let emb1 = fixture("embedded_basket.root");
     let emb2 = fixture("embedded_basket.root");
     let orig_t = emb1.tree("Events").unwrap();
@@ -666,8 +667,8 @@ fn merge_trees_fast_copy_all_codecs_and_reencode_fallback() {
     )
     .unwrap();
     assert_eq!(rep_emb.trees_merged, 1);
-    assert_eq!(rep_emb.trees_fast_copied, 0);
-    assert_eq!(rep_emb.trees_reencoded, 1);
+    assert_eq!(rep_emb.trees_fast_copied, 1);
+    assert_eq!(rep_emb.trees_reencoded, 0);
     let out_emb = open_mem(buf_emb.into_inner());
     let merged_t = out_emb.tree("Events").unwrap();
     assert_eq!(merged_t.entries, orig_t.entries * 2);
@@ -1233,9 +1234,9 @@ fn merge_committed_fixtures_write_reference_and_all_five_codecs() {
     )
     .unwrap();
     assert_eq!(rep.files_merged, 5);
-    assert_eq!(rep.trees_merged, 2); // Events + Empty
-    assert_eq!(rep.trees_fast_copied, 0);
-    assert_eq!(rep.trees_reencoded, 2);
+    assert_eq!(rep.trees_merged, 2); // Events (re-encoded to Zstd) + Empty (0 baskets, fast-copied)
+    assert_eq!(rep.trees_fast_copied, 1);
+    assert_eq!(rep.trees_reencoded, 1);
 
     let out = open_mem(buf.into_inner());
     let merged_ev = out.tree("Events").unwrap();
@@ -2300,6 +2301,333 @@ fn merge_300_local_files_bounded_fds_and_streaming_fold() {
     assert_eq!(ids, (0..300i32).collect::<Vec<_>>());
 
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn merge_reencode_streams_via_branch_batches_fetching_each_basket_once() {
+    // 8 branches > LRU basket cache capacity (6), 10,000 entries/file, 16 KiB baskets (~5 baskets/branch),
+    // tiny unaligned tree_batch_entries (100) -> BranchBatches aligns to cluster/basket boundaries and
+    // fetches every on-disk basket of BOTH input files at most once.
+    const N_BRANCHES: usize = 8;
+    const N_PER_FILE: usize = 10_000;
+
+    let make_file = |seed: i64| -> Vec<u8> {
+        let mut opts = fixed_write_opts(Compression::None);
+        opts.basket_size = 16_384;
+        let specs: Vec<BranchSpec> = (0..N_BRANCHES)
+            .map(|b| BranchSpec::new(format!("b{b}"), BranchKind::Scalar(Kind::I64)))
+            .collect();
+        let mut fw = FileWriter::new(Cursor::new(Vec::new()), "batch.root", &opts).unwrap();
+        let mut tw = fw.create_tree("", "Events", "batch", specs).unwrap();
+        let cols: Vec<Column> = (0..N_BRANCHES)
+            .map(|b| {
+                Column::I64(
+                    (0..N_PER_FILE)
+                        .map(|i| seed * 1_000_000 + (b as i64) * 100_000 + i as i64)
+                        .collect(),
+                )
+            })
+            .collect();
+        tw.fill_batch(&cols).unwrap();
+        tw.finish().unwrap();
+        fw.finish().unwrap().into_inner()
+    };
+
+    let raw1 = make_file(1);
+    let raw2 = make_file(2);
+    let inputs = [
+        open_mem(raw1),
+        open_mem(raw2),
+    ];
+    inputs[0].set_basket_cache_capacity(6);
+    inputs[1].set_basket_cache_capacity(6);
+
+    let basket_spans = |rf: &RootFile<MemorySource>| -> Vec<(u64, u64)> {
+        let t = rf.tree("Events").unwrap();
+        let mut spans = Vec::new();
+        for b in &t.branches {
+            let wb = b.write_basket as usize;
+            assert!(wb >= 3, "branch {} should have multiple baskets, got {wb}", b.name);
+            for i in 0..wb {
+                spans.push((b.basket_seek[i] as u64, b.basket_bytes[i] as u64));
+            }
+        }
+        spans
+    };
+    let spans1 = basket_spans(&inputs[0]);
+    let spans2 = basket_spans(&inputs[1]);
+
+    inputs[0].source().trace_ranges(true);
+    inputs[1].source().trace_ranges(true);
+
+    let merge_opts = MergeOptions::default()
+        .with_compression(Compression::None)
+        .with_fast_tree_copy(false)
+        .with_tree_batch_entries(100);
+    let (out_cur, rep) = merge_sources(&inputs, Cursor::new(Vec::new()), "merged.root", &merge_opts).unwrap();
+    assert_eq!(rep.trees_merged, 1);
+    assert_eq!(rep.trees_reencoded, 1);
+    assert_eq!(rep.trees_fast_copied, 0);
+
+    for (idx, (rf, spans)) in inputs.iter().zip([&spans1, &spans2]).enumerate() {
+        let trace = rf.source().stats().ranges;
+        for &(seek, len) in spans {
+            let end = seek + len;
+            let hits = trace
+                .iter()
+                .filter(|r| r.offset < end && seek < r.offset + r.length)
+                .count();
+            assert_eq!(hits, 1, "input {idx} basket [{seek}..{end}) fetched {hits} times (expected 1)");
+        }
+    }
+
+    let out = open_mem(out_cur.into_inner());
+    let ot = out.tree("Events").unwrap();
+    assert_eq!(ot.entries, (N_PER_FILE * 2) as i64);
+    for b in 0..N_BRANCHES {
+        let got = out
+            .read_range(ot.branch(&format!("b{b}")).unwrap(), 0, ot.entries)
+            .unwrap()
+            .to_i64_vec()
+            .unwrap();
+        assert_eq!(got.len(), N_PER_FILE * 2);
+        assert_eq!(got[0], 1_000_000 + (b as i64) * 100_000);
+        assert_eq!(got[N_PER_FILE - 1], 1_000_000 + (b as i64) * 100_000 + (N_PER_FILE as i64 - 1));
+        assert_eq!(got[N_PER_FILE], 2_000_000 + (b as i64) * 100_000);
+        assert_eq!(got[N_PER_FILE * 2 - 1], 2_000_000 + (b as i64) * 100_000 + (N_PER_FILE as i64 - 1));
+    }
+}
+
+#[test]
+fn merge_rntuples_sealed_zero_recompress_and_fallbacks() {
+    fn build_schema(reordered: bool) -> RNTupleSchema {
+        let rec = FieldSpec::record(
+            "Hit",
+            vec![("x", FieldSpec::F64), ("tag", FieldSpec::String)],
+        );
+        let mut s = RNTupleSchema::new().with_description("sealed test");
+        if reordered {
+            s.add_field("rec", rec);
+            s.add_field("opt", FieldSpec::optional(FieldSpec::I32));
+            s.add_field("arr", FieldSpec::array(3, FieldSpec::I16));
+            s.add_field("vv", FieldSpec::vector(FieldSpec::vector(FieldSpec::F64)));
+            s.add_field("rv", FieldSpec::rvec(FieldSpec::I32));
+            s.add_field("pt", FieldSpec::vector(FieldSpec::F32));
+            s.add_field("label", FieldSpec::String);
+            s.add_field("flag", FieldSpec::Bool);
+            s.add_field("id", FieldSpec::I64);
+        } else {
+            s.add_field("id", FieldSpec::I64);
+            s.add_field("flag", FieldSpec::Bool);
+            s.add_field("label", FieldSpec::String);
+            s.add_field("pt", FieldSpec::vector(FieldSpec::F32));
+            s.add_field("rv", FieldSpec::rvec(FieldSpec::I32));
+            s.add_field("vv", FieldSpec::vector(FieldSpec::vector(FieldSpec::F64)));
+            s.add_field("arr", FieldSpec::array(3, FieldSpec::I16));
+            s.add_field("opt", FieldSpec::optional(FieldSpec::I32));
+            s.add_field("rec", rec);
+        }
+        s
+    }
+
+    let make_rntuple = |base: i64, n_clusters: usize, per_cluster: usize, comp: Compression, reordered: bool| -> Vec<u8> {
+        let mut fw = FileWriter::new(Cursor::new(Vec::new()), "nt.root", &fixed_write_opts(comp)).unwrap();
+        let nt_opts = RNTupleWriteOptions::default()
+            .with_compression(comp)
+            .with_page_size(256)
+            .with_cluster_entries(per_cluster as u64);
+        let mut stream = fw.create_rntuple("", "Events", build_schema(reordered), nt_opts).unwrap();
+        for c in 0..n_clusters {
+            for j in 0..per_cluster {
+                let k = base + (c * per_cluster + j) as i64;
+                let v_id = EntryValue::I64(k);
+                let v_flag = EntryValue::Bool(k % 2 == 0);
+                let v_label = EntryValue::String(format!("evt_{k:04}_payload_compressible_aaaa"));
+                let v_pt = EntryValue::List(
+                    (0..((k.unsigned_abs() % 4) as usize))
+                        .map(|m| EntryValue::F32(k as f32 + m as f32 * 0.5))
+                        .collect(),
+                );
+                let v_rv = EntryValue::List(vec![EntryValue::I32(k as i32), EntryValue::I32((k * 2) as i32)]);
+                let v_vv = EntryValue::List(vec![EntryValue::List(vec![
+                    EntryValue::F64(k as f64),
+                    EntryValue::F64(k as f64 + 0.25),
+                ])]);
+                let v_arr = EntryValue::List(vec![
+                    EntryValue::I16(k as i16),
+                    EntryValue::I16((k + 1) as i16),
+                    EntryValue::I16((k + 2) as i16),
+                ]);
+                let v_opt = if k % 3 == 0 {
+                    EntryValue::Option(None)
+                } else {
+                    EntryValue::Option(Some(Box::new(EntryValue::I32(k as i32 * 10))))
+                };
+                let v_rec = EntryValue::Record(vec![
+                    EntryValue::F64(k as f64 * 1.5),
+                    EntryValue::String(format!("hit_{k}")),
+                ]);
+                if reordered {
+                    stream
+                        .fill(&[v_rec, v_opt, v_arr, v_vv, v_rv, v_pt, v_label, v_flag, v_id])
+                        .unwrap();
+                } else {
+                    stream
+                        .fill(&[v_id, v_flag, v_label, v_pt, v_rv, v_vv, v_arr, v_opt, v_rec])
+                        .unwrap();
+                }
+            }
+        }
+        stream.finish().unwrap();
+        fw.finish().unwrap().into_inner()
+    };
+
+    // 1. TargetCompression::Inherit with DIFFERENT input codecs (Zlib(6) + Zstd(5)):
+    //    sealed-page merge MUST copy raw compressed page payloads byte-for-byte without re-encoding!
+    let raw_a = make_rntuple(0, 2, 40, Compression::Zlib(6), false);
+    let raw_b = make_rntuple(1000, 2, 30, Compression::Zstd(5), false);
+    let rf_a = open_mem(raw_a.clone());
+    let rf_b = open_mem(raw_b.clone());
+    let nt_a = rf_a.rntuple_at("Events").unwrap();
+    let nt_b = rf_b.rntuple_at("Events").unwrap();
+    assert_eq!(nt_a.clusters.len(), 2);
+    assert_eq!(nt_b.clusters.len(), 2);
+
+    let (merged_cur, rep) = merge_sources(
+        &[rf_a, rf_b],
+        Cursor::new(Vec::new()),
+        "sealed_inherit.root",
+        &MergeOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(rep.rntuples_merged, 1);
+    let merged_bytes = merged_cur.into_inner();
+    let rf_out = open_mem(merged_bytes.clone());
+    let nt_out = rf_out.rntuple_at("Events").unwrap();
+    assert_eq!(nt_out.entries, 140);
+    assert_eq!(nt_out.clusters.len(), 4);
+
+    // Assert every single page payload byte-for-byte matches its source input (proving zero decompression/re-encoding)!
+    let rf_a_check = open_mem(raw_a.clone());
+    let rf_b_check = open_mem(raw_b.clone());
+    let nt_a_check = rf_a_check.rntuple_at("Events").unwrap();
+    let nt_b_check = rf_b_check.rntuple_at("Events").unwrap();
+    let mut compressed_pages_verified = 0usize;
+    for (out_ci, (src_bytes, src_nt, src_ci, expected_comp)) in [
+        (&raw_a, &nt_a_check, 0usize, 106u32),
+        (&raw_a, &nt_a_check, 1usize, 106u32),
+        (&raw_b, &nt_b_check, 0usize, 505u32),
+        (&raw_b, &nt_b_check, 1usize, 505u32),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        for col_id in 0..nt_out.columns.len() {
+            let out_comp = nt_out.clusters[out_ci].compression(col_id);
+            let src_comp = src_nt.clusters[src_ci].compression(col_id);
+            assert_eq!(out_comp, src_comp, "cluster {out_ci} col {col_id} compression");
+            assert_eq!(out_comp, expected_comp, "cluster {out_ci} col {col_id} expected codec");
+            let out_pages = nt_out.clusters[out_ci].pages(col_id);
+            let src_pages = src_nt.clusters[src_ci].pages(col_id);
+            assert_eq!(out_pages.len(), src_pages.len());
+            for (op, sp) in out_pages.iter().zip(src_pages) {
+                assert_eq!(op.elements, sp.elements);
+                assert_eq!(op.checksum, sp.checksum);
+                assert_eq!(op.locator.size, sp.locator.size);
+                let total_len = op.locator.size as usize + if op.checksum { 8 } else { 0 };
+                let o_slice = &merged_bytes[op.locator.offset as usize..op.locator.offset as usize + total_len];
+                let s_slice = &src_bytes[sp.locator.offset as usize..sp.locator.offset as usize + total_len];
+                assert_eq!(o_slice, s_slice, "sealed page payload must be copied verbatim byte-for-byte");
+                compressed_pages_verified += 1;
+            }
+        }
+    }
+    assert!(compressed_pages_verified >= 20);
+
+    // Verify all decoded values across all 140 entries match inputs A + B!
+    for fname in ["id", "flag", "label", "pt", "rv", "vv", "arr", "opt", "rec"] {
+        let mut expected = rf_a_check.read_field(&nt_a_check, fname, 0, 80).unwrap();
+        let part_b = rf_b_check.read_field(&nt_b_check, fname, 0, 60).unwrap();
+        // Verify first 80 and last 60 separately
+        assert_eq!(rf_out.read_field(&nt_out, fname, 0, 80).unwrap(), expected, "field {fname} [0..80)");
+        assert_eq!(rf_out.read_field(&nt_out, fname, 80, 140).unwrap(), part_b, "field {fname} [80..140)");
+        let _ = &mut expected;
+    }
+
+    // 2. TargetCompression::Fixed matching codec family (Zlib(9) inputs under Fixed(Zlib(1))) -> sealed copy preserves 109!
+    let raw_z1 = make_rntuple(0, 1, 50, Compression::Zlib(9), false);
+    let raw_z2 = make_rntuple(100, 1, 50, Compression::Zlib(9), false);
+    let (z_cur, _) = merge_sources(
+        &[open_mem(raw_z1.clone()), open_mem(raw_z2.clone())],
+        Cursor::new(Vec::new()),
+        "sealed_fixed.root",
+        &MergeOptions::default().with_compression(Compression::Zlib(1)),
+    )
+    .unwrap();
+    let z_out = open_mem(z_cur.into_inner());
+    let z_nt = z_out.rntuple_at("Events").unwrap();
+    assert_eq!(z_nt.clusters[0].compression(0), 109, "matching codec family must preserve raw Zlib(9) sealed pages");
+    assert_eq!(z_nt.clusters[1].compression(0), 109);
+
+    // 3. TargetCompression::Fixed mismatched codec (Zlib+Zstd -> Fixed(Lz4(1))) -> falls back to decode+re-encode (401)!
+    let (lz4_cur, _) = merge_sources(
+        &[open_mem(raw_a.clone()), open_mem(raw_b.clone())],
+        Cursor::new(Vec::new()),
+        "fallback_lz4.root",
+        &MergeOptions::default().with_compression(Compression::Lz4(1)),
+    )
+    .unwrap();
+    let lz4_out = open_mem(lz4_cur.into_inner());
+    let lz4_nt = lz4_out.rntuple_at("Events").unwrap();
+    assert_eq!(lz4_nt.entries, 140);
+    for c in &lz4_nt.clusters {
+        assert_eq!(c.compression(0), 401, "mismatched Fixed codec must re-encode to LZ4");
+    }
+    assert_eq!(
+        lz4_out.read_field(&lz4_nt, "id", 0, 80).unwrap(),
+        rf_a_check.read_field(&nt_a_check, "id", 0, 80).unwrap()
+    );
+    assert_eq!(
+        lz4_out.read_field(&lz4_nt, "id", 80, 140).unwrap(),
+        rf_b_check.read_field(&nt_b_check, "id", 0, 60).unwrap()
+    );
+
+    // 4. Reordered top-level fields -> falls back to decode+re-encode cleanly!
+    let raw_reord = make_rntuple(500, 1, 25, Compression::Zlib(6), true);
+    let (reord_cur, _) = merge_sources(
+        &[open_mem(raw_a.clone()), open_mem(raw_reord.clone())],
+        Cursor::new(Vec::new()),
+        "fallback_reord.root",
+        &MergeOptions::default(),
+    )
+    .unwrap();
+    let reord_out = open_mem(reord_cur.into_inner());
+    let reord_nt = reord_out.rntuple_at("Events").unwrap();
+    assert_eq!(reord_nt.entries, 105);
+    assert_eq!(
+        reord_out
+            .read_field(&reord_nt, "id", 80, 105)
+            .unwrap()
+            .into_values()
+            .unwrap()
+            .to_i64_vec()
+            .unwrap(),
+        (500..525i64).collect::<Vec<_>>()
+    );
+
+    // 5. Corrupt page checksum in sealed-eligible input -> returns Err(Error::Format), never silently copies!
+    let mut bad_a = raw_a.clone();
+    let p0 = nt_a_check.clusters[0].pages(0)[0];
+    assert!(p0.checksum);
+    bad_a[p0.locator.offset as usize] ^= 0x01;
+    let err = merge_sources(
+        &[open_mem(bad_a), open_mem(raw_b)],
+        Cursor::new(Vec::new()),
+        "corrupt.root",
+        &MergeOptions::default(),
+    )
+    .unwrap_err();
+    assert!(matches!(err, Error::Format { .. }), "corrupt sealed page must return Error::Format, got {err:?}");
 }
 
 

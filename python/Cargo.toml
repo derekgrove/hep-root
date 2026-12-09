@@ -17,6 +17,11 @@ name = "_hep_root"
 crate-type = ["cdylib"]
 
 [dependencies]
-hep-root = { path = "..", features = ["remote"] }
+hep-root = { path = "..", features = ["remote", "cli"] }
 pyo3 = { version = "0.30.1", features = ["abi3-py311"] }
 numpy = "0.30.0"
+
+[profile.release]
+lto = "thin"
+codegen-units = 1
+strip = "symbols"

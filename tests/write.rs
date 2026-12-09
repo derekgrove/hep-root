@@ -727,3 +727,50 @@ fn directory_write_file_leaves_existing_target_untouched_on_failure() {
 
     std::fs::remove_dir_all(&dir).unwrap();
 }
+
+#[test]
+fn directory_auto_flush_and_parallel_compression_are_aligned_and_deterministic() {
+    let n = 3_500usize;
+    let xs: Vec<f64> = (0..n).map(|i| i as f64 * 0.25).collect();
+    let ys: Vec<i32> = (0..n).map(|i| (i as i32) * 3 - 500).collect();
+    let zs: Vec<f32> = (0..n).map(|i| (i % 19) as f32 * 0.5).collect();
+    let mut top = Directory::new();
+    top.add_tree(Tree::new(
+        "aligned",
+        vec![
+            ("x".into(), Column::F64(xs.clone())),
+            ("y".into(), Column::I32(ys.clone())),
+            ("z".into(), Column::F32(zs.clone())),
+        ],
+    ))
+    .unwrap();
+
+    // Negative auto_flush is refused.
+    assert!(matches!(
+        top.to_bytes("bad.root", &fixed().with_auto_flush(-10)),
+        Err(WriteError::Invalid(_))
+    ));
+
+    // Positive auto_flush = 1000 produces aligned clusters and byte-identical output for threads = 1 vs 4.
+    let mut opts1 = fixed().with_auto_flush(1000).with_compression_threads(1);
+    opts1.compression = Compression::Zlib(1);
+    let mut opts4 = fixed().with_auto_flush(1000).with_compression_threads(4);
+    opts4.compression = Compression::Zlib(1);
+
+    let b1 = top.to_bytes("aligned.root", &opts1).unwrap();
+    let b4 = top.to_bytes("aligned.root", &opts4).unwrap();
+    assert_eq!(b1, b4, "compression_threads = 1 vs 4 must be byte-identical");
+
+    let file = open(b4);
+    let tree = file.tree("aligned").unwrap();
+    assert_eq!(tree.entries, n as i64);
+    assert_eq!(tree.auto_flush, 1000);
+    let ranges: Vec<_> = tree.cluster_ranges(1).collect();
+    assert_eq!(ranges, vec![0..1000, 1000..2000, 2000..3000, 3000..3500]);
+    for br in &tree.branches {
+        assert_eq!(br.write_basket, 4, "branch {}", br.name);
+        assert_eq!(&br.basket_entry[..=4], &[0, 1000, 2000, 3000, 3500], "branch {}", br.name);
+    }
+    let got_x = file.read_range(tree.branch("x").unwrap(), 0, n as i64).unwrap();
+    assert_eq!(got_x.bytes, xs.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<u8>>());
+}

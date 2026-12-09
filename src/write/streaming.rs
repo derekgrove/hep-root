@@ -12,9 +12,9 @@ use super::histogram::Histogram;
 use super::objects::{Efficiency, Named, ObjString, Parameter, OBJ_STRING_TITLE};
 use super::profile::Profile;
 use super::tree::{
-    append_entry_offsets, basket_header, basket_header_with_cycle, basket_key_len, encode_tree_record, push_le_as_be,
-    push_tstring, validate_branch_specs, validate_column_refs, BranchRecordMeta, BranchSpec, Column, PlacedBasket, Tree,
-    ValidatedSpecs,
+    append_entry_offsets, basket_header, basket_header_with_ver, basket_key_len, basket_key_len_for,
+    encode_tree_record, push_le_as_be, push_tstring, validate_branch_specs, validate_column_refs, BranchRecordMeta,
+    BranchSpec, Column, PlacedBasket, Tree, ValidatedSpecs,
 };
 use super::update::FileUpdater;
 use super::{
@@ -617,11 +617,14 @@ pub struct FileWriter<W> {
     setting: i32,
     basket_size: usize,
     large_file_threshold: u64,
+    compression_threads: usize,
+    auto_flush: i64,
     hard_limit: Option<u64>,
     single_basket_flat_trees: bool,
     pos: u64,
     is_large: bool,
     needs_ext_streamer: bool,
+    extra_streamers: Option<RawStreamerList>,
     top_kl: usize,
     top_names: Vec<u8>,
     dirs: Vec<DirNode>,
@@ -713,11 +716,14 @@ impl<W: Write + Seek> FileWriter<W> {
             setting,
             basket_size,
             large_file_threshold,
+            compression_threads: options.compression_threads,
+            auto_flush: options.auto_flush,
             hard_limit,
             single_basket_flat_trees,
             pos,
             is_large,
             needs_ext_streamer: false,
+            extra_streamers: None,
             top_kl,
             top_names: names_buf.0,
             dirs: vec![root_dir],
@@ -952,10 +958,48 @@ impl<W: Write + Seek> FileWriter<W> {
     }
 
     /// Write an already-encoded (compressed or raw) `TBasket` payload directly to the stream with a freshly written
-    /// `TKey` + `TBasket` header pointing at the new file position, without decompressing or recompressing the payload.
+    /// 64-bit (v1004) `TKey` + `TBasket` header pointing at the new file position, without decompressing or
+    /// recompressing the payload.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn write_raw_basket_payload(
         &mut self,
+        branch: &str,
+        tree: &str,
+        pdir: u64,
+        cycle: i16,
+        buffer_size: usize,
+        nev_buf_size: i32,
+        nev_buf: usize,
+        first_entry: u64,
+        obj_len: usize,
+        last: usize,
+        raw_payload: &[u8],
+    ) -> Result<PlacedBasket, WriteError> {
+        self.write_raw_basket_payload_with_ver(
+            true,
+            branch,
+            tree,
+            pdir,
+            cycle,
+            buffer_size,
+            nev_buf_size,
+            nev_buf,
+            first_entry,
+            obj_len,
+            last,
+            raw_payload,
+        )
+    }
+
+    /// Write an already-encoded (compressed or raw) `TBasket` payload directly to the stream with either a
+    /// 32-bit (v4, `is_large == false`) or 64-bit (v1004, `is_large == true`) `TKey` + `TBasket` header.
+    ///
+    /// Preserving v4 vs v1004 preserves `fKeylen` so raw payloads with internal `fKeylen`-relative offsets
+    /// (e.g. entry-offset tables or streamed object references) remain valid without re-encoding.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn write_raw_basket_payload_with_ver(
+        &mut self,
+        is_large: bool,
         branch: &str,
         tree: &str,
         pdir: u64,
@@ -974,7 +1018,7 @@ impl<W: Write + Seek> FileWriter<W> {
                 raw_payload.len()
             )));
         }
-        let keylen = basket_key_len(branch, tree);
+        let keylen = basket_key_len_for(is_large, branch, tree);
         if keylen > i16::MAX as usize {
             return Err(WriteError::Invalid(format!(
                 "tree {tree:?}: branch {branch:?} basket key header exceeds {}",
@@ -995,7 +1039,8 @@ impl<W: Write + Seek> FileWriter<W> {
             .ok_or_else(|| WriteError::Invalid(format!("tree {tree:?}: branch {branch:?} raw basket tot_bytes overflow")))?;
         self.room(nbytes)?;
         let at = self.pos;
-        let hdr = basket_header_with_cycle(
+        let hdr = basket_header_with_ver(
+            is_large,
             nbytes,
             obj_len,
             self.dt,
@@ -1009,12 +1054,57 @@ impl<W: Write + Seek> FileWriter<W> {
             nev_buf_size,
             nev_buf,
             last,
-        );
+        )?;
         self.writer.write_all(&hdr)?;
         self.writer.write_all(raw_payload)?;
         self.pos += nbytes as u64;
         self.update_large();
         Ok(PlacedBasket { seek: at, nbytes, tot_bytes, first_entry })
+    }
+
+    /// Parse incoming `TStreamerInfo` `TList` bytes (with `TBuffer` displacement `origin`) and merge any
+    /// additional `(class, version)` entries and schema rules into the `StreamerInfo` written by [`Self::finish`].
+    pub(crate) fn merge_streamer_infos(&mut self, data: &[u8], origin: usize) -> Result<(), WriteError> {
+        let incoming = RawStreamerList::parse(data, origin)?;
+        match &mut self.extra_streamers {
+            Some(existing) => existing.merge_from(&incoming),
+            None => self.extra_streamers = Some(incoming),
+        }
+        Ok(())
+    }
+
+    /// Ensure directory `dir` exists and return its on-disk `fSeekDir` (`pdir`) offset.
+    pub(crate) fn dir_seek(&mut self, dir: &str) -> Result<u64, WriteError> {
+        let dir_id = self.ensure_dir(dir)?;
+        Ok(self.dirs[dir_id].seek_dir)
+    }
+
+    /// Write an arbitrary pre-serialized object record into directory `dir` under key `(class, name, title)`.
+    ///
+    /// Computes the exact output `TKey` header length (`key_len`) and passes it to `build_record(key_len)` so
+    /// the caller can compute `TBuffer` class/object back-reference displacements relative to the output key.
+    pub(crate) fn add_raw_object(
+        &mut self,
+        dir: &str,
+        class: &str,
+        name: &str,
+        title: &str,
+        build_record: impl FnOnce(usize) -> Result<Vec<u8>, WriteError>,
+    ) -> Result<(), WriteError> {
+        check_name(name, class)?;
+        check_key(class, name, title)?;
+        let dir_id = self.ensure_dir(dir)?;
+        if self.dirs[dir_id].names.contains(name) {
+            return Err(WriteError::Invalid(format!(
+                "{class} {name:?}: the directory already holds an item of that name"
+            )));
+        }
+        let (is_large, kl, pdir) = self.next_object_key_info(dir_id, class, name, title)?;
+        let record = build_record(kl)?;
+        let key = self.write_object_raw(is_large, class, name, title, pdir, &record)?;
+        self.claim_in_dir(dir_id, name, class)?;
+        self.dirs[dir_id].keys.push(key);
+        Ok(())
     }
 
     /// Add a histogram to directory `dir` (`""` for the top directory).
@@ -1169,6 +1259,7 @@ impl<W: Write + Seek> FileWriter<W> {
             )));
         }
         let fits_single_basket = self.single_basket_flat_trees
+            && self.auto_flush == 0
             && tree.is_all_scalar()
             && tree
                 .columns
@@ -1217,7 +1308,7 @@ impl<W: Write + Seek> FileWriter<W> {
                 })
                 .collect();
             let (is_large, kl, pdir) = self.next_object_key_info(dir_id, "TTree", &tree.name, &tree.title)?;
-            let record = encode_tree_record(&tree.name, &tree.title, n as u64, &metas, kl, self.setting);
+            let record = encode_tree_record(&tree.name, &tree.title, n as u64, &metas, kl, self.setting, 0);
             let key = self.write_object_raw(is_large, "TTree", &tree.name, &tree.title, pdir, &record)?;
             self.claim_in_dir(dir_id, &tree.name, "tree")?;
             self.dirs[dir_id].keys.push(key);
@@ -1258,6 +1349,8 @@ impl<W: Write + Seek> FileWriter<W> {
         let validated = validate_branch_specs(name, title, &branches)?;
         let pdir = self.dirs[dir_id].seek_dir;
         let basket_size = self.basket_size;
+        let compression_threads = self.compression_threads;
+        let auto_flush = self.auto_flush;
         let states = branches
             .iter()
             .enumerate()
@@ -1265,6 +1358,7 @@ impl<W: Write + Seek> FileWriter<W> {
                 is_counter: validated.is_counter[i],
                 max_count: 0,
                 counter_idx: validated.counter_idx[i],
+                basket_size: None,
                 buf: Vec::new(),
                 entry_offsets: Vec::new(),
                 nev_buf: 0,
@@ -1282,7 +1376,10 @@ impl<W: Write + Seek> FileWriter<W> {
             validated,
             states,
             entries: 0,
+            entries_in_cluster: 0,
             basket_size,
+            compression_threads,
+            auto_flush,
             poisoned: false,
         })
     }
@@ -1331,6 +1428,7 @@ impl<W: Write + Seek> FileWriter<W> {
         self.finish_rntuple_anchor(dir_id, name, title, anchor)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn finish_tree_record(
         &mut self,
         dir_id: usize,
@@ -1339,9 +1437,10 @@ impl<W: Write + Seek> FileWriter<W> {
         entries: u64,
         metas: &[BranchRecordMeta<'_>],
         uses_branch_element: bool,
+        auto_flush: i64,
     ) -> Result<(), WriteError> {
         let (is_large, kl, pdir) = self.next_object_key_info(dir_id, "TTree", name, title)?;
-        let record = encode_tree_record(name, title, entries, metas, kl, self.setting);
+        let record = encode_tree_record(name, title, entries, metas, kl, self.setting, auto_flush);
         let key = self.write_object_raw(is_large, "TTree", name, title, pdir, &record)?;
         if uses_branch_element {
             self.needs_ext_streamer = true;
@@ -1369,11 +1468,18 @@ impl<W: Write + Seek> FileWriter<W> {
         self.dirs[0].seek_keys = top_seek_keys;
         self.dirs[0].nbytes_keys = top_nbytes_keys;
 
-        // 2. Write StreamerInfo (re-based if its key is 64-bit).
+        // 2. Write StreamerInfo (re-based if its key is 64-bit, merging any extra incoming StreamerInfos).
         let seek_info = self.pos;
         let si_is_large = self.use_large_key(seek_info, BEGIN as u64);
         let si_kl = key_len_for(si_is_large, "TList", "StreamerInfo", "Doubly linked list");
-        let si_bytes = streamer_info_bytes(self.needs_ext_streamer, si_kl)?;
+        let si_bytes = if let Some(extra) = self.extra_streamers.take() {
+            let base = if self.needs_ext_streamer { STREAMER_INFO_EXT } else { STREAMER_INFO };
+            let mut merged = RawStreamerList::parse(base, 64)?;
+            merged.merge_from(&extra);
+            std::borrow::Cow::Owned(merged.encode(si_kl))
+        } else {
+            streamer_info_bytes(self.needs_ext_streamer, si_kl)?
+        };
         self.write_object_raw(si_is_large, "TList", "StreamerInfo", "Doubly linked list", BEGIN as u64, &si_bytes)?;
         let nbytes_info = (self.pos - seek_info) as u32;
 
@@ -1558,15 +1664,30 @@ impl<W: Write + Seek> RNTupleStream<'_, W> {
 // Streaming TreeWriter<'a, W>
 // ---------------------------------------------------------------------------
 
+/// Maximum number of ready baskets buffered in one parallel compression wave.
+const MAX_PARALLEL_BASKETS_PER_WAVE: usize = 64;
+/// Maximum total uncompressed payload bytes buffered in one parallel compression wave.
+const MAX_PARALLEL_BASKET_WAVE_BYTES: usize = 16 * 1024 * 1024;
+
 pub(crate) enum TreeTarget<'a, W> {
     Writer(&'a mut FileWriter<W>),
     Updater(&'a mut FileUpdater<W>),
+}
+
+impl<W> TreeTarget<'_, W> {
+    fn compression(&self) -> Compression {
+        match self {
+            TreeTarget::Writer(fw) => fw.compression,
+            TreeTarget::Updater(fu) => fu.compression(),
+        }
+    }
 }
 
 pub(crate) struct BranchStreamState {
     pub(crate) is_counter: bool,
     pub(crate) max_count: i32,
     pub(crate) counter_idx: Option<usize>,
+    pub(crate) basket_size: Option<usize>,
     pub(crate) buf: Vec<u8>,
     pub(crate) entry_offsets: Vec<usize>,
     pub(crate) nev_buf: usize,
@@ -1574,11 +1695,36 @@ pub(crate) struct BranchStreamState {
     pub(crate) baskets: Vec<PlacedBasket>,
 }
 
+struct PendingBasket {
+    branch_idx: usize,
+    last: usize,
+    nev_buf: usize,
+    first_entry: u64,
+    buffer_size: usize,
+    nev_buf_size: i32,
+    payload: Vec<u8>,
+}
+
+struct CompressedBasket {
+    branch_idx: usize,
+    last: usize,
+    nev_buf: usize,
+    first_entry: u64,
+    buffer_size: usize,
+    nev_buf_size: i32,
+    obj_len: usize,
+    packed: Vec<u8>,
+}
+
 /// Streaming multi-basket `TTree` writer created by [`FileWriter::create_tree`] or [`FileUpdater::create_tree`].
 ///
 /// Call [`TreeWriter::fill_batch`] one or more times to append rows; each branch's basket is flushed automatically
-/// to the underlying stream whenever its uncompressed size reaches [`Options::basket_size`]. Call
-/// [`TreeWriter::finish`] to flush remaining baskets and write the `TTree` metadata record.
+/// whenever its uncompressed size reaches its target basket size (defaulting to [`Options::basket_size`],
+/// overridable per branch via [`TreeWriter::set_branch_basket_size`]). When [`Options::auto_flush`] is positive,
+/// all branches are additionally flushed synchronously every `auto_flush` entries so clusters align on disk and
+/// `TTree::fAutoFlush` is recorded. When compression is enabled and multiple baskets flush together, baskets are
+/// compressed in parallel across [`Options::compression_threads`] in deterministic order before being written
+/// sequentially. Call [`TreeWriter::finish`] to flush remaining baskets and write the `TTree` metadata record.
 #[must_use = "call finish() to flush remaining baskets and write the TTree metadata"]
 pub struct TreeWriter<'a, W> {
     pub(crate) target: TreeTarget<'a, W>,
@@ -1590,11 +1736,18 @@ pub struct TreeWriter<'a, W> {
     pub(crate) validated: ValidatedSpecs,
     pub(crate) states: Vec<BranchStreamState>,
     pub(crate) entries: u64,
+    pub(crate) entries_in_cluster: u64,
     pub(crate) basket_size: usize,
+    pub(crate) compression_threads: usize,
+    pub(crate) auto_flush: i64,
     pub(crate) poisoned: bool,
 }
 
 impl<W: Write + Seek> TreeWriter<'_, W> {
+    fn effective_branch_basket_size(&self, idx: usize) -> usize {
+        self.states[idx].basket_size.unwrap_or(self.basket_size)
+    }
+
     fn check_not_poisoned(&self) -> Result<(), WriteError> {
         if self.poisoned {
             return Err(WriteError::Invalid(format!(
@@ -1605,8 +1758,20 @@ impl<W: Write + Seek> TreeWriter<'_, W> {
         Ok(())
     }
 
+    /// Override the target uncompressed basket size (`TBranch::fBasketSize`) for branch `branch_name`.
+    ///
+    /// A `basket_size` of `0` resets the branch to [`DEFAULT_BASKET_SIZE`].
+    pub fn set_branch_basket_size(&mut self, branch_name: &str, basket_size: usize) -> Result<&mut Self, WriteError> {
+        self.check_not_poisoned()?;
+        let Some(idx) = self.specs.iter().position(|s| s.name == branch_name) else {
+            return Err(WriteError::Invalid(format!("tree {:?}: unknown branch {branch_name:?}", self.name)));
+        };
+        self.states[idx].basket_size = Some(if basket_size == 0 { DEFAULT_BASKET_SIZE } else { basket_size });
+        Ok(self)
+    }
+
     /// Append a batch of rows (one [`Column`] per declared [`BranchSpec`], in order), flushing baskets
-    /// automatically when they reach `basket_size`.
+    /// automatically when they reach their target basket size (and at cluster boundaries when `auto_flush > 0`).
     pub fn fill_batch(&mut self, columns: &[Column]) -> Result<(), WriteError> {
         let refs: Vec<&Column> = columns.iter().collect();
         self.fill_batch_refs(&refs)
@@ -1623,19 +1788,100 @@ impl<W: Write + Seek> TreeWriter<'_, W> {
             return Err(WriteError::Invalid(format!("tree {:?}: entry count overflows i64", self.name)));
         }
 
-        let bsize = self.basket_size;
+        let auto_flush = self.auto_flush;
         let res = (|| -> Result<(), WriteError> {
-            for (i, col) in columns.iter().enumerate() {
-                if self.states[i].is_counter && batch_max_counts[i] > self.states[i].max_count {
-                    self.states[i].max_count = batch_max_counts[i];
-                }
-                if let Some(width) = self.specs[i].kind.fixed_entry_width() {
-                    self.append_fixed_column(i, col, n, width, bsize)?;
-                } else {
-                    self.append_variable_column(i, col, n, bsize)?;
+            for (i, &max_c) in batch_max_counts.iter().enumerate() {
+                if self.states[i].is_counter && max_c > self.states[i].max_count {
+                    self.states[i].max_count = max_c;
                 }
             }
-            self.entries += n as u64;
+
+            let mut pending: Vec<PendingBasket> = Vec::new();
+            let mut pending_bytes: usize = 0;
+
+            if auto_flush > 0 {
+                let cluster_cap = auto_flush as u64;
+                let mut var_byte_offsets = vec![0usize; columns.len()];
+                let mut row_cursor = 0usize;
+                while row_cursor < n {
+                    let rem_in_cluster = cluster_cap.saturating_sub(self.entries_in_cluster);
+                    let take = (n - row_cursor).min(usize::try_from(rem_in_cluster).unwrap_or(usize::MAX));
+                    let row_end = row_cursor + take;
+                    let base_entry = self.entries;
+                    for (i, col) in columns.iter().enumerate() {
+                        let bsize = self.effective_branch_basket_size(i);
+                        if let Some(width) = self.specs[i].kind.fixed_entry_width() {
+                            self.append_fixed_column_range(
+                                i,
+                                col,
+                                row_cursor,
+                                row_end,
+                                base_entry,
+                                width,
+                                bsize,
+                                &mut pending,
+                                &mut pending_bytes,
+                            )?;
+                        } else {
+                            self.append_variable_column_range(
+                                i,
+                                col,
+                                row_cursor,
+                                row_end,
+                                base_entry,
+                                &mut var_byte_offsets[i],
+                                bsize,
+                                &mut pending,
+                                &mut pending_bytes,
+                            )?;
+                        }
+                    }
+                    self.entries += take as u64;
+                    self.entries_in_cluster += take as u64;
+                    row_cursor = row_end;
+                    if self.entries_in_cluster >= cluster_cap {
+                        for i in 0..self.specs.len() {
+                            self.stage_branch_basket(i, &mut pending, &mut pending_bytes)?;
+                        }
+                        self.flush_pending_baskets(&mut pending, &mut pending_bytes)?;
+                        self.entries_in_cluster = 0;
+                    }
+                }
+                self.flush_pending_baskets(&mut pending, &mut pending_bytes)?;
+            } else {
+                let base_entry = self.entries;
+                for (i, col) in columns.iter().enumerate() {
+                    let bsize = self.effective_branch_basket_size(i);
+                    if let Some(width) = self.specs[i].kind.fixed_entry_width() {
+                        self.append_fixed_column_range(
+                            i,
+                            col,
+                            0,
+                            n,
+                            base_entry,
+                            width,
+                            bsize,
+                            &mut pending,
+                            &mut pending_bytes,
+                        )?;
+                    } else {
+                        let mut val_offset = 0usize;
+                        self.append_variable_column_range(
+                            i,
+                            col,
+                            0,
+                            n,
+                            base_entry,
+                            &mut val_offset,
+                            bsize,
+                            &mut pending,
+                            &mut pending_bytes,
+                        )?;
+                    }
+                }
+                self.flush_pending_baskets(&mut pending, &mut pending_bytes)?;
+                self.entries += n as u64;
+            }
             Ok(())
         })();
         if res.is_err() {
@@ -1644,41 +1890,64 @@ impl<W: Write + Seek> TreeWriter<'_, W> {
         res
     }
 
-    fn append_fixed_column(&mut self, idx: usize, col: &Column, n: usize, width: usize, bsize: usize) -> Result<(), WriteError> {
+    #[allow(clippy::too_many_arguments)]
+    fn append_fixed_column_range(
+        &mut self,
+        idx: usize,
+        col: &Column,
+        row_start: usize,
+        row_end: usize,
+        base_entry: u64,
+        width: usize,
+        bsize: usize,
+        pending: &mut Vec<PendingBasket>,
+        pending_bytes: &mut usize,
+    ) -> Result<(), WriteError> {
         let max_entries_by_obj = (MAX_OBJECT_SIZE / width).min(i32::MAX as usize).max(1);
         let target_entries = (bsize / width).max(1).min(max_entries_by_obj);
-        let mut cursor = 0usize;
-        while cursor < n {
+        let mut cursor = row_start;
+        while cursor < row_end {
             if self.states[idx].nev_buf == 0 {
-                self.states[idx].first_entry = self.entries + cursor as u64;
+                self.states[idx].first_entry = base_entry + (cursor - row_start) as u64;
             }
             let room_in_basket = target_entries.saturating_sub(self.states[idx].nev_buf);
             if room_in_basket == 0 {
-                self.flush_branch(idx)?;
+                self.stage_branch_basket(idx, pending, pending_bytes)?;
                 continue;
             }
-            let take = (n - cursor).min(room_in_basket);
+            let take = (row_end - cursor).min(room_in_basket);
             col.append_fixed_range(cursor, cursor + take, &mut self.states[idx].buf);
             self.states[idx].nev_buf += take;
             cursor += take;
             if self.states[idx].nev_buf >= target_entries {
-                self.flush_branch(idx)?;
+                self.stage_branch_basket(idx, pending, pending_bytes)?;
             }
         }
         Ok(())
     }
 
-    fn append_variable_column(&mut self, idx: usize, col: &Column, n: usize, bsize: usize) -> Result<(), WriteError> {
-        let mut val_offset = 0usize;
+    #[allow(clippy::too_many_arguments)]
+    fn append_variable_column_range(
+        &mut self,
+        idx: usize,
+        col: &Column,
+        row_start: usize,
+        row_end: usize,
+        base_entry: u64,
+        val_offset: &mut usize,
+        bsize: usize,
+        pending: &mut Vec<PendingBasket>,
+        pending_bytes: &mut usize,
+    ) -> Result<(), WriteError> {
         let mut tmp_entry = Vec::new();
-        for row in 0..n {
+        for row in row_start..row_end {
             tmp_entry.clear();
             match col {
                 Column::Counted { kind, counts, values, .. } => {
                     let width = kind.size();
                     let bytes = counts[row] * width;
-                    push_le_as_be(&mut tmp_entry, &values[val_offset..val_offset + bytes], width);
-                    val_offset += bytes;
+                    push_le_as_be(&mut tmp_entry, &values[*val_offset..*val_offset + bytes], width);
+                    *val_offset += bytes;
                 }
                 Column::Vector { kind, counts, values } => {
                     let width = kind.size();
@@ -1692,8 +1961,8 @@ impl<W: Write + Seek> TreeWriter<'_, W> {
                     tmp_entry.extend_from_slice(&((byte_count as u32) | BYTE_COUNT).to_be_bytes());
                     tmp_entry.extend_from_slice(&10u16.to_be_bytes());
                     tmp_entry.extend_from_slice(&(count as i32).to_be_bytes());
-                    push_le_as_be(&mut tmp_entry, &values[val_offset..val_offset + bytes], width);
-                    val_offset += bytes;
+                    push_le_as_be(&mut tmp_entry, &values[*val_offset..*val_offset + bytes], width);
+                    *val_offset += bytes;
                 }
                 Column::StdString(rows) | Column::TString(rows) => {
                     push_tstring(&mut tmp_entry, &rows[row]);
@@ -1716,7 +1985,7 @@ impl<W: Write + Seek> TreeWriter<'_, W> {
                         push_tstring(&mut tmp_entry, s);
                     }
                 }
-                _ => unreachable!("append_variable_column called on fixed column"),
+                _ => unreachable!("append_variable_column_range called on fixed column"),
             }
 
             if tmp_entry.len().saturating_add(12) > MAX_OBJECT_SIZE {
@@ -1729,10 +1998,10 @@ impl<W: Write + Seek> TreeWriter<'_, W> {
             let next_nev = self.states[idx].nev_buf + 1;
             let projected = self.states[idx].buf.len() + tmp_entry.len() + 4 * (next_nev + 2);
             if self.states[idx].nev_buf > 0 && projected > MAX_OBJECT_SIZE {
-                self.flush_branch(idx)?;
+                self.stage_branch_basket(idx, pending, pending_bytes)?;
             }
             if self.states[idx].nev_buf == 0 {
-                self.states[idx].first_entry = self.entries + row as u64;
+                self.states[idx].first_entry = base_entry + (row - row_start) as u64;
             }
             let off = self.states[idx].buf.len();
             self.states[idx].entry_offsets.push(off);
@@ -1741,48 +2010,168 @@ impl<W: Write + Seek> TreeWriter<'_, W> {
 
             let current_size = self.states[idx].buf.len() + 4 * (self.states[idx].nev_buf + 2);
             if current_size >= bsize {
-                self.flush_branch(idx)?;
+                self.stage_branch_basket(idx, pending, pending_bytes)?;
             }
         }
         Ok(())
     }
 
-    fn flush_branch(&mut self, idx: usize) -> Result<(), WriteError> {
+    fn stage_branch_basket(
+        &mut self,
+        idx: usize,
+        pending: &mut Vec<PendingBasket>,
+        pending_bytes: &mut usize,
+    ) -> Result<(), WriteError> {
         if self.states[idx].nev_buf == 0 {
             return Ok(());
         }
         let branch = &self.specs[idx].name;
+        let keylen = basket_key_len(branch, &self.name);
         let nev_buf_size = self.specs[idx].kind.basket_nev_buf_size();
         let is_var = self.specs[idx].kind.is_variable();
         let st = &mut self.states[idx];
+        let mut payload = std::mem::take(&mut st.buf);
+        let last = keylen + payload.len();
+        if is_var {
+            append_entry_offsets(&mut payload, &st.entry_offsets, keylen);
+            st.entry_offsets.clear();
+        }
+        if payload.len() > MAX_OBJECT_SIZE {
+            return Err(WriteError::Invalid(format!(
+                "tree {:?}: branch {branch:?} basket takes {} bytes; a basket holds at most {MAX_OBJECT_SIZE}",
+                self.name,
+                payload.len()
+            )));
+        }
+        let nev_buf = st.nev_buf;
+        let first_entry = st.first_entry;
+        let buffer_size = st.basket_size.unwrap_or(self.basket_size);
+        st.nev_buf = 0;
+        *pending_bytes = pending_bytes.saturating_add(payload.len());
+        pending.push(PendingBasket {
+            branch_idx: idx,
+            last,
+            nev_buf,
+            first_entry,
+            buffer_size,
+            nev_buf_size,
+            payload,
+        });
+        if pending.len() >= MAX_PARALLEL_BASKETS_PER_WAVE || *pending_bytes >= MAX_PARALLEL_BASKET_WAVE_BYTES {
+            self.flush_pending_baskets(pending, pending_bytes)?;
+        }
+        Ok(())
+    }
+
+    fn flush_pending_baskets(
+        &mut self,
+        pending: &mut Vec<PendingBasket>,
+        pending_bytes: &mut usize,
+    ) -> Result<(), WriteError> {
+        if pending.is_empty() {
+            return Ok(());
+        }
+        let batch = std::mem::take(pending);
+        let total_bytes = std::mem::take(pending_bytes);
+        let compression = self.target.compression();
+        if !compression.is_compressed() {
+            for pb in batch {
+                let obj_len = pb.payload.len();
+                self.write_encoded_basket(
+                    pb.branch_idx,
+                    pb.buffer_size,
+                    pb.nev_buf_size,
+                    pb.nev_buf,
+                    pb.first_entry,
+                    obj_len,
+                    pb.last,
+                    &pb.payload,
+                )?;
+            }
+            return Ok(());
+        }
+
+        let threads = self.compression_threads;
+        let compressed: Vec<CompressedBasket> = crate::parallel::try_map_indexed_owned(
+            threads,
+            total_bytes,
+            batch,
+            move |_, pb| -> Result<CompressedBasket, WriteError> {
+                let obj_len = pb.payload.len();
+                let packed = match compress::pack(&pb.payload, compression, compress::COMPRESS_ABOVE) {
+                    std::borrow::Cow::Owned(v) => v,
+                    std::borrow::Cow::Borrowed(_) => pb.payload,
+                };
+                Ok(CompressedBasket {
+                    branch_idx: pb.branch_idx,
+                    last: pb.last,
+                    nev_buf: pb.nev_buf,
+                    first_entry: pb.first_entry,
+                    buffer_size: pb.buffer_size,
+                    nev_buf_size: pb.nev_buf_size,
+                    obj_len,
+                    packed,
+                })
+            },
+        )?;
+
+        for cb in compressed {
+            self.write_encoded_basket(
+                cb.branch_idx,
+                cb.buffer_size,
+                cb.nev_buf_size,
+                cb.nev_buf,
+                cb.first_entry,
+                cb.obj_len,
+                cb.last,
+                &cb.packed,
+            )?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn write_encoded_basket(
+        &mut self,
+        branch_idx: usize,
+        buffer_size: usize,
+        nev_buf_size: i32,
+        nev_buf: usize,
+        first_entry: u64,
+        obj_len: usize,
+        last: usize,
+        encoded_payload: &[u8],
+    ) -> Result<(), WriteError> {
+        let branch = &self.specs[branch_idx].name;
         let placed = match &mut self.target {
-            TreeTarget::Writer(fw) => fw.write_basket_bytes(
+            TreeTarget::Writer(fw) => fw.write_raw_basket_payload(
                 branch,
                 &self.name,
                 self.pdir,
-                self.basket_size,
+                0,
+                buffer_size,
                 nev_buf_size,
-                st.nev_buf,
-                st.first_entry,
-                &st.buf,
-                is_var.then_some(st.entry_offsets.as_slice()),
+                nev_buf,
+                first_entry,
+                obj_len,
+                last,
+                encoded_payload,
             )?,
-            TreeTarget::Updater(fu) => fu.write_basket_bytes(
+            TreeTarget::Updater(fu) => fu.write_raw_basket_payload(
                 branch,
                 &self.name,
                 self.pdir,
-                self.basket_size,
+                0,
+                buffer_size,
                 nev_buf_size,
-                st.nev_buf,
-                st.first_entry,
-                &st.buf,
-                is_var.then_some(st.entry_offsets.as_slice()),
+                nev_buf,
+                first_entry,
+                obj_len,
+                last,
+                encoded_payload,
             )?,
         };
-        st.baskets.push(placed);
-        st.buf.clear();
-        st.entry_offsets.clear();
-        st.nev_buf = 0;
+        self.states[branch_idx].baskets.push(placed);
         Ok(())
     }
 
@@ -1877,9 +2266,12 @@ impl<W: Write + Seek> TreeWriter<'_, W> {
     /// Flush any remaining buffered baskets and write the `TTree` metadata record and key to the file.
     pub fn finish(mut self) -> Result<(), WriteError> {
         self.check_not_poisoned()?;
+        let mut pending: Vec<PendingBasket> = Vec::new();
+        let mut pending_bytes: usize = 0;
         for i in 0..self.specs.len() {
-            self.flush_branch(i)?;
+            self.stage_branch_basket(i, &mut pending, &mut pending_bytes)?;
         }
+        self.flush_pending_baskets(&mut pending, &mut pending_bytes)?;
         let uses_elem = self.specs.iter().any(|s| s.kind.uses_branch_element());
         let metas: Vec<BranchRecordMeta<'_>> = self
             .specs
@@ -1889,15 +2281,19 @@ impl<W: Write + Seek> TreeWriter<'_, W> {
                 name: &spec.name,
                 kind: &spec.kind,
                 baskets: &st.baskets,
-                basket_size: self.basket_size,
+                basket_size: st.basket_size.unwrap_or(self.basket_size),
                 is_counter: st.is_counter,
                 max_count: st.max_count,
                 counter_idx: st.counter_idx,
             })
             .collect();
         match self.target {
-            TreeTarget::Writer(fw) => fw.finish_tree_record(self.dir_id, &self.name, &self.title, self.entries, &metas, uses_elem),
-            TreeTarget::Updater(fu) => fu.finish_tree_record(self.dir_id, &self.name, &self.title, self.entries, &metas, uses_elem),
+            TreeTarget::Writer(fw) => {
+                fw.finish_tree_record(self.dir_id, &self.name, &self.title, self.entries, &metas, uses_elem, self.auto_flush)
+            }
+            TreeTarget::Updater(fu) => {
+                fu.finish_tree_record(self.dir_id, &self.name, &self.title, self.entries, &metas, uses_elem, self.auto_flush)
+            }
         }
     }
 }
@@ -2106,5 +2502,59 @@ mod tests {
             tfree_payload(&[(over, 100)], false),
             Err(WriteError::TooLarge { bytes, .. }) if bytes == over
         ));
+    }
+
+    #[test]
+    fn raw_object_dir_seek_merge_streamers_and_v4_raw_basket_helpers() {
+        let opts = Options { time: Some(1_795_700_525), uuid: Some([0x44; 16]), ..Options::default() };
+        let mut fw = FileWriter::new(IoCursor::new(Vec::new()), "raw_helpers.root", &opts).unwrap();
+
+        // 1. dir_seek returns BEGIN (100) for top dir and creates + resolves nested subdirs consistently.
+        assert_eq!(fw.dir_seek("").unwrap(), BEGIN as u64);
+        assert_eq!(fw.dir_seek("/").unwrap(), BEGIN as u64);
+        let sub_seek = fw.dir_seek("nested/sub").unwrap();
+        assert!(sub_seek > BEGIN as u64);
+        assert_eq!(fw.dir_seek("nested/sub").unwrap(), sub_seek);
+
+        // 2. merge_streamer_infos parses incoming StreamerInfo (STREAMER_INFO_EXT has ROOT::RNTuple + TEfficiency)
+        //    even when needs_ext_streamer is false, and merges cleanly into finish().
+        fw.merge_streamer_infos(STREAMER_INFO_EXT, 64).unwrap();
+
+        // 3. add_raw_object passes exact key_len to build_record, writes the object, and enforces unique names.
+        let named = Named::new("raw_item", "raw title");
+        let mut observed_kl = 0usize;
+        fw.add_raw_object("nested/sub", "TNamed", "raw_item", "raw title", |kl| {
+            observed_kl = kl;
+            Ok(named.record())
+        })
+        .unwrap();
+        assert_eq!(observed_kl, key_len_for(false, "TNamed", "raw_item", "raw title"));
+        assert!(matches!(
+            fw.add_raw_object("nested/sub", "TNamed", "raw_item", "dup", |_| Ok(named.record())),
+            Err(WriteError::Invalid(_))
+        ));
+
+        // 4. write_raw_basket_payload_with_ver supports both v4 (32-bit) and v1004 (64-bit) basket headers.
+        let raw_payload = [0x11u8, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88];
+        let kl_v4 = basket_key_len_for(false, "x", "t");
+        let placed_v4 = fw
+            .write_raw_basket_payload_with_ver(false, "x", "t", sub_seek, 1, 32_000, 8, 1, 0, raw_payload.len(), kl_v4 + raw_payload.len(), &raw_payload)
+            .unwrap();
+        let kl_v1004 = basket_key_len_for(true, "x", "t");
+        let placed_v1004 = fw
+            .write_raw_basket_payload_with_ver(true, "x", "t", sub_seek, 2, 32_000, 8, 1, 1, raw_payload.len(), kl_v1004 + raw_payload.len(), &raw_payload)
+            .unwrap();
+        assert_eq!(placed_v1004.nbytes - placed_v4.nbytes, 8);
+
+        let bytes = fw.finish().unwrap().into_inner();
+        let k_v4 = crate::file::parse_key(&mut Cursor::new(&bytes[placed_v4.seek as usize..], placed_v4.seek)).unwrap();
+        let k_v1004 = crate::file::parse_key(&mut Cursor::new(&bytes[placed_v1004.seek as usize..], placed_v1004.seek)).unwrap();
+        assert_eq!((k_v4.version, k_v4.key_len as usize, k_v4.seek_pdir), (4, kl_v4, sub_seek));
+        assert_eq!((k_v1004.version, k_v1004.key_len as usize, k_v1004.seek_pdir), (1004, kl_v1004, sub_seek));
+
+        let rf = crate::RootFile::open(crate::source::MemorySource(bytes)).unwrap();
+        assert_eq!(rf.named_at("nested/sub/raw_item").unwrap().title, "raw title");
+        assert!(rf.streamer_infos().unwrap().iter().any(|si| si.class == "ROOT::RNTuple" && si.version == 2));
+        assert!(rf.streamer_infos().unwrap().iter().any(|si| si.class == "TEfficiency" && si.version == 2));
     }
 }

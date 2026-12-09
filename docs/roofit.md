@@ -44,6 +44,6 @@ Objects are decoded member by member using the file's `TStreamerInfo` records (`
 
 Allocations are bounded by a per-buffer memory budget (~64 bytes per input byte plus 1 MiB), including a back-reference extraction budget to prevent cyclic or shared-pointer graphs from expanding unboundedly.
 
-Production CMS Combine workspaces can contain deeply nested pointer graphs (over 3,200 levels in public benchmark workspaces), which exceed typical 2–8 MiB thread stacks in unoptimized builds. `RootFile` RooFit methods and standalone `parse_*` functions therefore execute on a worker thread with a 161 MiB reserved stack (virtual address space only; untouched pages are not committed).
+Production CMS Combine workspaces can contain deeply nested pointer graphs (over 3,200 levels in public benchmark workspaces), which exceed typical 2–8 MiB thread stacks in unoptimized builds. `members` therefore runs shallow graphs (up to 16 nested levels) completely inline with zero thread overhead and hops on demand to scoped 16 MiB worker stacks every 512 levels (capped at 10,000 pointer-graph levels and 256 pure by-value nesting levels).
 
 Extracted values are verified against PyROOT 6.38 via [`tests/vectors/compare_roofit_with_root.py`](../tests/vectors/compare_roofit_with_root.py) across `roofit-6.34.root`, `roofit-6.38.root`, and `roofit_v06.root` (21 objects, 6,079 values, 0 differences).

@@ -266,7 +266,7 @@ class RemoteNativeTests(unittest.TestCase):
             with redirect_stdout(buf):
                 rc = cli.main(["fit", f"{base}/roofit.root", "fit"])
             self.assertEqual(rc, 0)
-            self.assertIn("status=0", buf.getvalue())
+            self.assertIn("0 (converged)", buf.getvalue())
 
             with tempfile.TemporaryDirectory() as td:
                 merged = Path(td) / "cli_merged.root"

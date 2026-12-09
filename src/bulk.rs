@@ -13,14 +13,15 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::columns::{
-    append_nested_vector_entry, layout, nested_vector_info, nested_vector_too_deep, resolve_float_pack, Kind, Layout, MAX_VECTOR_DEPTH,
+    append_nested_vector_entry, fixed_leaf_layout, layout, nested_vector_info, nested_vector_too_deep, resolve_float_pack, Kind, Layout,
+    LeafLayout, MAX_VECTOR_DEPTH,
 };
 use crate::cursor::BYTE_COUNT_MASK;
 use crate::error::{Error, Result};
 use crate::file::RootFile;
 use crate::float_pack::FloatPack;
 use crate::source::ByteSource;
-use crate::tree::{Basket, Branch, ClusterState, Tree};
+use crate::tree::{Basket, Branch, ClusterState, Leaf, Tree};
 
 /// A branch's values over a run of entries.
 #[derive(Debug, Clone, PartialEq)]
@@ -979,6 +980,92 @@ fn take(branch: &Branch, basket: &Basket, from: usize, to: usize, pack: Option<F
     Ok(())
 }
 
+/// Extract leaf slice `[ll.byte_offset .. ll.byte_offset + ll.byte_len]` for local entries
+/// `from..to` of a multi-leaf fixed-stride basket into `values`.
+fn take_leaf_slice(branch: &Branch, basket: &Basket, from: usize, to: usize, ll: LeafLayout, values: &mut Values) -> Result<()> {
+    let at = basket.key.seek_key;
+    let nev_buf = usize::try_from(basket.nev_buf)
+        .map_err(|_| Error::format(at, format!("branch {}: negative basket fNevBuf {}", branch.name, basket.nev_buf)))?;
+    if from > to || to > nev_buf {
+        return Err(Error::format(
+            at,
+            format!("branch {}: basket slice {from}..{to} outside its {nev_buf} entries", branch.name),
+        ));
+    }
+    let count = to - from;
+    if count == 0 {
+        return Ok(());
+    }
+    let out_bytes = count
+        .checked_mul(ll.byte_len)
+        .ok_or_else(|| Error::format(at, format!("branch {}: leaf byte count overflows", branch.name)))?;
+    let elem_width = ll.kind.size();
+
+    if branch.entry_offset_len <= 0 {
+        let border = usize::try_from(basket.last)
+            .ok()
+            .and_then(|last| last.checked_sub(basket.key.key_len as usize));
+        let expected = nev_buf.checked_mul(ll.entry_stride);
+        if expected.is_none() || border != expected || expected.is_some_and(|need| basket.data.len() < need) {
+            return Err(Error::format(
+                at,
+                format!(
+                    "branch {}: fixed-stride leaf-list basket does not match stride {} for {nev_buf} entries",
+                    branch.name, ll.entry_stride
+                ),
+            ));
+        }
+        let base = values.bytes.len();
+        values.bytes.reserve(out_bytes);
+        for e in from..to {
+            let entry_start = e
+                .checked_mul(ll.entry_stride)
+                .ok_or_else(|| Error::format(at, "leaf-list entry offset overflow"))?;
+            let slice_start = entry_start + ll.byte_offset;
+            let slice_end = slice_start + ll.byte_len;
+            values.bytes.extend_from_slice(&basket.data[slice_start..slice_end]);
+        }
+        swap_endian_in_place(&mut values.bytes[base..], elem_width);
+        if let Some(counts) = values.counts.as_mut() {
+            counts.extend(std::iter::repeat_n(ll.len, count));
+        }
+        return Ok(());
+    }
+
+    let entry_bounds = bounds(branch, basket)?;
+    let selected = entry_bounds.get(from..to).ok_or_else(|| {
+        Error::format(
+            at,
+            format!("branch {}: basket entry range {from}..{to} outside {} entries", branch.name, entry_bounds.len()),
+        )
+    })?;
+    let base = values.bytes.len();
+    values.bytes.reserve(out_bytes);
+    for &(start, end) in selected {
+        let entry_len = end.saturating_sub(start);
+        if entry_len != ll.entry_stride {
+            return Err(Error::format(
+                at,
+                format!("branch {}: leaf-list entry holds {entry_len} bytes, expected stride {}", branch.name, ll.entry_stride),
+            ));
+        }
+        let slice_start = start + ll.byte_offset;
+        let slice_end = slice_start + ll.byte_len;
+        let slice = basket.data.get(slice_start..slice_end).ok_or_else(|| {
+            Error::format(
+                at,
+                format!("branch {}: leaf slice {slice_start}..{slice_end} outside {} bytes", branch.name, basket.data.len()),
+            )
+        })?;
+        values.bytes.extend_from_slice(slice);
+    }
+    swap_endian_in_place(&mut values.bytes[base..], elem_width);
+    if let Some(counts) = values.counts.as_mut() {
+        counts.extend(std::iter::repeat_n(ll.len, count));
+    }
+    Ok(())
+}
+
 fn require_nested_vector(branch: &Branch) -> Result<(Kind, usize)> {
     if let Some(info) = nested_vector_info(branch) {
         return Ok(info);
@@ -996,6 +1083,75 @@ fn require_nested_vector(branch: &Branch) -> Result<(Kind, usize)> {
 }
 
 impl<S: ByteSource> RootFile<S> {
+    /// Entries `first..last` of one `leaf` inside a branch, supporting both standard single-leaf
+    /// branches and multi-leaf fixed-stride leaf-list branches (such as
+    /// `tree->Branch("p", &p, "x/F:y/D:n/I:ok/O")`).
+    ///
+    /// For multi-leaf fixed-stride branches, extracts each entry's bytes at
+    /// `[leaf_byte_offset .. leaf_byte_offset + leaf_bytes]` and converts big-endian values to
+    /// little-endian. For a scalar leaf (`leaf.len == 1`), `Values::counts` is `None`; for a
+    /// fixed-size array leaf (`leaf.len > 1`), `Values::counts` holds `leaf.len` per entry.
+    pub fn read_leaf_range(&self, branch: &Branch, leaf: &Leaf, first: i64, last: i64) -> Result<Values> {
+        if branch.leaves.len() == 1 {
+            let only = &branch.leaves[0];
+            if std::ptr::eq(only, leaf) || only.name == leaf.name {
+                return self.read_range(branch, first, last);
+            }
+            return Err(Error::BranchNotFound(format!("{}/{}", branch.name, leaf.name)));
+        }
+        let ll = fixed_leaf_layout(branch, leaf)?;
+        if first < 0 || first > last || last > branch.entries {
+            let entry = if first < 0 || first > last { first } else { last };
+            return Err(Error::EntryOutOfRange { entry, entries: branch.entries });
+        }
+        let mut values = Values {
+            kind: ll.kind,
+            bytes: Vec::new(),
+            counts: (ll.len > 1).then(Vec::new),
+        };
+        if first == last {
+            return Ok(values);
+        }
+        let wanted = select_baskets(branch, first, last)?;
+        for basket in fetch_baskets_for_range(self, &wanted, first, last)? {
+            let (from, to) = basket_slice(branch, &basket, first, last)?;
+            take_leaf_slice(branch, &basket, from, to, ll, &mut values)?;
+        }
+        let read = values.counts.as_ref().map_or(values.bytes.len() / ll.kind.size(), Vec::len);
+        if read as i64 != last - first {
+            if let Some(why) = &branch.kept_unread {
+                return Err(Error::Unsupported(format!(
+                    "branch {} leaf {}: entries {first} to {last}: {why}",
+                    branch.name, leaf.name
+                )));
+            }
+            return Err(Error::format(
+                0,
+                format!("branch {} leaf {}: its baskets do not hold entries {first} to {last}", branch.name, leaf.name),
+            ));
+        }
+        Ok(values)
+    }
+
+    /// Entries `first..last` of leaf `leaf_name` inside branch `branch_name` of `tree` (see
+    /// [`RootFile::read_leaf_range`]).
+    pub fn read_leaf_by_name(
+        &self,
+        tree: &Tree,
+        branch_name: &str,
+        leaf_name: &str,
+        first: i64,
+        last: i64,
+    ) -> Result<Values> {
+        let branch = tree
+            .branch(branch_name)
+            .ok_or_else(|| Error::BranchNotFound(branch_name.to_string()))?;
+        let leaf = branch
+            .leaf(leaf_name)
+            .ok_or_else(|| Error::BranchNotFound(format!("{branch_name}/{leaf_name}")))?;
+        self.read_leaf_range(branch, leaf, first, last)
+    }
+
     /// Entries `first..last` of a branch of numbers (including `Float16_t` and `Double32_t`),
     /// every basket they lie in read at once with coalesced requests (one kept in the branch record
     /// is in memory already). Refused as `columns::Kind::of` refuses a branch.
@@ -1612,6 +1768,7 @@ mod tests {
                 title: "x".into(),
                 class: "TLeafF".into(),
                 len: 1,
+                offset: 0,
                 unsigned: false,
                 element_type: -1,
                 count: None,

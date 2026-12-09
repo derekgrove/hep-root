@@ -8,7 +8,7 @@ use hep_root::columns::Kind;
 use hep_root::convert::{ConvertReport, JaggedContainer, UnsupportedBranchPolicy};
 use hep_root::efficiency::{Efficiency, EfficiencyStatistic};
 use hep_root::graph::{Graph, Graph2D};
-use hep_root::histogram::{AnyHistogram, Axis, BinErrorOption};
+use hep_root::histogram::{AnyHistogram, Axis, BinErrorOption, Histogram1D, Histogram2D, Histogram3D};
 use hep_root::members::{Object, StreamedObject, Value};
 use hep_root::merge::{MergeReport, MetadataConflictPolicy, UnsupportedObjectPolicy};
 use hep_root::objects::ObjectKind;
@@ -24,8 +24,6 @@ use numpy::{IntoPyArray, PyArrayMethods, PyReadonlyArray1, PyUntypedArray, PyUnt
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyTuple};
-
-use crate::map_err;
 
 pub fn object_kind_label(kind: ObjectKind) -> String {
     match kind {
@@ -62,61 +60,227 @@ pub fn object_kind_label(kind: ObjectKind) -> String {
     }
 }
 
-/// Convert packed little-endian `Values` payload bytes into a typed 1D NumPy array with zero
-/// Rust->Python copy (`Vec<T>::into_pyarray`).
-pub fn flat_values_array<'py>(py: Python<'py>, values: &Values) -> PyResult<Py<PyAny>> {
-    let arr: Py<PyAny> = match values.kind {
-        Kind::Bool => values.to_bool_vec().map_err(map_err)?.into_pyarray(py).into_any().unbind(),
-        Kind::I8 => values.to_i8_vec().map_err(map_err)?.into_pyarray(py).into_any().unbind(),
-        Kind::U8 => values.to_u8_vec().map_err(map_err)?.into_pyarray(py).into_any().unbind(),
-        Kind::I16 => values.to_i16_vec().map_err(map_err)?.into_pyarray(py).into_any().unbind(),
-        Kind::U16 => values.to_u16_vec().map_err(map_err)?.into_pyarray(py).into_any().unbind(),
-        Kind::I32 => values.to_i32_vec().map_err(map_err)?.into_pyarray(py).into_any().unbind(),
-        Kind::U32 => values.to_u32_vec().map_err(map_err)?.into_pyarray(py).into_any().unbind(),
-        Kind::I64 => values.to_i64_vec().map_err(map_err)?.into_pyarray(py).into_any().unbind(),
-        Kind::U64 => values.to_u64_vec().map_err(map_err)?.into_pyarray(py).into_any().unbind(),
-        Kind::F32 => values.to_f32_vec().map_err(map_err)?.into_pyarray(py).into_any().unbind(),
-        Kind::F64 => values.to_f64_vec().map_err(map_err)?.into_pyarray(py).into_any().unbind(),
-    };
-    Ok(arr)
+/// Pre-decoded flat numeric column ready for zero-copy transfer to NumPy (`Vec<T>::into_pyarray`).
+///
+/// Built inside `py.detach(...)` so byte-to-scalar conversion runs without holding the Python GIL
+/// and raw `Values.bytes` buffers are dropped immediately rather than held across NumPy allocation.
+pub enum DecodedFlat {
+    Bool(Vec<bool>),
+    I8(Vec<i8>),
+    U8(Vec<u8>),
+    I16(Vec<i16>),
+    U16(Vec<u16>),
+    I32(Vec<i32>),
+    U32(Vec<u32>),
+    I64(Vec<i64>),
+    U64(Vec<u64>),
+    F32(Vec<f32>),
+    F64(Vec<f64>),
 }
 
-/// Convert `Values` into `("flat", ndarray)` or `("jagged", (offsets_i64_ndarray, values_ndarray))`.
-pub fn values_to_py<'py>(py: Python<'py>, values: Values) -> PyResult<Py<PyAny>> {
-    let flat = flat_values_array(py, &values)?;
-    if let Some(counts) = values.counts {
-        let mut offsets = Vec::with_capacity(counts.len() + 1);
-        let mut acc: i64 = 0;
-        offsets.push(0);
-        for c in counts {
-            acc = acc
-                .checked_add(i64::try_from(c).map_err(|_| PyValueError::new_err("offset overflow"))?)
-                .ok_or_else(|| PyValueError::new_err("offset overflow"))?;
-            offsets.push(acc);
+impl DecodedFlat {
+    pub fn from_values(values: Values) -> hep_root::Result<Self> {
+        let out = match values.kind {
+            Kind::Bool => DecodedFlat::Bool(values.to_bool_vec()?),
+            Kind::I8 => DecodedFlat::I8(values.to_i8_vec()?),
+            Kind::U8 => DecodedFlat::U8(values.to_u8_vec()?),
+            Kind::I16 => DecodedFlat::I16(values.to_i16_vec()?),
+            Kind::U16 => DecodedFlat::U16(values.to_u16_vec()?),
+            Kind::I32 => DecodedFlat::I32(values.to_i32_vec()?),
+            Kind::U32 => DecodedFlat::U32(values.to_u32_vec()?),
+            Kind::I64 => DecodedFlat::I64(values.to_i64_vec()?),
+            Kind::U64 => DecodedFlat::U64(values.to_u64_vec()?),
+            Kind::F32 => DecodedFlat::F32(values.to_f32_vec()?),
+            Kind::F64 => DecodedFlat::F64(values.to_f64_vec()?),
+        };
+        drop(values);
+        Ok(out)
+    }
+
+    pub fn into_pyarray_any<'py>(self, py: Python<'py>) -> Py<PyAny> {
+        match self {
+            DecodedFlat::Bool(v) => v.into_pyarray(py).into_any().unbind(),
+            DecodedFlat::I8(v) => v.into_pyarray(py).into_any().unbind(),
+            DecodedFlat::U8(v) => v.into_pyarray(py).into_any().unbind(),
+            DecodedFlat::I16(v) => v.into_pyarray(py).into_any().unbind(),
+            DecodedFlat::U16(v) => v.into_pyarray(py).into_any().unbind(),
+            DecodedFlat::I32(v) => v.into_pyarray(py).into_any().unbind(),
+            DecodedFlat::U32(v) => v.into_pyarray(py).into_any().unbind(),
+            DecodedFlat::I64(v) => v.into_pyarray(py).into_any().unbind(),
+            DecodedFlat::U64(v) => v.into_pyarray(py).into_any().unbind(),
+            DecodedFlat::F32(v) => v.into_pyarray(py).into_any().unbind(),
+            DecodedFlat::F64(v) => v.into_pyarray(py).into_any().unbind(),
         }
-        let off_arr = offsets.into_pyarray(py).into_any().unbind();
-        let inner = PyTuple::new(py, &[off_arr, flat])?.into_any().unbind();
-        Ok(PyTuple::new(py, &["jagged".into_pyobject(py)?.into_any().unbind(), inner])?.into_any().unbind())
-    } else {
-        Ok(PyTuple::new(py, &["flat".into_pyobject(py)?.into_any().unbind(), flat])?.into_any().unbind())
     }
 }
 
-/// Convert `NestedValues` into `("nested", ([offsets_0, offsets_1, ...], values_ndarray))`.
-pub fn nested_to_py<'py>(py: Python<'py>, nested: NestedValues) -> PyResult<Py<PyAny>> {
-    let flat_vals = Values { kind: nested.kind, bytes: nested.bytes, counts: None };
-    let flat = flat_values_array(py, &flat_vals)?;
-    let mut py_offs = Vec::with_capacity(nested.offsets.len());
-    for level in nested.offsets {
-        let v: Vec<i64> = level
-            .into_iter()
-            .map(|o| i64::try_from(o).map_err(|_| PyValueError::new_err("offset overflow")))
-            .collect::<PyResult<_>>()?;
-        py_offs.push(v.into_pyarray(py).into_any().unbind());
+/// Pre-decoded `Values` (flat or jagged with `i64` offsets computed off-GIL).
+pub enum DecodedValues {
+    Flat(DecodedFlat),
+    Jagged { offsets: Vec<i64>, values: DecodedFlat },
+}
+
+impl DecodedValues {
+    pub fn from_values(mut values: Values) -> hep_root::Result<Self> {
+        let counts = values.counts.take();
+        let flat = DecodedFlat::from_values(values)?;
+        if let Some(counts) = counts {
+            let mut offsets = Vec::with_capacity(counts.len() + 1);
+            let mut acc: i64 = 0;
+            offsets.push(0);
+            for c in counts {
+                let delta = i64::try_from(c)
+                    .map_err(|_| hep_root::Error::format(0, "jagged offset overflow"))?;
+                acc = acc
+                    .checked_add(delta)
+                    .ok_or_else(|| hep_root::Error::format(0, "jagged offset overflow"))?;
+                offsets.push(acc);
+            }
+            Ok(DecodedValues::Jagged { offsets, values: flat })
+        } else {
+            Ok(DecodedValues::Flat(flat))
+        }
     }
+}
+
+/// Pre-decoded `NestedValues` with `i64` offsets computed off-GIL.
+pub struct DecodedNested {
+    pub offsets: Vec<Vec<i64>>,
+    pub values: DecodedFlat,
+}
+
+impl DecodedNested {
+    pub fn from_nested(nested: NestedValues) -> hep_root::Result<Self> {
+        let flat = DecodedFlat::from_values(Values {
+            kind: nested.kind,
+            bytes: nested.bytes,
+            counts: None,
+        })?;
+        let mut offsets = Vec::with_capacity(nested.offsets.len());
+        for level in nested.offsets {
+            let v: Vec<i64> = level
+                .into_iter()
+                .map(|o| {
+                    i64::try_from(o)
+                        .map_err(|_| hep_root::Error::format(0, "nested offset overflow"))
+                })
+                .collect::<hep_root::Result<_>>()?;
+            offsets.push(v);
+        }
+        Ok(DecodedNested { offsets, values: flat })
+    }
+}
+
+/// Pre-decoded RNTuple `FieldData` ready for zero-copy transfer into Python / NumPy.
+pub enum DecodedFieldData {
+    Values(DecodedFlat),
+    Strings { offsets: Vec<i64>, bytes: Vec<u8> },
+    Collection { offsets: Vec<i64>, items: Box<DecodedFieldData> },
+    Array { size: usize, items: Box<DecodedFieldData> },
+    Optional { valid: Vec<bool>, items: Box<DecodedFieldData> },
+    Record { len: usize, fields: Vec<(String, DecodedFieldData)> },
+    Variant { tags: Vec<i64>, alternatives: Vec<DecodedFieldData> },
+    Streamed(Vec<StreamedObject>),
+}
+
+impl DecodedFieldData {
+    pub fn from_field_data(data: FieldData) -> hep_root::Result<Self> {
+        match data {
+            FieldData::Values(v) => Ok(DecodedFieldData::Values(DecodedFlat::from_values(v)?)),
+            FieldData::Strings { offsets, bytes } => {
+                let offs = offsets
+                    .into_iter()
+                    .map(|o| {
+                        i64::try_from(o)
+                            .map_err(|_| hep_root::Error::format(0, "string offset overflow"))
+                    })
+                    .collect::<hep_root::Result<Vec<_>>>()?;
+                Ok(DecodedFieldData::Strings { offsets: offs, bytes })
+            }
+            FieldData::Collection { offsets, items } => {
+                let offs = offsets
+                    .into_iter()
+                    .map(|o| {
+                        i64::try_from(o)
+                            .map_err(|_| hep_root::Error::format(0, "collection offset overflow"))
+                    })
+                    .collect::<hep_root::Result<Vec<_>>>()?;
+                let decoded_items = Self::from_field_data(*items)?;
+                Ok(DecodedFieldData::Collection {
+                    offsets: offs,
+                    items: Box::new(decoded_items),
+                })
+            }
+            FieldData::Array { size, items } => Ok(DecodedFieldData::Array {
+                size,
+                items: Box::new(Self::from_field_data(*items)?),
+            }),
+            FieldData::Optional { valid, items } => Ok(DecodedFieldData::Optional {
+                valid,
+                items: Box::new(Self::from_field_data(*items)?),
+            }),
+            FieldData::Record { fields, len } => {
+                let decoded_fields = fields
+                    .into_iter()
+                    .map(|(n, fd)| Ok((n, Self::from_field_data(fd)?)))
+                    .collect::<hep_root::Result<Vec<_>>>()?;
+                Ok(DecodedFieldData::Record {
+                    len,
+                    fields: decoded_fields,
+                })
+            }
+            FieldData::Variant { tags, alternatives } => {
+                let tags_i64: Vec<i64> = tags.into_iter().map(|t| t as i64).collect();
+                let alts = alternatives
+                    .into_iter()
+                    .map(Self::from_field_data)
+                    .collect::<hep_root::Result<Vec<_>>>()?;
+                Ok(DecodedFieldData::Variant {
+                    tags: tags_i64,
+                    alternatives: alts,
+                })
+            }
+            FieldData::Streamed(objs) => Ok(DecodedFieldData::Streamed(objs)),
+            _ => Err(hep_root::Error::Unsupported("unsupported FieldData variant".into())),
+        }
+    }
+}
+
+/// Convert `DecodedValues` into `("flat", ndarray)` or `("jagged", (offsets_i64_ndarray, values_ndarray))`
+/// with zero Rust->NumPy copy.
+pub fn decoded_values_to_py<'py>(py: Python<'py>, decoded: DecodedValues) -> PyResult<Py<PyAny>> {
+    match decoded {
+        DecodedValues::Flat(flat) => {
+            let arr = flat.into_pyarray_any(py);
+            Ok(PyTuple::new(py, &["flat".into_pyobject(py)?.into_any().unbind(), arr])?
+                .into_any()
+                .unbind())
+        }
+        DecodedValues::Jagged { offsets, values } => {
+            let off_arr = offsets.into_pyarray(py).into_any().unbind();
+            let val_arr = values.into_pyarray_any(py);
+            let inner = PyTuple::new(py, &[off_arr, val_arr])?.into_any().unbind();
+            Ok(PyTuple::new(py, &["jagged".into_pyobject(py)?.into_any().unbind(), inner])?
+                .into_any()
+                .unbind())
+        }
+    }
+}
+
+/// Convert `DecodedNested` into `("nested", ([offsets_0, offsets_1, ...], values_ndarray))`
+/// with zero Rust->NumPy copy.
+pub fn decoded_nested_to_py<'py>(py: Python<'py>, decoded: DecodedNested) -> PyResult<Py<PyAny>> {
+    let flat = decoded.values.into_pyarray_any(py);
+    let py_offs: Vec<Py<PyAny>> = decoded
+        .offsets
+        .into_iter()
+        .map(|v| v.into_pyarray(py).into_any().unbind())
+        .collect();
     let offs_list = PyList::new(py, py_offs)?.into_any().unbind();
     let inner = PyTuple::new(py, &[offs_list, flat])?.into_any().unbind();
-    Ok(PyTuple::new(py, &["nested".into_pyobject(py)?.into_any().unbind(), inner])?.into_any().unbind())
+    Ok(PyTuple::new(py, &["nested".into_pyobject(py)?.into_any().unbind(), inner])?
+        .into_any()
+        .unbind())
 }
 
 /// Convert a `StreamedObject` (from `read_streamed`, unsplit tree branches, or RNTuple `Structure::Streamer`)
@@ -183,82 +347,96 @@ fn value_to_py<'py>(
     }
 }
 
-/// Convert RNTuple `FieldData` into a tagged Python structure with zero-copy NumPy buffers.
-pub fn field_data_to_py<'py>(py: Python<'py>, data: FieldData) -> PyResult<Py<PyAny>> {
+/// Convert pre-decoded RNTuple `DecodedFieldData` into a tagged Python structure with zero-copy NumPy buffers.
+pub fn decoded_field_data_to_py<'py>(py: Python<'py>, data: DecodedFieldData) -> PyResult<Py<PyAny>> {
     match data {
-        FieldData::Values(v) => {
-            let arr = flat_values_array(py, &v)?;
-            Ok(PyTuple::new(py, &["values".into_pyobject(py)?.into_any().unbind(), arr])?.into_any().unbind())
+        DecodedFieldData::Values(flat) => {
+            let arr = flat.into_pyarray_any(py);
+            Ok(PyTuple::new(py, &["values".into_pyobject(py)?.into_any().unbind(), arr])?
+                .into_any()
+                .unbind())
         }
-        FieldData::Strings { offsets, bytes } => {
-            let offs: Vec<i64> = offsets
-                .into_iter()
-                .map(|o| i64::try_from(o).map_err(|_| PyValueError::new_err("string offset overflow")))
-                .collect::<PyResult<_>>()?;
-            let off_arr = offs.into_pyarray(py).into_any().unbind();
+        DecodedFieldData::Strings { offsets, bytes } => {
+            let off_arr = offsets.into_pyarray(py).into_any().unbind();
             let raw = PyBytes::new(py, &bytes).into_any().unbind();
             let inner = PyTuple::new(py, &[off_arr, raw])?.into_any().unbind();
-            Ok(PyTuple::new(py, &["strings".into_pyobject(py)?.into_any().unbind(), inner])?.into_any().unbind())
+            Ok(PyTuple::new(py, &["strings".into_pyobject(py)?.into_any().unbind(), inner])?
+                .into_any()
+                .unbind())
         }
-        FieldData::Collection { offsets, items } => {
-            let offs: Vec<i64> = offsets
-                .into_iter()
-                .map(|o| i64::try_from(o).map_err(|_| PyValueError::new_err("collection offset overflow")))
-                .collect::<PyResult<_>>()?;
-            let off_arr = offs.into_pyarray(py).into_any().unbind();
-            let inner_py = field_data_to_py(py, *items)?;
+        DecodedFieldData::Collection { offsets, items } => {
+            let off_arr = offsets.into_pyarray(py).into_any().unbind();
+            let inner_py = decoded_field_data_to_py(py, *items)?;
             let inner = PyTuple::new(py, &[off_arr, inner_py])?.into_any().unbind();
-            Ok(PyTuple::new(py, &["collection".into_pyobject(py)?.into_any().unbind(), inner])?.into_any().unbind())
+            Ok(PyTuple::new(py, &["collection".into_pyobject(py)?.into_any().unbind(), inner])?
+                .into_any()
+                .unbind())
         }
-        FieldData::Array { size, items } => {
-            let inner_py = field_data_to_py(py, *items)?;
-            let inner = PyTuple::new(py, &[size.into_pyobject(py)?.into_any().unbind(), inner_py])?.into_any().unbind();
-            Ok(PyTuple::new(py, &["array".into_pyobject(py)?.into_any().unbind(), inner])?.into_any().unbind())
+        DecodedFieldData::Array { size, items } => {
+            let inner_py = decoded_field_data_to_py(py, *items)?;
+            let inner = PyTuple::new(py, &[size.into_pyobject(py)?.into_any().unbind(), inner_py])?
+                .into_any()
+                .unbind();
+            Ok(PyTuple::new(py, &["array".into_pyobject(py)?.into_any().unbind(), inner])?
+                .into_any()
+                .unbind())
         }
-        FieldData::Optional { valid, items } => {
+        DecodedFieldData::Optional { valid, items } => {
             let valid_arr = valid.into_pyarray(py).into_any().unbind();
-            let inner_py = field_data_to_py(py, *items)?;
+            let inner_py = decoded_field_data_to_py(py, *items)?;
             let inner = PyTuple::new(py, &[valid_arr, inner_py])?.into_any().unbind();
-            Ok(PyTuple::new(py, &["optional".into_pyobject(py)?.into_any().unbind(), inner])?.into_any().unbind())
+            Ok(PyTuple::new(py, &["optional".into_pyobject(py)?.into_any().unbind(), inner])?
+                .into_any()
+                .unbind())
         }
-        FieldData::Record { fields, len } => {
+        DecodedFieldData::Record { fields, len } => {
             let py_fields: Vec<Py<PyAny>> = fields
                 .into_iter()
                 .map(|(n, fd)| {
-                    let val = field_data_to_py(py, fd)?;
-                    Ok(PyTuple::new(py, &[n.into_pyobject(py)?.into_any().unbind(), val])?.into_any().unbind())
+                    let val = decoded_field_data_to_py(py, fd)?;
+                    Ok(PyTuple::new(py, &[n.into_pyobject(py)?.into_any().unbind(), val])?
+                        .into_any()
+                        .unbind())
                 })
                 .collect::<PyResult<_>>()?;
             let inner = PyTuple::new(
                 py,
-                &[len.into_pyobject(py)?.into_any().unbind(), PyList::new(py, py_fields)?.into_any().unbind()],
+                &[
+                    len.into_pyobject(py)?.into_any().unbind(),
+                    PyList::new(py, py_fields)?.into_any().unbind(),
+                ],
             )?
             .into_any()
             .unbind();
-            Ok(PyTuple::new(py, &["record".into_pyobject(py)?.into_any().unbind(), inner])?.into_any().unbind())
+            Ok(PyTuple::new(py, &["record".into_pyobject(py)?.into_any().unbind(), inner])?
+                .into_any()
+                .unbind())
         }
-        FieldData::Variant { tags, alternatives } => {
-            let tags_i64: Vec<i64> = tags.into_iter().map(|t| t as i64).collect();
-            let tags_arr = tags_i64.into_pyarray(py).into_any().unbind();
+        DecodedFieldData::Variant { tags, alternatives } => {
+            let tags_arr = tags.into_pyarray(py).into_any().unbind();
             let alts: Vec<Py<PyAny>> = alternatives
                 .into_iter()
-                .map(|a| field_data_to_py(py, a))
+                .map(|a| decoded_field_data_to_py(py, a))
                 .collect::<PyResult<_>>()?;
             let inner = PyTuple::new(py, &[tags_arr, PyList::new(py, alts)?.into_any().unbind()])?
                 .into_any()
                 .unbind();
-            Ok(PyTuple::new(py, &["variant".into_pyobject(py)?.into_any().unbind(), inner])?.into_any().unbind())
+            Ok(PyTuple::new(py, &["variant".into_pyobject(py)?.into_any().unbind(), inner])?
+                .into_any()
+                .unbind())
         }
-        FieldData::Streamed(objs) => {
+        DecodedFieldData::Streamed(objs) => {
             let list: Vec<Py<PyAny>> = objs.iter().map(|o| streamed_to_py(py, o)).collect::<PyResult<_>>()?;
             Ok(PyTuple::new(
                 py,
-                &["streamed".into_pyobject(py)?.into_any().unbind(), PyList::new(py, list)?.into_any().unbind()],
+                &[
+                    "streamed".into_pyobject(py)?.into_any().unbind(),
+                    PyList::new(py, list)?.into_any().unbind(),
+                ],
             )?
             .into_any()
             .unbind())
         }
-        _ => Err(PyValueError::new_err("unsupported FieldData variant")),
     }
 }
 
@@ -283,6 +461,141 @@ fn bin_error_option_str(o: BinErrorOption) -> &'static str {
         BinErrorOption::Normal => "Normal",
         BinErrorOption::Poisson => "Poisson",
         BinErrorOption::Poisson2 => "Poisson2",
+    }
+}
+
+fn parse_bin_error_option(s: &str) -> BinErrorOption {
+    match s {
+        "Poisson" => BinErrorOption::Poisson,
+        "Poisson2" => BinErrorOption::Poisson2,
+        _ => BinErrorOption::Normal,
+    }
+}
+
+fn axis_from_py(obj: &Bound<'_, PyAny>) -> PyResult<Axis> {
+    let name: String = obj.getattr("name")?.extract()?;
+    let title: String = obj.getattr("title")?.extract()?;
+    let bins: usize = obj.getattr("bins")?.extract()?;
+    let min: f64 = obj.getattr("min")?.extract()?;
+    let max: f64 = obj.getattr("max")?.extract()?;
+    let variable_edges: bool = obj.getattr("variable_edges")?.extract()?;
+    let edges: Vec<f64> = if variable_edges {
+        obj.getattr("edges")?.extract()?
+    } else {
+        Vec::new()
+    };
+    let labels: Vec<(usize, String)> = obj.getattr("labels")?.extract()?;
+    Ok(Axis {
+        name,
+        title,
+        bins,
+        min,
+        max,
+        edges,
+        labels,
+        attributes: Default::default(),
+    })
+}
+
+pub fn any_histogram_from_py(obj: &Bound<'_, PyAny>) -> PyResult<AnyHistogram> {
+    let class_name: String = obj.getattr("class_name")?.extract()?;
+    let name: String = obj.getattr("name")?.extract()?;
+    let title: String = obj.getattr("title")?.extract()?;
+    let dimension: usize = obj.getattr("dimension")?.extract()?;
+    let entries: f64 = obj.getattr("entries")?.extract()?;
+    let axes_obj = obj.getattr("axes")?;
+    let mut axes: Vec<Axis> = axes_obj
+        .try_iter()?
+        .map(|a| axis_from_py(&a?))
+        .collect::<PyResult<_>>()?;
+    while axes.len() < 3 {
+        axes.push(Axis {
+            name: match axes.len() {
+                0 => "xaxis".into(),
+                1 => "yaxis".into(),
+                _ => "zaxis".into(),
+            },
+            bins: 1,
+            min: 0.0,
+            max: 1.0,
+            ..Axis::default()
+        });
+    }
+    let contents: Vec<f64> = obj.getattr("contents")?.extract()?;
+    let sumw2: Vec<f64> = obj.getattr("sumw2")?.extract()?;
+    let stats: Vec<f64> = obj.getattr("stats")?.extract()?;
+    let bin_error_option_s: String = obj.getattr("bin_error_option")?.extract()?;
+    let bin_error_option = parse_bin_error_option(&bin_error_option_s);
+    let stat = |idx: usize| stats.get(idx).copied().unwrap_or(0.0);
+    let mut axes_iter = axes.into_iter();
+    let x_axis = axes_iter.next().unwrap();
+    let y_axis = axes_iter.next().unwrap();
+    let z_axis = axes_iter.next().unwrap();
+
+    match dimension {
+        1 => Ok(AnyHistogram::One(Histogram1D {
+            class_name,
+            name,
+            title,
+            bins: x_axis.bins,
+            x_min: x_axis.min,
+            x_max: x_axis.max,
+            edges: x_axis.edges.clone(),
+            entries,
+            contents,
+            sumw2,
+            x_axis,
+            y_axis,
+            z_axis,
+            tsumw: stat(0),
+            tsumw2: stat(1),
+            tsumwx: stat(2),
+            tsumwx2: stat(3),
+            bin_error_option,
+        })),
+        2 => Ok(AnyHistogram::Two(Histogram2D {
+            class_name,
+            name,
+            title,
+            x_axis,
+            y_axis,
+            z_axis,
+            entries,
+            contents,
+            sumw2,
+            tsumw: stat(0),
+            tsumw2: stat(1),
+            tsumwx: stat(2),
+            tsumwx2: stat(3),
+            tsumwy: stat(4),
+            tsumwy2: stat(5),
+            tsumwxy: stat(6),
+            bin_error_option,
+        })),
+        3 => Ok(AnyHistogram::Three(Histogram3D {
+            class_name,
+            name,
+            title,
+            x_axis,
+            y_axis,
+            z_axis,
+            entries,
+            contents,
+            sumw2,
+            tsumw: stat(0),
+            tsumw2: stat(1),
+            tsumwx: stat(2),
+            tsumwx2: stat(3),
+            tsumwy: stat(4),
+            tsumwy2: stat(5),
+            tsumwxy: stat(6),
+            tsumwz: stat(7),
+            tsumwz2: stat(8),
+            tsumwxz: stat(9),
+            tsumwyz: stat(10),
+            bin_error_option,
+        })),
+        d => Err(PyValueError::new_err(format!("unsupported histogram dimension {d}"))),
     }
 }
 
@@ -1282,10 +1595,23 @@ pub fn map_to_list<'py>(py: Python<'py>, map: &ObjectMap) -> PyResult<Py<PyAny>>
 // ---------------------------------------------------------------------------
 // Writer helpers (Python -> hep_root::write / hep_root::rntuple)
 
-pub fn parse_compression(name: Option<&str>, level: Option<u32>) -> PyResult<Compression> {
-    let codec = name.unwrap_or("none").to_ascii_lowercase();
+pub fn parse_compression_with_default(
+    name: Option<&str>,
+    level: Option<u32>,
+    default_codec: &str,
+) -> PyResult<Compression> {
+    let codec = name.unwrap_or(default_codec).to_ascii_lowercase();
     match codec.as_str() {
-        "none" | "uncompressed" => Ok(Compression::None),
+        "none" | "uncompressed" => {
+            if let Some(lvl) = level {
+                if lvl != 0 {
+                    return Err(PyValueError::new_err(format!(
+                        "compression={codec:?} cannot be combined with nonzero level={lvl}"
+                    )));
+                }
+            }
+            Ok(Compression::None)
+        }
         "zlib" => Ok(Compression::Zlib(level.unwrap_or(6))),
         "lz4" => Ok(Compression::Lz4(level.unwrap_or(4))),
         "zstd" => Ok(Compression::Zstd(level.unwrap_or(1))),
@@ -1293,6 +1619,10 @@ pub fn parse_compression(name: Option<&str>, level: Option<u32>) -> PyResult<Com
             "unsupported compression {other:?} (expected 'none', 'zlib', 'lz4', or 'zstd')"
         ))),
     }
+}
+
+pub fn parse_compression(name: Option<&str>, level: Option<u32>) -> PyResult<Compression> {
+    parse_compression_with_default(name, level, "none")
 }
 
 pub fn build_options(

@@ -1,22 +1,25 @@
 //! PyO3 bindings for writing ROOT files (`FileWriter`), updating existing ROOT files in place
 //! (`FileUpdater`), writing Format 1.0 `ROOT::RNTuple`s (`RNTupleWriter`), merging ROOT files
 //! (`merge_files`), and streaming `TTree` → Format 1.0 `ROOT::RNTuple` conversion.
+//!
+//! Every compression and I/O operation releases the Python GIL via `py.detach(...)`.
 
 use std::fs::File;
 use std::io::BufWriter;
 
 use hep_root::convert::ConvertOptions;
 use hep_root::merge::MergeOptions;
-use hep_root::rntuple::{FieldSpec, RNTupleFileWriter, RNTupleWriteOptions};
+use hep_root::rntuple::{FieldData, FieldSpec, RNTupleFileWriter, RNTupleWriteOptions};
 use hep_root::write::{
-    BranchSpec, Column, Efficiency, FileUpdater, FileWriter, Graph, Named, ObjString, Parameter, Tree,
+    BranchSpec, Column, Efficiency, FileUpdater, FileWriter, Graph, Named, ObjString, Parameter,
+    Tree, WriteError,
 };
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
-use pyo3::types::{PyBool, PyTuple};
+use pyo3::types::{PyBool, PyIterator, PyTuple};
 
 use crate::convert;
-use crate::{map_err, map_write_err};
+use crate::{map_err, map_write_err, map_write_err_with_path};
 
 fn parse_parameter(name: &str, val: &Bound<'_, PyAny>) -> PyResult<Parameter> {
     if val.is_instance_of::<PyBool>() {
@@ -30,7 +33,9 @@ fn parse_parameter(name: &str, val: &Bound<'_, PyAny>) -> PyResult<Parameter> {
     } else if let Ok(f) = val.extract::<f64>() {
         Ok(Parameter::f64(name, f))
     } else {
-        Err(PyTypeError::new_err("TParameter value must be bool, int, or float"))
+        Err(PyTypeError::new_err(
+            "TParameter value must be bool, int, or float",
+        ))
     }
 }
 
@@ -42,9 +47,7 @@ fn build_rntuple_options(
     checksums: Option<bool>,
 ) -> PyResult<RNTupleWriteOptions> {
     let mut opts = RNTupleWriteOptions::default();
-    if compression.is_some() || level.is_some() {
-        opts.compression = convert::parse_compression(compression, level)?;
-    }
+    opts.compression = convert::parse_compression_with_default(compression, level, "zstd")?;
     if let Some(ps) = page_size {
         opts.page_size = ps;
     }
@@ -70,9 +73,9 @@ fn build_graph_from_py(
     match (ex_low, ex_high, ey_low, ey_high) {
         (None, None, None, None) => Ok(Graph::new(name, title, x, y)),
         (Some(exl), None, Some(eyl), None) => Ok(Graph::with_errors(name, title, x, y, exl, eyl)),
-        (Some(exl), Some(exh), Some(eyl), Some(eyh)) => {
-            Ok(Graph::with_asymmetric_errors(name, title, x, y, exl, exh, eyl, eyh))
-        }
+        (Some(exl), Some(exh), Some(eyl), Some(eyh)) => Ok(Graph::with_asymmetric_errors(
+            name, title, x, y, exl, exh, eyl, eyh,
+        )),
         _ => Err(PyValueError::new_err(
             "provide either no errors, (ex_low, ey_low), or all four error arrays",
         )),
@@ -106,7 +109,8 @@ fn build_efficiency_from_py(
         let entries: Option<f64> = t.get_item(6)?.extract()?;
         let with_flows: bool = t.get_item(7)?.extract()?;
         convert::parse_write_histogram(
-            &cls, &hname, &htitle, axes, contents, sumw2, entries, with_flows, None, None, None, None,
+            &cls, &hname, &htitle, axes, contents, sumw2, entries, with_flows, None, None, None,
+            None,
         )
     };
     let passed = parse_h(passed_args)?;
@@ -148,7 +152,7 @@ fn build_convert_options(
     unsupported_policy: &str,
     description: Option<String>,
 ) -> PyResult<ConvertOptions> {
-    let comp = convert::parse_compression(compression, level)?;
+    let comp = convert::parse_compression_with_default(compression, level, "zstd")?;
     let mut opts = ConvertOptions::default()
         .with_compression(comp)
         .with_cluster_entries(cluster_entries)
@@ -168,16 +172,61 @@ fn build_convert_options(
     Ok(opts)
 }
 
+fn next_tree_batch(iter: &Py<PyIterator>) -> PyResult<Option<Vec<Column>>> {
+    Python::attach(|py| {
+        let mut bound = iter.bind(py).clone();
+        match bound.next() {
+            None => Ok(None),
+            Some(Err(e)) => Err(e),
+            Some(Ok(batch_obj)) => {
+                let cols: Vec<Column> = batch_obj
+                    .try_iter()?
+                    .map(|c| convert::py_to_column(&c?))
+                    .collect::<PyResult<_>>()?;
+                Ok(Some(cols))
+            }
+        }
+    })
+}
+
+fn next_rntuple_batch(iter: &Py<PyIterator>) -> PyResult<Option<Vec<FieldData>>> {
+    Python::attach(|py| {
+        let mut bound = iter.bind(py).clone();
+        match bound.next() {
+            None => Ok(None),
+            Some(Err(e)) => Err(e),
+            Some(Ok(batch_obj)) => {
+                let cols: Vec<FieldData> = batch_obj
+                    .try_iter()?
+                    .map(|c| convert::py_to_field_data(&c?))
+                    .collect::<PyResult<_>>()?;
+                Ok(Some(cols))
+            }
+        }
+    })
+}
+
 #[pyclass(name = "_FileWriter")]
 pub struct PyFileWriter {
     inner: Option<FileWriter<BufWriter<File>>>,
 }
 
 impl PyFileWriter {
-    fn writer_mut(&mut self) -> PyResult<&mut FileWriter<BufWriter<File>>> {
-        self.inner
-            .as_mut()
-            .ok_or_else(|| PyValueError::new_err("FileWriter is already finished/closed"))
+    fn with_writer<F, R>(&mut self, py: Python<'_>, f: F) -> PyResult<R>
+    where
+        F: FnOnce(&mut FileWriter<BufWriter<File>>) -> Result<R, WriteError> + Send,
+        R: Send,
+    {
+        let mut fw = self
+            .inner
+            .take()
+            .ok_or_else(|| PyValueError::new_err("FileWriter is already finished/closed"))?;
+        let (fw, res) = py.detach(move || {
+            let res = f(&mut fw);
+            (fw, res)
+        });
+        self.inner = Some(fw);
+        res.map_err(map_write_err)
     }
 }
 
@@ -186,7 +235,8 @@ impl PyFileWriter {
     #[new]
     #[pyo3(signature = (path, compression="lz4", level=None, basket_size=None, large_file_threshold=None, time=None))]
     fn create(
-        path: &str,
+        py: Python<'_>,
+        path: String,
         compression: Option<&str>,
         level: Option<u32>,
         basket_size: Option<usize>,
@@ -194,18 +244,22 @@ impl PyFileWriter {
         time: Option<u64>,
     ) -> PyResult<Self> {
         let opts = convert::build_options(compression, level, basket_size, large_file_threshold, time)?;
-        let fw = FileWriter::create(path, &opts).map_err(map_write_err)?;
+        let p = path.clone();
+        let fw = py
+            .detach(move || FileWriter::create(&p, &opts))
+            .map_err(|e| map_write_err_with_path(e, Some(&path)))?;
         Ok(PyFileWriter { inner: Some(fw) })
     }
 
-    fn mkdir(&mut self, path: &str) -> PyResult<()> {
-        self.writer_mut()?.mkdir(path).map_err(map_write_err)
+    fn mkdir(&mut self, py: Python<'_>, path: String) -> PyResult<()> {
+        self.with_writer(py, move |fw| fw.mkdir(&path))
     }
 
     #[pyo3(signature = (dir, class_name, name, title, axes, contents, sumw2=None, entries=None, with_flows=false, x_title=None, y_title=None, z_title=None, labels=None))]
     fn write_histogram(
         &mut self,
-        dir: &str,
+        py: Python<'_>,
+        dir: String,
         class_name: &str,
         name: &str,
         title: &str,
@@ -220,15 +274,17 @@ impl PyFileWriter {
         labels: Option<[Vec<(usize, String)>; 3]>,
     ) -> PyResult<()> {
         let h = convert::parse_write_histogram(
-            class_name, name, title, axes, contents, sumw2, entries, with_flows, x_title, y_title, z_title, labels,
+            class_name, name, title, axes, contents, sumw2, entries, with_flows, x_title, y_title,
+            z_title, labels,
         )?;
-        self.writer_mut()?.add_histogram(dir, &h).map_err(map_write_err)
+        self.with_writer(py, move |fw| fw.add_histogram(&dir, &h))
     }
 
     #[pyo3(signature = (dir, name, title, axes, contents, sumw2, bin_entries, bin_sumw2=None, error_mode=None, min=None, max=None, entries=None, x_title=None, y_title=None, z_title=None, labels=None))]
     fn write_profile(
         &mut self,
-        dir: &str,
+        py: Python<'_>,
+        dir: String,
         name: &str,
         title: &str,
         axes: Vec<Bound<'_, PyAny>>,
@@ -262,13 +318,14 @@ impl PyFileWriter {
             z_title,
             labels,
         )?;
-        self.writer_mut()?.add_profile(dir, &p).map_err(map_write_err)
+        self.with_writer(py, move |fw| fw.add_profile(&dir, &p))
     }
 
     #[pyo3(signature = (dir, name, title, x, y, ex_low=None, ex_high=None, ey_low=None, ey_high=None))]
     fn write_graph(
         &mut self,
-        dir: &str,
+        py: Python<'_>,
+        dir: String,
         name: &str,
         title: &str,
         x: Vec<f64>,
@@ -279,13 +336,14 @@ impl PyFileWriter {
         ey_high: Option<Vec<f64>>,
     ) -> PyResult<()> {
         let g = build_graph_from_py(name, title, x, y, ex_low, ex_high, ey_low, ey_high)?;
-        self.writer_mut()?.add_graph(dir, &g).map_err(map_write_err)
+        self.with_writer(py, move |fw| fw.add_graph(&dir, &g))
     }
 
     #[pyo3(signature = (dir, name, title, passed, total, statistic="ClopperPearson", confidence_level=None, beta_alpha=None, beta_beta=None, beta_bin_parameters=None, weight=None, uses_weights=false, is_bayesian=false, posterior_mode=false, shortest_interval=false, uses_bin_prior=false))]
     fn write_efficiency(
         &mut self,
-        dir: &str,
+        py: Python<'_>,
+        dir: String,
         name: &str,
         title: &str,
         passed: &Bound<'_, PyTuple>,
@@ -319,30 +377,47 @@ impl PyFileWriter {
             shortest_interval,
             uses_bin_prior,
         )?;
-        self.writer_mut()?.add_efficiency(dir, &eff).map_err(map_write_err)
+        self.with_writer(py, move |fw| fw.add_efficiency(&dir, &eff))
     }
 
-    fn write_parameter(&mut self, dir: &str, name: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn write_parameter(
+        &mut self,
+        py: Python<'_>,
+        dir: String,
+        name: &str,
+        value: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
         let p = parse_parameter(name, value)?;
-        self.writer_mut()?.add_parameter(dir, &p).map_err(map_write_err)
+        self.with_writer(py, move |fw| fw.add_parameter(&dir, &p))
     }
 
-    fn write_obj_string(&mut self, dir: &str, name: &str, value: &str) -> PyResult<()> {
-        self.writer_mut()?
-            .add_obj_string(dir, name, &ObjString::new(value))
-            .map_err(map_write_err)
+    fn write_obj_string(
+        &mut self,
+        py: Python<'_>,
+        dir: String,
+        name: String,
+        value: String,
+    ) -> PyResult<()> {
+        self.with_writer(py, move |fw| {
+            fw.add_obj_string(&dir, &name, &ObjString::new(&value))
+        })
     }
 
-    fn write_named(&mut self, dir: &str, name: &str, title: &str) -> PyResult<()> {
-        self.writer_mut()?
-            .add_named(dir, &Named::new(name, title))
-            .map_err(map_write_err)
+    fn write_named(
+        &mut self,
+        py: Python<'_>,
+        dir: String,
+        name: String,
+        title: String,
+    ) -> PyResult<()> {
+        self.with_writer(py, move |fw| fw.add_named(&dir, &Named::new(&name, &title)))
     }
 
     #[pyo3(signature = (dir, name, columns, title=""))]
     fn write_tree(
         &mut self,
-        dir: &str,
+        py: Python<'_>,
+        dir: String,
         name: &str,
         columns: Vec<(String, Bound<'_, PyAny>)>,
         title: &str,
@@ -353,40 +428,53 @@ impl PyFileWriter {
             .collect::<PyResult<_>>()?;
         let mut tree = Tree::new(name, cols);
         tree.title = title.to_string();
-        self.writer_mut()?.add_tree(dir, &tree).map_err(map_write_err)
+        self.with_writer(py, move |fw| fw.add_tree(&dir, &tree))
     }
 
     #[pyo3(signature = (dir, name, schema, batches, title=""))]
     fn write_tree_stream(
         &mut self,
-        dir: &str,
-        name: &str,
+        py: Python<'_>,
+        dir: String,
+        name: String,
         schema: Vec<(String, Bound<'_, PyAny>)>,
         batches: &Bound<'_, PyAny>,
         title: &str,
     ) -> PyResult<()> {
+        let title = title.to_string();
         let specs: Vec<BranchSpec> = schema
             .into_iter()
             .map(|(n, obj)| convert::parse_branch_spec(n, &obj))
             .collect::<PyResult<_>>()?;
-        let fw = self.writer_mut()?;
-        let mut tw = fw.create_tree(dir, name, title, specs).map_err(map_write_err)?;
-        for batch_obj in batches.try_iter()? {
-            let batch_obj = batch_obj?;
-            let cols: Vec<Column> = batch_obj
-                .try_iter()?
-                .map(|c| convert::py_to_column(&c?))
-                .collect::<PyResult<_>>()?;
-            tw.fill_batch(&cols).map_err(map_write_err)?;
-        }
-        tw.finish().map_err(map_write_err)
+        let iter: Py<PyIterator> = batches.try_iter()?.unbind();
+        let mut fw = self
+            .inner
+            .take()
+            .ok_or_else(|| PyValueError::new_err("FileWriter is already finished/closed"))?;
+        let (fw, iter, res) = py.detach(move || {
+            let res: PyResult<()> = (|| {
+                let mut tw = fw
+                    .create_tree(&dir, &name, &title, specs)
+                    .map_err(map_write_err)?;
+                while let Some(cols) = next_tree_batch(&iter)? {
+                    tw.fill_batch(&cols).map_err(map_write_err)?;
+                }
+                tw.finish().map_err(map_write_err)?;
+                Ok(())
+            })();
+            (fw, iter, res)
+        });
+        drop(iter);
+        self.inner = Some(fw);
+        res
     }
 
-    #[pyo3(signature = (dir, name, fields, batches, description=None, compression=None, level=None, page_size=None, cluster_entries=None, checksums=None))]
+    #[pyo3(signature = (dir, name, fields, batches, description=None, compression="zstd", level=None, page_size=None, cluster_entries=None, checksums=None))]
     fn write_rntuple_stream(
         &mut self,
-        dir: &str,
-        name: &str,
+        py: Python<'_>,
+        dir: String,
+        name: String,
         fields: Vec<(String, Bound<'_, PyAny>)>,
         batches: &Bound<'_, PyAny>,
         description: Option<String>,
@@ -398,17 +486,27 @@ impl PyFileWriter {
     ) -> PyResult<()> {
         let (schema, _) = convert::build_rntuple_schema(fields, description)?;
         let opts = build_rntuple_options(compression, level, page_size, cluster_entries, checksums)?;
-        let fw = self.writer_mut()?;
-        let mut nt = fw.create_rntuple(dir, name, schema, opts).map_err(map_write_err)?;
-        for batch_obj in batches.try_iter()? {
-            let batch_obj = batch_obj?;
-            let cols: Vec<_> = batch_obj
-                .try_iter()?
-                .map(|c| convert::py_to_field_data(&c?))
-                .collect::<PyResult<_>>()?;
-            nt.fill_batch(&cols).map_err(map_write_err)?;
-        }
-        nt.finish().map_err(map_write_err)
+        let iter: Py<PyIterator> = batches.try_iter()?.unbind();
+        let mut fw = self
+            .inner
+            .take()
+            .ok_or_else(|| PyValueError::new_err("FileWriter is already finished/closed"))?;
+        let (fw, iter, res) = py.detach(move || {
+            let res: PyResult<()> = (|| {
+                let mut nt = fw
+                    .create_rntuple(&dir, &name, schema, opts)
+                    .map_err(map_write_err)?;
+                while let Some(cols) = next_rntuple_batch(&iter)? {
+                    nt.fill_batch(&cols).map_err(map_write_err)?;
+                }
+                nt.finish().map_err(map_write_err)?;
+                Ok(())
+            })();
+            (fw, iter, res)
+        });
+        drop(iter);
+        self.inner = Some(fw);
+        res
     }
 
     fn finish(&mut self, py: Python<'_>) -> PyResult<()> {
@@ -425,10 +523,21 @@ pub struct PyFileUpdater {
 }
 
 impl PyFileUpdater {
-    fn updater_mut(&mut self) -> PyResult<&mut FileUpdater<File>> {
-        self.inner
-            .as_mut()
-            .ok_or_else(|| PyValueError::new_err("FileUpdater is already finished/closed"))
+    fn with_updater<F, R>(&mut self, py: Python<'_>, f: F) -> PyResult<R>
+    where
+        F: FnOnce(&mut FileUpdater<File>) -> Result<R, WriteError> + Send,
+        R: Send,
+    {
+        let mut upd = self
+            .inner
+            .take()
+            .ok_or_else(|| PyValueError::new_err("FileUpdater is already finished/closed"))?;
+        let (upd, res) = py.detach(move || {
+            let res = f(&mut upd);
+            (upd, res)
+        });
+        self.inner = Some(upd);
+        res.map_err(map_write_err)
     }
 }
 
@@ -437,7 +546,8 @@ impl PyFileUpdater {
     #[new]
     #[pyo3(signature = (path, compression="lz4", level=None, basket_size=None, large_file_threshold=None, time=None))]
     fn open(
-        path: &str,
+        py: Python<'_>,
+        path: String,
         compression: Option<&str>,
         level: Option<u32>,
         basket_size: Option<usize>,
@@ -445,18 +555,22 @@ impl PyFileUpdater {
         time: Option<u64>,
     ) -> PyResult<Self> {
         let opts = convert::build_options(compression, level, basket_size, large_file_threshold, time)?;
-        let upd = FileUpdater::open(path, &opts).map_err(map_write_err)?;
+        let p = path.clone();
+        let upd = py
+            .detach(move || FileUpdater::open(&p, &opts))
+            .map_err(|e| map_write_err_with_path(e, Some(&path)))?;
         Ok(PyFileUpdater { inner: Some(upd) })
     }
 
-    fn mkdir(&mut self, path: &str) -> PyResult<()> {
-        self.updater_mut()?.mkdir(path).map_err(map_write_err)
+    fn mkdir(&mut self, py: Python<'_>, path: String) -> PyResult<()> {
+        self.with_updater(py, move |upd| upd.mkdir(&path))
     }
 
     #[pyo3(signature = (dir, class_name, name, title, axes, contents, sumw2=None, entries=None, with_flows=false, x_title=None, y_title=None, z_title=None, labels=None))]
     fn write_histogram(
         &mut self,
-        dir: &str,
+        py: Python<'_>,
+        dir: String,
         class_name: &str,
         name: &str,
         title: &str,
@@ -471,15 +585,17 @@ impl PyFileUpdater {
         labels: Option<[Vec<(usize, String)>; 3]>,
     ) -> PyResult<()> {
         let h = convert::parse_write_histogram(
-            class_name, name, title, axes, contents, sumw2, entries, with_flows, x_title, y_title, z_title, labels,
+            class_name, name, title, axes, contents, sumw2, entries, with_flows, x_title, y_title,
+            z_title, labels,
         )?;
-        self.updater_mut()?.add_histogram(dir, &h).map_err(map_write_err)
+        self.with_updater(py, move |upd| upd.add_histogram(&dir, &h))
     }
 
     #[pyo3(signature = (dir, name, title, axes, contents, sumw2, bin_entries, bin_sumw2=None, error_mode=None, min=None, max=None, entries=None, x_title=None, y_title=None, z_title=None, labels=None))]
     fn write_profile(
         &mut self,
-        dir: &str,
+        py: Python<'_>,
+        dir: String,
         name: &str,
         title: &str,
         axes: Vec<Bound<'_, PyAny>>,
@@ -513,13 +629,14 @@ impl PyFileUpdater {
             z_title,
             labels,
         )?;
-        self.updater_mut()?.add_profile(dir, &p).map_err(map_write_err)
+        self.with_updater(py, move |upd| upd.add_profile(&dir, &p))
     }
 
     #[pyo3(signature = (dir, name, title, x, y, ex_low=None, ex_high=None, ey_low=None, ey_high=None))]
     fn write_graph(
         &mut self,
-        dir: &str,
+        py: Python<'_>,
+        dir: String,
         name: &str,
         title: &str,
         x: Vec<f64>,
@@ -530,13 +647,14 @@ impl PyFileUpdater {
         ey_high: Option<Vec<f64>>,
     ) -> PyResult<()> {
         let g = build_graph_from_py(name, title, x, y, ex_low, ex_high, ey_low, ey_high)?;
-        self.updater_mut()?.add_graph(dir, &g).map_err(map_write_err)
+        self.with_updater(py, move |upd| upd.add_graph(&dir, &g))
     }
 
     #[pyo3(signature = (dir, name, title, passed, total, statistic="ClopperPearson", confidence_level=None, beta_alpha=None, beta_beta=None, beta_bin_parameters=None, weight=None, uses_weights=false, is_bayesian=false, posterior_mode=false, shortest_interval=false, uses_bin_prior=false))]
     fn write_efficiency(
         &mut self,
-        dir: &str,
+        py: Python<'_>,
+        dir: String,
         name: &str,
         title: &str,
         passed: &Bound<'_, PyTuple>,
@@ -570,30 +688,49 @@ impl PyFileUpdater {
             shortest_interval,
             uses_bin_prior,
         )?;
-        self.updater_mut()?.add_efficiency(dir, &eff).map_err(map_write_err)
+        self.with_updater(py, move |upd| upd.add_efficiency(&dir, &eff))
     }
 
-    fn write_parameter(&mut self, dir: &str, name: &str, value: &Bound<'_, PyAny>) -> PyResult<()> {
+    fn write_parameter(
+        &mut self,
+        py: Python<'_>,
+        dir: String,
+        name: &str,
+        value: &Bound<'_, PyAny>,
+    ) -> PyResult<()> {
         let p = parse_parameter(name, value)?;
-        self.updater_mut()?.add_parameter(dir, &p).map_err(map_write_err)
+        self.with_updater(py, move |upd| upd.add_parameter(&dir, &p))
     }
 
-    fn write_obj_string(&mut self, dir: &str, name: &str, value: &str) -> PyResult<()> {
-        self.updater_mut()?
-            .add_obj_string(dir, name, &ObjString::new(value))
-            .map_err(map_write_err)
+    fn write_obj_string(
+        &mut self,
+        py: Python<'_>,
+        dir: String,
+        name: String,
+        value: String,
+    ) -> PyResult<()> {
+        self.with_updater(py, move |upd| {
+            upd.add_obj_string(&dir, &name, &ObjString::new(&value))
+        })
     }
 
-    fn write_named(&mut self, dir: &str, name: &str, title: &str) -> PyResult<()> {
-        self.updater_mut()?
-            .add_named(dir, &Named::new(name, title))
-            .map_err(map_write_err)
+    fn write_named(
+        &mut self,
+        py: Python<'_>,
+        dir: String,
+        name: String,
+        title: String,
+    ) -> PyResult<()> {
+        self.with_updater(py, move |upd| {
+            upd.add_named(&dir, &Named::new(&name, &title))
+        })
     }
 
     #[pyo3(signature = (dir, name, columns, title=""))]
     fn write_tree(
         &mut self,
-        dir: &str,
+        py: Python<'_>,
+        dir: String,
         name: &str,
         columns: Vec<(String, Bound<'_, PyAny>)>,
         title: &str,
@@ -604,40 +741,53 @@ impl PyFileUpdater {
             .collect::<PyResult<_>>()?;
         let mut tree = Tree::new(name, cols);
         tree.title = title.to_string();
-        self.updater_mut()?.add_tree(dir, &tree).map_err(map_write_err)
+        self.with_updater(py, move |upd| upd.add_tree(&dir, &tree))
     }
 
     #[pyo3(signature = (dir, name, schema, batches, title=""))]
     fn write_tree_stream(
         &mut self,
-        dir: &str,
-        name: &str,
+        py: Python<'_>,
+        dir: String,
+        name: String,
         schema: Vec<(String, Bound<'_, PyAny>)>,
         batches: &Bound<'_, PyAny>,
         title: &str,
     ) -> PyResult<()> {
+        let title = title.to_string();
         let specs: Vec<BranchSpec> = schema
             .into_iter()
             .map(|(n, obj)| convert::parse_branch_spec(n, &obj))
             .collect::<PyResult<_>>()?;
-        let upd = self.updater_mut()?;
-        let mut tw = upd.create_tree(dir, name, title, specs).map_err(map_write_err)?;
-        for batch_obj in batches.try_iter()? {
-            let batch_obj = batch_obj?;
-            let cols: Vec<Column> = batch_obj
-                .try_iter()?
-                .map(|c| convert::py_to_column(&c?))
-                .collect::<PyResult<_>>()?;
-            tw.fill_batch(&cols).map_err(map_write_err)?;
-        }
-        tw.finish().map_err(map_write_err)
+        let iter: Py<PyIterator> = batches.try_iter()?.unbind();
+        let mut upd = self
+            .inner
+            .take()
+            .ok_or_else(|| PyValueError::new_err("FileUpdater is already finished/closed"))?;
+        let (upd, iter, res) = py.detach(move || {
+            let res: PyResult<()> = (|| {
+                let mut tw = upd
+                    .create_tree(&dir, &name, &title, specs)
+                    .map_err(map_write_err)?;
+                while let Some(cols) = next_tree_batch(&iter)? {
+                    tw.fill_batch(&cols).map_err(map_write_err)?;
+                }
+                tw.finish().map_err(map_write_err)?;
+                Ok(())
+            })();
+            (upd, iter, res)
+        });
+        drop(iter);
+        self.inner = Some(upd);
+        res
     }
 
-    #[pyo3(signature = (dir, name, fields, batches, description=None, compression=None, level=None, page_size=None, cluster_entries=None, checksums=None))]
+    #[pyo3(signature = (dir, name, fields, batches, description=None, compression="zstd", level=None, page_size=None, cluster_entries=None, checksums=None))]
     fn write_rntuple_stream(
         &mut self,
-        dir: &str,
-        name: &str,
+        py: Python<'_>,
+        dir: String,
+        name: String,
         fields: Vec<(String, Bound<'_, PyAny>)>,
         batches: &Bound<'_, PyAny>,
         description: Option<String>,
@@ -649,17 +799,27 @@ impl PyFileUpdater {
     ) -> PyResult<()> {
         let (schema, _) = convert::build_rntuple_schema(fields, description)?;
         let opts = build_rntuple_options(compression, level, page_size, cluster_entries, checksums)?;
-        let upd = self.updater_mut()?;
-        let mut nt = upd.create_rntuple(dir, name, schema, opts).map_err(map_write_err)?;
-        for batch_obj in batches.try_iter()? {
-            let batch_obj = batch_obj?;
-            let cols: Vec<_> = batch_obj
-                .try_iter()?
-                .map(|c| convert::py_to_field_data(&c?))
-                .collect::<PyResult<_>>()?;
-            nt.fill_batch(&cols).map_err(map_write_err)?;
-        }
-        nt.finish().map_err(map_write_err)
+        let iter: Py<PyIterator> = batches.try_iter()?.unbind();
+        let mut upd = self
+            .inner
+            .take()
+            .ok_or_else(|| PyValueError::new_err("FileUpdater is already finished/closed"))?;
+        let (upd, iter, res) = py.detach(move || {
+            let res: PyResult<()> = (|| {
+                let mut nt = upd
+                    .create_rntuple(&dir, &name, schema, opts)
+                    .map_err(map_write_err)?;
+                while let Some(cols) = next_rntuple_batch(&iter)? {
+                    nt.fill_batch(&cols).map_err(map_write_err)?;
+                }
+                nt.finish().map_err(map_write_err)?;
+                Ok(())
+            })();
+            (upd, iter, res)
+        });
+        drop(iter);
+        self.inner = Some(upd);
+        res
     }
 
     fn finish(&mut self, py: Python<'_>) -> PyResult<()> {
@@ -677,10 +837,21 @@ pub struct PyRNTupleWriter {
 }
 
 impl PyRNTupleWriter {
-    fn writer_mut(&mut self) -> PyResult<&mut RNTupleFileWriter<BufWriter<File>>> {
-        self.inner
-            .as_mut()
-            .ok_or_else(|| PyValueError::new_err("RNTupleWriter is already finished/closed"))
+    fn with_writer<F, R>(&mut self, py: Python<'_>, f: F) -> PyResult<R>
+    where
+        F: FnOnce(&mut RNTupleFileWriter<BufWriter<File>>) -> Result<R, WriteError> + Send,
+        R: Send,
+    {
+        let mut w = self
+            .inner
+            .take()
+            .ok_or_else(|| PyValueError::new_err("RNTupleWriter is already finished/closed"))?;
+        let (w, res) = py.detach(move || {
+            let res = f(&mut w);
+            (w, res)
+        });
+        self.inner = Some(w);
+        res.map_err(map_write_err)
     }
 }
 
@@ -689,8 +860,9 @@ impl PyRNTupleWriter {
     #[new]
     #[pyo3(signature = (path, name, fields, description=None, compression="zstd", level=None, page_size=None, cluster_entries=None, checksums=None))]
     fn create(
-        path: &str,
-        name: &str,
+        py: Python<'_>,
+        path: String,
+        name: String,
         fields: Vec<(String, Bound<'_, PyAny>)>,
         description: Option<String>,
         compression: Option<&str>,
@@ -701,7 +873,10 @@ impl PyRNTupleWriter {
     ) -> PyResult<Self> {
         let (schema, specs) = convert::build_rntuple_schema(fields, description)?;
         let opts = build_rntuple_options(compression, level, page_size, cluster_entries, checksums)?;
-        let writer = RNTupleFileWriter::create(path, name, schema, opts).map_err(map_write_err)?;
+        let p = path.clone();
+        let writer = py
+            .detach(move || RNTupleFileWriter::create(&p, &name, schema, opts))
+            .map_err(|e| map_write_err_with_path(e, Some(&path)))?;
         Ok(PyRNTupleWriter {
             inner: Some(writer),
             specs,
@@ -713,7 +888,7 @@ impl PyRNTupleWriter {
         self.inner.as_ref().map_or(0, RNTupleFileWriter::entries)
     }
 
-    fn fill(&mut self, values: Vec<Bound<'_, PyAny>>) -> PyResult<()> {
+    fn fill(&mut self, py: Python<'_>, values: Vec<Bound<'_, PyAny>>) -> PyResult<()> {
         if values.len() != self.specs.len() {
             return Err(PyValueError::new_err(format!(
                 "expected {} field values, got {}",
@@ -726,20 +901,23 @@ impl PyRNTupleWriter {
             .zip(self.specs.iter())
             .map(|(v, s)| convert::py_to_entry_value(v, s))
             .collect::<PyResult<_>>()?;
-        self.writer_mut()?.fill(&converted).map_err(map_write_err)
+        self.with_writer(py, move |w| w.fill(&converted))
     }
 
-    fn fill_batch(&mut self, columns: Vec<Bound<'_, PyAny>>) -> PyResult<()> {
-        let cols: Vec<_> = columns.iter().map(convert::py_to_field_data).collect::<PyResult<_>>()?;
-        self.writer_mut()?.fill_batch(&cols).map_err(map_write_err)
+    fn fill_batch(&mut self, py: Python<'_>, columns: Vec<Bound<'_, PyAny>>) -> PyResult<()> {
+        let cols: Vec<_> = columns
+            .iter()
+            .map(convert::py_to_field_data)
+            .collect::<PyResult<_>>()?;
+        self.with_writer(py, move |w| w.fill_batch(&cols))
     }
 
-    fn commit_cluster(&mut self) -> PyResult<()> {
-        self.writer_mut()?.commit_cluster().map_err(map_write_err)
+    fn commit_cluster(&mut self, py: Python<'_>) -> PyResult<()> {
+        self.with_writer(py, move |w| w.commit_cluster())
     }
 
-    fn commit_cluster_group(&mut self) -> PyResult<()> {
-        self.writer_mut()?.commit_cluster_group().map_err(map_write_err)
+    fn commit_cluster_group(&mut self, py: Python<'_>) -> PyResult<()> {
+        self.with_writer(py, move |w| w.commit_cluster_group())
     }
 
     fn finish(&mut self, py: Python<'_>) -> PyResult<()> {
@@ -768,7 +946,7 @@ fn merge_files<'py>(
     unsupported_policy: &str,
     storage_options: Option<&Bound<'_, pyo3::types::PyDict>>,
 ) -> PyResult<Py<PyAny>> {
-    let comp = convert::parse_compression(compression, level)?;
+    let comp = convert::parse_compression_with_default(compression, level, "lz4")?;
     let mut opts = MergeOptions::new()
         .with_compression(comp)
         .with_metadata_conflict(convert::parse_metadata_conflict(metadata_conflict)?)

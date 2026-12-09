@@ -610,13 +610,9 @@ def pyroot_worker(directory, root_bin, tree_v05_lib=None):
                 stats["values"] += 2
             elif cls.startswith("TParameter<"):
                 stats["objects"] += 1
-                op1 = fp1.Get(path)
-                # hep-root deduplicates metadata under KeepFirst/ErrorOnMismatch (== part1),
-                # whereas ROOT's TParameter::Merge defaults to kAdd (== 3 * part1).
-                if om.GetVal() != op1.GetVal():
-                    diffs.append(f"{mname}:{path}: {om.GetVal()!r} != part1 {op1.GetVal()!r}")
-                if oh.GetVal() != 3 * op1.GetVal():
-                    diffs.append(f"hadd_ref:{path}: {oh.GetVal()!r} != 3 * part1 {3 * op1.GetVal()!r}")
+                # hep-root now honors ROOT's TParameter::Merge mode bits (default kAdd, matching hadd).
+                if om.GetVal() != oh.GetVal():
+                    diffs.append(f"{mname}:{path}: {om.GetVal()!r} != hadd {oh.GetVal()!r}")
                 stats["values"] += 1
             elif cls == "TTree":
                 stats["trees"] += 1
@@ -848,8 +844,8 @@ def check_uproot(directory, root_conv_truth=None):
                     diffs.append(f"uproot {mname}:{path} TNamed mismatch")
                 values_checked += 2
             elif cls.startswith("TParameter<"):
-                if mf[path].member("fVal") != part1_f[path].member("fVal"):
-                    diffs.append(f"uproot {mname}:{path} TParameter != part1")
+                if mf[path].member("fVal") != hadd_f[path].member("fVal"):
+                    diffs.append(f"uproot {mname}:{path} TParameter != hadd")
                 values_checked += 1
             elif cls == "TTree":
                 arr = mf[path].arrays(library="ak")

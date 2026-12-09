@@ -742,7 +742,8 @@ pub(crate) fn validate_column_refs(
 }
 
 /// Encode a `TTree` record (version 20) for any mix of `TBranch` and `TBranchElement` branches across any number of
-/// baskets. For baseline small single-basket flat trees, the output is byte-for-byte identical to ROOT 6.38.04.
+/// baskets. For baseline small single-basket flat trees (`auto_flush == 0`), the output is byte-for-byte identical
+/// to ROOT 6.38.04.
 pub(crate) fn encode_tree_record(
     name: &str,
     title: &str,
@@ -750,6 +751,7 @@ pub(crate) fn encode_tree_record(
     branches: &[BranchRecordMeta<'_>],
     keylen: usize,
     compress: i32,
+    auto_flush: i64,
 ) -> Vec<u8> {
     let entries_i64 = entries as i64;
     let tot: i64 = branches.iter().flat_map(|br| br.baskets.iter()).map(|b| b.tot_bytes as i64).sum();
@@ -784,7 +786,13 @@ pub(crate) fn encode_tree_record(
         // fTimerInterval, fScanField, fUpdate, fDefaultEntryOffsetLen, fNClusterRange
         b.i32(0).i32(25).i32(0).i32(ENTRY_OFFSET_LEN).i32(0);
         // fMaxEntries, fMaxEntryLoop, fMaxVirtualSize, fAutoSave, fAutoFlush, fEstimate
-        b.i64(1_000_000_000_000).i64(1_000_000_000_000).i64(0).i64(-300_000_000).i64(-30_000_000).i64(1_000_000);
+        let recorded_auto_flush = if auto_flush > 0 { auto_flush } else { -30_000_000 };
+        b.i64(1_000_000_000_000)
+            .i64(1_000_000_000_000)
+            .i64(0)
+            .i64(-300_000_000)
+            .i64(recorded_auto_flush)
+            .i64(1_000_000);
         b.u8(0).u8(0); // fClusterRangeEnd, fClusterSize
         io_features(b);
         // fBranches
@@ -984,10 +992,16 @@ fn object_array(b: &mut Buf, n: i32, body: impl FnOnce(&mut Buf)) {
     });
 }
 
-/// The length of a basket's key: the 64-bit key fields, `TBasket`, the branch and tree names, and the 19-byte
-/// basket header (version, `fBufferSize`, `fNevBufSize`, `fNevBuf`, `fLast`, a flag).
+/// The length of a basket's key: 32-bit (`is_large == false`, v4) or 64-bit (`is_large == true`, v1004)
+/// key fields, `TBasket`, the branch and tree names, and the 19-byte basket header (version, `fBufferSize`,
+/// `fNevBufSize`, `fNevBuf`, `fLast`, a flag).
+pub(crate) fn basket_key_len_for(is_large: bool, branch: &str, tree: &str) -> usize {
+    (if is_large { 34 } else { 26 }) + string_len("TBasket") + string_len(branch) + string_len(tree) + 19
+}
+
+/// The length of a 64-bit (v1004) basket's key.
 pub(crate) fn basket_key_len(branch: &str, tree: &str) -> usize {
-    34 + string_len("TBasket") + string_len(branch) + string_len(tree) + 19
+    basket_key_len_for(true, branch, tree)
 }
 
 /// Build a `TBasket` key + basket header (always v1004, cycle 0, 64-bit seeks).
@@ -1044,6 +1058,62 @@ pub(crate) fn basket_header_with_cycle(
         .i32(last as i32)
         .u8(0);
     key.0
+}
+
+/// Build a `TBasket` key + basket header in either v4 (32-bit seeks when `is_large == false`) or
+/// v1004 (64-bit seeks when `is_large == true`), validating that offsets fit the chosen width.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn basket_header_with_ver(
+    is_large: bool,
+    nbytes: usize,
+    objlen: usize,
+    dt: u32,
+    keylen: usize,
+    cycle: i16,
+    seek: u64,
+    pdir: u64,
+    branch: &str,
+    tree: &str,
+    buffer_size: usize,
+    nev_buf_size: i32,
+    nev_buf: usize,
+    last: usize,
+) -> Result<Vec<u8>, WriteError> {
+    let nbytes_i32 = i32::try_from(nbytes)
+        .map_err(|_| WriteError::Invalid(format!("TBasket nbytes ({nbytes}) exceeds {}", i32::MAX)))?;
+    let objlen_i32 = i32::try_from(objlen)
+        .map_err(|_| WriteError::Invalid(format!("TBasket objlen ({objlen}) exceeds {}", i32::MAX)))?;
+    let kl_i16 = i16::try_from(keylen)
+        .map_err(|_| WriteError::Invalid(format!("TBasket keylen ({keylen}) exceeds {}", i16::MAX)))?;
+    let nev_buf_i32 = i32::try_from(nev_buf)
+        .map_err(|_| WriteError::Invalid(format!("TBasket nev_buf ({nev_buf}) exceeds {}", i32::MAX)))?;
+    let last_i32 = i32::try_from(last)
+        .map_err(|_| WriteError::Invalid(format!("TBasket fLast ({last}) exceeds {}", i32::MAX)))?;
+    let mut key = Buf::default();
+    key.i32(nbytes_i32)
+        .i16(if is_large { 1004 } else { 4 })
+        .i32(objlen_i32)
+        .u32(dt)
+        .i16(kl_i16)
+        .i16(cycle);
+    if is_large {
+        let seek_i64 = i64::try_from(seek).map_err(|_| WriteError::TooLarge { bytes: seek, limit: i64::MAX as u64 })?;
+        let pdir_i64 = i64::try_from(pdir).map_err(|_| WriteError::TooLarge { bytes: pdir, limit: i64::MAX as u64 })?;
+        key.i64(seek_i64).i64(pdir_i64);
+    } else {
+        let seek_i32 = i32::try_from(seek).map_err(|_| WriteError::TooLarge { bytes: seek, limit: i32::MAX as u64 })?;
+        let pdir_i32 = i32::try_from(pdir).map_err(|_| WriteError::TooLarge { bytes: pdir, limit: i32::MAX as u64 })?;
+        key.i32(seek_i32).i32(pdir_i32);
+    }
+    key.string("TBasket").string(branch).string(tree);
+    let bsize = if buffer_size == 0 { DEFAULT_BASKET_SIZE } else { buffer_size };
+    key.i16(3)
+        .i32(bsize.min(i32::MAX as usize) as i32)
+        .i32(nev_buf_size)
+        .i32(nev_buf_i32)
+        .i32(last_i32)
+        .u8(0);
+    Ok(key.0)
 }
 
 /// Append a variable-size basket's entry-offset table (`i32(nev_buf + 1)`, `nev_buf` offsets starting at `keylen`,

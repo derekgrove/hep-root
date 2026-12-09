@@ -10,9 +10,29 @@ use std::time::Duration;
 
 use hep_root::source::MemorySource;
 use hep_root::{ByteSource, Error, LocalFile, RemoteFile, RemoteOptions, Result};
-use pyo3::exceptions::{PyBaseException, PyOSError, PyTypeError, PyValueError};
+use pyo3::exceptions::{PyBaseException, PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyByteArray, PyBytes, PyDict, PyList, PyMemoryView, PyTuple};
+
+const KNOWN_REMOTE_OPTION_KEYS: &[&str] = &[
+    "proxy",
+    "use_proxy",
+    "ca_dir",
+    "door",
+    "door_override",
+    "headers",
+    "header_origins",
+    "timeout",
+    "connect_timeout",
+    "read_timeout",
+    "operation_timeout",
+    "retry_delays",
+    "retries",
+    "max_ranges",
+    "max_batch_bytes",
+    "concurrency",
+    "join_gap",
+];
 
 /// Parse optional Python `storage_options` mapping into [`hep_root::RemoteOptions`].
 pub(crate) fn parse_remote_options(opts: Option<&Bound<'_, PyDict>>) -> PyResult<RemoteOptions> {
@@ -20,6 +40,16 @@ pub(crate) fn parse_remote_options(opts: Option<&Bound<'_, PyDict>>) -> PyResult
     let Some(dict) = opts else {
         return Ok(out);
     };
+    for key_obj in dict.keys() {
+        let key: String = key_obj.extract().map_err(|_| {
+            PyTypeError::new_err("storage_options keys must be strings")
+        })?;
+        if !KNOWN_REMOTE_OPTION_KEYS.contains(&key.as_str()) {
+            return Err(PyValueError::new_err(format!(
+                "unknown storage_options key {key:?}"
+            )));
+        }
+    }
     if let Some(v) = dict.get_item("proxy")? {
         if !v.is_none() {
             out = out.with_proxy(v.extract::<String>()?);
@@ -50,6 +80,12 @@ pub(crate) fn parse_remote_options(opts: Option<&Bound<'_, PyDict>>) -> PyResult
                 headers.push((k.extract::<String>()?, val.extract::<String>()?));
             }
             out = out.with_headers(headers);
+        }
+    }
+    if let Some(v) = dict.get_item("header_origins")? {
+        if !v.is_none() {
+            let origins: Vec<String> = v.extract()?;
+            out = out.with_header_origins(origins);
         }
     }
     let mut connect_t = out.connect_timeout;
@@ -85,6 +121,16 @@ pub(crate) fn parse_remote_options(opts: Option<&Bound<'_, PyDict>>) -> PyResult
     }
     out = out.with_timeouts(connect_t, read_t);
 
+    if let Some(v) = dict.get_item("operation_timeout")? {
+        if !v.is_none() {
+            let secs = v.extract::<f64>()?;
+            if !secs.is_finite() || secs <= 0.0 {
+                return Err(PyValueError::new_err("storage_options['operation_timeout'] must be > 0"));
+            }
+            out = out.with_operation_timeout(Duration::from_secs_f64(secs));
+        }
+    }
+
     if let Some(v) = dict.get_item("retry_delays")? {
         if !v.is_none() {
             let secs: Vec<f64> = v.extract()?;
@@ -109,6 +155,11 @@ pub(crate) fn parse_remote_options(opts: Option<&Bound<'_, PyDict>>) -> PyResult
     if let Some(v) = dict.get_item("max_ranges")? {
         if !v.is_none() {
             out = out.with_max_ranges_per_request(v.extract::<usize>()?);
+        }
+    }
+    if let Some(v) = dict.get_item("max_batch_bytes")? {
+        if !v.is_none() {
+            out = out.with_max_batch_bytes(v.extract::<u64>()?);
         }
     }
     if let Some(v) = dict.get_item("concurrency")? {
@@ -193,13 +244,8 @@ fn has_callable_attr(obj: &Bound<'_, PyAny>, name: &str) -> bool {
     obj.getattr(name).is_ok_and(|attr| attr.is_callable())
 }
 
-fn map_py_io_err(py: Python<'_>, err: PyErr, context: &str) -> Error {
-    let msg = format!("{context}: {err}");
-    if err.is_instance_of::<PyOSError>(py) {
-        Error::Io(std::io::Error::other(msg))
-    } else {
-        Error::Remote(msg)
-    }
+fn map_py_io_err(err: PyErr) -> Error {
+    Error::Io(std::io::Error::other(err))
 }
 
 /// [`ByteSource`] wrapping any Python file-like, `fsspec`, or range-readable object.
@@ -251,27 +297,42 @@ impl PyFileLikeSource {
         let bound = self.obj.bind(py);
         bound
             .call_method1("seek", (offset,))
-            .map_err(|e| map_py_io_err(py, e, &format!("seek({offset}) on {}", self.description)))?;
-        let raw = bound
-            .call_method1("read", (expected_len,))
-            .map_err(|e| map_py_io_err(py, e, &format!("read({expected_len}) at byte {offset} on {}", self.description)))?;
-        let data = extract_bytes_like(&raw).map_err(|e| {
-            Error::format(
-                offset,
-                format!("read({expected_len}) on {} returned non-bytes: {e}", self.description),
-            )
-        })?;
-        if data.len() != expected_len {
-            return Err(Error::format(
-                offset,
-                format!(
-                    "short read of {} bytes at byte {offset} on {} (expected {expected_len} bytes)",
-                    data.len(),
-                    self.description
-                ),
-            ));
+            .map_err(map_py_io_err)?;
+        let mut out = Vec::with_capacity(expected_len);
+        while out.len() < expected_len {
+            let remaining = expected_len - out.len();
+            let raw = bound
+                .call_method1("read", (remaining,))
+                .map_err(map_py_io_err)?;
+            let chunk = extract_bytes_like(&raw).map_err(|e| {
+                Error::format(
+                    offset + out.len() as u64,
+                    format!("read({remaining}) on {} returned non-bytes: {e}", self.description),
+                )
+            })?;
+            if chunk.is_empty() {
+                return Err(Error::format(
+                    offset + out.len() as u64,
+                    format!(
+                        "short read of {} bytes at byte {offset} on {} (expected {expected_len} bytes)",
+                        out.len(),
+                        self.description
+                    ),
+                ));
+            }
+            if chunk.len() > remaining {
+                return Err(Error::format(
+                    offset + out.len() as u64,
+                    format!(
+                        "over-read of {} bytes at byte {offset} on {} (expected at most {remaining} bytes)",
+                        chunk.len(),
+                        self.description
+                    ),
+                ));
+            }
+            out.extend_from_slice(&chunk);
         }
-        Ok(data)
+        Ok(out)
     }
 
     fn read_batch_py(&self, py: Python<'_>, ranges: &[(u64, usize)]) -> Result<Vec<Vec<u8>>> {
@@ -292,33 +353,30 @@ impl PyFileLikeSource {
                         .unbind())
                     })
                     .collect::<PyResult<_>>()
-                    .map_err(|e| map_py_io_err(py, e, "building read_ranges arguments"))?;
-                let py_list = PyList::new(py, items)
-                    .map_err(|e| map_py_io_err(py, e, "building read_ranges list"))?;
+                    .map_err(map_py_io_err)?;
+                let py_list = PyList::new(py, items).map_err(map_py_io_err)?;
                 bound
                     .call_method1("read_ranges", (py_list,))
-                    .map_err(|e| map_py_io_err(py, e, &format!("read_ranges on {}", self.description)))?
+                    .map_err(map_py_io_err)?
             }
             RangeMode::CatRanges => {
                 let starts: Vec<u64> = ranges.iter().map(|&(off, _)| off).collect();
                 let ends: Vec<u64> = ranges.iter().map(|&(off, len)| off + len as u64).collect();
                 bound
                     .call_method1("cat_ranges", (starts, ends))
-                    .map_err(|e| map_py_io_err(py, e, &format!("cat_ranges on {}", self.description)))?
+                    .map_err(map_py_io_err)?
             }
             RangeMode::FsspecCatRanges => {
-                let fs = bound
-                    .getattr("fs")
-                    .map_err(|e| map_py_io_err(py, e, &format!("getattr('fs') on {}", self.description)))?;
+                let fs = bound.getattr("fs").map_err(map_py_io_err)?;
                 let path: String = bound
                     .getattr("path")
                     .and_then(|p| p.extract())
-                    .map_err(|e| map_py_io_err(py, e, &format!("getattr('path') on {}", self.description)))?;
+                    .map_err(map_py_io_err)?;
                 let paths: Vec<&str> = vec![path.as_str(); ranges.len()];
                 let starts: Vec<u64> = ranges.iter().map(|&(off, _)| off).collect();
                 let ends: Vec<u64> = ranges.iter().map(|&(off, len)| off + len as u64).collect();
                 fs.call_method1("cat_ranges", (paths, starts, ends))
-                    .map_err(|e| map_py_io_err(py, e, &format!("fs.cat_ranges on {}", self.description)))?
+                    .map_err(map_py_io_err)?
             }
             RangeMode::SeekRead => {
                 let mut out = Vec::with_capacity(ranges.len());
@@ -329,21 +387,12 @@ impl PyFileLikeSource {
             }
         };
 
-        let iter = raw_seq
-            .try_iter()
-            .map_err(|e| map_py_io_err(py, e, &format!("iterating batch range result on {}", self.description)))?;
+        let iter = raw_seq.try_iter().map_err(map_py_io_err)?;
         let mut out = Vec::with_capacity(ranges.len());
         for (idx, item_res) in iter.enumerate() {
-            let item = item_res.map_err(|e| map_py_io_err(py, e, "reading batch range element"))?;
+            let item = item_res.map_err(map_py_io_err)?;
             if item.is_instance_of::<PyBaseException>() {
-                let msg = item.str().map(|s| s.to_string()).unwrap_or_else(|_| "range read failed".into());
-                if item.is_instance_of::<PyOSError>() {
-                    return Err(Error::Io(std::io::Error::other(format!(
-                        "range {idx} on {}: {msg}",
-                        self.description
-                    ))));
-                }
-                return Err(Error::Remote(format!("range {idx} on {}: {msg}", self.description)));
+                return Err(map_py_io_err(PyErr::from_value(item)));
             }
             let Some(&(offset, expected_len)) = ranges.get(idx) else {
                 return Err(Error::format(

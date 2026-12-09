@@ -2,7 +2,7 @@
 
 ## Reading Format 1.0 RNTuples
 
-`rntuple_at` opens a Format 1.0 `ROOT::RNTuple` (written by ROOT 6.34 and later), returning its name, description, entry count, clusters, embedded streamer infos, and field tree. `read_field` and `read_fields` read top-level or dotted-path subfields over an entry range, fetching only the required pages in one coalesced read per level of collection nesting (two when pages span chunked multi-key blobs) and decompressing pages in parallel.
+`rntuple_at` opens a Format 1.0 `ROOT::RNTuple` (written by ROOT 6.34 and later), returning its name, description, entry count, clusters, embedded streamer infos, and field tree. `read_field` and `read_fields` read top-level or dotted-path subfields over an entry range, fetching only the required pages in one coalesced read per level of collection nesting (two when pages span chunked multi-key blobs) and decompressing pages in parallel. `RootFile::rntuple_batches` (`RNTupleBatches`) streams multi-field batches while retaining the active cluster's decoded pages across batches, and `RNTuple::storage_report` (`RNTupleStorageReport`) inspects per-field/per-column compressed and uncompressed storage footprints.
 
 Decoded values are returned as `FieldData`:
 
@@ -34,7 +34,7 @@ Format 1.0 writing is available through:
 - `rntuple::RNTupleFileWriter` for standalone files, and
 - `FileWriter::create_rntuple` / `FileUpdater::create_rntuple` for writing RNTuples alongside `TTree`s and histograms in the same `TFile`.
 
-Supported writable schemas cover fundamental scalar types (`bool`, `char`, `std::byte`, 8–64-bit signed/unsigned integers, `float`, `double`), `std::string`, `std::vector<T>`, `ROOT::VecOps::RVec<T>` (including nested collections), records/structs (`std::pair`, `std::tuple`, named or untyped records), fixed-size arrays (`std::array<T, N>`), and `std::optional<T>`, with plain or split/zigzag/delta encodings, multi-cluster and multi-cluster-group streaming writes, per-page XXH3-64 checksums, and `None`/`Zlib`/`Lz4`/`Zstd` compression.
+Supported writable schemas cover fundamental scalar types (`bool`, `char`, `std::byte`, 8–64-bit signed/unsigned integers, `float`, `double`), `std::string`, `std::vector<T>`, `ROOT::VecOps::RVec<T>` (including nested collections), records/structs (`std::pair`, `std::tuple`, named or untyped records), fixed-size arrays (`std::array<T, N>`), and `std::optional<T>`, with plain or split/zigzag/delta encodings, multi-cluster and multi-cluster-group streaming writes (with configurable `cluster_entries` and `cluster_bytes` byte-budget auto-commits), per-page XXH3-64 checksums, and `None`/`Zlib`/`Lz4`/`Zstd` compression.
 
 `std::variant`, `std::bitset`, projected fields, schema extensions, `Structure::Streamer`, and truncated/quantized/half-precision real column encodings are currently read-only.
 
@@ -61,7 +61,7 @@ fn main() -> Result<(), hep_root::Error> {
 
 ## Parquet and Arrow interop (Python)
 
-With optional `pyarrow`, the Python package provides streaming conversion between Format 1.0 `ROOT::RNTuple` and Apache Parquet:
+With optional `pyarrow`, the Python package provides streaming conversion between Format 1.0 `ROOT::RNTuple` and Apache Parquet — deriving the Arrow schema upfront from the RNTuple fields, preserving nested nullability across row groups when importing from Parquet, and writing atomically via a sibling temporary file plus `os.replace`:
 
 ```python
 import hep_root

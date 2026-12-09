@@ -12,12 +12,12 @@ The default Rust crate is detector-independent and carries no experiment-specifi
 
 ## Capabilities
 
-- **Trees and chains**: reads 32-bit and 64-bit `TFile`s from local disk or any byte-range `ByteSource` (ROOT 5.22 through 6.38, in `None`, `zlib`, `LZ4`, `zstd`, and `LZMA` compression, plus embedded baskets). Supports flat scalars, fixed-size arrays, counted jagged arrays, split collection members, `Float16_t` and `Double32_t`, unsplit numeric `std::vector<T>` and nested numeric vectors, scalar and vector strings (`std::string`, `TString`, `TLeafC`), and unsplit object branches. `TreeChain` and `RNTupleChain` read contiguous global entry ranges across multiple files, with coalesced I/O and multi-threaded decompression.
-- **Format 1.0 `ROOT::RNTuple`**: reads and writes Format 1.0 RNTuples (ROOT 6.34+), including XXH3-64 checksum verification, chunked multi-key blobs, schema extensions, projected fields, multiple column representations, quantized/truncated real encodings, and `Structure::Streamer` fields on read, as well as streaming `TTree`/`TreeChain` to Format 1.0 `ROOT::RNTuple` conversion (and `RNTuple`/Parquet conversion in Python via `pyarrow`).
-- **Histograms and analysis objects**: reads `TH1`–`TH3` (all 6 content kinds, including Geant4 `tools::wroot` layouts), `TProfile`–`TProfile3D`, `TEfficiency` (1D–3D, reproducing `GetEfficiency` and lower/upper errors across all 9 ROOT statistic options), `TGraph*` and `TGraph2D*`, `TParameter<T>`, `TObjString`, `TNamed`, `TVectorT`, `TMatrixT`/`TMatrixTSym`, `TList`/`THashList`/`TObjArray`/`TMap`, `THn*`/`THnSparse*`, and arbitrary `TStreamerInfo`-described objects via the public `members` engine.
-- **RooFit, CMS Combine, and RooStats**: parses `RooFitResult`, `RooArgSet`/`RooArgList`, `RooDataHist`, `RooDataSet` (`RooVectorDataStore` and inline/external `RooTreeDataStore`), `RooHistPdf`, `RooFormulaVar`, `ModelConfig`, `HypoTestResult`, `HypoTestInverterResult` (observed limits and expected median/±1σ/±2σ bands), `RooWorkspace`, and structural workspace diffs (`Workspace::diff`), with memory budgets and a dedicated deep-stack reader thread for cyclic Combine object graphs.
-- **Writing, updating, and merging**: provides an in-memory `Directory` builder, streaming `FileWriter` with automatic 64-bit layout upgrade past 2 GiB, append-only in-place `FileUpdater` (`UPDATE` mode), and `hadd`-style `merge_files` / `merge_sources` with raw compressed-basket copying for matching `TTree`s and configurable policies for metadata conflicts and non-mergeable object classes.
-- **Remote WLCG/EOS grid I/O (`features = ["remote"]`, enabled in Python wheels)**: opens `root://`, `davs://`, `https://`, and `http://` URLs natively in Rust across `open`, `TreeChain`, `RNTupleChain`, `merge`, `tree_to_rntuple`, and the CLI. Translates `root://host//path` URLs to their CRIC HTTPS/WebDAV doors via `wlcg-doors`, discovers the local RFC 3820 VOMS proxy (`$X509_USER_PROXY` / `/tmp/x509up_u<uid>`) via `voms-proxy`, trusts embedded WebPKI + CERN + IGTF CAs via `grid-trust`, isolates credentials on redirects, and coalesces multi-range reads via `multipart/byteranges`.
+- **Trees and chains**: reads 32-bit and 64-bit `TFile`s from local disk or any byte-range `ByteSource` (ROOT 5.22 through 6.38, in `None`, `zlib`, `LZ4`, `zstd`, and `LZMA` compression, plus embedded baskets). Supports flat scalars (including `TLeafG` `Long_t`/`ULong_t`), fixed-size arrays, counted jagged arrays, split collection members, `Float16_t` and `Double32_t`, unsplit and split `std::vector<T>` and nested numeric vectors, scalar and vector strings (`std::string`, `TString`, `TLeafC`, including split string branches), and unsplit object branches; unsupported branch classes such as `TBranchObject` are surfaced explicitly in `Tree::unread_branches`. Provides `DirHandle` directory navigation (`root_dir`, `dir_at`, `;cycle` paths), basket-aligned `BranchBatches` streaming (`iter_branches`), eager `TreeChain` / `RNTupleChain`, and FD-bounded `LazyTreeChain` (with `glob`), all with coalesced I/O and multi-threaded decompression.
+- **Format 1.0 `ROOT::RNTuple`**: reads and writes Format 1.0 RNTuples (ROOT 6.34+), including XXH3-64 checksum verification, chunked multi-key blobs, schema extensions, projected fields, multiple column representations, quantized/truncated real encodings, `Structure::Streamer` fields, cluster-cached `RNTupleBatches` streaming (`rntuple_batches`), `RNTupleStorageReport` (`storage_report()`), and byte-budgeted cluster commits (`cluster_bytes`), as well as streaming `TTree`/`TreeChain` to Format 1.0 `ROOT::RNTuple` conversion (and atomic `RNTuple`/Parquet conversion in Python via `pyarrow`).
+- **Histograms and analysis objects**: reads `TH1`–`TH3` (all 6 content kinds, including Geant4 `tools::wroot` layouts) with built-in analysis helpers (`find_bin`, `integral`, `integral_and_error`, `mean`, `std_dev`, `rebin`, `errors_poisson`, `projection_x`/`y`/`z`, `project_xy`/`xz`/`yz`, plus `.to_hist()` in Python), `TProfile`–`TProfile3D`, `TEfficiency` (1D–3D, reproducing `GetEfficiency` and lower/upper errors across all 9 ROOT statistic options), `TGraph*` and `TGraph2D*`, `TParameter<T>`, `TObjString`, `TNamed`, `TVectorT`, `TMatrixT`/`TMatrixTSym`, `TList`/`THashList`/`TObjArray`/`TMap`, `THn*`/`THnSparse*`, and arbitrary `TStreamerInfo`-described objects via the public `members` engine.
+- **RooFit, CMS Combine, and RooStats**: parses `RooFitResult`, `RooArgSet`/`RooArgList`, `RooDataHist`, `RooDataSet` (`RooVectorDataStore` and inline/external `RooTreeDataStore`), `RooHistPdf`, `RooFormulaVar`, `ModelConfig`, `HypoTestResult`, `HypoTestInverterResult` (observed limits and expected median/±1σ/±2σ bands), `RooWorkspace`, and structural workspace diffs (`Workspace::diff`), with memory budgets and on-demand stack hopping for deeply nested Combine object graphs.
+- **Writing, updating, and merging**: provides an in-memory `Directory` builder, streaming `FileWriter` with automatic 64-bit layout upgrade past 2 GiB, append-only in-place `FileUpdater` (`UPDATE` mode), and `hadd`-style `merge_files` / `merge_sources` with raw compressed-basket copying for matching `TTree`s, `TargetCompression` (`Preserve` vs `Force`), numeric `TParameter<T>` addition, and configurable policies for metadata conflicts and non-mergeable object classes.
+- **Remote WLCG/EOS grid I/O (`features = ["remote"]`, enabled in Python wheels)**: opens `root://`, `davs://`, `https://`, and `http://` URLs natively in Rust across `open`, `TreeChain`, `RNTupleChain`, `merge`, `tree_to_rntuple`, and the unified Rust/Python CLI. Translates `root://host//path` URLs to their CRIC HTTPS/WebDAV doors via `wlcg-doors`, discovers the local RFC 3820 VOMS proxy (`$X509_USER_PROXY` / `/tmp/x509up_u<uid>`) via `voms-proxy`, trusts embedded WebPKI + CERN + IGTF CAs via `grid-trust`, isolates credentials and custom headers (`header_origins`) on redirects, enforces per-request `operation_timeout`s, and coalesces multi-range reads via `multipart/byteranges` (64 ranges per batch by default).
 
 ## Quick start
 
@@ -67,17 +67,20 @@ fn main() -> Result<(), hep_root::Error> {
 ```python
 import hep_root
 
-# Accepts local paths, root:// / davs:// / https:// URLs (using your local VOMS proxy),
-# bytes/memoryview, file-like objects, or fsspec URLs.
+# Accepts local paths, "file.root:object" specs, root:// / davs:// / https:// URLs
+# (using your local VOMS proxy), bytes/memoryview, file-like objects, or fsspec URLs.
 with hep_root.open("fitDiagnostics.root") as f:
-    fit = f.fit_result("fit_s")
+    fit = f["fit_s"]
     print(fit.status, fit.parameter("r"))
+
+for batch in hep_root.iterate("data/*.root:Events", ["Jet_pt", "Muon_pt"], step_size=100_000, library="ak"):
+    print(len(batch))
 
 hep_root.merge(["part1.root", "part2.root"], "merged.root", compression="zstd")
 hep_root.tree_to_rntuple("events.root", "Events", "events_rntuple.root", compression="zstd")
 ```
 
-See [`python/README.md`](https://gitlab.cern.ch/dgrove/hep-root/-/blob/main/python/README.md) for NumPy, PyArrow, Awkward Array, Polars, Parquet, and `FileWriter`/`FileUpdater` usage.
+See [`python/README.md`](https://gitlab.cern.ch/dgrove/hep-root/-/blob/main/python/README.md) for NumPy, PyArrow, Awkward Array, Pandas, Polars, `hist`, Parquet, and `FileWriter`/`FileUpdater` usage.
 
 ### Command-line interface (`hep-root`)
 
@@ -100,7 +103,7 @@ hep-root proxy
 
 - **Read-only object classes**: `TGraph2D*`, `TVectorT`, `TMatrixT`/`TMatrixTSym`, `TList`/`THashList`/`TObjArray`/`TMap`, `THn*`/`THnSparse*`, and RooFit/RooStats objects can be read but are not written by `hep_root::write`.
 - **`TTree` writing**: `FileWriter` / `TreeWriter` write scalars, fixed arrays, counted arrays, 1D `std::vector<T>`, `std::string`, `TString`, and `std::vector<std::string>`. Nested vectors, packed floats, and split structs are read-only.
-- **`TTree` reading**: `TBranchObject`, member-wise nested STL containers, `std::map` branches, and friend trees (`TFriendElement`) are not read.
+- **`TTree` reading**: `TBranchObject` branches are surfaced in `Tree::unread_branches` rather than silently omitted; member-wise nested STL containers, `std::map` branches, and friend trees (`TFriendElement`) are not read and return `Error::Unsupported`.
 - **`RNTuple` format**: pre-release `ROOT::Experimental::RNTuple` (0.x), sharded clusters, and non-file-range locators (DAOS) are refused. The writer covers the standard scalar, string, `std::vector`/`RVec`, `std::array`, `std::optional`, and record types with plain/split encodings; `std::variant`, `std::bitset`, projected fields, schema extensions, `Structure::Streamer`, and truncated/quantized real encodings are read-only.
 - **`FileUpdater` and `merge_files`**: `FileUpdater` is append-only (new keys, new cycles, new directories) and does not delete existing keys or append baskets/clusters to an existing `TTree`/`RNTuple`. `merge_files` merges `TH1`–`TH3`, `TProfile`–`3D`, `TEfficiency`, 1D `TGraph*`, `TTree`, Format 1.0 `RNTuple`, and metadata keys (`TParameter`, `TObjString`, `TNamed`); non-mergeable classes (such as `TProcessID`, `TList`, `TCanvas`, `RooWorkspace`) error by default or can be skipped with `UnsupportedObjectPolicy::Skip` (`--skip-unsupported`).
 - **Transport**: the default Rust crate implements `LocalFile` and `MemorySource` with zero network dependencies (MSRV `1.87`). Enabling `features = ["remote"]` (Rust `1.91+`, enabled by default in Python wheels) adds native `root://`, `davs://`, `https://`, and `http://` support over WLCG HTTPS/WebDAV doors with automatic local VOMS proxy auth and `multipart/byteranges` coalescing. Binary-only XRootD redirectors without a CRIC WebDAV door (such as global redirectors `root://cms-xrd-global.cern.ch//...`) require resolving replicas via a catalog (`rucio-client` / `cms-dbs`), passing an explicit `https://`/`davs://` door URL, or installing optional `fsspec-xrootd` in Python.
@@ -162,8 +165,8 @@ cargo run --release --example bench_rust -- --entries 100000 --repeats 3 --threa
 Run the pure-Rust test suite without ROOT or Python:
 
 ```sh
-cargo test --all-targets --features cli --locked
-cargo test --doc --locked
+cargo test --all-targets --features cli,remote --locked
+cargo test --doc --features remote --locked
 ```
 
 With local ROOT and `uproot` installed, `./tests/vectors/verify_all.sh` runs the cross-tool oracle suite (`TFile::Map`, `hadd`, `TTree::Scan`/`Draw`, PyROOT, `RDataFrame`, `ROOT::RNTupleReader`, RooFit/RooStats, and `uproot`). The same suite runs in CI on every push inside an official CERN ROOT 6.38 container. See [docs/verification.md](docs/verification.md) and [tests/vectors/README.md](tests/vectors/README.md) for fixture provenance and regeneration instructions.

@@ -12,17 +12,17 @@ In Python, `hep-root` is intended to sit alongside the Scikit-HEP stack ([`uproo
 - Inspection of RooFit, CMS Combine, and RooStats objects (`RooFitResult`, `RooArgSet`/`RooArgList`, `RooDataHist`, `RooDataSet`, `RooHistPdf`, `RooFormulaVar`, `ModelConfig`, `HypoTestResult`, `HypoTestInverterResult`, `RooWorkspace`, and `Workspace.diff`).
 - Format 1.0 `ROOT::RNTuple` reading and writing, streaming `TTree` to `RNTuple` conversion (`hep_root.tree_to_rntuple`), and streaming `RNTuple`/Parquet conversion (`hep_root.rntuple_to_parquet`, `hep_root.parquet_to_rntuple` with optional `pyarrow`).
 - 1D–3D `TEfficiency` reading and writing, reproducing ROOT's `GetEfficiency`, `GetEfficiencyErrorLow`, and `GetEfficiencyErrorUp` across all 9 statistic options.
-- GIL-free multi-threaded decompression and decoding into NumPy, PyArrow, Awkward Array, or Polars, from local paths, native WLCG/EOS `root://` / `davs://` / `https://` / `http://` URLs (with automatic local VOMS proxy discovery, embedded CERN/IGTF CAs, and `multipart/byteranges` coalescing — no C++ `xrootd` library required), `bytes`/`memoryview`, or Python file-like / `fsspec` objects.
-- A command-line tool (`hep-root`) installed as a console script (`ls`, `fit`, `eff`, `diff`, `merge`, `to-rntuple`, `proxy`), working seamlessly on both local paths and remote URLs.
+- GIL-free multi-threaded decompression, decoding, and writing into NumPy, PyArrow, Awkward Array, Pandas, Polars, or `hist`, from local paths, `file.root:object` paths, native WLCG/EOS `root://` / `davs://` / `https://` / `http://` URLs (with automatic local VOMS proxy discovery, embedded CERN/IGTF CAs, and `multipart/byteranges` coalescing — no C++ `xrootd` library required), `bytes`/`memoryview`, or Python file-like / `fsspec` objects.
+- A unified Rust-backed command-line tool (`hep-root`) installed as a console script (`ls`, `fit`, `eff`, `diff`, `merge`, `to-rntuple`, `proxy`), working identically on both local paths and native remote URLs.
 
 ## Installation
 
 ```bash
 pip install hep-root         # NumPy only (no ROOT or Rust toolchain required)
-pip install "hep-root[all]"  # Adds optional awkward, pyarrow, polars, and fsspec support
+pip install "hep-root[all]"  # Adds optional awkward, pyarrow, polars, fsspec, pandas, and hist support
 ```
 
-Requires Python 3.11 or later. Prebuilt `abi3` wheels are published for Linux (`manylinux_2_28` `x86_64` and `aarch64`) and macOS (`universal2`); other platforms build from the source distribution.
+Requires Python 3.11 or later. Prebuilt `abi3` wheels are published for Linux (`manylinux_2_28` and `musllinux_1_2` on `x86_64` and `aarch64`), macOS (`universal2`), and Windows (`x64`); other platforms build from the source distribution.
 
 ## Usage
 
@@ -56,15 +56,20 @@ with hep_root.open("workspace.root") as f:
 import hep_root
 
 with hep_root.open("objects.root") as f:
-    eff = f.efficiency("eff/e1")
+    eff = f["eff/e1"]                 # Dictionary-style path & ";cycle" lookup (f["h1;1"], f["dir"]["obj"])
     print(eff.statistic, eff.values(), eff.errors_low(), eff.errors_high())
 
-    h2 = f.histogram("h2/f")          # TH1/TH2/TH3; values() shaped (nx,), (nx, ny), or (nx, ny, nz)
+    h2 = f["h2/f"]                    # Histogram1D/2D/3D with integral(), mean(), rebin(), projection_x/y(), to_hist()
+    hx = h2.projection_x()
+    print(hx.integral_and_error(), hx.mean(), hx.std_dev())
+    # h_uhi = hx.to_hist()            # Optional conversion to scikit-hep `hist.Hist`
+
     p3 = f.profile("profiles3d/mean") # TProfile / TProfile2D / TProfile3D
     g2 = f.graph("graphs2d/asymm")    # TGraph* / TGraph2D*
     param = f.parameter("params/p_double")
     mat = f.matrix("linalg/sym_f")    # TMatrixT / TMatrixTSym (float or double)
     raw = f.streamed("track_bundle")  # Arbitrary TStreamerInfo-described object
+    all_keys = f.keys(recursive=True) # Recursive directory listing
 ```
 
 ### 3. Bulk columnar reads, chains, and remote/in-memory sources
@@ -72,17 +77,24 @@ with hep_root.open("objects.root") as f:
 ```python
 import hep_root
 
-with hep_root.open("nano.root", threads=4) as f:
-    events = f.tree("Events")
+# Open a tree directly with uproot-style "file:object" syntax
+with hep_root.open("nano.root:Events", threads=4) as events:
     pt_np = events.array("Jet_pt", library="np")                 # JaggedArray(offsets, values)
+    tail = events.array("Jet_pt", entry_start=-1000, library="ak")
     tbl = events.arrays(["Jet_pt", "Muon_pt"], library="arrow")  # pyarrow.Table
+    ak_rec = events.arrays(["Jet_pt", "Muon_pt"], library="ak")  # awkward.Array record
+    pdf = events.arrays(["nJet", "MET_pt"], library="pd")        # pandas.DataFrame
     df = events.arrays(["Jet_pt", "Muon_pt"], library="polars")  # polars.DataFrame
-    ak_arr = events.array("Jet_pt", library="ak")                # awkward.Array
 
-# Multi-file chain with coalesced per-file reads and aggregated I/O statistics
-chain = hep_root.TreeChain(["part1.root", "part2.root"], "Events", threads=4)
-cols = chain.arrays(["Jet_pt", "Muon_pt"], library="arrow")
-print(chain.stats())  # ReadStats(requests=..., ranges=..., bytes=...)
+# Streaming FD-bounded iteration and concatenation across files or globs (backed by LazyTreeChain)
+for batch in hep_root.iterate("data/*.root:Events", ["Jet_pt", "Muon_pt"], step_size=100_000, library="ak"):
+    print(len(batch))
+combined = hep_root.concatenate(["part1.root:Events", "part2.root:Events"], ["Jet_pt"], library="np")
+
+# Multi-file chain with coalesced per-file reads, context-manager close(), and aggregated I/O stats
+with hep_root.TreeChain(["part1.root", "part2.root"], "Events", threads=4) as chain:
+    cols = chain.arrays(["Jet_pt", "Muon_pt"], library="arrow")
+    print(chain.stats())  # ReadStats(requests=..., ranges=..., bytes=...)
 
 # Remote WLCG / EOS / HTTPS range reads (zero C++ XRootD install; auto-discovers $X509_USER_PROXY
 # or /tmp/x509up_u<uid> and translates root:// doors via WLCG CRIC with multipart/byteranges)
@@ -158,7 +170,7 @@ hep-root merge merged.root part1.root part2.root --compression zstd --skip-unsup
 hep-root to-rntuple events.root:Events events_rntuple.root:Events --compression zstd
 ```
 
-The Python CLI accepts local paths and remote HTTP(S)/`fsspec` URLs for inspection commands (`ls`, `fit`, `eff`, `diff`). `TreeChain`, `RNTupleChain`, `merge`, and `tree_to_rntuple` operate on local filesystem paths.
+The `hep-root` console script delegates directly to the unified Rust CLI (`hep_root::cli::run`), accepting local paths and native `root://`, `davs://`, `https://`, and `http://` URLs across `ls`, `fit`, `eff`, `diff`, `merge`, `to-rntuple`, and `proxy`. Likewise, `open`, `TreeChain`, `LazyTreeChain`, `RNTupleChain`, `iterate`, `concatenate`, `merge`, and `tree_to_rntuple` all accept local filesystem paths and native remote URLs (with `fsspec` fallback in `open` for non-CRIC `root://` or cloud schemes such as `s3://`/`gs://`).
 
 ## Verification and benchmarks
 

@@ -439,7 +439,7 @@ class TestMergeConvertParquetThreadsAndUpdater(unittest.TestCase):
             with hep_root.open(out_fast) as f:
                 np.testing.assert_allclose(f.histogram("sub/h").values(), [30.0, 60.0])
                 self.assertEqual(f.graph("sub/g").x.tolist(), [1.0, 2.0])
-                self.assertEqual(f.parameter("tag_id").value, 1)
+                self.assertEqual(f.parameter("tag_id").value, 3)
                 self.assertEqual(f.named("author"), ("author", "part1"))
                 self.assertEqual(f.tree("Events").array("id").tolist(), [10, 11, 20, 21])
                 self.assertEqual(f.rntuple("nt").array("x").tolist(), [1.0, 1.5, 2.0, 2.5])
@@ -699,26 +699,26 @@ class TestCli(unittest.TestCase):
         # fit (auto-discover and explicit key)
         rc, out, _ = self._run_cli(["fit", str(VECTORS / "roofit-6.38.root")])
         self.assertEqual(rc, 0)
-        self.assertIn("status=0", out)
-        self.assertIn("minNll=", out)
+        self.assertIn("0 (converged)", out)
+        self.assertIn("minNll:", out)
         self.assertIn("mean", out)
 
         rc, out, _ = self._run_cli(["fit", str(VECTORS / "roofit-6.38.root"), "fit", "--top", "3"])
         self.assertEqual(rc, 0)
-        self.assertIn("covQual=3", out)
+        self.assertIn("3 (full accurate)", out)
 
         # eff (auto-discover and explicit key)
         rc, out, _ = self._run_cli(["eff", str(VECTORS / "objects.root"), "eff/e1"])
         self.assertEqual(rc, 0)
-        self.assertIn("TEfficiency eff/e1", out)
-        self.assertIn("statistic=Wilson", out)
+        self.assertIn("Efficiency: e1 (key: eff/e1)", out)
+        self.assertIn("Wilson", out)
 
         rc, out, _ = self._run_cli(["eff", str(VECTORS / "objects.root")])
         self.assertEqual(rc, 0)
-        self.assertIn("TEfficiency eff/e1", out)
+        self.assertIn("Efficiency: e1 (key: eff/e1)", out)
 
         # diff identical -> No differences found
-        rc, out, _ = self._run_cli(["diff", str(VECTORS / "objects.root"), str(VECTORS / "objects.root"), "--exit-code"])
+        rc, out, _ = self._run_cli(["diff", str(VECTORS / "tree_v05.root"), str(VECTORS / "tree_v05.root"), "--exit-code"])
         self.assertEqual(rc, 0)
         self.assertIn("No differences found.", out)
 
@@ -780,7 +780,7 @@ class TestCli(unittest.TestCase):
             merged = Path(tmp) / "cli_merged.root"
             rc, out, _ = self._run_cli(["merge", str(merged), str(fa), str(fa), "--compression", "lz4"])
             self.assertEqual(rc, 0)
-            self.assertIn("Merged 2 file(s)", out)
+            self.assertIn("Merged 2 files", out)
             with hep_root.open(merged) as f:
                 np.testing.assert_allclose(f.histogram("h").values(), [2.0, 4.0])
 

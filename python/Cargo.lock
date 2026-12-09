@@ -268,10 +268,10 @@ dependencies = [
  "lz4_flex",
  "rustls",
  "ruzstd",
- "serde_json",
  "sha2 0.10.9",
  "thiserror",
  "ureq",
+ "url",
  "voms-proxy",
  "wlcg-doors",
  "xxhash-rust",
@@ -1201,9 +1201,9 @@ checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
 
 [[package]]
 name = "wlcg-doors"
-version = "0.1.2"
+version = "0.1.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5649b23678ac956eba62fe705f657500769a44ec5c425f382a466b5a1a160149"
+checksum = "a40f6ee40a3fa5663fa1cece3eb71b6fc2f697a3a851ecbcb07bfd8493744ec2"
 dependencies = [
  "serde",
  "serde_json",

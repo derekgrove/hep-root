@@ -2748,6 +2748,108 @@ fn diff_tree(
     diffs: &mut Vec<String>,
     not_compared: &mut Vec<String>,
 ) -> CliResult<()> {
+    diff_tree_generic(file_a, file_b, path, tol, DIFF_BATCH_ENTRIES, diffs, not_compared)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn diff_single_numeric_branch<S1: ByteSource, S2: ByteSource>(
+    file_a: &RootFile<S1>,
+    ta: &Tree,
+    ba: &Branch,
+    file_b: &RootFile<S2>,
+    tb: &Tree,
+    bb: &Branch,
+    bpath: &str,
+    tol: f64,
+    batch_entries: i64,
+    diffs: &mut Vec<String>,
+    not_compared: &mut Vec<String>,
+) {
+    let mut iter_a = match file_a.iter_branches_fixed(ta, &[ba], batch_entries) {
+        Ok(it) => it,
+        Err(e) => {
+            not_compared.push(format!("branch {bpath}: {e}"));
+            return;
+        }
+    };
+    let mut iter_b = match file_b.iter_branches_fixed(tb, &[bb], batch_entries) {
+        Ok(it) => it,
+        Err(e) => {
+            not_compared.push(format!("branch {bpath}: {e}"));
+            return;
+        }
+    };
+    let mut total_changed = 0usize;
+    let mut max_abs: Option<f64> = None;
+    let mut structural_msg: Option<String> = None;
+    while let (Some(ra), Some(rb)) = (iter_a.next(), iter_b.next()) {
+        let va = match ra {
+            Ok(mut v) => v.pop().expect("single branch batch"),
+            Err(e) => {
+                not_compared.push(format!("branch {bpath}: {e}"));
+                return;
+            }
+        };
+        let vb = match rb {
+            Ok(mut v) => v.pop().expect("single branch batch"),
+            Err(e) => {
+                not_compared.push(format!("branch {bpath}: {e}"));
+                return;
+            }
+        };
+        if let Err((changed, batch_max, msg)) = diff_values_pair(&va, &vb, tol) {
+            if let Some(m) = msg {
+                structural_msg = Some(m);
+                break;
+            }
+            total_changed += changed;
+            if let Some(bm) = batch_max {
+                max_abs = Some(match max_abs {
+                    None => bm,
+                    Some(cur) if cur.is_nan() || bm.is_nan() => f64::NAN,
+                    Some(cur) => cur.max(bm),
+                });
+            }
+        }
+    }
+    emit_numeric_branch_diff(bpath, total_changed, max_abs, structural_msg, diffs);
+}
+
+fn emit_numeric_branch_diff(
+    bpath: &str,
+    total_changed: usize,
+    max_abs: Option<f64>,
+    structural_msg: Option<String>,
+    diffs: &mut Vec<String>,
+) {
+    if let Some(m) = structural_msg {
+        diffs.push(format!("~ branch {bpath}: {m}"));
+    } else if total_changed > 0 {
+        if let Some(m) = max_abs {
+            diffs.push(format!(
+                "~ branch {bpath}: {total_changed} value{} differ, max |diff| = {}",
+                if total_changed == 1 { "" } else { "s" },
+                format_num(m)
+            ));
+        } else {
+            diffs.push(format!(
+                "~ branch {bpath}: {total_changed} value{} differ",
+                if total_changed == 1 { "" } else { "s" }
+            ));
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn diff_tree_generic<S1: ByteSource, S2: ByteSource>(
+    file_a: &RootFile<S1>,
+    file_b: &RootFile<S2>,
+    path: &str,
+    tol: f64,
+    batch_entries: i64,
+    diffs: &mut Vec<String>,
+    not_compared: &mut Vec<String>,
+) -> CliResult<()> {
     let ta = file_a.tree_at(path)?;
     let tb = file_b.tree_at(path)?;
 
@@ -2794,6 +2896,9 @@ fn diff_tree(
     }
 
     let entries = ta.entries;
+    let mut numeric_pairs: Vec<(&str, &Branch, &Branch)> = Vec::new();
+    let mut non_numeric_pairs: Vec<(&str, &Branch, &Branch, &Shape)> = Vec::new();
+
     for (bpath, &(ba, ia)) in &branches_a {
         let Some(&(bb, ib)) = branches_b.get(bpath) else {
             continue;
@@ -2819,71 +2924,100 @@ fn diff_tree(
             continue;
         }
 
-        // Compare actual branch values in bounded chunks.
         match &ia.shape {
             Shape::Scalar
             | Shape::Fixed(_)
             | Shape::Jagged { .. }
             | Shape::JaggedFixed { .. }
             | Shape::Vector(_) => {
-                let mut start = 0i64;
-                let mut total_changed = 0usize;
-                let mut max_abs: Option<f64> = None;
-                let mut structural_msg: Option<String> = None;
-                let mut failed = false;
-                while start < entries {
-                    let stop = start.saturating_add(DIFF_BATCH_ENTRIES).min(entries);
-                    let va = match file_a.read_range(ba, start, stop) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            not_compared.push(format!("branch {bpath}: {e}"));
-                            failed = true;
-                            break;
-                        }
+                numeric_pairs.push((bpath.as_str(), ba, bb));
+            }
+            other => {
+                non_numeric_pairs.push((bpath.as_str(), ba, bb, other));
+            }
+        }
+    }
+
+    // Stream all comparable numeric branches together through lockstep `BranchBatches` so every
+    // on-disk basket across all branches in both files is fetched and inflated at most once.
+    if !numeric_pairs.is_empty() {
+        let num_a: Vec<&Branch> = numeric_pairs.iter().map(|&(_, ba, _)| ba).collect();
+        let num_b: Vec<&Branch> = numeric_pairs.iter().map(|&(_, _, bb)| bb).collect();
+        let combined = match (
+            file_a.iter_branches_fixed(&ta, &num_a, batch_entries),
+            file_b.iter_branches_fixed(&tb, &num_b, batch_entries),
+        ) {
+            (Ok(mut iter_a), Ok(mut iter_b)) => {
+                let mut total_changed = vec![0usize; numeric_pairs.len()];
+                let mut max_abs: Vec<Option<f64>> = vec![None; numeric_pairs.len()];
+                let mut structural_msg: Vec<Option<String>> = vec![None; numeric_pairs.len()];
+                let mut combined_ok = true;
+                while let (Some(ra), Some(rb)) = (iter_a.next(), iter_b.next()) {
+                    let (Ok(cols_a), Ok(cols_b)) = (ra, rb) else {
+                        combined_ok = false;
+                        break;
                     };
-                    let vb = match file_b.read_range(bb, start, stop) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            not_compared.push(format!("branch {bpath}: {e}"));
-                            failed = true;
-                            break;
+                    for i in 0..numeric_pairs.len() {
+                        if structural_msg[i].is_some() {
+                            continue;
                         }
-                    };
-                    if let Err((changed, batch_max, msg)) = diff_values_pair(&va, &vb, tol) {
-                        if let Some(m) = msg {
-                            structural_msg = Some(m);
-                            break;
-                        }
-                        total_changed += changed;
-                        if let Some(bm) = batch_max {
-                            max_abs = Some(match max_abs {
-                                None => bm,
-                                Some(cur) if cur.is_nan() || bm.is_nan() => f64::NAN,
-                                Some(cur) => cur.max(bm),
-                            });
+                        if let Err((changed, batch_max, msg)) = diff_values_pair(&cols_a[i], &cols_b[i], tol) {
+                            if let Some(m) = msg {
+                                structural_msg[i] = Some(m);
+                                continue;
+                            }
+                            total_changed[i] += changed;
+                            if let Some(bm) = batch_max {
+                                max_abs[i] = Some(match max_abs[i] {
+                                    None => bm,
+                                    Some(cur) if cur.is_nan() || bm.is_nan() => f64::NAN,
+                                    Some(cur) => cur.max(bm),
+                                });
+                            }
                         }
                     }
-                    start = stop;
                 }
-                if !failed {
-                    if let Some(m) = structural_msg {
-                        diffs.push(format!("~ branch {bpath}: {m}"));
-                    } else if total_changed > 0 {
-                        if let Some(m) = max_abs {
-                            diffs.push(format!(
-                                "~ branch {bpath}: {total_changed} value{} differ, max |diff| = {}",
-                                if total_changed == 1 { "" } else { "s" },
-                                format_num(m)
-                            ));
-                        } else {
-                            diffs.push(format!(
-                                "~ branch {bpath}: {total_changed} value{} differ",
-                                if total_changed == 1 { "" } else { "s" }
-                            ));
-                        }
+                if combined_ok {
+                    for (i, &(bpath, _, _)) in numeric_pairs.iter().enumerate() {
+                        emit_numeric_branch_diff(
+                            bpath,
+                            total_changed[i],
+                            max_abs[i],
+                            structural_msg[i].take(),
+                            diffs,
+                        );
                     }
+                    true
+                } else {
+                    false
                 }
             }
+            _ => false,
+        };
+        if !combined {
+            // One or more numeric branches failed to plan or read (e.g. missing packed-float streamer
+            // or corrupt basket); isolate failures per branch while still using BranchBatches.
+            for &(bpath, ba, bb) in &numeric_pairs {
+                diff_single_numeric_branch(
+                    file_a,
+                    &ta,
+                    ba,
+                    file_b,
+                    &tb,
+                    bb,
+                    bpath,
+                    tol,
+                    batch_entries,
+                    diffs,
+                    not_compared,
+                );
+            }
+        }
+    }
+
+    for (bpath, ba, bb, shape) in non_numeric_pairs {
+        // Compare actual branch values in bounded chunks.
+        match shape {
             Shape::NestedVector { .. } => {
                 let mut start = 0i64;
                 let mut total_changed = 0usize;
@@ -2891,7 +3025,7 @@ fn diff_tree(
                 let mut structural_msg: Option<String> = None;
                 let mut failed = false;
                 while start < entries {
-                    let stop = start.saturating_add(DIFF_BATCH_ENTRIES).min(entries);
+                    let stop = start.saturating_add(batch_entries).min(entries);
                     let na = match file_a.read_nested_range(ba, start, stop) {
                         Ok(v) => v,
                         Err(e) => {
@@ -2959,7 +3093,7 @@ fn diff_tree(
                 let mut changed = 0usize;
                 let mut failed = false;
                 while start < entries {
-                    let stop = start.saturating_add(DIFF_BATCH_ENTRIES).min(entries);
+                    let stop = start.saturating_add(batch_entries).min(entries);
                     let sa = match file_a.read_strings(ba, start, stop) {
                         Ok(v) => v,
                         Err(e) => {
@@ -2988,7 +3122,7 @@ fn diff_tree(
                 let mut changed = 0usize;
                 let mut failed = false;
                 while start < entries {
-                    let stop = start.saturating_add(DIFF_BATCH_ENTRIES).min(entries);
+                    let stop = start.saturating_add(batch_entries).min(entries);
                     let sa = match file_a.read_string_vectors(ba, start, stop) {
                         Ok(v) => v,
                         Err(e) => {
@@ -3017,7 +3151,7 @@ fn diff_tree(
                 let mut changed = 0usize;
                 let mut failed = false;
                 while start < entries {
-                    let stop = start.saturating_add(DIFF_BATCH_ENTRIES).min(entries);
+                    let stop = start.saturating_add(batch_entries).min(entries);
                     let oa = match file_a.read_object_range(ba, start, stop) {
                         Ok(v) => v,
                         Err(e) => {
@@ -3048,6 +3182,11 @@ fn diff_tree(
             Shape::Unreadable { reason } => {
                 not_compared.push(format!("branch {bpath}: {reason}"));
             }
+            Shape::Scalar
+            | Shape::Fixed(_)
+            | Shape::Jagged { .. }
+            | Shape::JaggedFixed { .. }
+            | Shape::Vector(_) => unreachable!("numeric branches handled in BranchBatches pass"),
         }
     }
 
@@ -3953,5 +4092,96 @@ mod tests {
             2
         );
         assert!(String::from_utf8(err_io).unwrap().contains("simulated flush failure"));
+    }
+
+    #[test]
+    fn diff_tree_streams_numeric_branches_via_branch_batches_fetching_each_basket_once() {
+        use crate::source::MemorySource;
+        use crate::write::{Column, Directory, Options, Tree as WriteTree};
+
+        let n = 12_000usize;
+        let c0: Vec<f64> = (0..n).map(|i| (i as f64) * 0.25 + ((i * 73) % 97) as f64).collect();
+        let c1: Vec<f32> = (0..n).map(|i| (i as f32) * -0.5 + ((i * 31) % 89) as f32).collect();
+        let c2: Vec<i32> = (0..n).map(|i| (i as i32).wrapping_mul(2654435761u32 as i32)).collect();
+        let c3: Vec<u64> = (0..n).map(|i| (i as u64).wrapping_mul(6364136223846793005).wrapping_add(1)).collect();
+        let c4: Vec<i64> = (0..n).map(|i| -((i as i64).wrapping_mul(1442695040888963407))).collect();
+        let c5: Vec<u32> = (0..n).map(|i| (i as u32).wrapping_mul(1664525).wrapping_add(1013904223)).collect();
+        let c6: Vec<Vec<f32>> = (0..n)
+            .map(|i| (0..(i % 4 + 1)).map(|k| i as f32 + 0.125 * k as f32).collect())
+            .collect();
+        let c7: Vec<Vec<i32>> = (0..n)
+            .map(|i| (0..(i % 3 + 1)).map(|k| (i as i32) * 10 + k as i32).collect())
+            .collect();
+
+        let make_file = |bump_c1: bool| -> Vec<u8> {
+            let mut c1_use = c1.clone();
+            if bump_c1 {
+                c1_use[7_777] += 1.0;
+            }
+            let mut dir = Directory::new();
+            dir.add_tree(WriteTree::new(
+                "Events",
+                vec![
+                    ("c0".into(), Column::F64(c0.clone())),
+                    ("c1".into(), Column::F32(c1_use)),
+                    ("c2".into(), Column::I32(c2.clone())),
+                    ("c3".into(), Column::U64(c3.clone())),
+                    ("c4".into(), Column::I64(c4.clone())),
+                    ("c5".into(), Column::U32(c5.clone())),
+                    ("c6".into(), Column::vec_f32(c6.clone())),
+                    ("c7".into(), Column::vec_i32(c7.clone())),
+                ],
+            ))
+            .unwrap();
+            let opts = Options {
+                compression: Compression::Lz4(1),
+                basket_size: 16_384,
+                ..Options::default()
+            };
+            dir.to_bytes("diff_stream.root", &opts).unwrap()
+        };
+
+        let raw_a = make_file(false);
+        let raw_b = make_file(true);
+        let fa = RootFile::open(MemorySource(raw_a)).unwrap();
+        let fb = RootFile::open(MemorySource(raw_b)).unwrap();
+        let ta = fa.tree("Events").unwrap();
+        let mut basket_spans = Vec::new();
+        for b in &ta.branches {
+            assert!(b.write_basket >= 3, "expected multiple baskets on {}", b.name);
+            for i in 0..b.write_basket as usize {
+                basket_spans.push((b.basket_seek[i] as u64, b.basket_bytes[i] as u64));
+            }
+        }
+        let exact_basket_bytes: u64 = basket_spans.iter().map(|&(_, len)| len).sum();
+        let tree_key = fa.tree_key("Events").unwrap();
+
+        fa.trace_ranges(true);
+        let before_bytes = fa.stats().bytes;
+        let before_ranges = fa.stats().ranges.len();
+
+        let mut diffs = Vec::new();
+        let mut not_compared = Vec::new();
+        // Deliberately tiny unaligned batch size (100 entries across 8 branches > LRU cache 6)
+        diff_tree_generic(&fa, &fb, "Events", 0.0, 100, &mut diffs, &mut not_compared).unwrap();
+        assert!(not_compared.is_empty(), "unexpected not_compared: {not_compared:?}");
+        assert_eq!(diffs.len(), 1, "expected exactly one diff on c1, got {diffs:?}");
+        assert!(diffs[0].contains("branch c1") && diffs[0].contains("1 value differ"), "got {:?}", diffs[0]);
+
+        let stats = fa.stats();
+        let transferred = stats.bytes - before_bytes;
+        let read_ranges = &stats.ranges[before_ranges..];
+        for &(seek, len) in &basket_spans {
+            let end = seek + len;
+            let hits = read_ranges
+                .iter()
+                .filter(|r| r.offset <= seek && r.offset + r.length >= end)
+                .count();
+            assert_eq!(hits, 1, "diff fetched basket {seek}..{end} {hits} times (expected 1)");
+        }
+        assert!(
+            transferred <= exact_basket_bytes + u64::from(tree_key.nbytes) + 4096,
+            "diff transferred {transferred} bytes vs exact basket sum {exact_basket_bytes}"
+        );
     }
 }

@@ -24,7 +24,7 @@ use crate::file::RootFile;
 use crate::float_pack::FloatPack;
 use crate::source::ByteSource;
 use crate::streamer_info::{stl, types, ElementKind, StreamerElement, StreamerInfo};
-use crate::tree::{Branch, Tree};
+use crate::tree::{Branch, Leaf, Tree};
 
 /// Maximum nesting depth supported for nested numeric `std::vector<...<T>...>` branches.
 pub const MAX_VECTOR_DEPTH: usize = 32;
@@ -323,6 +323,119 @@ fn column(branch: &Branch) -> std::result::Result<(Kind, Layout), String> {
         other => return Err(format!("leaf class {other} is not a basic type")),
     };
     Ok((kind, Layout::Plain))
+}
+
+/// Wire layout of one leaf inside a fixed-stride branch (single-leaf or multi-leaf leaf-list such as
+/// `tree->Branch("p", &p, "x/F:y/D:n/I:ok/O")`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LeafLayout {
+    pub kind: Kind,
+    /// Number of elements of `kind` per entry (`leaf.len as usize`, always `>= 1`).
+    pub len: usize,
+    /// Byte offset of this leaf from the start of one serialized entry in the basket.
+    pub byte_offset: usize,
+    /// Byte width of this leaf in one serialized entry (`len * kind.size()`).
+    pub byte_len: usize,
+    /// Total serialized entry stride in bytes across all leaves of the branch.
+    pub entry_stride: usize,
+}
+
+/// Basic fixed-width numeric [`Kind`] for a plain `TLeaf*` (excluding variable-width strings and
+/// packed floats whose wire width differs from `Kind::size()`).
+pub fn basic_leaf_kind(leaf: &Leaf) -> Result<Kind> {
+    let u = leaf.unsigned;
+    match leaf.class.as_str() {
+        "TLeafO" => Ok(Kind::Bool),
+        "TLeafB" => Ok(if u { Kind::U8 } else { Kind::I8 }),
+        "TLeafS" => Ok(if u { Kind::U16 } else { Kind::I16 }),
+        "TLeafI" => Ok(if u { Kind::U32 } else { Kind::I32 }),
+        "TLeafG" | "TLeafL" => Ok(if u { Kind::U64 } else { Kind::I64 }),
+        "TLeafF" => Ok(Kind::F32),
+        "TLeafD" => Ok(Kind::F64),
+        other => Err(Error::Unsupported(format!(
+            "leaf {}: class {other} is not a fixed-width basic numeric leaf",
+            leaf.name
+        ))),
+    }
+}
+
+/// Resolve the serialized byte offset, byte width, and entry stride of `leaf` inside a fixed-stride
+/// `TBranch` (including multi-leaf leaf-list branches like `"x/F:y/D:n/I:ok/O"`).
+///
+/// Refuses branches that are not fixed-stride basic numeric `TBranch`es (e.g. branches with any
+/// counted/variable-length leaf, `TLeafC`, `TLeafElement`, `TLeafF16`/`TLeafD32`, sub-branches, or
+/// non-positive `fLen`).
+pub fn fixed_leaf_layout(branch: &Branch, leaf: &Leaf) -> Result<LeafLayout> {
+    if branch.kind != "TBranch" || !branch.branches.is_empty() {
+        return Err(refused(
+            branch,
+            format!("leaf-list reading requires a flat TBranch, found {} with {} sub-branches", branch.kind, branch.branches.len()),
+        ));
+    }
+    if branch.leaves.is_empty() {
+        return Err(refused(branch, "branch has no leaves".into()));
+    }
+    let mut stride = 0usize;
+    let mut target: Option<(Kind, usize, usize, usize)> = None;
+    let mut target_by_name: Option<(Kind, usize, usize, usize)> = None;
+    let mut name_matches = 0usize;
+
+    for l in &branch.leaves {
+        if l.count.is_some() {
+            return Err(refused(
+                branch,
+                format!("leaf {} has a variable counter leaf; only fixed-stride leaf-lists are supported", l.name),
+            ));
+        }
+        let len = usize::try_from(l.len)
+            .ok()
+            .filter(|&n| n >= 1)
+            .ok_or_else(|| refused(branch, format!("leaf {} has non-positive fixed length {}", l.name, l.len)))?;
+        if l.offset < 0 {
+            return Err(Error::format(0, format!("branch {}: leaf {} has negative fOffset {}", branch.name, l.name, l.offset)));
+        }
+        let kind = basic_leaf_kind(l).map_err(|_| {
+            refused(
+                branch,
+                format!("leaf {} ({}) is not a fixed-width basic numeric leaf", l.name, l.class),
+            )
+        })?;
+        let byte_len = len
+            .checked_mul(kind.size())
+            .ok_or_else(|| Error::format(0, format!("branch {}: leaf {} byte width overflows", branch.name, l.name)))?;
+        let byte_offset = stride;
+        stride = stride
+            .checked_add(byte_len)
+            .ok_or_else(|| Error::format(0, format!("branch {}: leaf-list entry stride overflows", branch.name)))?;
+
+        let exact = std::ptr::eq(l, leaf)
+            || (l.name == leaf.name
+                && l.offset == leaf.offset
+                && l.class == leaf.class
+                && l.len == leaf.len
+                && l.unsigned == leaf.unsigned);
+        if exact && target.is_none() {
+            target = Some((kind, len, byte_offset, byte_len));
+        }
+        if l.name == leaf.name {
+            name_matches += 1;
+            if target_by_name.is_none() {
+                target_by_name = Some((kind, len, byte_offset, byte_len));
+            }
+        }
+    }
+
+    let chosen = target
+        .or_else(|| (name_matches == 1).then_some(target_by_name).flatten())
+        .ok_or_else(|| Error::BranchNotFound(format!("{}/{}", branch.name, leaf.name)))?;
+
+    Ok(LeafLayout {
+        kind: chosen.0,
+        len: chosen.1,
+        byte_offset: chosen.2,
+        byte_len: chosen.3,
+        entry_stride: stride,
+    })
 }
 
 fn decode<T>(bytes: &[u8], size: usize, f: impl Fn(&[u8]) -> T) -> Vec<T> {
@@ -1156,6 +1269,7 @@ mod tests {
             title: String::new(),
             class: leaf.0.into(),
             len: 1,
+            offset: 0,
             unsigned: false,
             element_type: leaf.1,
             count: None,
