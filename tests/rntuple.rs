@@ -234,7 +234,26 @@ fn every_type_reads_as_filled_over_any_range_of_entries() {
     let (sizes, items) = collection(&pt);
     assert_eq!(sizes.iter().sum::<u64>(), 30);
     assert!(matches!(items, FieldData::Record { fields, .. } if fields.len() == 1 && fields[0].0 == "x"));
-    assert!(matches!(file.read_field(&nt, "var._1", 0, 3), Err(Error::Unsupported(m)) if m.contains("variant")));
+    // Single alternative of a std::variant by sub-path returns Optional { valid, items }.
+    let FieldData::Optional { valid, items } = read(&file, &nt, "var._1", 0, 3) else { panic!("var._1") };
+    assert_eq!(valid, [false, true, false]);
+    assert_eq!(strings(&items), ["v1"]);
+    let FieldData::Optional { valid, items } = read(&file, &nt, "var._0", 7, 23) else { panic!("var._0") };
+    assert_eq!(valid, (7..23).map(|i| i % 3 == 0).collect::<Vec<_>>());
+    assert_eq!(int_column(&items, Kind::I32), (7..23i128).filter(|i| i % 3 == 0).collect::<Vec<_>>());
+    let FieldData::Optional { valid, items } = read(&file, &nt, "var._2", 0, 30) else { panic!("var._2") };
+    assert_eq!(valid, (0..30).map(|i| i % 3 == 2).collect::<Vec<_>>());
+    assert_eq!(float_column(&items, Kind::F64), (0..30).filter(|i| i % 3 == 2).map(|i| i as f64 + 0.5).collect::<Vec<_>>());
+    let FieldData::Optional { valid, items } = read(&file, &nt, "var._1", 5, 5) else { panic!("var._1 empty") };
+    assert!(valid.is_empty() && items.is_empty());
+    // Variant alternative inside a vector (`vvar._0._1`).
+    let vvar1 = read(&file, &nt, "vvar._0._1", 0, 30);
+    let (sizes, items) = collection(&vvar1);
+    assert_eq!(sizes, (0..30u64).map(|i| i % 4).collect::<Vec<_>>());
+    let FieldData::Optional { valid, items } = items else { panic!("vvar._0._1 items") };
+    let pairs: Vec<(i128, i128)> = (0..30i128).flat_map(|i| (0..i % 4).map(move |k| (i, k))).collect();
+    assert_eq!(valid, &pairs.iter().map(|&(_, k)| k % 2 == 1).collect::<Vec<_>>());
+    assert_eq!(float_column(items, Kind::F32), pairs.iter().filter(|p| p.1 % 2 == 1).map(|&(_, k)| 0.5 * k as f64).collect::<Vec<_>>());
     assert!(matches!(file.read_field(&nt, "nothing", 0, 3), Err(Error::KeyNotFound(_))));
     assert!(file.read_field(&nt, "i8", 20, 31).is_err());
 }

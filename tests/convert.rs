@@ -955,3 +955,107 @@ fn convert_streaming_10k_entries_across_many_batches_and_clusters() {
         &[("id", "id"), ("weight", "weight"), ("pts", "pts"), ("label", "label")],
     );
 }
+
+#[test]
+fn convert_atomic_replacement_same_input_refusal_and_threshold_validation() {
+    let dir = std::env::temp_dir().join(format!(
+        "hep_root_convert_c1_c9_{}_{}",
+        std::process::id(),
+        TMP_COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+
+    let in1 = dir.join("in1.root");
+    let in2 = dir.join("in2.root");
+    let out = dir.join("target_out.root");
+
+    let mut d1 = Directory::new();
+    d1.add_tree(WriteTree::new("Events", vec![("x".into(), Column::I32(vec![10, 20]))])).unwrap();
+    d1.write_file(&in1, &Options::default()).unwrap();
+
+    let mut d2 = Directory::new();
+    d2.add_tree(WriteTree::new("Events", vec![("x".into(), Column::I32(vec![30, 40]))])).unwrap();
+    d2.write_file(&in2, &Options::default()).unwrap();
+
+    let orig_in1 = std::fs::read(&in1).unwrap();
+    let orig_in2 = std::fs::read(&in2).unwrap();
+
+    let count_tmp_files = |d: &Path| -> usize {
+        std::fs::read_dir(d)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .count()
+    };
+
+    // 1. tree_to_rntuple_file refuses output == input (direct path and file:// URL)
+    let err = tree_to_rntuple_file(&in1, "Events", &in1, None, &ConvertOptions::default()).unwrap_err();
+    assert!(matches!(err, Error::Unsupported(_)), "expected Unsupported, got {err:?}");
+    assert_eq!(std::fs::read(&in1).unwrap(), orig_in1, "input must remain untouched");
+    assert_eq!(count_tmp_files(&dir), 0);
+
+    let file_url = format!("file://{}", in1.display());
+    let err_url = tree_to_rntuple_file(&file_url, "Events", &in1, None, &ConvertOptions::default()).unwrap_err();
+    assert!(matches!(err_url, Error::Unsupported(_)), "expected Unsupported for file:// same input, got {err_url:?}");
+    assert_eq!(std::fs::read(&in1).unwrap(), orig_in1);
+
+    // 2. chain_to_rntuple_file refuses output == any input
+    let err_chain = chain_to_rntuple_file(&[&in1, &in2], "Events", &in2, None, &ConvertOptions::default()).unwrap_err();
+    assert!(matches!(err_chain, Error::Unsupported(_)), "expected Unsupported, got {err_chain:?}");
+    assert_eq!(std::fs::read(&in2).unwrap(), orig_in2);
+    assert_eq!(count_tmp_files(&dir), 0);
+
+    // 3. On Unix, symlink pointing to an input is also refused
+    #[cfg(unix)]
+    {
+        let link = dir.join("alias_to_in1.root");
+        std::os::unix::fs::symlink(&in1, &link).unwrap();
+        let err_sym = tree_to_rntuple_file(&in1, "Events", &link, None, &ConvertOptions::default()).unwrap_err();
+        assert!(matches!(err_sym, Error::Unsupported(_)), "expected symlink same-input refusal, got {err_sym:?}");
+        assert_eq!(std::fs::read(&in1).unwrap(), orig_in1);
+        let _ = std::fs::remove_file(&link);
+    }
+
+    // 4. Failing conversion leaves existing output untouched and leaves no .tmp files
+    let sentinel = b"existing-output-must-survive".to_vec();
+    std::fs::write(&out, &sentinel).unwrap();
+    let err_missing = tree_to_rntuple_file(&in1, "NoSuchTree", &out, None, &ConvertOptions::default()).unwrap_err();
+    assert!(matches!(err_missing, Error::KeyNotFound(_)), "got {err_missing:?}");
+    assert_eq!(std::fs::read(&out).unwrap(), sentinel);
+    assert_eq!(count_tmp_files(&dir), 0);
+
+    // 5. C9: large_file_threshold > MAX_FILE_SIZE is rejected before modifying output
+    let mut bad_wopts = Options::default();
+    bad_wopts.large_file_threshold = hep_root::write::MAX_FILE_SIZE + 1;
+    let bad_opts = ConvertOptions::default().with_write_options(bad_wopts);
+    let err_thresh = tree_to_rntuple_file(&in1, "Events", &out, None, &bad_opts).unwrap_err();
+    assert!(matches!(err_thresh, Error::Unsupported(_)), "expected threshold error, got {err_thresh:?}");
+    assert_eq!(std::fs::read(&out).unwrap(), sentinel);
+    assert_eq!(count_tmp_files(&dir), 0);
+
+    // 6. Successful conversion atomically replaces existing output & records target filename (not temp name)
+    let rep = chain_to_rntuple_file(&[&in1, &in2], "Events", &out, None, &ConvertOptions::default()).unwrap();
+    assert_eq!(rep.entries, 4);
+    assert_eq!(count_tmp_files(&dir), 0);
+
+    let rf = RootFile::open(LocalFile::open(&out).unwrap()).unwrap();
+    let nt = rf.rntuple_at("Events").unwrap();
+    assert_eq!(nt.entries, 4);
+    let vals = rf.read_field(&nt, "x", 0, 4).unwrap().into_values().unwrap().to_i32_vec().unwrap();
+    assert_eq!(vals, vec![10, 20, 30, 40]);
+
+    // Verify the top TFile key inside the output file recorded "target_out.root", NOT a temp filename.
+    let raw = std::fs::read(&out).unwrap();
+    let header_window = &raw[..raw.len().min(512)];
+    assert!(
+        header_window.windows(b"target_out.root".len()).any(|w| w == b"target_out.root"),
+        "expected TFile top key to record target_out.root"
+    );
+    assert!(
+        !header_window.windows(b".tmp".len()).any(|w| w == b".tmp"),
+        "TFile top key must not record a temporary filename"
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

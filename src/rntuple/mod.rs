@@ -32,8 +32,11 @@ pub use column::ColumnType;
 pub use format::{parse_anchor, Anchor, Locator, Page};
 #[doc(hidden)]
 pub use format::xxh3;
-pub use read::FieldData;
-pub use write::{ColumnEncoding, EntryValue, FieldSpec, RNTupleFileWriter, RNTupleSchema, RNTupleWriteOptions, DEFAULT_PAGE_SIZE};
+pub use read::{FieldData, FieldReader, RNTupleBatches};
+pub use write::{
+    ColumnEncoding, EntryValue, FieldSpec, RNTupleFileWriter, RNTupleSchema, RNTupleWriteOptions, SealedColumn,
+    SealedPage, DEFAULT_CLUSTER_BYTES, DEFAULT_PAGE_SIZE,
+};
 
 use crate::decompress::decompress;
 use crate::error::{Error, Result};
@@ -256,6 +259,221 @@ impl RNTuple {
             stack.extend(self.fields[id].children.iter().rev());
         }
         out
+    }
+
+    /// Compute per-field and per-column on-disk compressed & uncompressed byte totals from the
+    /// RNTuple's cluster page lists without reading any page payloads.
+    ///
+    /// Physical columns are credited solely to their owning field (and its ancestor fields), so
+    /// projected/alias fields never double-count storage in totals.
+    pub fn storage_report(&self) -> RNTupleStorageReport {
+        let mut columns: Vec<ColumnStorageReport> = self
+            .columns
+            .iter()
+            .map(|c| ColumnStorageReport {
+                column_id: c.id,
+                field_id: c.field,
+                column_type: c.column_type,
+                bits: c.bits,
+                pages: 0,
+                elements: 0,
+                compressed_bytes: 0,
+                checksum_bytes: 0,
+                uncompressed_bytes: 0,
+            })
+            .collect();
+
+        for cluster in &self.clusters {
+            for (col_id, range) in cluster.columns.iter().enumerate() {
+                let Some(col) = self.columns.get(col_id) else { continue };
+                let rep = &mut columns[col_id];
+                for page in &range.pages {
+                    rep.pages = rep.pages.saturating_add(1);
+                    rep.elements = rep.elements.saturating_add(page.elements as u64);
+                    rep.compressed_bytes = rep.compressed_bytes.saturating_add(page.locator.size);
+                    if page.checksum {
+                        rep.checksum_bytes = rep.checksum_bytes.saturating_add(8);
+                    }
+                    let uncomp = column::packed_len(page.elements as u64, col.bits).unwrap_or(0);
+                    rep.uncompressed_bytes = rep.uncompressed_bytes.saturating_add(uncomp);
+                }
+            }
+        }
+
+        let n_fields = self.fields.len();
+        let mut own_pages = vec![0u64; n_fields];
+        let mut own_comp = vec![0u64; n_fields];
+        let mut own_cksum = vec![0u64; n_fields];
+        let mut own_uncomp = vec![0u64; n_fields];
+        let mut total_pages = 0u64;
+        let mut total_compressed_bytes = 0u64;
+        let mut total_checksum_bytes = 0u64;
+        let mut total_uncompressed_bytes = 0u64;
+
+        for rep in &columns {
+            total_pages = total_pages.saturating_add(rep.pages);
+            total_compressed_bytes = total_compressed_bytes.saturating_add(rep.compressed_bytes);
+            total_checksum_bytes = total_checksum_bytes.saturating_add(rep.checksum_bytes);
+            total_uncompressed_bytes = total_uncompressed_bytes.saturating_add(rep.uncompressed_bytes);
+            if rep.field_id < n_fields {
+                own_pages[rep.field_id] = own_pages[rep.field_id].saturating_add(rep.pages);
+                own_comp[rep.field_id] = own_comp[rep.field_id].saturating_add(rep.compressed_bytes);
+                own_cksum[rep.field_id] = own_cksum[rep.field_id].saturating_add(rep.checksum_bytes);
+                own_uncomp[rep.field_id] = own_uncomp[rep.field_id].saturating_add(rep.uncompressed_bytes);
+            }
+        }
+
+        let mut sub_pages = own_pages.clone();
+        let mut sub_comp = own_comp.clone();
+        let mut sub_cksum = own_cksum.clone();
+        let mut sub_uncomp = own_uncomp.clone();
+        for id in (0..n_fields).rev() {
+            if let Some(parent) = self.fields[id].parent {
+                sub_pages[parent] = sub_pages[parent].saturating_add(sub_pages[id]);
+                sub_comp[parent] = sub_comp[parent].saturating_add(sub_comp[id]);
+                sub_cksum[parent] = sub_cksum[parent].saturating_add(sub_cksum[id]);
+                sub_uncomp[parent] = sub_uncomp[parent].saturating_add(sub_uncomp[id]);
+            }
+        }
+
+        let fields = self
+            .walk()
+            .into_iter()
+            .map(|(path, f)| FieldStorageReport {
+                field_id: f.id,
+                path,
+                type_name: f.type_name.clone(),
+                is_top_level: f.parent.is_none(),
+                is_projected: f.projected_from.is_some(),
+                pages: sub_pages[f.id],
+                compressed_bytes: sub_comp[f.id],
+                checksum_bytes: sub_cksum[f.id],
+                uncompressed_bytes: sub_uncomp[f.id],
+                own_compressed_bytes: own_comp[f.id],
+                own_uncompressed_bytes: own_uncomp[f.id],
+            })
+            .collect();
+
+        RNTupleStorageReport {
+            entries: self.entries,
+            clusters: self.clusters.len(),
+            total_pages,
+            total_compressed_bytes,
+            total_checksum_bytes,
+            total_uncompressed_bytes,
+            metadata_compressed_bytes: self.anchor.nbytes_header.saturating_add(self.anchor.nbytes_footer),
+            metadata_uncompressed_bytes: self.anchor.len_header.saturating_add(self.anchor.len_footer),
+            fields,
+            columns,
+        }
+    }
+}
+
+/// Storage statistics for one physical column across all clusters of an [`RNTuple`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnStorageReport {
+    pub column_id: usize,
+    pub field_id: usize,
+    pub column_type: ColumnType,
+    pub bits: u16,
+    pub pages: u64,
+    pub elements: u64,
+    /// On-disk compressed page payload bytes (`sum(page.locator.size)`).
+    pub compressed_bytes: u64,
+    /// On-disk trailing XXH3-64 checksum bytes (`8` per checksummed page).
+    pub checksum_bytes: u64,
+    /// Uncompressed column page bytes (`sum(packed_len(page.elements, bits))`).
+    pub uncompressed_bytes: u64,
+}
+
+impl ColumnStorageReport {
+    /// Compression ratio (`uncompressed_bytes / compressed_bytes`, or `1.0` when empty).
+    pub fn compression_ratio(&self) -> f64 {
+        if self.compressed_bytes == 0 {
+            1.0
+        } else {
+            self.uncompressed_bytes as f64 / self.compressed_bytes as f64
+        }
+    }
+}
+
+/// Storage statistics for one field of an [`RNTuple`] (covering its own physical columns and, for
+/// composite fields, its descendant subfields).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FieldStorageReport {
+    pub field_id: usize,
+    /// Qualified field path (e.g. `"x"`, `"points"`, `"points._0.pt"`).
+    pub path: String,
+    pub type_name: String,
+    pub is_top_level: bool,
+    pub is_projected: bool,
+    /// Total pages across this field's own physical columns and all descendant subfields.
+    pub pages: u64,
+    /// Total on-disk compressed page payload bytes across this field and its descendant subfields.
+    pub compressed_bytes: u64,
+    /// Total on-disk trailing XXH3-64 checksum bytes across this field and its descendant subfields.
+    pub checksum_bytes: u64,
+    /// Total uncompressed page bytes across this field and its descendant subfields.
+    pub uncompressed_bytes: u64,
+    /// On-disk compressed page payload bytes for this field's own physical columns only.
+    pub own_compressed_bytes: u64,
+    /// Uncompressed page bytes for this field's own physical columns only.
+    pub own_uncompressed_bytes: u64,
+}
+
+impl FieldStorageReport {
+    /// Compression ratio (`uncompressed_bytes / compressed_bytes`, or `1.0` when empty).
+    pub fn compression_ratio(&self) -> f64 {
+        if self.compressed_bytes == 0 {
+            1.0
+        } else {
+            self.uncompressed_bytes as f64 / self.compressed_bytes as f64
+        }
+    }
+}
+
+/// Per-field and per-column storage breakdown of an [`RNTuple`] ([`RNTuple::storage_report`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RNTupleStorageReport {
+    pub entries: u64,
+    pub clusters: usize,
+    /// Total pages across all physical columns.
+    pub total_pages: u64,
+    /// Total on-disk compressed page payload bytes across all physical columns.
+    pub total_compressed_bytes: u64,
+    /// Total on-disk trailing XXH3-64 checksum bytes across all physical columns.
+    pub total_checksum_bytes: u64,
+    /// Total uncompressed page bytes across all physical columns.
+    pub total_uncompressed_bytes: u64,
+    /// Header + footer envelope bytes on disk (from [`Anchor`]).
+    pub metadata_compressed_bytes: u64,
+    /// Header + footer envelope bytes uncompressed (from [`Anchor`]).
+    pub metadata_uncompressed_bytes: u64,
+    /// Per-field storage breakdown in depth-first [`RNTuple::walk`] order.
+    pub fields: Vec<FieldStorageReport>,
+    /// Per-physical-column storage breakdown in physical column ID order.
+    pub columns: Vec<ColumnStorageReport>,
+}
+
+impl RNTupleStorageReport {
+    /// Overall column-page compression ratio (`total_uncompressed_bytes / total_compressed_bytes`,
+    /// or `1.0` when no page payloads exist).
+    pub fn compression_ratio(&self) -> f64 {
+        if self.total_compressed_bytes == 0 {
+            1.0
+        } else {
+            self.total_uncompressed_bytes as f64 / self.total_compressed_bytes as f64
+        }
+    }
+
+    /// Look up one field's storage report by its qualified path.
+    pub fn field(&self, path: &str) -> Option<&FieldStorageReport> {
+        self.fields.iter().find(|f| f.path == path)
+    }
+
+    /// Storage reports for top-level fields only, in schema order.
+    pub fn top_fields(&self) -> Vec<&FieldStorageReport> {
+        self.fields.iter().filter(|f| f.is_top_level).collect()
     }
 }
 
@@ -848,14 +1066,14 @@ impl<S: ByteSource> RootFile<S> {
     /// The values of the field at `path` (a top-level field, or a subfield by its qualified name, as
     /// `RNTuple::field` takes it) for entries `first..last`, reading only the pages that hold them. A subfield comes
     /// inside its ancestors, each holding only the branch that leads to it: `jets._0.pt` of a `std::vector<Jet>` is a
-    /// `Collection` of `Record`s holding `pt` alone.
+    /// `Collection` of `Record`s holding `pt` alone, and a single alternative of a `std::variant` (`var._1`) returns
+    /// `FieldData::Optional` (fetching only the switch column and that alternative).
     ///
-    /// Memory follows the range asked for: the values of `last - first` entries, each holding the product of the
-    /// repetitions of its fixed-size arrays (a `std::array<float, 1024>` makes 1024 elements per entry) and the
-    /// items its collections hold, with the decoded pages they lie in. Collection items and page elements have
-    /// bytes in the file behind them; the zeros of a column added while writing, in the entries before it, do not,
-    /// and one call makes at most [`MAX_ZEROS_PER_READ`] of them: past that it is refused with `Error::Unsupported`,
-    /// and fewer entries per call read them.
+    /// Clusters are processed one at a time so peak working memory stays bounded to the output plus
+    /// one cluster's decoded pages. Collection items and page elements have bytes in the file behind
+    /// them; the zeros of a column added while writing, in the entries before it, do not, and one
+    /// call makes at most [`MAX_ZEROS_PER_READ`] of them: past that it is refused with
+    /// `Error::Unsupported`, and fewer entries per call read them.
     pub fn read_field(&self, ntuple: &RNTuple, path: &str, first: u64, last: u64) -> Result<FieldData> {
         let table = || self.streamer_table();
         let infos = || self.cached_streamer_infos();
@@ -872,7 +1090,8 @@ impl<S: ByteSource> RootFile<S> {
     }
 
     /// The values of multiple fields at `paths` for entries `first..last`, sharing one coalesced
-    /// page-fetch and parallel decompression wave per nesting level across all requested fields.
+    /// page-fetch and parallel decompression wave per nesting level within each cluster across all
+    /// requested fields.
     ///
     /// Pages shared by multiple paths (for example, subfields of the same collection or repeated
     /// field paths) are fetched and decoded once. Output order matches `paths`.
@@ -889,6 +1108,32 @@ impl<S: ByteSource> RootFile<S> {
             Some(&fallback),
             self.decompression_threads(),
         )
+    }
+
+    /// Create a persistent single-cluster-cached [`FieldReader`] for sequential batch reads on
+    /// `ntuple`, keeping the active cluster's decoded pages across calls so each page is fetched
+    /// and inflated once.
+    pub fn rntuple_reader<'a>(&'a self, ntuple: &'a RNTuple) -> FieldReader<'a, S> {
+        FieldReader::new(self, ntuple)
+    }
+
+    /// Stream `paths` across all entries `0..ntuple.entries` in batches of `batch_size` entries,
+    /// reusing the active cluster's decoded pages across sequential batches.
+    pub fn rntuple_batches<'a>(&'a self, ntuple: &'a RNTuple, paths: &[&str], batch_size: u64) -> Result<RNTupleBatches<'a, S>> {
+        RNTupleBatches::new(self, ntuple, paths, batch_size)
+    }
+
+    /// Stream `paths` across entries `first..last` in batches of `batch_size` entries, reusing the
+    /// active cluster's decoded pages across sequential batches.
+    pub fn rntuple_batches_range<'a>(
+        &'a self,
+        ntuple: &'a RNTuple,
+        paths: &[&str],
+        first: u64,
+        last: u64,
+        batch_size: u64,
+    ) -> Result<RNTupleBatches<'a, S>> {
+        RNTupleBatches::new_range(self, ntuple, paths, first, last, batch_size)
     }
 }
 

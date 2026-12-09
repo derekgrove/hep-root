@@ -14,7 +14,7 @@ use hep_root::write::{
 };
 use hep_root::{
     merge_files, merge_sources, EfficiencyStatistic, Error, LocalFile, MergeOptions, MergeReport,
-    MetadataConflictPolicy, ProfileErrorMode, RootFile, UnsupportedObjectPolicy,
+    MetadataConflictPolicy, ProfileErrorMode, RootFile, TargetCompression, UnsupportedObjectPolicy,
 };
 
 fn fixed_write_opts(compression: Compression) -> Options {
@@ -928,7 +928,7 @@ fn merge_metadata_conflict_policies() {
         open_mem(fw.finish().unwrap().into_inner())
     };
 
-    // Identical metadata succeeds under ErrorOnMismatch
+    // Identical metadata succeeds under ErrorOnMismatch; TParameter sums by default (hadd semantics)
     let (buf_ok, rep_ok) = merge_sources(
         &[make(1, "Run3", "abc123"), make(1, "Run3", "abc123")],
         Cursor::new(Vec::new()),
@@ -938,11 +938,12 @@ fn merge_metadata_conflict_policies() {
     .unwrap();
     assert_eq!(rep_ok.objects_merged, 4);
     let out_ok = open_mem(buf_ok.into_inner());
-    assert_eq!(out_ok.parameter_at("run_type").unwrap().value.as_i64(), Some(1));
+    assert_eq!(out_ok.parameter_at("run_type").unwrap().value.as_i64(), Some(2));
+    assert_eq!(out_ok.parameter_at("is_mc").unwrap().value.as_bool(), Some(true));
     assert_eq!(out_ok.obj_string_at("campaign").unwrap().value, "Run3");
     assert_eq!(out_ok.named_at("git_rev").unwrap().title, "abc123");
 
-    // Differing metadata under KeepFirst keeps the first file's value
+    // Differing TObjString / TNamed under KeepFirst keep the first file's value; TParameter sums (1 + 2 = 3)
     let (buf_first, _) = merge_sources(
         &[make(1, "Run3", "abc123"), make(2, "Run4", "def456")],
         Cursor::new(Vec::new()),
@@ -951,13 +952,23 @@ fn merge_metadata_conflict_policies() {
     )
     .unwrap();
     let out_first = open_mem(buf_first.into_inner());
-    assert_eq!(out_first.parameter_at("run_type").unwrap().value.as_i64(), Some(1));
+    assert_eq!(out_first.parameter_at("run_type").unwrap().value.as_i64(), Some(3));
     assert_eq!(out_first.obj_string_at("campaign").unwrap().value, "Run3");
     assert_eq!(out_first.named_at("git_rev").unwrap().title, "abc123");
 
-    // Differing metadata under ErrorOnMismatch fails with Error::Unsupported for each metadata class
+    // Differing TParameter values do NOT error under ErrorOnMismatch (they merge per EStatusBits)
+    let (buf_param_ok, _) = merge_sources(
+        &[make(1, "Run3", "abc123"), make(2, "Run3", "abc123")],
+        Cursor::new(Vec::new()),
+        "param_ok.root",
+        &fixed_merge_opts(Compression::None).with_metadata_conflict(MetadataConflictPolicy::ErrorOnMismatch),
+    )
+    .unwrap();
+    let out_param_ok = open_mem(buf_param_ok.into_inner());
+    assert_eq!(out_param_ok.parameter_at("run_type").unwrap().value.as_i64(), Some(3));
+
+    // Differing TObjString / TNamed under ErrorOnMismatch fail with Error::Unsupported
     for (a, b) in [
-        (make(1, "Run3", "abc123"), make(2, "Run3", "abc123")),
         (make(1, "Run3", "abc123"), make(1, "Run4", "abc123")),
         (make(1, "Run3", "abc123"), make(1, "Run3", "def456")),
     ] {
@@ -1059,9 +1070,9 @@ fn merge_refuses_incompatible_and_unsupported_inputs() {
 
     let wrap_dir = |d: Directory| open_mem(d.to_bytes("f.root", &fixed_write_opts(Compression::None)).unwrap());
 
-    // Histogram class mismatch (TH1F vs TH1D)
+    // Incompatible histogram class mismatch (TH1I vs TH1D; note TH1F+TH1D is allowed!)
     let mut d1 = Directory::new();
-    d1.add_histogram(Histogram::new(HistogramClass::TH1F, "h", "", Axis::Fixed { bins: 2, min: 0.0, max: 2.0 })).unwrap();
+    d1.add_histogram(Histogram::new(HistogramClass::TH1I, "h", "", Axis::Fixed { bins: 2, min: 0.0, max: 2.0 })).unwrap();
     let mut d2 = Directory::new();
     d2.add_histogram(Histogram::new(HistogramClass::TH1D, "h", "", Axis::Fixed { bins: 2, min: 0.0, max: 2.0 })).unwrap();
     assert!(matches!(
@@ -1238,15 +1249,20 @@ fn merge_committed_fixtures_write_reference_and_all_five_codecs() {
     assert_eq!(got_f8, want_f8);
     assert_eq!(out.tree("Empty").unwrap().entries, 0);
 
-    // Merge uproot_flat.root with itself (matching Zlib codec -> fast copy!)
+    // Merge uproot_flat.root with itself under default TargetCompression::Inherit (fast-copies all 5 trees
+    // verbatim and inherits Zlib(1) from the input header!)
     let u1 = fixture("uproot_flat.root");
     let hidden_entries = u1.tree_at("deep/a/b/c/hidden").unwrap().entries;
     let u2 = fixture("uproot_flat.root");
+    let inherit_opts = MergeOptions::default()
+        .with_uuid([0x7b; 16])
+        .with_time(1_795_700_600)
+        .with_fast_tree_copy(true);
     let (ubuf, urep) = merge_sources(
         &[u1, u2],
         Cursor::new(Vec::new()),
         "uproot_merged.root",
-        &fixed_merge_opts(Compression::Zlib(1)).with_fast_tree_copy(true),
+        &inherit_opts,
     )
     .unwrap();
     assert_eq!(urep.files_merged, 2);
@@ -1254,11 +1270,26 @@ fn merge_committed_fixtures_write_reference_and_all_five_codecs() {
     assert_eq!(urep.trees_fast_copied, 5);
     assert_eq!(urep.trees_reencoded, 0);
     let uout = open_mem(ubuf.into_inner());
+    assert_eq!(uout.header().compress, 101, "expected inherited Zlib(1) compression header");
     let u_an = uout.tree("analysis").unwrap();
     assert_eq!(u_an.entries, 10);
     let u_jet = uout.read_range(u_an.branch("Jet_pt").unwrap(), 0, 10).unwrap();
     assert_eq!(u_jet.counts.as_ref().unwrap().len(), 10);
     assert_eq!(uout.tree_at("deep/a/b/c/hidden").unwrap().entries, hidden_entries * 2);
+
+    // Explicit Fixed(Zlib(1)) on uproot_flat.root re-encodes because uproot wrote branch.compress == 0 (explicitly uncompressed).
+    let (ubuf_fixed, urep_fixed) = merge_sources(
+        &[fixture("uproot_flat.root"), fixture("uproot_flat.root")],
+        Cursor::new(Vec::new()),
+        "uproot_fixed.root",
+        &fixed_merge_opts(Compression::Zlib(1)).with_fast_tree_copy(true),
+    )
+    .unwrap();
+    assert_eq!(urep_fixed.trees_merged, 5);
+    assert_eq!(urep_fixed.trees_fast_copied, 0);
+    assert_eq!(urep_fixed.trees_reencoded, 5);
+    let uout_fixed = open_mem(ubuf_fixed.into_inner());
+    assert_eq!(uout_fixed.tree("analysis").unwrap().entries, 10);
 }
 
 #[test]
@@ -1364,5 +1395,912 @@ fn merge_unsupported_object_policy_error_vs_skip() {
     .unwrap_err();
     assert!(matches!(conflict_err, Error::Unsupported(_)));
 }
+
+// ---------------------------------------------------------------------------
+// 11. Wave 2 hardening regressions: C1, C5, C9, W1/W3, W2, W7, P8
+// ---------------------------------------------------------------------------
+
+#[test]
+fn merge_atomic_replacement_same_input_refusal_and_threshold_validation() {
+    let dir = temp_dir("c1_c9");
+    let in1 = dir.join("in1.root");
+    let in2 = dir.join("in2.root");
+    let bad = dir.join("incompatible.root");
+    let out = dir.join("merged_target.root");
+
+    let write_h = |path: &std::path::Path, cls: HistogramClass, bins: usize, vals: &[f64]| {
+        let mut d = Directory::new();
+        d.add_histogram(
+            Histogram::new(cls, "h", "h", Axis::Fixed { bins, min: 0.0, max: bins as f64 })
+                .with_values(vals),
+        )
+        .unwrap();
+        d.write_file(path, &fixed_write_opts(Compression::None)).unwrap();
+    };
+    write_h(&in1, HistogramClass::TH1D, 2, &[1.0, 2.0]);
+    write_h(&in2, HistogramClass::TH1D, 2, &[3.0, 4.0]);
+    write_h(&bad, HistogramClass::TH1D, 3, &[1.0, 2.0, 3.0]);
+
+    let orig_in1 = std::fs::read(&in1).unwrap();
+    let orig_in2 = std::fs::read(&in2).unwrap();
+
+    let count_tmp = |d: &std::path::Path| -> usize {
+        std::fs::read_dir(d)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| e.file_name().to_string_lossy().contains(".tmp"))
+            .count()
+    };
+
+    // 1. output == input refused (direct path, file:// URL, Unix symlink); input untouched, zero .tmp
+    let err = merge_files(&[&in1, &in2], &in1, &MergeOptions::default()).unwrap_err();
+    assert!(matches!(err, Error::Unsupported(_)), "got {err:?}");
+    assert_eq!(std::fs::read(&in1).unwrap(), orig_in1);
+    assert_eq!(count_tmp(&dir), 0);
+
+    let in2_url = format!("file://{}", in2.display());
+    let err_url = merge_files(&[in1.to_string_lossy().as_ref(), in2_url.as_str()], &in2, &MergeOptions::default()).unwrap_err();
+    assert!(matches!(err_url, Error::Unsupported(_)), "got {err_url:?}");
+    assert_eq!(std::fs::read(&in2).unwrap(), orig_in2);
+
+    #[cfg(unix)]
+    {
+        let link = dir.join("link_in1.root");
+        std::os::unix::fs::symlink(&in1, &link).unwrap();
+        let err_sym = merge_files(&[&in1, &in2], &link, &MergeOptions::default()).unwrap_err();
+        assert!(matches!(err_sym, Error::Unsupported(_)), "got {err_sym:?}");
+        assert_eq!(std::fs::read(&in1).unwrap(), orig_in1);
+        let _ = std::fs::remove_file(&link);
+    }
+
+    // 2. Failing merge leaves existing output untouched and zero stray .tmp files
+    let sentinel = b"existing-merged-file-must-survive".to_vec();
+    std::fs::write(&out, &sentinel).unwrap();
+    let err_fail = merge_files(&[&in1, &bad], &out, &MergeOptions::default()).unwrap_err();
+    assert!(matches!(err_fail, Error::Unsupported(_)), "got {err_fail:?}");
+    assert_eq!(std::fs::read(&out).unwrap(), sentinel);
+    assert_eq!(count_tmp(&dir), 0);
+
+    // 3. C9: large_file_threshold > MAX_FILE_SIZE rejected in both merge_sources and merge_files
+    let bad_thresh = MergeOptions::default().with_large_file_threshold(hep_root::write::MAX_FILE_SIZE + 1);
+    let err_t1 = merge_files(&[&in1, &in2], &out, &bad_thresh).unwrap_err();
+    assert!(matches!(err_t1, Error::Unsupported(_)), "got {err_t1:?}");
+    assert_eq!(std::fs::read(&out).unwrap(), sentinel);
+    assert_eq!(count_tmp(&dir), 0);
+
+    let err_t2 = merge_sources(
+        &[open_mem(orig_in1.clone())],
+        Cursor::new(Vec::new()),
+        "t.root",
+        &bad_thresh,
+    )
+    .unwrap_err();
+    assert!(matches!(err_t2, Error::Unsupported(_)), "got {err_t2:?}");
+
+    // 4. Successful merge atomically replaces existing output and records target filename (not temp name)
+    let rep = merge_files(&[&in1, &in2], &out, &MergeOptions::default()).unwrap();
+    assert_eq!(rep.files_merged, 2);
+    assert_eq!(rep.objects_merged, 1);
+    assert_eq!(count_tmp(&dir), 0);
+
+    let rf = RootFile::open(LocalFile::open(&out).unwrap()).unwrap();
+    assert_eq!(rf.histogram_at("h").unwrap().values(), &[4.0, 6.0]);
+
+    let raw = std::fs::read(&out).unwrap();
+    let hdr = &raw[..raw.len().min(512)];
+    assert!(hdr.windows(b"merged_target.root".len()).any(|w| w == b"merged_target.root"));
+    assert!(!hdr.windows(b".tmp".len()).any(|w| w == b".tmp"));
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn merge_tparameter_hadd_modes_and_const_bit() {
+    const K_MULTIPLY: u32 = 1 << 16;
+    const K_MAX: u32 = 1 << 17;
+    const K_MIN: u32 = 1 << 18;
+    const K_FIRST: u32 = 1 << 19;
+    const K_LAST: u32 = 1 << 20;
+    const K_IS_CONST: u32 = 1 << 21;
+    const BASE_BITS: u32 = 0x0300_0000;
+
+    let make = |a_i32: i32, a_i64: i64, a_f32: f32, a_f64: f64, b_val: bool, same_const: i32| -> RootFile<MemorySource> {
+        let mut d = Directory::new();
+        // Default sum (+) with kIsConst initially set
+        d.add_parameter(Parameter::i32("p_sum_i32", a_i32).with_bits(BASE_BITS | K_IS_CONST)).unwrap();
+        d.add_parameter(Parameter::i64("p_sum_i64", a_i64).with_bits(BASE_BITS | K_IS_CONST)).unwrap();
+        d.add_parameter(Parameter::f32("p_sum_f32", a_f32).with_bits(BASE_BITS | K_IS_CONST)).unwrap();
+        d.add_parameter(Parameter::f64("p_sum_f64", a_f64).with_bits(BASE_BITS | K_IS_CONST)).unwrap();
+        // Equal values keep kIsConst set!
+        d.add_parameter(Parameter::i32("p_const_eq", same_const).with_bits(BASE_BITS | K_FIRST | K_IS_CONST)).unwrap();
+        // Explicit merge modes on numeric types
+        d.add_parameter(Parameter::i32("p_mul", a_i32).with_bits(BASE_BITS | K_MULTIPLY | K_IS_CONST)).unwrap();
+        d.add_parameter(Parameter::i64("p_max", a_i64).with_bits(BASE_BITS | K_MAX | K_IS_CONST)).unwrap();
+        d.add_parameter(Parameter::f64("p_min", a_f64).with_bits(BASE_BITS | K_MIN | K_IS_CONST)).unwrap();
+        d.add_parameter(Parameter::i32("p_first", a_i32).with_bits(BASE_BITS | K_FIRST | K_IS_CONST)).unwrap();
+        d.add_parameter(Parameter::i32("p_last", a_i32).with_bits(BASE_BITS | K_LAST | K_IS_CONST)).unwrap();
+        // Bool_t merge modes (matching ROOT TParameter<bool>::Merge)
+        d.add_parameter(Parameter::bool("b_default_or", b_val).with_bits(BASE_BITS | K_IS_CONST)).unwrap();
+        d.add_parameter(Parameter::bool("b_mul_and", b_val).with_bits(BASE_BITS | K_MULTIPLY | K_IS_CONST)).unwrap();
+        d.add_parameter(Parameter::bool("b_min_and", b_val).with_bits(BASE_BITS | K_MIN | K_IS_CONST)).unwrap();
+        d.add_parameter(Parameter::bool("b_max_or", b_val).with_bits(BASE_BITS | K_MAX | K_IS_CONST)).unwrap();
+        d.add_parameter(Parameter::bool("b_first", b_val).with_bits(BASE_BITS | K_FIRST | K_IS_CONST)).unwrap();
+        d.add_parameter(Parameter::bool("b_last", b_val).with_bits(BASE_BITS | K_LAST | K_IS_CONST)).unwrap();
+        open_mem(d.to_bytes("p.root", &fixed_write_opts(Compression::None)).unwrap())
+    };
+
+    let f1 = make(3, 10, 1.5, 2.5, true, 42);
+    let f2 = make(5, -4, 2.25, -1.0, false, 42);
+    let f3 = make(2, 20, 0.25, 4.5, false, 42);
+
+    let (buf, rep) = merge_sources(
+        &[f1, f2, f3],
+        Cursor::new(Vec::new()),
+        "params.root",
+        &fixed_merge_opts(Compression::None).with_metadata_conflict(MetadataConflictPolicy::ErrorOnMismatch),
+    )
+    .unwrap();
+    assert_eq!(rep.objects_merged, 16);
+    let out = open_mem(buf.into_inner());
+
+    let p_sum_i32 = out.parameter_at("p_sum_i32").unwrap();
+    assert_eq!(p_sum_i32.value.as_i64(), Some(10)); // 3 + 5 + 2
+    assert_eq!(p_sum_i32.bits & K_IS_CONST, 0, "kIsConst must be cleared when inputs differ");
+
+    assert_eq!(out.parameter_at("p_sum_i64").unwrap().value.as_i64(), Some(26)); // 10 - 4 + 20
+    assert_eq!(out.parameter_at("p_sum_f32").unwrap().value.as_f64(), Some(4.0)); // 1.5 + 2.25 + 0.25
+    assert_eq!(out.parameter_at("p_sum_f64").unwrap().value.as_f64(), Some(6.0)); // 2.5 - 1.0 + 4.5
+
+    let p_const_eq = out.parameter_at("p_const_eq").unwrap();
+    assert_eq!(p_const_eq.value.as_i64(), Some(42));
+    assert_ne!(p_const_eq.bits & K_IS_CONST, 0, "kIsConst must stay set when all inputs are equal");
+    assert_ne!(p_const_eq.bits & K_FIRST, 0, "mode bit kFirst must be preserved");
+
+    let p_mul = out.parameter_at("p_mul").unwrap();
+    assert_eq!(p_mul.value.as_i64(), Some(30)); // 3 * 5 * 2
+    assert_ne!(p_mul.bits & K_MULTIPLY, 0);
+    assert_eq!(p_mul.bits & K_IS_CONST, 0);
+
+    let p_max = out.parameter_at("p_max").unwrap();
+    assert_eq!(p_max.value.as_i64(), Some(20));
+    assert_ne!(p_max.bits & K_MAX, 0);
+
+    let p_min = out.parameter_at("p_min").unwrap();
+    assert_eq!(p_min.value.as_f64(), Some(-1.0));
+    assert_ne!(p_min.bits & K_MIN, 0);
+
+    assert_eq!(out.parameter_at("p_first").unwrap().value.as_i64(), Some(3));
+    assert_eq!(out.parameter_at("p_last").unwrap().value.as_i64(), Some(2));
+
+    // Bool_t modes: inputs (true, false, false)
+    assert_eq!(out.parameter_at("b_default_or").unwrap().value.as_bool(), Some(true));
+    assert_eq!(out.parameter_at("b_mul_and").unwrap().value.as_bool(), Some(false));
+    assert_eq!(out.parameter_at("b_min_and").unwrap().value.as_bool(), Some(false));
+    assert_eq!(out.parameter_at("b_max_or").unwrap().value.as_bool(), Some(true));
+    assert_eq!(out.parameter_at("b_first").unwrap().value.as_bool(), Some(true));
+    assert_eq!(out.parameter_at("b_last").unwrap().value.as_bool(), Some(false));
+
+    // Checked integer overflow -> Error::Unsupported
+    let wrap_p = |p: Parameter| {
+        let mut d = Directory::new();
+        d.add_parameter(p).unwrap();
+        open_mem(d.to_bytes("ov.root", &fixed_write_opts(Compression::None)).unwrap())
+    };
+    let err_add_ov = merge_sources(
+        &[wrap_p(Parameter::i32("ov", i32::MAX)), wrap_p(Parameter::i32("ov", 1))],
+        Cursor::new(Vec::new()),
+        "ov.root",
+        &fixed_merge_opts(Compression::None),
+    )
+    .unwrap_err();
+    assert!(matches!(err_add_ov, Error::Unsupported(_)), "expected overflow error, got {err_add_ov:?}");
+
+    let err_mul_ov = merge_sources(
+        &[
+            wrap_p(Parameter::i64("ov", i64::MAX).with_bits(BASE_BITS | K_MULTIPLY)),
+            wrap_p(Parameter::i64("ov", 2).with_bits(BASE_BITS | K_MULTIPLY)),
+        ],
+        Cursor::new(Vec::new()),
+        "ov.root",
+        &fixed_merge_opts(Compression::None),
+    )
+    .unwrap_err();
+    assert!(matches!(err_mul_ov, Error::Unsupported(_)), "expected mul overflow error, got {err_mul_ov:?}");
+
+    // Type mismatch -> Error::Unsupported
+    let err_ty = merge_sources(
+        &[wrap_p(Parameter::i32("x", 1)), wrap_p(Parameter::f64("x", 1.0))],
+        Cursor::new(Vec::new()),
+        "ty.root",
+        &fixed_merge_opts(Compression::None),
+    )
+    .unwrap_err();
+    assert!(matches!(err_ty, Error::Unsupported(_)), "expected type mismatch error, got {err_ty:?}");
+}
+
+#[test]
+fn merge_integer_counters_tleafg_unread_branches_skip_and_tree_filters() {
+    // 1. UInt_t (U32) and UShort_t (U16) counted-array counters merge in BOTH fast-copy and re-encode paths
+    let make_uint_tree = |n_vals: Vec<u32>, pt_rows: Vec<Vec<f32>>, m_vals: Vec<u16>, id_rows: Vec<Vec<i16>>| -> RootFile<MemorySource> {
+        let mut fw = FileWriter::new(Cursor::new(Vec::new()), "cnt.root", &fixed_write_opts(Compression::None)).unwrap();
+        let mut tw = fw
+            .create_tree(
+                "",
+                "Events",
+                "uint counters",
+                vec![
+                    BranchSpec::new("nJet", BranchKind::Scalar(Kind::U32)),
+                    BranchSpec::new("Jet_pt", BranchKind::CountedArray { kind: Kind::F32, counter: "nJet".into() }),
+                    BranchSpec::new("nHit", BranchKind::Scalar(Kind::U16)),
+                    BranchSpec::new("Hit_id", BranchKind::CountedArray { kind: Kind::I16, counter: "nHit".into() }),
+                ],
+            )
+            .unwrap();
+        let pt_counts: Vec<usize> = pt_rows.iter().map(Vec::len).collect();
+        let pt_bytes: Vec<u8> = pt_rows.iter().flat_map(|r| r.iter().flat_map(|v| v.to_le_bytes())).collect();
+        let id_counts: Vec<usize> = id_rows.iter().map(Vec::len).collect();
+        let id_bytes: Vec<u8> = id_rows.iter().flat_map(|r| r.iter().flat_map(|v| v.to_le_bytes())).collect();
+        tw.fill_batch(&[
+            Column::U32(n_vals),
+            Column::Counted { kind: Kind::F32, counter: "nJet".into(), counts: pt_counts, values: pt_bytes },
+            Column::U16(m_vals),
+            Column::Counted { kind: Kind::I16, counter: "nHit".into(), counts: id_counts, values: id_bytes },
+        ])
+        .unwrap();
+        tw.finish().unwrap();
+        open_mem(fw.finish().unwrap().into_inner())
+    };
+
+    for fast in [true, false] {
+        let f1 = make_uint_tree(vec![2, 0], vec![vec![10.0, 20.0], vec![]], vec![1, 2], vec![vec![7], vec![8, 9]]);
+        let f2 = make_uint_tree(vec![1], vec![vec![30.5]], vec![0], vec![vec![]]);
+        let (buf, rep) = merge_sources(
+            &[f1, f2],
+            Cursor::new(Vec::new()),
+            "cnt_merged.root",
+            &fixed_merge_opts(Compression::None).with_fast_tree_copy(fast),
+        )
+        .unwrap();
+        assert_eq!(rep.trees_merged, 1);
+        assert_eq!(rep.trees_fast_copied, usize::from(fast));
+        assert_eq!(rep.trees_reencoded, usize::from(!fast));
+        let out = open_mem(buf.into_inner());
+        let t = out.tree("Events").unwrap();
+        assert_eq!(t.entries, 3);
+        assert_eq!(out.read_range(t.branch("nJet").unwrap(), 0, 3).unwrap().to_u32_vec().unwrap(), vec![2, 0, 1]);
+        let pts = out.read_range(t.branch("Jet_pt").unwrap(), 0, 3).unwrap();
+        assert_eq!(pts.counts.as_deref(), Some(&[2usize, 0, 1][..]));
+        assert_eq!(pts.to_f32_vec().unwrap(), vec![10.0, 20.0, 30.5]);
+        assert_eq!(out.read_range(t.branch("nHit").unwrap(), 0, 3).unwrap().to_u16_vec().unwrap(), vec![1, 2, 0]);
+        let hits = out.read_range(t.branch("Hit_id").unwrap(), 0, 3).unwrap();
+        assert_eq!(hits.counts.as_deref(), Some(&[1usize, 2, 0][..]));
+        assert_eq!(hits.to_i16_vec().unwrap(), vec![7, 8, 9]);
+    }
+
+    // 2. W3: TLeafG (64-bit Long_t / ULong_t) tree merges cleanly
+    let make_tleafg = |vals: Vec<i64>| -> RootFile<MemorySource> {
+        let mut d = Directory::new();
+        d.add_tree(Tree::new("T", vec![("lg".into(), Column::I64(vals))])).unwrap();
+        let mut bytes = d.to_bytes("g.root", &fixed_write_opts(Compression::None)).unwrap();
+        let pos = bytes.windows(6).position(|w| w == b"TLeafL").expect("TLeafL tag present");
+        bytes[pos..pos + 6].copy_from_slice(b"TLeafG");
+        let rf = open_mem(bytes);
+        assert_eq!(rf.tree("T").unwrap().branch("lg").unwrap().leaves[0].class, "TLeafG");
+        rf
+    };
+    let (gbuf, grep) = merge_sources(
+        &[make_tleafg(vec![100, -200]), make_tleafg(vec![300])],
+        Cursor::new(Vec::new()),
+        "g_merged.root",
+        &fixed_merge_opts(Compression::None).with_fast_tree_copy(false),
+    )
+    .unwrap();
+    assert_eq!(grep.trees_merged, 1);
+    let gout = open_mem(gbuf.into_inner());
+    let gt = gout.tree("T").unwrap();
+    assert_eq!(gout.read_range(gt.branch("lg").unwrap(), 0, 3).unwrap().to_i64_vec().unwrap(), vec![100, -200, 300]);
+
+    // 3. Unread branches (R9/W1): tree with non-empty unread_branches is refused under Error and skipped under Skip
+    let make_with_unread = || -> RootFile<MemorySource> {
+        let mut d = Directory::new();
+        d.add_histogram(
+            Histogram::new(HistogramClass::TH1D, "h_ok", "ok", Axis::Fixed { bins: 2, min: 0.0, max: 2.0 })
+                .with_values(&[1.0, 2.0]),
+        )
+        .unwrap();
+        d.add_tree(Tree::new(
+            "HasUnread",
+            vec![
+                ("s".into(), Column::StdString(vec!["a".into(), "b".into()])),
+                ("bad_br".into(), Column::I32(vec![1, 2])),
+            ],
+        ))
+        .unwrap();
+        let mut bytes = d.to_bytes("u.root", &fixed_write_opts(Compression::None)).unwrap();
+        // Replace the 8-byte null-terminated class name "TBranch\0" (for bad_br, while `s` is TBranchElement)
+        // with "TBrObjX\0" (same length!) so parse_branch_array records it in tree.unread_branches.
+        let pos = bytes.windows(8).position(|w| w == b"TBranch\0").expect("TBranch tag present");
+        bytes[pos..pos + 8].copy_from_slice(b"TBrObjX\0");
+        let rf = open_mem(bytes);
+        assert_eq!(rf.tree("HasUnread").unwrap().unread_branches.len(), 1);
+        rf
+    };
+    let err_unread = merge_sources(
+        &[make_with_unread(), make_with_unread()],
+        Cursor::new(Vec::new()),
+        "unread_err.root",
+        &fixed_merge_opts(Compression::None),
+    )
+    .unwrap_err();
+    assert!(matches!(err_unread, Error::Unsupported(ref m) if m.contains("unread")), "got {err_unread:?}");
+
+    let (ubuf, urep) = merge_sources(
+        &[make_with_unread(), make_with_unread()],
+        Cursor::new(Vec::new()),
+        "unread_skip.root",
+        &fixed_merge_opts(Compression::None).with_unsupported_policy(UnsupportedObjectPolicy::Skip),
+    )
+    .unwrap();
+    assert_eq!(urep.objects_merged, 1);
+    assert_eq!(urep.trees_merged, 0);
+    assert_eq!(urep.objects_skipped, vec![("HasUnread".to_string(), "TTree".to_string())]);
+    let uout = open_mem(ubuf.into_inner());
+    assert_eq!(uout.histogram_at("h_ok").unwrap().values(), &[2.0, 4.0]);
+    assert!(matches!(uout.key_at("HasUnread"), Err(Error::KeyNotFound(_))));
+
+    // 4. UnsupportedObjectPolicy::Skip reaches merge_trees (tree_v05.root) and merge_rntuples (rntuple_streamer.root)
+    let make_v05_plus_h = || -> RootFile<MemorySource> {
+        let bytes = std::fs::read("tests/vectors/tree_v05.root").unwrap();
+        let mut upd = FileUpdater::new(Cursor::new(bytes), &fixed_write_opts(Compression::None)).unwrap();
+        upd.add_histogram(
+            "",
+            &Histogram::new(HistogramClass::TH1D, "h", "h", Axis::Fixed { bins: 2, min: 0.0, max: 2.0 })
+                .with_values(&[5.0, 6.0]),
+        )
+        .unwrap();
+        open_mem(upd.finish().unwrap().into_inner())
+    };
+    let (vbuf, vrep) = merge_sources(
+        &[make_v05_plus_h(), make_v05_plus_h()],
+        Cursor::new(Vec::new()),
+        "v05_skip.root",
+        &fixed_merge_opts(Compression::None).with_unsupported_policy(UnsupportedObjectPolicy::Skip),
+    )
+    .unwrap();
+    assert_eq!(vrep.objects_merged, 1);
+    assert_eq!(vrep.trees_merged, 0);
+    assert!(vrep.objects_skipped.iter().any(|(p, c)| p == "Events" && c == "TTree"));
+    assert_eq!(open_mem(vbuf.into_inner()).histogram_at("h").unwrap().values(), &[10.0, 12.0]);
+
+    let make_streamer_rnt_plus_h = || -> RootFile<MemorySource> {
+        let bytes = std::fs::read("tests/vectors/rntuple_streamer.root").unwrap();
+        let mut upd = FileUpdater::new(Cursor::new(bytes), &fixed_write_opts(Compression::None)).unwrap();
+        upd.add_histogram(
+            "",
+            &Histogram::new(HistogramClass::TH1D, "h", "h", Axis::Fixed { bins: 1, min: 0.0, max: 1.0 })
+                .with_values(&[3.0]),
+        )
+        .unwrap();
+        open_mem(upd.finish().unwrap().into_inner())
+    };
+    let err_rnt = merge_sources(
+        &[make_streamer_rnt_plus_h()],
+        Cursor::new(Vec::new()),
+        "rnt_err.root",
+        &fixed_merge_opts(Compression::None),
+    )
+    .unwrap_err();
+    assert!(matches!(err_rnt, Error::Unsupported(_)));
+    let (rbuf, rrep) = merge_sources(
+        &[make_streamer_rnt_plus_h(), make_streamer_rnt_plus_h()],
+        Cursor::new(Vec::new()),
+        "rnt_skip.root",
+        &fixed_merge_opts(Compression::None).with_unsupported_policy(UnsupportedObjectPolicy::Skip),
+    )
+    .unwrap();
+    assert_eq!(rrep.rntuples_merged, 0);
+    assert_eq!(rrep.objects_merged, 1);
+    assert!(rrep.objects_skipped.iter().any(|(_, c)| c == "ROOT::RNTuple"));
+    assert_eq!(open_mem(rbuf.into_inner()).histogram_at("h").unwrap().values(), &[6.0]);
+
+    // 5. Tree filtering: skip_trees, include_trees, exclude_trees
+    let make_multi_trees = || -> RootFile<MemorySource> {
+        let mut d = Directory::new();
+        d.add_histogram(
+            Histogram::new(HistogramClass::TH1D, "h", "h", Axis::Fixed { bins: 1, min: 0.0, max: 1.0 })
+                .with_values(&[2.0]),
+        )
+        .unwrap();
+        d.add_tree(Tree::new("Events", vec![("x".into(), Column::I32(vec![1, 2]))])).unwrap();
+        d.add_tree(Tree::new("Runs", vec![("r".into(), Column::I32(vec![10]))])).unwrap();
+        let sub = d.add_directory("sub", Directory::new()).unwrap();
+        sub.add_tree(Tree::new("Aux", vec![("a".into(), Column::I32(vec![99]))])).unwrap();
+        open_mem(d.to_bytes("mt.root", &fixed_write_opts(Compression::None)).unwrap())
+    };
+
+    let (b_notree, r_notree) = merge_sources(
+        &[make_multi_trees(), make_multi_trees()],
+        Cursor::new(Vec::new()),
+        "nt.root",
+        &fixed_merge_opts(Compression::None).with_skip_trees(true),
+    )
+    .unwrap();
+    assert_eq!(r_notree.trees_merged, 0);
+    assert_eq!(r_notree.objects_merged, 1);
+    let o_notree = open_mem(b_notree.into_inner());
+    assert_eq!(o_notree.histogram_at("h").unwrap().values(), &[4.0]);
+    assert!(matches!(o_notree.key_at("Events"), Err(Error::KeyNotFound(_))));
+
+    let (b_inc, r_inc) = merge_sources(
+        &[make_multi_trees(), make_multi_trees()],
+        Cursor::new(Vec::new()),
+        "inc.root",
+        &fixed_merge_opts(Compression::None).with_include_trees(["Events", "sub/Aux"]),
+    )
+    .unwrap();
+    assert_eq!(r_inc.trees_merged, 2);
+    let o_inc = open_mem(b_inc.into_inner());
+    assert_eq!(o_inc.tree("Events").unwrap().entries, 4);
+    assert_eq!(o_inc.tree_at("sub/Aux").unwrap().entries, 2);
+    assert!(matches!(o_inc.key_at("Runs"), Err(Error::KeyNotFound(_))));
+
+    let (b_exc, r_exc) = merge_sources(
+        &[make_multi_trees(), make_multi_trees()],
+        Cursor::new(Vec::new()),
+        "exc.root",
+        &fixed_merge_opts(Compression::None).with_exclude_trees(["Runs"]),
+    )
+    .unwrap();
+    assert_eq!(r_exc.trees_merged, 2);
+    let o_exc = open_mem(b_exc.into_inner());
+    assert!(matches!(o_exc.key_at("Runs"), Err(Error::KeyNotFound(_))));
+    assert_eq!(o_exc.tree("Events").unwrap().entries, 4);
+}
+
+#[test]
+fn merge_target_compression_inherit_lzma_and_explicit_branch_zero() {
+    // 1. Default TargetCompression::Inherit inherits Zstd(5) / Lz4(4) / None from input 0
+    for (codec, expected_hdr) in [
+        (Compression::Zstd(5), 501u32),
+        (Compression::Lz4(4), 401u32),
+        (Compression::Zlib(6), 106u32),
+        (Compression::None, 0u32),
+    ] {
+        let mut d = Directory::new();
+        d.add_tree(Tree::new("T", vec![("x".into(), Column::F64((0..200).map(|i| i as f64).collect()))])).unwrap();
+        let bytes = d.to_bytes("in.root", &fixed_write_opts(codec)).unwrap();
+        let opts = MergeOptions::default().with_uuid([0x7b; 16]).with_time(1_795_700_600);
+        assert_eq!(opts.target_compression, TargetCompression::Inherit);
+        let (out_buf, rep) = merge_sources(
+            &[open_mem(bytes.clone()), open_mem(bytes)],
+            Cursor::new(Vec::new()),
+            "out.root",
+            &opts,
+        )
+        .unwrap();
+        assert_eq!(rep.trees_fast_copied, 1);
+        let out = open_mem(out_buf.into_inner());
+        assert_eq!(out.header().compress, expected_hdr);
+        assert_eq!(out.tree("T").unwrap().entries, 400);
+    }
+
+    // 2. Default Inherit merges codecs-lzma.root (fCompress=203) fast-copying verbatim & falling back to Zstd(3) header
+    let lz1 = fixture("codecs-lzma.root");
+    let lz2 = fixture("codecs-lzma.root");
+    let (lz_buf, lz_rep) = merge_sources(
+        &[lz1, lz2],
+        Cursor::new(Vec::new()),
+        "lzma_out.root",
+        &MergeOptions::default().with_uuid([0x7b; 16]).with_time(1_795_700_600),
+    )
+    .unwrap();
+    assert_eq!(lz_rep.trees_merged, 2);
+    assert_eq!(lz_rep.trees_fast_copied, 2);
+    assert_eq!(lz_rep.trees_reencoded, 0);
+    let lz_out = open_mem(lz_buf.into_inner());
+    assert_eq!(lz_out.header().compress, 501, "LZMA input should fall back to Zstd (effective 501) for re-encoded objects");
+    assert_eq!(lz_out.tree("Events").unwrap().entries, 14);
+
+    // 3. Default Inherit merges ALL 5 codec fixtures (none, zlib, lz4, zstd, lzma) via verbatim fast-copy (like hadd -fk!)
+    let all_five = [
+        fixture("codecs-zstd.root"),
+        fixture("codecs-lz4.root"),
+        fixture("codecs-zlib.root"),
+        fixture("codecs-none.root"),
+        fixture("codecs-lzma.root"),
+    ];
+    let want_one = all_five[0]
+        .read_range(all_five[0].tree("Events").unwrap().branch("f8").unwrap(), 0, 7)
+        .unwrap()
+        .to_f64_vec()
+        .unwrap();
+    let (mix_buf, mix_rep) = merge_sources(
+        &all_five,
+        Cursor::new(Vec::new()),
+        "mixed_inherit.root",
+        &MergeOptions::default().with_uuid([0x7b; 16]).with_time(1_795_700_600),
+    )
+    .unwrap();
+    assert_eq!(mix_rep.trees_merged, 2);
+    assert_eq!(mix_rep.trees_fast_copied, 2);
+    assert_eq!(mix_rep.trees_reencoded, 0);
+    let mix_out = open_mem(mix_buf.into_inner());
+    let got_f8 = mix_out
+        .read_range(mix_out.tree("Events").unwrap().branch("f8").unwrap(), 0, 35)
+        .unwrap()
+        .to_f64_vec()
+        .unwrap();
+    let expected_f8: Vec<f64> = std::iter::repeat_n(&want_one, 5).flat_map(|v| v.iter().copied()).collect();
+    assert_eq!(got_f8, expected_f8);
+
+    // 4. Real XZ-block-compressed TBasket fast-copies verbatim under Inherit and re-encodes under Fixed(None)
+    let raw_bin = std::fs::read("tests/vectors/block.bin").unwrap();
+    let raw_xz = std::fs::read("tests/vectors/block.xz").unwrap();
+    assert_eq!(raw_bin.len() % 8, 0);
+    let expected_vals: Vec<f64> = raw_bin
+        .chunks_exact(8)
+        .map(|c| f64::from_be_bytes(c.try_into().unwrap()))
+        .collect();
+    let mut wopts = fixed_write_opts(Compression::None);
+    wopts.basket_size = 64_000;
+    let mut d = Directory::new();
+    d.add_tree(Tree::new("XZTree", vec![("v".into(), Column::F64(expected_vals.clone()))])).unwrap();
+    let mut xz_file_bytes = d.to_bytes("xz.root", &wopts).unwrap();
+    // Locate the single TBasket and replace its uncompressed payload in-place with a valid 9-byte ROOT XZ block + raw_xz
+    let pre = open_mem(xz_file_bytes.clone());
+    let br = &pre.tree("XZTree").unwrap().branches[0];
+    let seek = br.basket_seek[0] as usize;
+    let old_nbytes = br.basket_bytes[0] as usize;
+    let obj_len = raw_bin.len();
+    let src_kl = old_nbytes - obj_len;
+    let mut xz_block = Vec::with_capacity(9 + raw_xz.len());
+    xz_block.extend_from_slice(b"XZ\0");
+    let clen = raw_xz.len();
+    xz_block.extend_from_slice(&[(clen & 0xff) as u8, ((clen >> 8) & 0xff) as u8, ((clen >> 16) & 0xff) as u8]);
+    xz_block.extend_from_slice(&[(obj_len & 0xff) as u8, ((obj_len >> 8) & 0xff) as u8, ((obj_len >> 16) & 0xff) as u8]);
+    xz_block.extend_from_slice(&raw_xz);
+    let new_nbytes = (src_kl + xz_block.len()) as i32;
+    xz_file_bytes[seek..seek + 4].copy_from_slice(&new_nbytes.to_be_bytes());
+    xz_file_bytes[seek + src_kl..seek + src_kl + xz_block.len()].copy_from_slice(&xz_block);
+    // Update fBasketBytes[0] inside the uncompressed TTree record (last occurrence in TBranch, after fTotBytes/fZipBytes)
+    let old_be = (old_nbytes as i32).to_be_bytes();
+    let search_start = seek + old_nbytes;
+    let rel = xz_file_bytes[search_start..]
+        .windows(4)
+        .rposition(|w| w == old_be)
+        .expect("fBasketBytes[0] in TTree record");
+    xz_file_bytes[search_start + rel..search_start + rel + 4].copy_from_slice(&new_nbytes.to_be_bytes());
+
+    let xz_rf = open_mem(xz_file_bytes.clone());
+    assert_eq!(xz_rf.tree("XZTree").unwrap().branches[0].basket_bytes[0], new_nbytes);
+    assert_eq!(
+        xz_rf.read_range(xz_rf.tree("XZTree").unwrap().branch("v").unwrap(), 0, expected_vals.len() as i64)
+            .unwrap()
+            .to_f64_vec()
+            .unwrap(),
+        expected_vals
+    );
+    let (xz_merged_buf, xz_rep) = merge_sources(
+        &[open_mem(xz_file_bytes.clone()), open_mem(xz_file_bytes.clone())],
+        Cursor::new(Vec::new()),
+        "xz_merged.root",
+        &MergeOptions::default().with_uuid([0x7b; 16]).with_time(1_795_700_600),
+    )
+    .unwrap();
+    assert_eq!(xz_rep.trees_fast_copied, 1, "XZ basket must fast-copy verbatim under TargetCompression::Inherit");
+    let xz_out = open_mem(xz_merged_buf.into_inner());
+    let mut doubled = expected_vals.clone();
+    doubled.extend_from_slice(&expected_vals);
+    assert_eq!(
+        xz_out.read_range(xz_out.tree("XZTree").unwrap().branch("v").unwrap(), 0, doubled.len() as i64)
+            .unwrap()
+            .to_f64_vec()
+            .unwrap(),
+        doubled
+    );
+    // Under explicit Fixed(None), XZ basket must fall back to re-encoding
+    let (_, xz_reenc_rep) = merge_sources(
+        &[open_mem(xz_file_bytes)],
+        Cursor::new(Vec::new()),
+        "xz_none.root",
+        &fixed_merge_opts(Compression::None),
+    )
+    .unwrap();
+    assert_eq!(xz_reenc_rep.trees_fast_copied, 0);
+    assert_eq!(xz_reenc_rep.trees_reencoded, 1);
+
+    // 5. branch.compress == -1 (inherit) vs branch.compress == 0 (explicitly uncompressed) in a Zlib(1) file:
+    //    Write a Zlib(1) tree with uncompressed TTree header? Easier: patch fCompress in a Compression::None file
+    //    whose TFile::fCompress header is patched to 101 (Zlib(1)) while keeping the TTree uncompressed!
+    //    Wait: write a Zlib(1) tree using codecs-zlib.root (which has branch.compress == 101) vs uproot_flat.root
+    //    (which has file.compress == 101 and branch.compress == 0). Also directly test branch.compress == -1 vs 0!
+    let make_compress_case = |file_comp: i32, branch_comp: i32| -> RootFile<MemorySource> {
+        let mut d = Directory::new();
+        d.add_tree(Tree::new("T", vec![("x".into(), Column::I32(vec![1, 2, 3]))])).unwrap();
+        let mut bytes = d.to_bytes("c.root", &fixed_write_opts(Compression::None)).unwrap();
+        // Patch TFile::fCompress at offset 41..45 (32-bit ROOT header: magic 4 + ver 4 + begin 4 + end 4 + seekfree 4 + nbytesfree 4 + nfree 4 + nbytesname 4 + units 1 + compress 4 -> offset 33!)
+        // Verify offset by checking header before patching.
+        assert_eq!(open_mem(bytes.clone()).header().compress, 0);
+        // Locate TBranch::fCompress (right after TAttFill in the uncompressed TTree: find "TBranch\0" then replace branch_compress)
+        // Actually our writer sets fCompress = options.compression.setting() = 0 in TBranch; verify exact position cleanly:
+        let rf0 = open_mem(bytes.clone());
+        assert_eq!(rf0.tree("T").unwrap().branches[0].compress, 0);
+        // Patch TFile::fCompress (bytes 33..37 in 32-bit TFile header)
+        bytes[33..37].copy_from_slice(&file_comp.to_be_bytes());
+        assert_eq!(open_mem(bytes.clone()).header().compress, file_comp as u32);
+        if branch_comp != 0 {
+            // Find the TBranch body in bytes: after "TBranch\0" + version/TNamed + TAttFill (2+2+4=8 bytes after TNamed),
+            // fCompress is the very first i32 (0) before fBasketSize (32000 = 0x00007d00).
+            let marker = [0u8, 0, 0, 0, 0, 0, 0x7d, 0x00]; // fCompress(0) followed by fBasketSize(32000)
+            let pos = bytes.windows(8).position(|w| w == marker).expect("fCompress+fBasketSize marker");
+            bytes[pos..pos + 4].copy_from_slice(&branch_comp.to_be_bytes());
+        }
+        let rf = open_mem(bytes);
+        assert_eq!(rf.tree("T").unwrap().branches[0].compress, branch_comp);
+        rf
+    };
+    // file_compress = 101 (Zlib), branch.compress = 0 (explicitly uncompressed) -> Fixed(None) fast-copies, Fixed(Zlib) re-encodes!
+    let (_, r_b0_none) = merge_sources(
+        &[make_compress_case(101, 0)],
+        Cursor::new(Vec::new()),
+        "b0_none.root",
+        &fixed_merge_opts(Compression::None),
+    )
+    .unwrap();
+    assert_eq!(r_b0_none.trees_fast_copied, 1, "branch.compress == 0 must be treated as explicit None");
+    let (_, r_b0_zlib) = merge_sources(
+        &[make_compress_case(101, 0)],
+        Cursor::new(Vec::new()),
+        "b0_zlib.root",
+        &fixed_merge_opts(Compression::Zlib(1)),
+    )
+    .unwrap();
+    assert_eq!(r_b0_zlib.trees_fast_copied, 0, "branch.compress == 0 must NOT inherit file Zlib(1)");
+
+    // file_compress = 101 (Zlib), branch.compress = -1 (inherit) -> Fixed(Zlib) accepts codec, Fixed(None) rejects!
+    let (_, r_bm1_none) = merge_sources(
+        &[make_compress_case(101, -1)],
+        Cursor::new(Vec::new()),
+        "bm1_none.root",
+        &fixed_merge_opts(Compression::None),
+    )
+    .unwrap();
+    assert_eq!(r_bm1_none.trees_fast_copied, 0, "branch.compress == -1 must inherit file Zlib(1), not None");
+    let (_, r_bm1_zlib) = merge_sources(
+        &[make_compress_case(101, -1)],
+        Cursor::new(Vec::new()),
+        "bm1_zlib.root",
+        &fixed_merge_opts(Compression::Zlib(1)),
+    )
+    .unwrap();
+    assert_eq!(r_bm1_zlib.trees_fast_copied, 1, "branch.compress == -1 must inherit file Zlib(1)");
+}
+
+#[test]
+fn merge_branch_and_field_order_independence_mixed_th_signed_weights_and_basket_size() {
+    // 1. Reordered tree branches merge cleanly in BOTH fast-copy and re-encode modes
+    let make_tree_ab = |reverse: bool, ids: Vec<i32>, pts: Vec<f64>, tags: Vec<String>| -> RootFile<MemorySource> {
+        let mut wopts = fixed_write_opts(Compression::None);
+        wopts.basket_size = 64_000;
+        let mut cols = vec![
+            ("id".to_string(), Column::I32(ids)),
+            ("pt".to_string(), Column::F64(pts)),
+            ("tag".to_string(), Column::StdString(tags)),
+        ];
+        if reverse {
+            cols.reverse();
+        }
+        let mut d = Directory::new();
+        d.add_tree(Tree::new("Events", cols)).unwrap();
+        open_mem(d.to_bytes("t.root", &wopts).unwrap())
+    };
+    for fast in [true, false] {
+        let f1 = make_tree_ab(false, vec![1, 2], vec![10.5, 20.5], vec!["a".into(), "b".into()]);
+        let f2 = make_tree_ab(true, vec![3, 4], vec![30.5, 40.5], vec!["c".into(), "d".into()]);
+        let (buf, rep) = merge_sources(
+            &[f1, f2],
+            Cursor::new(Vec::new()),
+            "reord.root",
+            &fixed_merge_opts(Compression::None).with_fast_tree_copy(fast),
+        )
+        .unwrap();
+        assert_eq!(rep.trees_merged, 1);
+        assert_eq!(rep.trees_fast_copied, usize::from(fast));
+        let out = open_mem(buf.into_inner());
+        let t = out.tree("Events").unwrap();
+        let names: Vec<&str> = t.branches.iter().map(|b| b.name.as_str()).collect();
+        assert_eq!(names, vec!["id", "pt", "tag"], "output branch order should follow file 0");
+        assert_eq!(out.read_range(t.branch("id").unwrap(), 0, 4).unwrap().to_i32_vec().unwrap(), vec![1, 2, 3, 4]);
+        assert_eq!(out.read_range(t.branch("pt").unwrap(), 0, 4).unwrap().to_f64_vec().unwrap(), vec![10.5, 20.5, 30.5, 40.5]);
+        assert_eq!(out.read_strings(t.branch("tag").unwrap(), 0, 4).unwrap(), vec!["a", "b", "c", "d"]);
+        // W7: fBasketSize preserved (64_000, not reset to 32_000!)
+        assert_eq!(t.branch("id").unwrap().basket_size, 64_000, "fBasketSize should be preserved (fast={fast})");
+    }
+
+    // 2. Reordered RNTuple top-level fields merge cleanly
+    let make_rnt = |reverse: bool, ids: &[i32], xs: &[f64]| -> RootFile<MemorySource> {
+        let mut fw = FileWriter::new(Cursor::new(Vec::new()), "r.root", &fixed_write_opts(Compression::None)).unwrap();
+        let schema = if reverse {
+            RNTupleSchema::new().field("x", FieldSpec::F64).field("id", FieldSpec::I32)
+        } else {
+            RNTupleSchema::new().field("id", FieldSpec::I32).field("x", FieldSpec::F64)
+        };
+        let mut w = fw.create_rntuple("", "NT", schema, RNTupleWriteOptions::default()).unwrap();
+        for (&id, &x) in ids.iter().zip(xs) {
+            if reverse {
+                w.fill(&[EntryValue::F64(x), EntryValue::I32(id)]).unwrap();
+            } else {
+                w.fill(&[EntryValue::I32(id), EntryValue::F64(x)]).unwrap();
+            }
+        }
+        w.finish().unwrap();
+        open_mem(fw.finish().unwrap().into_inner())
+    };
+    let (rbuf, rrep) = merge_sources(
+        &[make_rnt(false, &[1, 2], &[1.5, 2.5]), make_rnt(true, &[3, 4], &[3.5, 4.5])],
+        Cursor::new(Vec::new()),
+        "rnt_reord.root",
+        &fixed_merge_opts(Compression::None),
+    )
+    .unwrap();
+    assert_eq!(rrep.rntuples_merged, 1);
+    let rout = open_mem(rbuf.into_inner());
+    let nt = rout.rntuple_at("NT").unwrap();
+    assert_eq!(rout.read_field(&nt, "id", 0, 4).unwrap().into_values().unwrap().to_i32_vec().unwrap(), vec![1, 2, 3, 4]);
+    assert_eq!(rout.read_field(&nt, "x", 0, 4).unwrap().into_values().unwrap().to_f64_vec().unwrap(), vec![1.5, 2.5, 3.5, 4.5]);
+
+    // 3. Mixed TH1F/TH1D, TH2F/TH2D, TH3F/TH3D merge into the first input's class
+    let ax = Axis::Fixed { bins: 2, min: 0.0, max: 2.0 };
+    let mut d1 = Directory::new();
+    d1.add_histogram(Histogram::new(HistogramClass::TH1F, "h1_fd", "fd", ax.clone()).with_values(&[1.5, 2.5])).unwrap();
+    d1.add_histogram(Histogram::new(HistogramClass::TH1D, "h1_df", "df", ax.clone()).with_values(&[1.25, 2.75])).unwrap();
+    d1.add_histogram(Histogram::new_2d(HistogramClass::TH2F, "h2", "2d", ax.clone(), ax.clone()).with_values(&[1.0, 2.0, 3.0, 4.0])).unwrap();
+    d1.add_histogram(Histogram::new_3d(HistogramClass::TH3D, "h3", "3d", ax.clone(), ax.clone(), ax.clone()).with_values(&[1.0; 8])).unwrap();
+
+    let mut d2 = Directory::new();
+    d2.add_histogram(Histogram::new(HistogramClass::TH1D, "h1_fd", "fd", ax.clone()).with_values(&[3.5, 4.5])).unwrap();
+    d2.add_histogram(Histogram::new(HistogramClass::TH1F, "h1_df", "df", ax.clone()).with_values(&[0.75, 1.25])).unwrap();
+    d2.add_histogram(Histogram::new_2d(HistogramClass::TH2D, "h2", "2d", ax.clone(), ax.clone()).with_values(&[10.0, 20.0, 30.0, 40.0])).unwrap();
+    d2.add_histogram(Histogram::new_3d(HistogramClass::TH3F, "h3", "3d", ax.clone(), ax.clone(), ax.clone()).with_values(&[2.0; 8])).unwrap();
+
+    let (hbuf, hrep) = merge_sources(
+        &[
+            open_mem(d1.to_bytes("h1.root", &fixed_write_opts(Compression::None)).unwrap()),
+            open_mem(d2.to_bytes("h2.root", &fixed_write_opts(Compression::None)).unwrap()),
+        ],
+        Cursor::new(Vec::new()),
+        "h_mix.root",
+        &fixed_merge_opts(Compression::None),
+    )
+    .unwrap();
+    assert_eq!(hrep.objects_merged, 4);
+    let hout = open_mem(hbuf.into_inner());
+    assert_eq!(hout.key_at("h1_fd").unwrap().class_name, "TH1F");
+    assert_eq!(hout.histogram_at("h1_fd").unwrap().values(), &[5.0, 7.0]);
+    assert_eq!(hout.key_at("h1_df").unwrap().class_name, "TH1D");
+    assert_eq!(hout.histogram_at("h1_df").unwrap().values(), &[2.0, 4.0]);
+    assert_eq!(hout.key_at("h2").unwrap().class_name, "TH2F");
+    let got_h2 = hout.histogram2d_at("h2").unwrap();
+    assert_eq!(
+        [
+            got_h2.contents[got_h2.cell(1, 1).unwrap()],
+            got_h2.contents[got_h2.cell(2, 1).unwrap()],
+            got_h2.contents[got_h2.cell(1, 2).unwrap()],
+            got_h2.contents[got_h2.cell(2, 2).unwrap()],
+        ],
+        [11.0, 22.0, 33.0, 44.0]
+    );
+    assert_eq!(hout.key_at("h3").unwrap().class_name, "TH3D");
+    let got_h3 = hout.histogram3d_at("h3").unwrap();
+    for ix in 1..=2 {
+        for iy in 1..=2 {
+            for iz in 1..=2 {
+                assert_eq!(got_h3.contents[got_h3.cell(ix, iy, iz).unwrap()], 3.0);
+            }
+        }
+    }
+
+    // 4. Signed MC weights: tsumw == 0.0 while tsumw2 > 0.0 must NOT be recomputed from bin centers!
+    //    Suppose event 1 filled x=0.25 with w=+1, event 2 filled x=0.75 with w=-1 (both in bin 1 [0, 1)):
+    //    contents[1] = 0.0, sumw2[1] = 2.0, entries = 2.0,
+    //    tsumw = 0.0, tsumw2 = 2.0, tsumwx = 0.25 - 0.75 = -0.5, tsumwx2 = 0.0625 - 0.5625 = -0.5.
+    //    If merged naively using `tsumw == 0.0` trigger, recomputing from bin contents would wipe tsumw2 to 0 and tsumwx to 0!
+    let mut h_mc1 = Histogram::new(HistogramClass::TH1D, "mc", "signed mc", ax.clone());
+    h_mc1.contents = vec![0.0, 0.0, 0.0, 0.0];
+    h_mc1.sumw2 = vec![0.0, 2.0, 0.0, 0.0];
+    h_mc1.entries = Some(2.0);
+    h_mc1.stats = Some(vec![0.0, 2.0, -0.5, -0.5]);
+
+    let mut h_mc2 = Histogram::new(HistogramClass::TH1D, "mc", "signed mc", ax.clone());
+    h_mc2.contents = vec![0.0, 0.0, 0.0, 0.0];
+    h_mc2.sumw2 = vec![0.0, 2.0, 0.0, 0.0];
+    h_mc2.entries = Some(2.0);
+    h_mc2.stats = Some(vec![0.0, 2.0, -0.5, -0.5]);
+
+    let mut p_mc = Profile::new("pm", "signed mc prof", ax);
+    p_mc.histogram.contents = vec![0.0, 0.0, 0.0, 0.0];
+    p_mc.histogram.sumw2 = vec![0.0, 4.0, 0.0, 0.0];
+    p_mc.bin_entries = vec![0.0, 0.0, 0.0, 0.0];
+    p_mc.bin_sumw2 = vec![0.0, 2.0, 0.0, 0.0];
+    p_mc.histogram.entries = Some(2.0);
+    p_mc.histogram.stats = Some(vec![0.0, 2.0, -0.5, -0.5, 1.25, 0.75]);
+
+    let wrap_mc = |h: Histogram, p: Profile| {
+        let mut d = Directory::new();
+        d.add_histogram(h).unwrap();
+        d.add_profile(p).unwrap();
+        open_mem(d.to_bytes("mc.root", &fixed_write_opts(Compression::None)).unwrap())
+    };
+    let (mc_buf, _) = merge_sources(
+        &[wrap_mc(h_mc1, p_mc.clone()), wrap_mc(h_mc2, p_mc)],
+        Cursor::new(Vec::new()),
+        "mc_out.root",
+        &fixed_merge_opts(Compression::None),
+    )
+    .unwrap();
+    let mc_out = open_mem(mc_buf.into_inner());
+    let mc_h = mc_out.histogram_at("mc").unwrap();
+    assert_eq!(mc_h.entries, 4.0);
+    assert_eq!(mc_h.tsumw, 0.0);
+    assert_eq!(mc_h.tsumw2, 4.0, "signed MC tsumw2 must be preserved when tsumw cancels to 0");
+    assert_eq!(mc_h.tsumwx, -1.0, "signed MC tsumwx must be preserved when tsumw cancels to 0");
+    assert_eq!(mc_h.tsumwx2, -1.0, "signed MC tsumwx2 must be preserved when tsumw cancels to 0");
+    let mc_p = mc_out.profile_at("pm").unwrap();
+    assert_eq!(mc_p.histogram.tsumw, 0.0);
+    assert_eq!(mc_p.histogram.tsumw2, 4.0);
+    assert_eq!(mc_p.histogram.tsumwx, -1.0);
+    assert_eq!(mc_p.tsumwy, 2.5);
+    assert_eq!(mc_p.tsumwy2, 1.5);
+}
+
+#[test]
+fn merge_300_local_files_bounded_fds_and_streaming_fold() {
+    let dir = temp_dir("300files");
+    let n_files = 300usize;
+    let mut paths = Vec::with_capacity(n_files);
+    let ax = Axis::Fixed { bins: 2, min: 0.0, max: 2.0 };
+
+    for i in 0..n_files {
+        let p = dir.join(format!("part_{i:03}.root"));
+        let mut d = Directory::new();
+        d.add_histogram(
+            Histogram::new(HistogramClass::TH1D, "h", "h", ax.clone()).with_values(&[1.0, 2.0]),
+        )
+        .unwrap();
+        let mut prof = Profile::new("p", "p", ax.clone());
+        prof.histogram.contents[1] = 3.0;
+        prof.histogram.sumw2[1] = 9.0;
+        prof.bin_entries[1] = 1.0;
+        prof.histogram.entries = Some(1.0);
+        d.add_profile(prof).unwrap();
+        d.add_graph(Graph::new("g", "g", vec![i as f64], vec![(i as f64) * 2.0])).unwrap();
+        d.add_tree(Tree::new("Events", vec![("id".into(), Column::I32(vec![i as i32]))])).unwrap();
+        d.write_file(&p, &fixed_write_opts(Compression::None)).unwrap();
+        paths.push(p);
+    }
+
+    let out_path = dir.join("merged_300.root");
+    let rep = merge_files(&paths, &out_path, &MergeOptions::default()).unwrap();
+    assert_eq!(rep.files_merged, n_files);
+    assert_eq!(rep.objects_merged, 3);
+    assert_eq!(rep.trees_merged, 1);
+    assert_eq!(rep.trees_fast_copied, 1);
+
+    let rf = RootFile::open(LocalFile::open(&out_path).unwrap()).unwrap();
+    assert_eq!(rf.histogram_at("h").unwrap().values(), &[300.0, 600.0]);
+    let p = rf.profile_at("p").unwrap();
+    assert_eq!(p.bins.content(1), 3.0);
+    assert_eq!(p.bins.bin_entries[1], 300.0);
+    let g = rf.graph_at("g").unwrap();
+    assert_eq!(g.x.len(), 300);
+    assert_eq!(g.y[299], 598.0);
+    let t = rf.tree("Events").unwrap();
+    assert_eq!(t.entries, 300);
+    let ids = rf.read_range(t.branch("id").unwrap(), 0, 300).unwrap().to_i32_vec().unwrap();
+    assert_eq!(ids, (0..300i32).collect::<Vec<_>>());
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 
 

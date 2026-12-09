@@ -428,7 +428,7 @@ fn test_merger_hostile() {
             ),
             (
                 "hist_class",
-                wrap(&|fw| { fw.add_histogram("", &Histogram::new(HistogramClass::TH1F, "h", "", ax2.clone())).unwrap(); }),
+                wrap(&|fw| { fw.add_histogram("", &Histogram::new(HistogramClass::TH1I, "h", "", ax2.clone())).unwrap(); }),
                 wrap(&|fw| { fw.add_histogram("", &Histogram::new(HistogramClass::TH1D, "h", "", ax2.clone())).unwrap(); }),
                 fixed_merge_opts(Compression::None),
             ),
@@ -480,10 +480,10 @@ fn test_merger_hostile() {
                 fixed_merge_opts(Compression::None),
             ),
             (
-                "param_conflict",
+                "param_type_mismatch",
                 wrap(&|fw| { fw.add_parameter("", &Parameter::i32("k", 1)).unwrap(); }),
-                wrap(&|fw| { fw.add_parameter("", &Parameter::i32("k", 2)).unwrap(); }),
-                fixed_merge_opts(Compression::None).with_metadata_conflict(MetadataConflictPolicy::ErrorOnMismatch),
+                wrap(&|fw| { fw.add_parameter("", &Parameter::f64("k", 2.0)).unwrap(); }),
+                fixed_merge_opts(Compression::None),
             ),
             (
                 "objstring_conflict",

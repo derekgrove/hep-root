@@ -53,6 +53,11 @@ pub struct ProfileBins {
 }
 
 impl ProfileBins {
+    /// `TProfile::GetBinEntries`: the sum of weights in `cell`, or `0.0` if out of range.
+    pub fn entries(&self, cell: usize) -> f64 {
+        self.bin_entries.get(cell).copied().unwrap_or(0.0)
+    }
+
     /// `TProfile::GetBinEffectiveEntries`: `(sum w)^2 / sum w^2`, or the sum of weights without `fBinSumw2`.
     pub fn effective_entries(&self, cell: usize) -> f64 {
         let Some(&sum) = self.bin_entries.get(cell) else { return 0.0 };
@@ -121,6 +126,31 @@ impl Profile {
     pub fn errors(&self) -> Vec<f64> {
         (1..=self.histogram.bins).map(|cell| self.bins.error(cell)).collect()
     }
+
+    /// The 1-based bin index containing `x`, matching `Axis::find_bin`.
+    pub fn find_bin(&self, x: f64) -> usize {
+        self.histogram.find_bin(x)
+    }
+
+    /// `TProfile::GetBinContent` of bin `ix` (`0` is underflow, `bins + 1` overflow), or `0.0` if empty or out of range.
+    pub fn bin_value(&self, ix: usize) -> f64 {
+        self.bins.content(ix)
+    }
+
+    /// `TProfile::GetBinError` of bin `ix` in the profile's error mode, or `0.0` if empty or out of range.
+    pub fn bin_error(&self, ix: usize) -> f64 {
+        self.bins.error(ix)
+    }
+
+    /// `TProfile::GetBinEntries` of bin `ix`, or `0.0` if out of range.
+    pub fn bin_entries(&self, ix: usize) -> f64 {
+        self.bins.entries(ix)
+    }
+
+    /// `TProfile::GetBinEffectiveEntries` of bin `ix`, or `0.0` if empty or out of range.
+    pub fn bin_effective_entries(&self, ix: usize) -> f64 {
+        self.bins.effective_entries(ix)
+    }
 }
 
 /// A `TProfile2D`, as written.
@@ -138,6 +168,38 @@ pub struct Profile2D {
     pub tsumwz2: f64,
 }
 
+impl Profile2D {
+    /// The global cell index of bins `(ix, iy)` (`0` to `bins + 1` on each axis), as `Histogram2D::cell`.
+    pub fn cell(&self, ix: usize, iy: usize) -> Option<usize> {
+        self.histogram.cell(ix, iy)
+    }
+
+    /// The 1-based `(ix, iy)` bin indices containing `(x, y)`, matching `Axis::find_bin` on each axis.
+    pub fn find_bin(&self, x: f64, y: f64) -> (usize, usize) {
+        self.histogram.find_bin(x, y)
+    }
+
+    /// `TProfile2D::GetBinContent` of bin `(ix, iy)`, or `0.0` if empty or out of range.
+    pub fn bin_value(&self, ix: usize, iy: usize) -> f64 {
+        self.cell(ix, iy).map_or(0.0, |c| self.bins.content(c))
+    }
+
+    /// `TProfile2D::GetBinError` of bin `(ix, iy)` in the profile's error mode, or `0.0` if empty or out of range.
+    pub fn bin_error(&self, ix: usize, iy: usize) -> f64 {
+        self.cell(ix, iy).map_or(0.0, |c| self.bins.error(c))
+    }
+
+    /// `TProfile2D::GetBinEntries` of bin `(ix, iy)`, or `0.0` if out of range.
+    pub fn bin_entries(&self, ix: usize, iy: usize) -> f64 {
+        self.cell(ix, iy).map_or(0.0, |c| self.bins.entries(c))
+    }
+
+    /// `TProfile2D::GetBinEffectiveEntries` of bin `(ix, iy)`, or `0.0` if empty or out of range.
+    pub fn bin_effective_entries(&self, ix: usize, iy: usize) -> f64 {
+        self.cell(ix, iy).map_or(0.0, |c| self.bins.effective_entries(c))
+    }
+}
+
 /// A `TProfile3D`, as written.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Profile3D {
@@ -151,6 +213,38 @@ pub struct Profile3D {
     /// `fTsumwt`, `fTsumwt2`.
     pub tsumwt: f64,
     pub tsumwt2: f64,
+}
+
+impl Profile3D {
+    /// The global cell index of bins `(ix, iy, iz)` (`0` to `bins + 1` on each axis), as `Histogram3D::cell`.
+    pub fn cell(&self, ix: usize, iy: usize, iz: usize) -> Option<usize> {
+        self.histogram.cell(ix, iy, iz)
+    }
+
+    /// The 1-based `(ix, iy, iz)` bin indices containing `(x, y, z)`, matching `Axis::find_bin` on each axis.
+    pub fn find_bin(&self, x: f64, y: f64, z: f64) -> (usize, usize, usize) {
+        self.histogram.find_bin(x, y, z)
+    }
+
+    /// `TProfile3D::GetBinContent` of bin `(ix, iy, iz)`, or `0.0` if empty or out of range.
+    pub fn bin_value(&self, ix: usize, iy: usize, iz: usize) -> f64 {
+        self.cell(ix, iy, iz).map_or(0.0, |c| self.bins.content(c))
+    }
+
+    /// `TProfile3D::GetBinError` of bin `(ix, iy, iz)` in the profile's error mode, or `0.0` if empty or out of range.
+    pub fn bin_error(&self, ix: usize, iy: usize, iz: usize) -> f64 {
+        self.cell(ix, iy, iz).map_or(0.0, |c| self.bins.error(c))
+    }
+
+    /// `TProfile3D::GetBinEntries` of bin `(ix, iy, iz)`, or `0.0` if out of range.
+    pub fn bin_entries(&self, ix: usize, iy: usize, iz: usize) -> f64 {
+        self.cell(ix, iy, iz).map_or(0.0, |c| self.bins.entries(c))
+    }
+
+    /// `TProfile3D::GetBinEffectiveEntries` of bin `(ix, iy, iz)`, or `0.0` if empty or out of range.
+    pub fn bin_effective_entries(&self, ix: usize, iy: usize, iz: usize) -> f64 {
+        self.cell(ix, iy, iz).map_or(0.0, |c| self.bins.effective_entries(c))
+    }
 }
 
 fn error_mode(c: &Cursor, mode: i32) -> Result<ProfileErrorMode> {

@@ -1075,3 +1075,181 @@ fn typed_values_helpers_cover_all_kinds_flat_and_jagged() {
     let bad = Values { kind: Kind::I32, bytes: vec![0; 4], counts: Some(vec![2]) };
     assert!(bad.jagged_i32().is_err());
 }
+
+// ===========================================================================
+// 6. F3: DirHandle (cached key lists, name;cycle lookup, typed getters) & zero-copy read_baskets
+// ===========================================================================
+
+#[test]
+fn dir_handle_cached_navigation_name_cycle_and_typed_getters() {
+    // 1. Nested multi-cycle directory in objects.root (`deep/a/b` has h2;2, h2;1, p;2, p;1, g;2, g;1, e;1).
+    let file = open("objects.root");
+    let root = file.root_dir();
+    assert_eq!(root.path(), "");
+    assert_eq!(root.keys().len(), file.keys().len());
+
+    // Navigate via chained .dir(), relative path .dir("deep/a/b"), and file.dir_at().
+    let d_chained = root.dir("deep").unwrap().dir("a").unwrap().dir("b").unwrap();
+    let d_rel = root.dir("deep/a/b").unwrap();
+    let d_at = file.dir_at("deep/a/b").unwrap();
+    let d_slashes = file.dir_at("/deep//a///b/").unwrap();
+    assert_eq!(d_chained.path(), "deep/a/b");
+    assert_eq!(d_rel.path(), "deep/a/b");
+    assert_eq!(d_at.path(), "deep/a/b");
+    assert_eq!(d_slashes.path(), "deep/a/b");
+
+    // Repeated lookups hit DirCache with zero extra I/O requests.
+    let req_before = file.stats().requests;
+    for _ in 0..500 {
+        let h = file.dir_at("deep/a/b").unwrap();
+        let k1 = h.key("h2;1").unwrap();
+        let k2 = h.key("h2;2").unwrap();
+        let k_latest = h.key("h2").unwrap();
+        assert_eq!(k1.cycle, 1);
+        assert_eq!(k2.cycle, 2);
+        assert_eq!(k_latest.seek_key, k2.seek_key);
+        let _cloned = h.clone();
+    }
+    assert_eq!(file.stats().requests, req_before, "DirHandle & dir_at must hit DirCache with 0 extra reads");
+
+    // keys() has all cycles; latest() has only the highest cycle of each name in first-appearance order.
+    assert_eq!(d_at.keys().len(), 7);
+    let latest_pairs: Vec<(&str, u16)> = d_at.latest().map(|k| (k.name.as_str(), k.cycle)).collect();
+    let expected_latest: Vec<(&str, u16)> = hep_root::file::latest_cycles(d_at.keys())
+        .into_iter()
+        .map(|k| (k.name.as_str(), k.cycle))
+        .collect();
+    assert_eq!(latest_pairs, expected_latest);
+    assert_eq!(latest_pairs.len(), 4);
+
+    // Explicit cycles via DirHandle typed getters AND RootFile::key_at / histogram2d_at.
+    assert_eq!(d_at.histogram2d("h2;1").unwrap().entries, 1.0);
+    assert_eq!(d_at.histogram2d("h2;2").unwrap().entries, 2.0);
+    assert_eq!(d_at.histogram2d("h2").unwrap().entries, 2.0);
+    assert_eq!(file.key_at("deep/a/b/h2;1").unwrap().cycle, 1);
+    assert_eq!(file.key_at("deep/a/b/h2;2").unwrap().cycle, 2);
+    assert_eq!(file.key_at("deep/a/b/h2").unwrap().cycle, 2);
+    assert_eq!(file.histogram2d_at("deep/a/b/h2;1").unwrap().entries, 1.0);
+    assert_eq!(file.histogram2d_at("deep/a/b/h2;2").unwrap().entries, 2.0);
+
+    assert!(matches!(d_at.any_histogram("h2;1").unwrap(), hep_root::AnyHistogram::Two(h) if h.entries == 1.0));
+    assert_eq!(d_at.profile("p;1").unwrap().values(), [1.0, 0.0]);
+    assert_eq!(d_at.profile("p").unwrap().values(), [2.0, 0.0]);
+    assert_eq!(d_at.graph("g;1").unwrap().x, [1.0]);
+    assert_eq!(d_at.graph("g").unwrap().x, [1.0, 7.0]);
+    assert_eq!(d_at.efficiency("e").unwrap().dimension(), 1);
+
+    // 3D histogram getter via DirHandle.
+    let h3_dir = file.dir_at("h3").unwrap();
+    assert_eq!(h3_dir.histogram3d("d").unwrap().class_name, "TH3D");
+
+    // Reject invalid / zero / non-numeric / overflowing / missing cycles cleanly.
+    for bad in [
+        "h2;0",
+        "h2;abc",
+        "h2;",
+        "h2;-1",
+        "h2;+1",
+        "h2;65536",
+        "h2; 1",
+        "h2;99",
+    ] {
+        assert!(matches!(d_at.key(bad), Err(Error::KeyNotFound(_))), "DirHandle::key({bad:?}) should fail");
+        let full = format!("deep/a/b/{bad}");
+        assert!(matches!(file.key_at(&full), Err(Error::KeyNotFound(_))), "key_at({full:?}) should fail");
+    }
+    assert!(matches!(file.key_at("deep;0/a/b/h2"), Err(Error::KeyNotFound(_))));
+    assert!(matches!(file.key_at("deep;bad/a/b/h2"), Err(Error::KeyNotFound(_))));
+    assert!(matches!(d_at.dir("h2"), Err(Error::KeyNotFound(_))));
+    assert!(matches!(d_at.dir(""), Err(Error::KeyNotFound(_))));
+    assert_eq!(file.dir_at("").unwrap().path(), "");
+    assert_eq!(file.dir_at("/").unwrap().path(), "");
+
+    // 2. Multi-cycle 1D histogram in histograms.root (`binA/bkg;1` vs `binA/bkg;2` vs `binA/bkg`)
+    // plus top-level multi-cycle histogram via FileUpdater!
+    let hf = open("histograms.root");
+    let bin_a = hf.dir_at("binA").unwrap();
+    let h_c1 = bin_a.histogram("bkg;1").unwrap();
+    let h_c2 = bin_a.histogram("bkg;2").unwrap();
+    let h_latest = bin_a.histogram("bkg").unwrap();
+    assert_eq!(h_c1.values(), [7.0]);
+    assert_eq!(h_c2.values(), [8.0]);
+    assert_eq!(h_latest.values(), [8.0]);
+    assert_eq!(hf.histogram_at("binA/bkg;1").unwrap().values(), [7.0]);
+    assert_eq!(hf.histogram_at("binA/bkg;2").unwrap().values(), [8.0]);
+    assert_eq!(hf.key_at("binA/bkg;1").unwrap().cycle, 1);
+
+    // Top-level multi-cycle keys (`h;1` vs `h;2` vs `h`) in RootFile::root_dir() and RootFile::key().
+    {
+        use hep_root::source::MemorySource;
+        use hep_root::write::{Axis, FileUpdater, FileWriter, Histogram, HistogramClass, Options};
+        let mut fw = FileWriter::new(std::io::Cursor::new(Vec::new()), "cycles.root", &Options::default()).unwrap();
+        fw.add_histogram(
+            "",
+            &Histogram::new(HistogramClass::TH1D, "top", "v1", Axis::Fixed { bins: 1, min: 0.0, max: 1.0 })
+                .with_values(&[1.0]),
+        )
+        .unwrap();
+        let bytes1 = fw.finish().unwrap().into_inner();
+        let mut up = FileUpdater::new(std::io::Cursor::new(bytes1), &Options::default()).unwrap();
+        up.add_histogram(
+            "",
+            &Histogram::new(HistogramClass::TH1D, "top", "v2", Axis::Fixed { bins: 1, min: 0.0, max: 1.0 })
+                .with_values(&[2.0]),
+        )
+        .unwrap();
+        let bytes2 = up.finish().unwrap().into_inner();
+        let cf = RootFile::open(MemorySource(bytes2)).unwrap();
+        let croot = cf.root_dir();
+        assert_eq!(croot.keys().len(), 2);
+        assert_eq!(croot.latest().count(), 1);
+        assert_eq!(croot.key("top;1").unwrap().cycle, 1);
+        assert_eq!(croot.key("top;2").unwrap().cycle, 2);
+        assert_eq!(croot.key("top").unwrap().cycle, 2);
+        assert_eq!(croot.histogram("top;1").unwrap().values(), [1.0]);
+        assert_eq!(croot.histogram("top;2").unwrap().values(), [2.0]);
+        assert_eq!(croot.histogram("top").unwrap().values(), [2.0]);
+        assert_eq!(cf.key("top;1").unwrap().cycle, 1);
+        assert_eq!(cf.histogram_at("top;1").unwrap().values(), [1.0]);
+        assert!(matches!(cf.key("top;0"), Err(Error::KeyNotFound(_))));
+        assert!(matches!(cf.key("top;xyz"), Err(Error::KeyNotFound(_))));
+    }
+
+    // 3. Tree getter via DirHandle (root + nested).
+    let tf = open("uproot_flat.root");
+    assert_eq!(tf.root_dir().tree("analysis").unwrap().entries, tf.tree("analysis").unwrap().entries);
+    assert_eq!(
+        tf.dir_at("deep/a/b").unwrap().tree("t").unwrap().entries,
+        tf.tree_at("deep/a/b/t").unwrap().entries
+    );
+
+    // 4. RNTuple getter via DirHandle.
+    let rnf = open("rntuple_types.root");
+    assert_eq!(rnf.root_dir().rntuple("types").unwrap().entries, rnf.rntuple_at("types").unwrap().entries);
+
+    // 5. Parameter getter via DirHandle.
+    let af = open("analysis_objects.root");
+    assert_eq!(af.dir_at("params").unwrap().parameter("p_bool_true").unwrap().value.as_bool(), Some(true));
+
+    // 6. Workspace & FitResult getters via DirHandle.
+    let rff = open("roofit-6.38.root");
+    let rf_root = rff.root_dir();
+    assert_eq!(rf_root.workspace("w").unwrap(), rff.workspace_at("w").unwrap());
+    assert_eq!(rf_root.fit_result("fit").unwrap(), rff.fit_result_at("fit").unwrap());
+
+    // 7. Zero-copy read_baskets reads multi-basket branches identically to read_basket.
+    let bfile = open("tree_v05.root");
+    let btree = bfile.tree_at("Events").unwrap();
+    let b_vvf = btree.branch("vvf").unwrap();
+    let wanted: Vec<_> = (0..b_vvf.write_basket as usize).map(|i| (b_vvf, i)).collect();
+    assert!(wanted.len() >= 2);
+    let batch = bfile.read_baskets(&wanted).unwrap();
+    assert_eq!(batch.len(), wanted.len());
+    for (i, basket) in batch.iter().enumerate() {
+        let single = bfile.read_basket(b_vvf, i).unwrap();
+        assert_eq!(basket.index, single.index);
+        assert_eq!(basket.first_entry, single.first_entry);
+        assert_eq!(basket.nev_buf, single.nev_buf);
+        assert_eq!(basket.data, single.data);
+    }
+}

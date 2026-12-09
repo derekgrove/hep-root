@@ -989,3 +989,118 @@ fn r14_corrupt_extra_streamer_info_deferred_and_file_table_cached() {
         assert!(after - before <= 10, "expected <= 10 page reads across 5 calls, got {}", after - before);
     }
 }
+
+/// F8-rntuple: reading one alternative of a `std::variant` by sub-path (`v._0`) ignores
+/// unsupported sibling alternatives (`v._1` with an unknown column type) and never fetches them.
+#[test]
+fn variant_subpath_ignores_unsupported_sibling_alternative() {
+    const VARIANT: u16 = 3;
+    const SWITCH: u16 = 0x10;
+    const UNKNOWN_COL: u16 = 0x7F;
+
+    // Field 0: Variant "v" (switch col 0)
+    // Field 1: "_0" float (Real32 col 1)
+    // Field 2: "_1" UnsupportedType (Unknown(0x7F) col 2)
+    let fields = [
+        F(0, VARIANT, "v".into(), "std::variant<float,CustomBad>", 0),
+        F(0, 0, "_0".into(), "float", 0),
+        F(0, 0, "_1".into(), "CustomBad", 0),
+    ];
+    let columns = [
+        C(SWITCH, 96, 0, 0),
+        C(REAL32, 32, 1, 0),
+        C(UNKNOWN_COL, 32, 2, 0),
+    ];
+    // 4 entries: tags [1, 2, 1, 0] -> _0 holds items 0..2 ([10.5, 20.5]), _1 holds item 0..1.
+    let mut sw_bytes = Vec::new();
+    for &(idx, tag) in &[(0u64, 1u32), (0, 2), (1, 1), (0, 0)] {
+        sw_bytes.extend_from_slice(&idx.to_le_bytes());
+        sw_bytes.extend_from_slice(&tag.to_le_bytes());
+    }
+    let f_bytes: Vec<u8> = [10.5f32, 20.5].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let bad_bytes = vec![0xDE, 0xAD, 0xBE, 0xEF];
+    let (src, anchor) = build(
+        &fields,
+        &columns,
+        &[K(4, vec![vec![(4, sw_bytes)], vec![(2, f_bytes)], vec![(1, bad_bytes)]])],
+    );
+    let counting = crate::source::Counting::new(src);
+    let nt = open_with_anchor(&counting, anchor, "nt").unwrap();
+
+    // Whole variant fails because _1 uses an unknown column type.
+    assert!(matches!(read::read_field(&counting, &nt, "v", 0, 4), Err(Error::Unsupported(_))));
+
+    // Sub-path `v._0` succeeds and never touches `_1`'s page!
+    let before = counting.stats().bytes;
+    let FieldData::Optional { valid, items } = read::read_field(&counting, &nt, "v._0", 0, 4).unwrap() else {
+        panic!("expected Optional for v._0");
+    };
+    let read_bytes = counting.stats().bytes - before;
+    assert_eq!(valid, vec![true, false, true, false]);
+    assert_eq!(items.into_values().unwrap().to_f32_vec().unwrap(), vec![10.5, 20.5]);
+    // Switch page (48 B) + float page (8 B) = 56 B; _1's 4 bytes were NOT read (even if coalesced,
+    // check exact range count or exact bytes if non-adjacent; here switch(48) + float(8) = 56).
+    assert_eq!(read_bytes, 48 + 8, "v._0 should only read switch + _0 pages");
+}
+
+/// F12: RNTupleWriter::append_sealed_cluster validates inputs atomically and works on generic RBlobSink.
+#[test]
+fn rntuple_writer_append_sealed_cluster_generic_sink_and_validation() {
+    struct MemSink(Vec<u8>);
+    impl crate::write::compress::RBlobSink for MemSink {
+        fn write_rblob(&mut self, payload: &[u8], _uncompressed_len: usize) -> std::result::Result<u64, crate::write::WriteError> {
+            let at = self.0.len() as u64;
+            self.0.extend_from_slice(payload);
+            Ok(at)
+        }
+    }
+
+    let schema = RNTupleSchema::new().field("x", FieldSpec::I32.with_encoding(ColumnEncoding::Plain));
+    let mut w = write::RNTupleWriter::new(MemSink(Vec::new()), "sealed", schema, RNTupleWriteOptions::default()).unwrap();
+    w.fill(&[EntryValue::I32(1)]).unwrap();
+
+    // Atomic validation rejections leave writer unpoisoned:
+    // wrong column count
+    assert!(w.append_sealed_cluster(1, &[]).is_err());
+    // 0 entries with non-empty pages
+    let raw_page: Vec<u8> = [2i32, 3].iter().flat_map(|v| v.to_le_bytes()).collect();
+    let bad_zero = [SealedColumn {
+        compression: 0,
+        pages: vec![SealedPage { elements: 2, checksum: false, payload: raw_page.clone(), uncompressed_len: 8 }],
+    }];
+    assert!(w.append_sealed_cluster(0, &bad_zero).is_err());
+    // 0-element page
+    let bad_el = [SealedColumn {
+        compression: 0,
+        pages: vec![SealedPage { elements: 0, checksum: false, payload: vec![], uncompressed_len: 0 }],
+    }];
+    assert!(w.append_sealed_cluster(1, &bad_el).is_err());
+    // checksum=true with < 8 bytes payload
+    let bad_ck = [SealedColumn {
+        compression: 0,
+        pages: vec![SealedPage { elements: 1, checksum: true, payload: vec![1, 2, 3], uncompressed_len: 4 }],
+    }];
+    assert!(w.append_sealed_cluster(1, &bad_ck).is_err());
+
+    // Valid sealed cluster with checksummed page succeeds right after the buffered entry 1!
+    let mut payload = raw_page.clone();
+    payload.extend_from_slice(&xxh3(&raw_page).to_le_bytes());
+    let good = [SealedColumn {
+        compression: 0,
+        pages: vec![SealedPage { elements: 2, checksum: true, payload, uncompressed_len: raw_page.len() }],
+    }];
+    w.append_sealed_cluster(2, &good).unwrap();
+    // Follow up with another normal fill!
+    w.fill(&[EntryValue::I32(4)]).unwrap();
+    assert_eq!(w.entries(), 4);
+
+    let (anchor_bytes, sink) = w.finish_anchor().unwrap();
+    let anchor = parse_anchor(&anchor_bytes, 0).unwrap();
+    let src = MemorySource(sink.0);
+    let nt = open_with_anchor(&src, anchor, "sealed").unwrap();
+    assert_eq!((nt.entries, nt.clusters.len()), (4, 3));
+    assert_eq!(
+        read::read_field(&src, &nt, "x", 0, 4).unwrap().into_values().unwrap().to_i32_vec().unwrap(),
+        vec![1, 2, 3, 4]
+    );
+}

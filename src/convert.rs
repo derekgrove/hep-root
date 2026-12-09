@@ -23,8 +23,8 @@
 //! - Empty trees (0 entries) produce valid 0-entry Format 1.0 `ROOT::RNTuple`s.
 
 use std::collections::{HashMap, HashSet};
-use std::io::{Seek, Write};
-use std::path::Path;
+use std::io::{BufWriter, Seek, Write};
+use std::path::{Path, PathBuf};
 
 use crate::bulk::{NestedValues, Values};
 use crate::chain::TreeChain;
@@ -218,6 +218,7 @@ fn validate_options(options: &ConvertOptions) -> Result<()> {
         )));
     }
     options.compression.setting().map_err(map_write_error)?;
+    crate::write::checked_threshold(&options.write_options).map_err(map_write_error)?;
     Ok(())
 }
 
@@ -734,7 +735,7 @@ fn read_branch_batch<S: ByteSource>(
             nested_values_to_field_data(nv, *depth, expected_entries, source_path)
         }
         BranchPlanKind::String => {
-            let mut offsets = Vec::with_capacity(expected_entries.saturating_add(1));
+            let mut offsets = Vec::with_capacity(expected_entries.min(65_536).saturating_add(1));
             let mut bytes = Vec::new();
             offsets.push(0u64);
             crate::bulk::for_each_entry_in_range(file, branch, first, last, |raw| {
@@ -748,7 +749,7 @@ fn read_branch_batch<S: ByteSource>(
             Ok(FieldData::Strings { offsets, bytes })
         }
         BranchPlanKind::StringVector => {
-            let mut vec_offsets = Vec::with_capacity(expected_entries.saturating_add(1));
+            let mut vec_offsets = Vec::with_capacity(expected_entries.min(65_536).saturating_add(1));
             let mut str_offsets = Vec::new();
             let mut bytes = Vec::new();
             vec_offsets.push(0u64);
@@ -996,40 +997,75 @@ pub fn tree_to_rntuple<S: ByteSource, W: Write + Seek>(
     })
 }
 
+fn normalize_local_path(p: &Path) -> PathBuf {
+    if let Some(stripped) = p.to_str().and_then(crate::source::strip_file_url) {
+        PathBuf::from(stripped)
+    } else {
+        p.to_path_buf()
+    }
+}
+
+#[cfg(feature = "remote")]
+fn local_input_path(loc: &str) -> Option<PathBuf> {
+    if crate::source::is_remote_url(loc) {
+        return None;
+    }
+    Some(match crate::source::strip_file_url(loc) {
+        Some(p) => PathBuf::from(p),
+        None => PathBuf::from(loc),
+    })
+}
+
 fn tree_to_rntuple_source<S: ByteSource>(
-    file: &RootFile<S>,
+    file: RootFile<S>,
+    local_inputs: &[&Path],
     tree_path: &str,
     output: impl AsRef<Path>,
     ntuple_name: Option<&str>,
     options: &ConvertOptions,
 ) -> Result<ConvertReport> {
-    // Validate tree and schema before creating/truncating the output file.
+    let out_path = output.as_ref();
+    let file_name = out_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    // Validate tree and schema before creating any temporary output file.
     let tree = file.tree_at(tree_path)?;
-    let plan = build_plan(file, &tree, options)?;
-    let name = resolve_ntuple_name(&tree, tree_path, ntuple_name);
+    let plan = build_plan(&file, &tree, options)?;
+    let name = resolve_ntuple_name(&tree, tree_path, ntuple_name).to_string();
     let rntuple_opts = make_rntuple_options(options);
 
-    let mut writer = FileWriter::create(output, &options.write_options).map_err(map_write_error)?;
-    let mut stream = writer
-        .create_rntuple("", name, plan.schema, rntuple_opts)
-        .map_err(map_write_error)?;
-    stream_tree_into(file, &tree, &plan.fields, options.batch_entries, &mut stream)?;
-    let entries = stream.entries();
-    stream.finish().map_err(map_write_error)?;
-    writer.finish().map_err(map_write_error)?;
+    crate::write::write_replacing(
+        out_path,
+        local_inputs,
+        |p| Error::Unsupported(format!("output path {} matches an input file", p.display())),
+        move |f| {
+            let mut writer = FileWriter::new(BufWriter::new(f), &file_name, &options.write_options)
+                .map_err(map_write_error)?;
+            let mut stream = writer
+                .create_rntuple("", &name, plan.schema, rntuple_opts)
+                .map_err(map_write_error)?;
+            stream_tree_into(&file, &tree, &plan.fields, options.batch_entries, &mut stream)?;
+            let entries = stream.entries();
+            stream.finish().map_err(map_write_error)?;
+            let mut bw = writer.finish().map_err(map_write_error)?;
+            bw.flush()
+                .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", out_path.display())))?;
+            drop(bw);
+            drop(file);
 
-    let clusters = clusters_written(entries, options.cluster_entries)?;
-    let fields_converted = plan.fields.into_iter().map(|f| f.field_name).collect();
-    Ok(ConvertReport {
-        entries,
-        fields_converted,
-        branches_skipped: plan.skipped,
-        clusters,
-    })
+            let clusters = clusters_written(entries, options.cluster_entries)?;
+            let fields_converted = plan.fields.into_iter().map(|f| f.field_name).collect();
+            Ok(ConvertReport {
+                entries,
+                fields_converted,
+                branches_skipped: plan.skipped,
+                clusters,
+            })
+        },
+    )
 }
 
 /// Open `input`, convert the `TTree` at `tree_path` into a Format 1.0 `ROOT::RNTuple`, and write
-/// a standalone ROOT file to `output`.
+/// a standalone ROOT file to `output` (atomically replacing any existing file; refuses if `output`
+/// matches `input`).
 ///
 /// When the `remote` Cargo feature is enabled, `input` may be a local path or a remote URL
 /// (`root://`, `davs://`, `https://`, `http://`).
@@ -1041,9 +1077,10 @@ pub fn tree_to_rntuple_file(
     options: &ConvertOptions,
 ) -> Result<ConvertReport> {
     validate_options(options)?;
+    let input_path = input.as_ref();
     #[cfg(feature = "remote")]
     {
-        if let Some(s) = input.as_ref().to_str().filter(|s| crate::source::is_remote_url(s)) {
+        if let Some(s) = input_path.to_str().filter(|s| crate::source::is_remote_url(s)) {
             return tree_to_rntuple_file_with_remote(
                 s,
                 tree_path,
@@ -1054,12 +1091,14 @@ pub fn tree_to_rntuple_file(
             );
         }
     }
-    let file = RootFile::open(LocalFile::open(input)?)?;
-    tree_to_rntuple_source(&file, tree_path, output, ntuple_name, options)
+    let local_path = normalize_local_path(input_path);
+    let file = RootFile::open(LocalFile::open(&local_path)?)?;
+    tree_to_rntuple_source(file, &[local_path.as_path()], tree_path, output, ntuple_name, options)
 }
 
 /// Open local path or remote URL `input` with `remote`, convert the `TTree` at `tree_path` into a
-/// Format 1.0 `ROOT::RNTuple`, and write a standalone ROOT file to `output`.
+/// Format 1.0 `ROOT::RNTuple`, and write a standalone ROOT file to `output` (atomically replacing
+/// any existing file; refuses if `output` matches a local `input`).
 #[cfg(feature = "remote")]
 pub fn tree_to_rntuple_file_with_remote(
     input: &str,
@@ -1070,13 +1109,15 @@ pub fn tree_to_rntuple_file_with_remote(
     remote: &crate::remote::RemoteOptions,
 ) -> Result<ConvertReport> {
     validate_options(options)?;
+    let local = local_input_path(input);
+    let local_refs: Vec<&Path> = local.iter().map(PathBuf::as_path).collect();
     let source = if crate::source::is_remote_url(input) {
         crate::remote::AnySource::Remote(crate::remote::RemoteFile::open_with(input, remote.clone())?)
     } else {
         crate::remote::AnySource::open(input)?
     };
     let file = RootFile::open(source)?;
-    tree_to_rntuple_source(&file, tree_path, output, ntuple_name, options)
+    tree_to_rntuple_source(file, &local_refs, tree_path, output, ntuple_name, options)
 }
 
 /// Validate that every file in `chain` has a compatible schema with file 0 and return per-file aligned field plans.
@@ -1182,42 +1223,58 @@ pub fn chain_to_rntuple<S: ByteSource, W: Write + Seek>(
 }
 
 fn chain_to_rntuple_source<S: ByteSource>(
-    chain: &TreeChain<S>,
+    chain: TreeChain<S>,
+    local_inputs: &[&Path],
     tree_path: &str,
     output: impl AsRef<Path>,
     ntuple_name: Option<&str>,
     options: &ConvertOptions,
 ) -> Result<ConvertReport> {
-    // Validate schemas across all files before creating/truncating the output file.
-    let (plan, per_file_fields) = build_chain_plans(chain, options)?;
+    let out_path = output.as_ref();
+    let file_name = out_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    // Validate schemas across all files before creating any temporary output file.
+    let (plan, per_file_fields) = build_chain_plans(&chain, options)?;
     let tree0 = chain.tree(0)?;
-    let name = resolve_ntuple_name(tree0, tree_path, ntuple_name);
+    let name = resolve_ntuple_name(tree0, tree_path, ntuple_name).to_string();
     let rntuple_opts = make_rntuple_options(options);
 
-    let mut writer = FileWriter::create(output, &options.write_options).map_err(map_write_error)?;
-    let mut stream = writer
-        .create_rntuple("", name, plan.schema, rntuple_opts)
-        .map_err(map_write_error)?;
-    for (idx, file) in chain.files().iter().enumerate() {
-        let tree = chain.tree(idx)?;
-        stream_tree_into(file, tree, &per_file_fields[idx], options.batch_entries, &mut stream)?;
-    }
-    let entries = stream.entries();
-    stream.finish().map_err(map_write_error)?;
-    writer.finish().map_err(map_write_error)?;
+    crate::write::write_replacing(
+        out_path,
+        local_inputs,
+        |p| Error::Unsupported(format!("output path {} matches an input file", p.display())),
+        move |f| {
+            let mut writer = FileWriter::new(BufWriter::new(f), &file_name, &options.write_options)
+                .map_err(map_write_error)?;
+            let mut stream = writer
+                .create_rntuple("", &name, plan.schema, rntuple_opts)
+                .map_err(map_write_error)?;
+            for (idx, file) in chain.files().iter().enumerate() {
+                let tree = chain.tree(idx)?;
+                stream_tree_into(file, tree, &per_file_fields[idx], options.batch_entries, &mut stream)?;
+            }
+            let entries = stream.entries();
+            stream.finish().map_err(map_write_error)?;
+            let mut bw = writer.finish().map_err(map_write_error)?;
+            bw.flush()
+                .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", out_path.display())))?;
+            drop(bw);
+            drop(chain);
 
-    let clusters = clusters_written(entries, options.cluster_entries)?;
-    let fields_converted = plan.fields.into_iter().map(|f| f.field_name).collect();
-    Ok(ConvertReport {
-        entries,
-        fields_converted,
-        branches_skipped: plan.skipped,
-        clusters,
-    })
+            let clusters = clusters_written(entries, options.cluster_entries)?;
+            let fields_converted = plan.fields.into_iter().map(|f| f.field_name).collect();
+            Ok(ConvertReport {
+                entries,
+                fields_converted,
+                branches_skipped: plan.skipped,
+                clusters,
+            })
+        },
+    )
 }
 
 /// Open all `inputs` as a [`TreeChain`] at `tree_path`, convert them into a single Format 1.0
-/// `ROOT::RNTuple`, and write a standalone ROOT file to `output`.
+/// `ROOT::RNTuple`, and write a standalone ROOT file to `output` (atomically replacing any
+/// existing file; refuses if `output` matches any local input).
 ///
 /// When the `remote` Cargo feature is enabled, elements of `inputs` may be local paths or remote
 /// URLs (`root://`, `davs://`, `https://`, `http://`), sharing one [`crate::remote::RemoteClient`].
@@ -1251,16 +1308,19 @@ pub fn chain_to_rntuple_file<P: AsRef<Path>>(
             );
         }
     }
-    let mut sources = Vec::with_capacity(inputs.len());
-    for p in inputs {
+    let local_paths: Vec<PathBuf> = inputs.iter().map(|p| normalize_local_path(p.as_ref())).collect();
+    let local_refs: Vec<&Path> = local_paths.iter().map(PathBuf::as_path).collect();
+    let mut sources = Vec::with_capacity(local_paths.len());
+    for p in &local_paths {
         sources.push(LocalFile::open(p)?);
     }
     let chain = TreeChain::open(sources, tree_path)?;
-    chain_to_rntuple_source(&chain, tree_path, output, ntuple_name, options)
+    chain_to_rntuple_source(chain, &local_refs, tree_path, output, ntuple_name, options)
 }
 
 /// Open local paths and/or remote URLs `inputs` as a [`TreeChain`] at `tree_path` using `remote`,
-/// convert them into a single Format 1.0 `ROOT::RNTuple`, and write a standalone ROOT file to `output`.
+/// convert them into a single Format 1.0 `ROOT::RNTuple`, and write a standalone ROOT file to
+/// `output` (atomically replacing any existing file; refuses if `output` matches any local input).
 #[cfg(feature = "remote")]
 pub fn chain_to_rntuple_file_with_remote<S: AsRef<str>>(
     inputs: &[S],
@@ -1276,6 +1336,11 @@ pub fn chain_to_rntuple_file_with_remote<S: AsRef<str>>(
             "cannot convert an empty list of input files".into(),
         ));
     }
+    let local_paths: Vec<PathBuf> = inputs
+        .iter()
+        .filter_map(|s| local_input_path(s.as_ref()))
+        .collect();
+    let local_refs: Vec<&Path> = local_paths.iter().map(PathBuf::as_path).collect();
     let chain = TreeChain::open_any(inputs, tree_path, remote)?;
-    chain_to_rntuple_source(&chain, tree_path, output, ntuple_name, options)
+    chain_to_rntuple_source(chain, &local_refs, tree_path, output, ntuple_name, options)
 }

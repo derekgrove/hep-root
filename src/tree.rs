@@ -6,6 +6,8 @@
 //! 16..=20, TBranch 11..=13, TBranchElement 8..=10 (ROOT 5.20 through 6.3x).
 
 use std::collections::{BTreeMap, HashMap};
+use std::iter::FusedIterator;
+use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use crate::cursor::{Cursor, BYTE_COUNT_MASK, CLASS_MASK, MAP_OFFSET, NEW_CLASS_TAG};
@@ -211,7 +213,242 @@ impl Tree {
         visit(&self.branches, 0, &mut out);
         out
     }
+
+    /// Lazily yield contiguous, cluster-aligned entry ranges `Range<i64>` covering `0..self.entries`.
+    ///
+    /// Consecutive clusters are coalesced until each range holds at least `min_entries` entries (or
+    /// reaches `self.entries`); passing `min_entries <= 1` yields individual clusters. Respects
+    /// `fClusterRangeEnd`/`fClusterSize` stretches, then positive `fAutoFlush`, falling back to
+    /// representative `Branch::basket_entry` boundaries (or `min_entries`) when cluster metadata is
+    /// absent or non-positive.
+    ///
+    /// Performs zero upfront allocation regardless of `self.entries` or `cluster_size`, and guards
+    /// against negative, zero, non-monotonic, or overflowing cluster metadata.
+    pub fn cluster_ranges(&self, min_entries: i64) -> impl Iterator<Item = Range<i64>> + '_ {
+        ClusterCursor { tree: self, state: ClusterState::new(0, self.entries.max(0), min_entries) }
+    }
 }
+
+/// Borrow-free lazy cursor state over a [`Tree`]'s cluster-aligned entry ranges.
+#[derive(Debug, Clone)]
+pub(crate) struct ClusterState {
+    cursor: i64,
+    total: i64,
+    min_entries: i64,
+    range_idx: usize,
+    stretch_start: i64,
+    fallback_resolved: bool,
+    fallback_walk_index: Option<usize>,
+    basket_idx: usize,
+}
+
+impl ClusterState {
+    pub(crate) fn new(first: i64, last: i64, min_entries: i64) -> Self {
+        let start = first.max(0);
+        let total = last.max(start);
+        ClusterState {
+            cursor: start,
+            total,
+            min_entries,
+            range_idx: 0,
+            stretch_start: 0,
+            fallback_resolved: false,
+            fallback_walk_index: None,
+            basket_idx: 0,
+        }
+    }
+
+    /// Advance to the next cluster-aligned range for `tree`, allocating nothing.
+    pub(crate) fn next_range(&mut self, tree: &Tree) -> Option<Range<i64>> {
+        if self.cursor >= self.total {
+            return None;
+        }
+        let start = self.cursor;
+        let target = if self.min_entries > 0 {
+            start.saturating_add(self.min_entries).min(self.total)
+        } else {
+            start.saturating_add(1).min(self.total)
+        };
+        let n_ranges = tree.cluster_range_end.len().min(tree.cluster_size.len());
+
+        while self.cursor < target {
+            // Skip finished, negative, or non-monotonic cluster ranges while tracking the real
+            // start of the active stretch so uniform steps stay aligned to ROOT cluster boundaries.
+            while self.range_idx < n_ranges {
+                let raw_end = tree.cluster_range_end[self.range_idx];
+                if raw_end < 0 {
+                    self.range_idx += 1;
+                    continue;
+                }
+                let end = raw_end.saturating_add(1).min(self.total);
+                if end <= self.cursor {
+                    self.stretch_start = self.stretch_start.max(end).min(self.cursor);
+                    self.range_idx += 1;
+                    continue;
+                }
+                break;
+            }
+
+            if self.range_idx < n_ranges {
+                let end = tree.cluster_range_end[self.range_idx].saturating_add(1).min(self.total);
+                let size = tree.cluster_size[self.range_idx];
+                let next = if size > 0 {
+                    advance_uniform(self.stretch_start, self.cursor, end, size, target)
+                } else {
+                    self.advance_fallback(tree, end, target)
+                };
+                debug_assert!(next > self.cursor && next <= end);
+                self.cursor = next;
+                if self.cursor >= end {
+                    self.stretch_start = self.stretch_start.max(end).min(self.cursor);
+                    self.range_idx += 1;
+                }
+                continue;
+            }
+
+            if tree.auto_flush > 0 {
+                let next = advance_uniform(self.stretch_start, self.cursor, self.total, tree.auto_flush, target);
+                debug_assert!(next > self.cursor && next <= self.total);
+                self.cursor = next;
+                continue;
+            }
+
+            let next = self.advance_fallback(tree, self.total, target);
+            debug_assert!(next > self.cursor && next <= self.total);
+            self.cursor = next;
+        }
+
+        Some(start..self.cursor)
+    }
+
+    fn advance_fallback(&mut self, tree: &Tree, limit: i64, target: i64) -> i64 {
+        let goal = target.min(limit);
+        if !self.fallback_resolved {
+            self.fallback_walk_index = pick_fallback_branch_index(tree);
+            self.fallback_resolved = true;
+        }
+        if let Some(branch) = self.fallback_walk_index.and_then(|idx| branch_at_walk_index(tree, idx)) {
+            let wb = branch.write_basket.max(0) as usize;
+            let n_entries = wb.saturating_add(1).min(branch.basket_entry.len());
+            let mut last_valid: Option<i64> = None;
+            while self.basket_idx < n_entries {
+                let b = branch.basket_entry[self.basket_idx];
+                if b <= self.cursor || b > self.total {
+                    self.basket_idx += 1;
+                    continue;
+                }
+                if b > limit {
+                    break;
+                }
+                self.basket_idx += 1;
+                last_valid = Some(b);
+                if b >= goal {
+                    return b;
+                }
+            }
+            let mut best_embedded: Option<i64> = None;
+            for emb in &branch.embedded_baskets {
+                if emb.nev_buf <= 0 {
+                    continue;
+                }
+                let emb_end = emb.first_entry.saturating_add(i64::from(emb.nev_buf)).min(self.total);
+                if emb_end > self.cursor && emb_end <= limit {
+                    if emb_end >= goal {
+                        best_embedded = Some(best_embedded.map_or(emb_end, |prev| prev.min(emb_end)));
+                    } else {
+                        last_valid = Some(last_valid.map_or(emb_end, |prev| prev.max(emb_end)));
+                    }
+                }
+            }
+            if let Some(end) = best_embedded {
+                return end;
+            }
+            if let Some(end) = last_valid {
+                return end;
+            }
+        }
+        if self.min_entries > 0 {
+            goal
+        } else {
+            limit
+        }
+    }
+}
+
+/// Smallest boundary `stretch_start + k * step` (`k >= 1`) that reaches `>= target.min(limit)`,
+/// clamped to `limit`. Computed in O(1) using `i128` to avoid overflow or spinning.
+fn advance_uniform(stretch_start: i64, cursor: i64, limit: i64, step: i64, target: i64) -> i64 {
+    debug_assert!(stretch_start <= cursor && cursor < limit && step > 0 && cursor < target);
+    let goal = target.min(limit);
+    let rel = (goal as i128) - (stretch_start as i128);
+    debug_assert!(rel >= 1);
+    let step128 = step as i128;
+    let k = (rel - 1) / step128 + 1;
+    let next = (stretch_start as i128).saturating_add(k.saturating_mul(step128));
+    next.min(limit as i128) as i64
+}
+
+/// Find the DFS walk index of the branch with the richest basket-boundary table, allocating nothing.
+fn pick_fallback_branch_index(tree: &Tree) -> Option<usize> {
+    fn visit(branches: &[Branch], depth: usize, counter: &mut usize, best: &mut Option<(usize, usize)>) {
+        if depth > MAX_TREE_DEPTH {
+            return;
+        }
+        for b in branches {
+            let idx = *counter;
+            *counter += 1;
+            let wb = b.write_basket.max(0) as usize;
+            let n_bounds = wb.min(b.basket_entry.len().saturating_sub(1));
+            let score = n_bounds + usize::from(b.embedded_baskets.iter().any(|e| e.nev_buf > 0));
+            if score > 0 && best.is_none_or(|(_, best_score)| score > best_score) {
+                *best = Some((idx, score));
+            }
+            visit(&b.branches, depth + 1, counter, best);
+        }
+    }
+    let mut counter = 0usize;
+    let mut best = None;
+    visit(&tree.branches, 0, &mut counter, &mut best);
+    best.map(|(idx, _)| idx)
+}
+
+/// Retrieve the branch at DFS walk index `target`, allocating nothing.
+fn branch_at_walk_index(tree: &Tree, target: usize) -> Option<&Branch> {
+    fn visit<'a>(branches: &'a [Branch], depth: usize, counter: &mut usize, target: usize) -> Option<&'a Branch> {
+        if depth > MAX_TREE_DEPTH {
+            return None;
+        }
+        for b in branches {
+            let idx = *counter;
+            *counter += 1;
+            if idx == target {
+                return Some(b);
+            }
+            if let Some(found) = visit(&b.branches, depth + 1, counter, target) {
+                return Some(found);
+            }
+        }
+        None
+    }
+    let mut counter = 0usize;
+    visit(&tree.branches, 0, &mut counter, target)
+}
+
+/// Lazy iterator yielded by [`Tree::cluster_ranges`].
+struct ClusterCursor<'a> {
+    tree: &'a Tree,
+    state: ClusterState,
+}
+
+impl Iterator for ClusterCursor<'_> {
+    type Item = Range<i64>;
+
+    fn next(&mut self) -> Option<Range<i64>> {
+        self.state.next_range(self.tree)
+    }
+}
+
+impl FusedIterator for ClusterCursor<'_> {}
 
 impl Branch {
     /// Where basket `index` starts in the file (0 when it has no on-disk location): the basket cache's key.
@@ -424,8 +661,8 @@ impl<S: ByteSource> RootFile<S> {
         Ok(())
     }
 
-    /// Baskets `(branch, index)` of any trees, read with coalesced requests
-    /// (`RootFile::read_spans`) and not cached (whole columns, read once).
+    /// Baskets `(branch, index)` of any trees, read with coalesced zero-copy span slices
+    /// (`RootFile::read_span_slices`) and not cached (whole columns, read once).
     ///
     /// On-disk baskets are decompressed and parsed in parallel according to
     /// [`RootFile::decompression_threads`] when at least two on-disk baskets totaling at least
@@ -443,9 +680,9 @@ impl<S: ByteSource> RootFile<S> {
                 spans.push((seek as u64, nbytes as u64));
             }
         }
-        let raws = if spans.is_empty() { Vec::new() } else { self.read_spans(&spans)? };
-        let total_bytes: usize = raws.iter().map(Vec::len).fold(0usize, usize::saturating_add);
-        let items: Vec<(&Branch, usize, Vec<u8>)> = disk_targets
+        let raws = if spans.is_empty() { Vec::new() } else { self.read_span_slices(&spans)? };
+        let total_bytes: usize = raws.iter().map(|r| r.len()).fold(0usize, usize::saturating_add);
+        let items: Vec<(&Branch, usize, crate::file::SpanBytes)> = disk_targets
             .into_iter()
             .zip(raws)
             .map(|((branch, index), raw)| (branch, index, raw))

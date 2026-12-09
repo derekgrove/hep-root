@@ -4,20 +4,29 @@
 //! without C/C++ dependencies or `unsafe` code:
 //! - Preserves full nested `TDirectory` hierarchies across all inputs in deterministic order,
 //!   automatically upgrading to 64-bit `TFile` layout past [`crate::write::Options::large_file_threshold`].
-//! - Sums 1D/2D/3D histograms (`TH1C`..`TH3D`, promoting missing `fSumw2` with `|content|` when any
-//!   input keeps `fSumw2`, matching ROOT `TH1::Add`), profiles (`TProfile`, `TProfile2D`, `TProfile3D`,
-//!   promoting missing `fBinSumw2` with `fBinEntries`), and `TEfficiency` (1D/2D/3D).
-//! - Concatenates compatible graphs (`TGraph`, `TGraphErrors`, `TGraphAsymmErrors`, matching `TGraph::Merge`).
-//! - Merges `TTree` (`TNtuple`/`TNtupleD`) using **fast raw compressed-basket copying** when schemas,
-//!   codecs, and basket key-length invariants allow, cleanly falling back to bounded-batch decode/re-encode
-//!   when codecs differ, embedded baskets exist, variable-size basket key lengths differ, or fast copy is disabled.
-//! - Appends Format 1.0 `ROOT::RNTuple`s cluster-by-cluster across all inputs after validating identical schemas.
-//! - Deduplicates metadata keys (`TParameter<T>`, `TObjString`, `TNamed`) under [`MetadataConflictPolicy`].
-//! - Refuses incompatible schemas, axes, classes, or unsupported objects with [`Error::Unsupported`].
+//! - Streams histograms (`TH1C`..`TH3D`, including compatible float/double pairs such as `TH1F` + `TH1D`
+//!   and `TH1::Add`-compatible `fSumw2` promotion), profiles (`TProfile`, `TProfile2D`, `TProfile3D`,
+//!   promoting missing `fBinSumw2` with `fBinEntries`), `TEfficiency` (1D/2D/3D), graphs (`TGraph`,
+//!   `TGraphErrors`, `TGraphAsymmErrors`), and metadata using constant-memory running folds.
+//! - Merges `TParameter<T>` honoring ROOT `TParameter::EStatusBits` merge modes (`+` default sum, `*`
+//!   multiply, `M` max, `m` min, `f` first, `l` last, and `Bool_t` specializations, clearing `kIsConst`
+//!   when inputs differ), matching `hadd`.
+//! - Deduplicates `TObjString` and `TNamed` metadata keys under [`MetadataConflictPolicy`].
+//! - Merges `TTree` (`TNtuple`/`TNtupleD`) with branch-order independence, supporting **fast raw
+//!   compressed-basket copying** across `ZL`/`L4`/`ZS`/`XZ`/uncompressed codecs under default
+//!   [`TargetCompression::Inherit`] (like `hadd -fk`), or codec-verified fast copy / coalesced
+//!   bounded-batch re-encoding under [`TargetCompression::Fixed`].
+//! - Appends Format 1.0 `ROOT::RNTuple`s cluster-by-cluster with top-level field-order independence.
+//! - Bounds open file descriptors in [`merge_files`] (LRU handle pool) and atomically replaces the
+//!   output path while refusing to clobber any local input file.
 
-use std::collections::{HashMap, HashSet};
+use std::cell::RefCell;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{BufWriter, Seek, Write};
-use std::path::Path;
+use std::ops::{Deref, Range};
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::analysis::{Named as ReadNamed, ObjString as ReadObjString, Parameter as ReadParameter};
 use crate::bulk::Values;
@@ -29,7 +38,7 @@ use crate::file::{latest_cycles, parse_key, Key, RootFile};
 use crate::graph::Graph as ReadGraph;
 use crate::histogram::{AnyHistogram, Axis as ReadAxis, Histogram1D, Histogram2D, Histogram3D};
 use crate::objects::{classify, ObjectKind};
-use crate::profile::{Profile as ReadProfile, Profile2D as ReadProfile2D, Profile3D as ReadProfile3D};
+use crate::profile::{Profile as ReadProfile, Profile2D as ReadProfile2D, Profile3D as ReadProfile3D, ProfileBins};
 use crate::rntuple::{
     ColumnEncoding, ColumnType, Field as RNTupleField, FieldSpec, RNTuple, RNTupleSchema, RNTupleWriteOptions,
     Structure, MAX_FIELD_DEPTH,
@@ -55,10 +64,25 @@ const BASKET_HEADER_PROBE: usize = 256;
 const FAST_COPY_READ_BUDGET: usize = 16 * 1024 * 1024;
 /// Maximum nesting depth when scanning `TTree` branch/leaf structures for counter maxima.
 const MAX_TREE_SCAN_DEPTH: usize = 128;
+/// Maximum local input files held open simultaneously by [`merge_files`] (prevents hitting `EMFILE` on macOS/Linux).
+const MAX_OPEN_LOCAL_FILES: usize = 64;
+/// Maximum inherited `TBranch::fBasketSize` carried from input trees during merging (guards hostile headers).
+const MAX_INHERITED_BASKET_SIZE: usize = 16 * 1024 * 1024;
 /// Default number of entries processed per batch when re-encoding `TTree`s or chunking huge RNTuple clusters.
 pub const DEFAULT_TREE_BATCH_ENTRIES: usize = 65_536;
 
-/// How conflicting values for metadata keys (`TParameter<T>`, `TObjString`, `TNamed`) across input files are handled.
+/// ROOT `TParameter::EStatusBits` flags controlling `TParameter<T>::Merge`.
+const PARAM_K_MULTIPLY: u32 = 1 << 16;
+const PARAM_K_MAX: u32 = 1 << 17;
+const PARAM_K_MIN: u32 = 1 << 18;
+const PARAM_K_FIRST: u32 = 1 << 19;
+const PARAM_K_LAST: u32 = 1 << 20;
+const PARAM_K_IS_CONST: u32 = 1 << 21;
+
+/// How conflicting values for deduplicated metadata keys (`TObjString`, `TNamed`) across input files are handled.
+///
+/// Note that `TParameter<T>` keys are merged according to their ROOT `TParameter::EStatusBits` merge mode
+/// (summing by default, matching `hadd`) rather than treated as conflicting metadata.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum MetadataConflictPolicy {
     /// Keep the value from the first input file that defines the key (default).
@@ -68,15 +92,32 @@ pub enum MetadataConflictPolicy {
     ErrorOnMismatch,
 }
 
-/// Policy when encountering a ROOT object whose class cannot be merged by [`merge_files`] or [`merge_sources`].
+/// Policy when encountering a ROOT object, `TTree`, or `ROOT::RNTuple` whose class or schema cannot be merged
+/// by [`merge_files`] or [`merge_sources`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum UnsupportedObjectPolicy {
     /// Fail the merge with [`Error::Unsupported`] naming the object path and class (default).
     #[default]
     Error,
     /// Skip unsupported object classes (for example `TProcessID`, `TList`, `TCanvas`, `THnSparse`,
-    /// `RooWorkspace`) and record each skipped `(path, class_name)` in [`MergeReport::objects_skipped`].
+    /// `RooWorkspace`) as well as `TTree`s/`ROOT::RNTuple`s containing unsupported branches, unread branches,
+    /// or unsupported fields, recording each skipped `(path, class_name)` in [`MergeReport::objects_skipped`].
     Skip,
+}
+
+/// How [`merge_files`] and [`merge_sources`] choose the output compression codec and fast-copy
+/// eligibility for `TTree` baskets.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TargetCompression {
+    /// Inherit the first input file's `fCompress` setting for the output header and re-encoded objects
+    /// (falling back to `Compression::Zstd(3)` when the first input uses LZMA or an unknown codec),
+    /// and allow verbatim fast-copy of any validated compressed (`ZL`, `L4`, `ZS`, `XZ`) or uncompressed
+    /// `TBasket` regardless of codec across inputs and branches (default, matching `hadd -fk`).
+    #[default]
+    Inherit,
+    /// Force a specific output [`Compression`] codec; re-encode any `TTree` whose baskets do not match
+    /// this codec family.
+    Fixed(Compression),
 }
 
 /// Configuration for [`merge_files`] and [`merge_sources`].
@@ -87,17 +128,28 @@ pub struct MergeOptions {
     pub write: WriteOptions,
     /// Output Format 1.0 `ROOT::RNTuple` writer options (compression, page size, cluster size, checksums).
     pub rntuple: RNTupleWriteOptions,
-    /// Policy when two input files carry different values for the same metadata key (`TParameter<T>`,
-    /// `TObjString`, `TNamed`).
+    /// Compression selection strategy for the output file and fast-copy eligibility (default:
+    /// [`TargetCompression::Inherit`]).
+    pub target_compression: TargetCompression,
+    /// Policy when two input files carry different values for the same deduplicated metadata key
+    /// (`TObjString`, `TNamed`).
     pub metadata_conflict: MetadataConflictPolicy,
-    /// Policy when an input file contains an object whose class cannot be merged (default:
-    /// [`UnsupportedObjectPolicy::Error`]).
+    /// Policy when an input file contains an object, `TTree`, or `ROOT::RNTuple` that cannot be merged
+    /// (default: [`UnsupportedObjectPolicy::Error`]).
     pub unsupported_policy: UnsupportedObjectPolicy,
     /// Whether to copy raw compressed `TBasket` payloads verbatim without decompressing/recompressing when
-    /// schemas, compression codecs, and basket key-length invariants allow (default: `true`).
+    /// schemas, compression policy, and basket key-length invariants allow (default: `true`).
     pub fast_tree_copy: bool,
     /// Entry batch size used when re-encoding `TTree`s or chunking large RNTuple clusters (default: `65_536`).
     pub tree_batch_entries: usize,
+    /// Skip all `TTree`/`TNtuple`/`TNtupleD` keys during merge (matching `hadd -T`; default: `false`).
+    pub skip_trees: bool,
+    /// If non-empty, only merge `TTree` keys whose path or name matches one of these entries.
+    pub include_trees: Vec<String>,
+    /// Exclude any `TTree` key whose path or name matches one of these entries.
+    pub exclude_trees: Vec<String>,
+    /// Tracks whether `with_basket_size` was explicitly called on this options value.
+    explicit_basket_size: bool,
 }
 
 impl Default for MergeOptions {
@@ -105,10 +157,15 @@ impl Default for MergeOptions {
         MergeOptions {
             write: WriteOptions::default(),
             rntuple: RNTupleWriteOptions::default(),
+            target_compression: TargetCompression::Inherit,
             metadata_conflict: MetadataConflictPolicy::KeepFirst,
             unsupported_policy: UnsupportedObjectPolicy::Error,
             fast_tree_copy: true,
             tree_batch_entries: DEFAULT_TREE_BATCH_ENTRIES,
+            skip_trees: false,
+            include_trees: Vec::new(),
+            exclude_trees: Vec::new(),
+            explicit_basket_size: false,
         }
     }
 }
@@ -118,20 +175,32 @@ impl MergeOptions {
         Self::default()
     }
 
-    /// Set the output compression codec for both `TFile` objects/trees and `ROOT::RNTuple`s.
+    /// Set the target compression strategy ([`TargetCompression::Inherit`] or [`TargetCompression::Fixed`]).
+    pub fn with_target_compression(mut self, target: TargetCompression) -> Self {
+        self.target_compression = target;
+        if let TargetCompression::Fixed(compression) = target {
+            self.write.compression = compression;
+            self.rntuple.compression = compression;
+        }
+        self
+    }
+
+    /// Force a specific output compression codec for both `TFile` objects/trees and `ROOT::RNTuple`s
+    /// (sets [`Self::target_compression`] to [`TargetCompression::Fixed`]).
     pub fn with_compression(mut self, compression: Compression) -> Self {
+        self.target_compression = TargetCompression::Fixed(compression);
         self.write.compression = compression;
         self.rntuple.compression = compression;
         self
     }
 
-    /// Set the conflict policy for metadata keys (`TParameter<T>`, `TObjString`, `TNamed`).
+    /// Set the conflict policy for deduplicated metadata keys (`TObjString`, `TNamed`).
     pub fn with_metadata_conflict(mut self, policy: MetadataConflictPolicy) -> Self {
         self.metadata_conflict = policy;
         self
     }
 
-    /// Set how unsupported object classes encountered in input files are handled.
+    /// Set how unsupported object classes and unmergeable trees/RNTuples encountered in input files are handled.
     pub fn with_unsupported_policy(mut self, policy: UnsupportedObjectPolicy) -> Self {
         self.unsupported_policy = policy;
         self
@@ -143,15 +212,42 @@ impl MergeOptions {
         self
     }
 
+    /// Set whether to skip all `TTree`s during merging (like `hadd -T`).
+    pub fn with_skip_trees(mut self, skip_trees: bool) -> Self {
+        self.skip_trees = skip_trees;
+        self
+    }
+
+    /// Only merge `TTree` keys whose full path (e.g. `"dir/Events"`) or key name matches an entry in `trees`.
+    pub fn with_include_trees<I, S>(mut self, trees: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.include_trees = trees.into_iter().map(Into::into).collect();
+        self
+    }
+
+    /// Exclude any `TTree` key whose full path or key name matches an entry in `trees`.
+    pub fn with_exclude_trees<I, S>(mut self, trees: I) -> Self
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        self.exclude_trees = trees.into_iter().map(Into::into).collect();
+        self
+    }
+
     /// Set the byte offset at which the output file automatically upgrades to 64-bit `TFile` layout.
     pub fn with_large_file_threshold(mut self, threshold: u64) -> Self {
         self.write.large_file_threshold = threshold;
         self
     }
 
-    /// Set the target uncompressed basket size for re-encoded `TTree`s.
+    /// Set the target uncompressed basket size for merged `TTree`s (overrides inheriting input `fBasketSize`).
     pub fn with_basket_size(mut self, basket_size: usize) -> Self {
         self.write.basket_size = basket_size;
+        self.explicit_basket_size = true;
         self
     }
 
@@ -205,11 +301,166 @@ pub struct MergeReport {
     pub rntuples_merged: usize,
     /// Number of non-root subdirectories created in the output file.
     pub directories_created: usize,
-    /// Unsupported objects skipped under [`UnsupportedObjectPolicy::Skip`], as `(path, class_name)`.
+    /// Unsupported objects, trees, or RNTuples skipped under [`UnsupportedObjectPolicy::Skip`], as `(path, class_name)`.
     pub objects_skipped: Vec<(String, String)>,
 }
 
-/// Merge ROOT files `inputs` into `output` (created or replaced).
+// ---------------------------------------------------------------------------
+// InputSet abstraction & bounded-FD local file LRU cache
+// ---------------------------------------------------------------------------
+
+trait InputSet {
+    type Source: ByteSource;
+    fn len(&self) -> usize;
+    fn with_file<R>(&self, idx: usize, f: impl FnOnce(&RootFile<Self::Source>) -> Result<R>) -> Result<R>;
+}
+
+impl<S: ByteSource> InputSet for [RootFile<S>] {
+    type Source = S;
+
+    fn len(&self) -> usize {
+        self.len()
+    }
+
+    fn with_file<R>(&self, idx: usize, f: impl FnOnce(&RootFile<S>) -> Result<R>) -> Result<R> {
+        f(&self[idx])
+    }
+}
+
+#[derive(Default)]
+struct LocalFileCache {
+    entries: HashMap<usize, (Rc<RootFile<LocalFile>>, u64)>,
+    lru: BTreeMap<u64, usize>,
+    tick: u64,
+}
+
+impl LocalFileCache {
+    fn get(&mut self, idx: usize) -> Option<Rc<RootFile<LocalFile>>> {
+        let (rf, last_tick) = self.entries.get_mut(&idx)?;
+        self.lru.remove(last_tick);
+        self.tick += 1;
+        *last_tick = self.tick;
+        self.lru.insert(self.tick, idx);
+        Some(Rc::clone(rf))
+    }
+
+    fn insert(&mut self, idx: usize, rf: Rc<RootFile<LocalFile>>) {
+        if let Some((_, old_tick)) = self.entries.remove(&idx) {
+            self.lru.remove(&old_tick);
+        }
+        while self.entries.len() >= MAX_OPEN_LOCAL_FILES {
+            let Some((_, oldest_idx)) = self.lru.pop_first() else {
+                break;
+            };
+            self.entries.remove(&oldest_idx);
+        }
+        self.tick += 1;
+        self.lru.insert(self.tick, idx);
+        self.entries.insert(idx, (rf, self.tick));
+    }
+
+    fn clear(&mut self) {
+        self.entries.clear();
+        self.lru.clear();
+    }
+}
+
+/// Lazy local input collection keeping at most [`MAX_OPEN_LOCAL_FILES`] file descriptors open at once.
+struct LazyLocalFiles {
+    paths: Vec<PathBuf>,
+    cache: RefCell<LocalFileCache>,
+}
+
+impl LazyLocalFiles {
+    fn new(paths: Vec<PathBuf>) -> Self {
+        LazyLocalFiles { paths, cache: RefCell::new(LocalFileCache::default()) }
+    }
+
+    fn close_all(&self) {
+        self.cache.borrow_mut().clear();
+    }
+}
+
+impl InputSet for LazyLocalFiles {
+    type Source = LocalFile;
+
+    fn len(&self) -> usize {
+        self.paths.len()
+    }
+
+    fn with_file<R>(&self, idx: usize, f: impl FnOnce(&RootFile<LocalFile>) -> Result<R>) -> Result<R> {
+        let hit = self.cache.borrow_mut().get(idx);
+        let rf = match hit {
+            Some(rf) => rf,
+            None => {
+                // Evict before opening a new descriptor if already at capacity so we never exceed
+                // MAX_OPEN_LOCAL_FILES open input FDs even transiently.
+                {
+                    let mut cache = self.cache.borrow_mut();
+                    while cache.entries.len() >= MAX_OPEN_LOCAL_FILES {
+                        let Some((_, oldest_idx)) = cache.lru.pop_first() else {
+                            break;
+                        };
+                        cache.entries.remove(&oldest_idx);
+                    }
+                }
+                let opened = Rc::new(RootFile::open(LocalFile::open(&self.paths[idx])?)?);
+                self.cache.borrow_mut().insert(idx, Rc::clone(&opened));
+                opened
+            }
+        };
+        f(&rf)
+    }
+}
+
+#[cfg(feature = "remote")]
+fn local_input_path(loc: &str) -> Option<PathBuf> {
+    if crate::source::is_remote_url(loc) {
+        return None;
+    }
+    Some(match crate::source::strip_file_url(loc) {
+        Some(p) => PathBuf::from(p),
+        None => PathBuf::from(loc),
+    })
+}
+
+fn validate_merge_options(options: &MergeOptions) -> Result<()> {
+    let _ = crate::write::checked_threshold(&options.write).map_err(map_write_err)?;
+    if let TargetCompression::Fixed(c) = options.target_compression {
+        let _ = c.setting().map_err(map_write_err)?;
+    }
+    let _ = options.write.compression.setting().map_err(map_write_err)?;
+    let _ = options.rntuple.compression.setting().map_err(map_write_err)?;
+    Ok(())
+}
+
+fn compression_from_header(fcompress: u32) -> Compression {
+    let setting = fcompress as i32;
+    if setting <= 0 {
+        return Compression::None;
+    }
+    if setting < 100 {
+        return Compression::Zlib((setting as u32).clamp(1, 9));
+    }
+    let algo = setting / 100;
+    let level = (setting % 100) as u32;
+    if level == 0 {
+        return Compression::None;
+    }
+    match algo {
+        1 | 3 => Compression::Zlib(level.clamp(1, 9)),
+        4 => Compression::Lz4(level.clamp(1, 9)),
+        5 => Compression::Zstd(level.clamp(1, 22)),
+        // LZMA (2xx) or unknown codec: fast-copy baskets verbatim and fall back to Zstd(3) for re-encoded objects.
+        _ => Compression::Zstd(3),
+    }
+}
+
+/// Merge ROOT files `inputs` into `output` (created or atomically replaced; refuses if `output`
+/// matches any local input file).
+///
+/// Opens local input files through a bounded LRU handle pool (at most 64 simultaneous open FDs),
+/// allowing merges of hundreds or thousands of local files without hitting OS `ulimit -n` limits.
 ///
 /// When the `remote` Cargo feature is enabled, elements of `inputs` may be local paths or remote
 /// URLs (`root://`, `davs://`, `https://`, `http://`); all remote inputs share one
@@ -222,6 +473,7 @@ pub fn merge_files<P: AsRef<Path>>(
     if inputs.is_empty() {
         return Err(Error::Unsupported("merge requires at least one input ROOT file".into()));
     }
+    validate_merge_options(options)?;
     #[cfg(feature = "remote")]
     {
         if inputs.iter().any(|p| p.as_ref().to_str().is_some_and(crate::source::is_remote_url)) {
@@ -232,23 +484,43 @@ pub fn merge_files<P: AsRef<Path>>(
             return merge_files_with_remote(&locs, output, options, &crate::remote::RemoteOptions::default());
         }
     }
-    let mut opened = Vec::with_capacity(inputs.len());
-    for path in inputs {
-        opened.push(RootFile::open(LocalFile::open(path.as_ref())?)?);
-    }
     let out_path = output.as_ref();
     let file_name = out_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let file = std::fs::File::create(out_path)
-        .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", out_path.display())))?;
-    let (mut writer, report) = merge_sources(&opened, BufWriter::new(file), &file_name, options)?;
-    writer
-        .flush()
-        .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", out_path.display())))?;
-    Ok(report)
+    let paths: Vec<PathBuf> = inputs
+        .iter()
+        .map(|p| {
+            let path = p.as_ref();
+            if let Some(stripped) = path.to_str().and_then(crate::source::strip_file_url) {
+                PathBuf::from(stripped)
+            } else {
+                path.to_path_buf()
+            }
+        })
+        .collect();
+    let local_refs: Vec<&Path> = paths.iter().map(PathBuf::as_path).collect();
+    let open_paths = paths.clone();
+
+    crate::write::write_replacing(
+        out_path,
+        &local_refs,
+        |p| Error::Unsupported(format!("output path {} matches an input file", p.display())),
+        move |file| {
+            let lazy = LazyLocalFiles::new(open_paths);
+            let (mut writer, report) = merge_input_set(&lazy, BufWriter::new(file), &file_name, options)?;
+            writer
+                .flush()
+                .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", out_path.display())))?;
+            drop(writer);
+            lazy.close_all();
+            drop(lazy);
+            Ok(report)
+        },
+    )
 }
 
 /// Merge local paths and/or remote URLs (`root://`, `davs://`, `https://`, `http://`) into local
-/// `output`, sharing one [`crate::remote::RemoteClient`] configured by `remote`.
+/// `output` (atomically replaced; refuses if `output` matches any local input), sharing one
+/// [`crate::remote::RemoteClient`] configured by `remote`.
 #[cfg(feature = "remote")]
 pub fn merge_files_with_remote<S: AsRef<str>>(
     inputs: &[S],
@@ -259,20 +531,31 @@ pub fn merge_files_with_remote<S: AsRef<str>>(
     if inputs.is_empty() {
         return Err(Error::Unsupported("merge requires at least one input ROOT file".into()));
     }
-    let sources = crate::remote::AnySource::open_many(inputs, remote)?;
-    let opened = sources
-        .into_iter()
-        .map(RootFile::open)
-        .collect::<Result<Vec<_>>>()?;
+    validate_merge_options(options)?;
     let out_path = output.as_ref();
     let file_name = out_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let file = std::fs::File::create(out_path)
-        .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", out_path.display())))?;
-    let (mut writer, report) = merge_sources(&opened, BufWriter::new(file), &file_name, options)?;
-    writer
-        .flush()
-        .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", out_path.display())))?;
-    Ok(report)
+    let local_paths: Vec<PathBuf> = inputs.iter().filter_map(|s| local_input_path(s.as_ref())).collect();
+    let local_refs: Vec<&Path> = local_paths.iter().map(PathBuf::as_path).collect();
+
+    crate::write::write_replacing(
+        out_path,
+        &local_refs,
+        |p| Error::Unsupported(format!("output path {} matches an input file", p.display())),
+        |file| {
+            let sources = crate::remote::AnySource::open_many(inputs, remote)?;
+            let opened = sources
+                .into_iter()
+                .map(RootFile::open)
+                .collect::<Result<Vec<_>>>()?;
+            let (mut writer, report) = merge_input_set(opened.as_slice(), BufWriter::new(file), &file_name, options)?;
+            writer
+                .flush()
+                .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", out_path.display())))?;
+            drop(writer);
+            drop(opened);
+            Ok(report)
+        },
+    )
 }
 
 /// Merge opened [`RootFile`] sources into any `Write + Seek` sink, recording `file_name` in the top `TFile` key.
@@ -282,18 +565,42 @@ pub fn merge_sources<S: ByteSource, W: Write + Seek>(
     file_name: &str,
     options: &MergeOptions,
 ) -> Result<(W, MergeReport)> {
-    if inputs.is_empty() {
+    merge_input_set(inputs, writer, file_name, options)
+}
+
+fn merge_input_set<I: InputSet + ?Sized, W: Write + Seek>(
+    inputs: &I,
+    writer: W,
+    file_name: &str,
+    options: &MergeOptions,
+) -> Result<(W, MergeReport)> {
+    if inputs.len() == 0 {
         return Err(Error::Unsupported("merge requires at least one input ROOT file".into()));
     }
-    // Validate compression setting upfront before touching output.
-    let _ = options.write.compression.setting().map_err(map_write_err)?;
-    let _ = options.rntuple.compression.setting().map_err(map_write_err)?;
+    validate_merge_options(options)?;
+
+    let (eff_write, eff_rntuple) = match options.target_compression {
+        TargetCompression::Inherit => {
+            let first_compress = inputs.with_file(0, |f| Ok(f.header().compress))?;
+            let inherited = compression_from_header(first_compress);
+            let mut w = options.write.clone();
+            w.compression = inherited;
+            let mut r = options.rntuple.clone();
+            r.compression = inherited;
+            (w, r)
+        }
+        TargetCompression::Fixed(c) => {
+            let mut w = options.write.clone();
+            w.compression = c;
+            (w, options.rntuple.clone())
+        }
+    };
 
     let (plan, objects_skipped) = build_merge_plan(inputs, options.unsupported_policy)?;
-    let mut fw = FileWriter::new(writer, file_name, &options.write).map_err(map_write_err)?;
+    let mut fw = FileWriter::new(writer, file_name, &eff_write).map_err(map_write_err)?;
     let mut report = MergeReport { files_merged: inputs.len(), objects_skipped, ..MergeReport::default() };
 
-    execute_dir_plan(inputs, &plan, "", &mut fw, options, &mut report)?;
+    execute_dir_plan(inputs, &plan, "", &mut fw, options, &eff_rntuple, &mut report)?;
 
     let out_writer = fw.finish().map_err(map_write_err)?;
     Ok((out_writer, report))
@@ -341,30 +648,32 @@ impl DirPlan {
     }
 }
 
-fn build_merge_plan<S: ByteSource>(
-    inputs: &[RootFile<S>],
+fn build_merge_plan<I: InputSet + ?Sized>(
+    inputs: &I,
     unsupported_policy: UnsupportedObjectPolicy,
 ) -> Result<(DirPlan, Vec<(String, String)>)> {
     let mut root = DirPlan::new(String::new());
     let mut total_dirs = 0usize;
     let mut skipped = Vec::new();
     let mut skipped_paths: HashMap<String, String> = HashMap::new();
-    for (file_idx, file) in inputs.iter().enumerate() {
-        let mut active_seeks = HashSet::new();
-        active_seeks.insert(file.header().begin);
-        collect_dir_keys(
-            file,
-            file_idx,
-            file.keys(),
-            "",
-            0,
-            unsupported_policy,
-            &mut active_seeks,
-            &mut total_dirs,
-            &mut skipped,
-            &mut skipped_paths,
-            &mut root,
-        )?;
+    for file_idx in 0..inputs.len() {
+        inputs.with_file(file_idx, |file| {
+            let mut active_seeks = HashSet::new();
+            active_seeks.insert(file.header().begin);
+            collect_dir_keys(
+                file,
+                file_idx,
+                file.keys(),
+                "",
+                0,
+                unsupported_policy,
+                &mut active_seeks,
+                &mut total_dirs,
+                &mut skipped,
+                &mut skipped_paths,
+                &mut root,
+            )
+        })?;
     }
     Ok((root, skipped))
 }
@@ -544,12 +853,40 @@ fn ensure_supported_kind(path: &str, class: &str, kind: ObjectKind) -> Result<()
     }
 }
 
-fn execute_dir_plan<S: ByteSource, W: Write + Seek>(
-    inputs: &[RootFile<S>],
+fn tree_matches_pattern(full_path: &str, key_name: &str, pattern: &str) -> bool {
+    let pat = pattern.trim_matches('/');
+    if pat.is_empty() {
+        return false;
+    }
+    if pat.contains('/') {
+        pat == full_path
+    } else {
+        pat == full_path || pat == key_name
+    }
+}
+
+fn should_merge_tree(full_path: &str, key_name: &str, options: &MergeOptions) -> bool {
+    if options.skip_trees {
+        return false;
+    }
+    if !options.include_trees.is_empty()
+        && !options.include_trees.iter().any(|p| tree_matches_pattern(full_path, key_name, p))
+    {
+        return false;
+    }
+    if options.exclude_trees.iter().any(|p| tree_matches_pattern(full_path, key_name, p)) {
+        return false;
+    }
+    true
+}
+
+fn execute_dir_plan<I: InputSet + ?Sized, W: Write + Seek>(
+    inputs: &I,
     plan: &DirPlan,
     dir_path: &str,
     fw: &mut FileWriter<W>,
     options: &MergeOptions,
+    eff_rntuple: &RNTupleWriteOptions,
     report: &mut MergeReport,
 ) -> Result<()> {
     for entry in &plan.entries {
@@ -558,7 +895,7 @@ fn execute_dir_plan<S: ByteSource, W: Write + Seek>(
                 let sub_path = join_path(dir_path, &sub.name);
                 fw.mkdir(&sub_path).map_err(map_write_err)?;
                 report.directories_created += 1;
-                execute_dir_plan(inputs, sub, &sub_path, fw, options, report)?;
+                execute_dir_plan(inputs, sub, &sub_path, fw, options, eff_rntuple, report)?;
             }
             DirEntryPlan::Obj(obj) => {
                 let full_path = join_path(dir_path, &obj.name);
@@ -580,7 +917,7 @@ fn execute_dir_plan<S: ByteSource, W: Write + Seek>(
                         report.objects_merged += 1;
                     }
                     ObjectKind::Parameter => {
-                        merge_parameters(inputs, dir_path, &full_path, &obj.name, &obj.sources, options, fw)?;
+                        merge_parameters(inputs, dir_path, &full_path, &obj.name, &obj.sources, fw)?;
                         report.objects_merged += 1;
                     }
                     ObjectKind::ObjString => {
@@ -592,17 +929,29 @@ fn execute_dir_plan<S: ByteSource, W: Write + Seek>(
                         report.objects_merged += 1;
                     }
                     ObjectKind::Tree => {
-                        let fast = merge_trees(inputs, dir_path, &full_path, &obj.name, &obj.sources, options, fw)?;
-                        report.trees_merged += 1;
-                        if fast {
-                            report.trees_fast_copied += 1;
-                        } else {
-                            report.trees_reencoded += 1;
+                        if !should_merge_tree(&full_path, &obj.name, options) {
+                            continue;
+                        }
+                        match merge_trees(inputs, dir_path, &full_path, &obj.name, &obj.sources, options, fw)? {
+                            TreeMergeResult::FastCopied => {
+                                report.trees_merged += 1;
+                                report.trees_fast_copied += 1;
+                            }
+                            TreeMergeResult::Reencoded => {
+                                report.trees_merged += 1;
+                                report.trees_reencoded += 1;
+                            }
+                            TreeMergeResult::Skipped => {
+                                report.objects_skipped.push((full_path, obj.first_class.clone()));
+                            }
                         }
                     }
                     ObjectKind::RNTuple => {
-                        merge_rntuples(inputs, dir_path, &full_path, &obj.name, &obj.sources, options, fw)?;
-                        report.rntuples_merged += 1;
+                        if merge_rntuples(inputs, dir_path, &full_path, &obj.name, &obj.sources, options, eff_rntuple, fw)? {
+                            report.rntuples_merged += 1;
+                        } else {
+                            report.objects_skipped.push((full_path, obj.first_class.clone()));
+                        }
                     }
                     _ => {
                         return Err(Error::Unsupported(format!(
@@ -652,11 +1001,239 @@ fn check_axis_compat(path: &str, axis_name: &str, expected: &ReadAxis, got: &Rea
 }
 
 // ---------------------------------------------------------------------------
-// Histograms (TH1 / TH2 / TH3)
+// Histograms (TH1 / TH2 / TH3) — streaming running fold
 // ---------------------------------------------------------------------------
 
-fn merge_histograms<S: ByteSource, W: Write + Seek>(
-    inputs: &[RootFile<S>],
+fn hist_classes_compatible(first: &str, other: &str) -> bool {
+    first == other
+        || matches!(
+            (first, other),
+            ("TH1F", "TH1D")
+                | ("TH1D", "TH1F")
+                | ("TH2F", "TH2D")
+                | ("TH2D", "TH2F")
+                | ("TH3F", "TH3D")
+                | ("TH3D", "TH3F")
+        )
+}
+
+struct HistAccum {
+    dim: usize,
+    first_class: String,
+    axes: Vec<ReadAxis>,
+    template: WriteHistogram,
+    cells: usize,
+    contents: Vec<f64>,
+    sumw2: Vec<f64>,
+    /// Running `sum(|c[i]|)` maintained while `has_sumw2 == false` so late `fSumw2` promotion
+    /// stays exact even when signed bin weights cancelled across earlier inputs.
+    sum_abs_contents: Vec<f64>,
+    has_sumw2: bool,
+    entries: f64,
+    stats: Vec<f64>,
+}
+
+impl HistAccum {
+    fn from_first(full_path: &str, first: &AnyHistogram) -> Result<Self> {
+        let dim = first.dimension();
+        let (first_class, axes, template, cells, stats_len) = match first {
+            AnyHistogram::One(h) => {
+                let class = HistogramClass::from_name(&h.class_name)
+                    .filter(|c| c.dimension() == 1)
+                    .ok_or_else(|| {
+                        Error::Unsupported(format!("path {full_path:?}: unsupported histogram class {}", h.class_name))
+                    })?;
+                let mut tmpl = WriteHistogram::from(h);
+                tmpl.class = class;
+                (h.class_name.clone(), vec![h.x_axis.clone()], tmpl, h.contents.len(), 4usize)
+            }
+            AnyHistogram::Two(h) => {
+                let class = HistogramClass::from_name(&h.class_name)
+                    .filter(|c| c.dimension() == 2)
+                    .ok_or_else(|| {
+                        Error::Unsupported(format!("path {full_path:?}: unsupported histogram class {}", h.class_name))
+                    })?;
+                let mut tmpl = WriteHistogram::from(h);
+                tmpl.class = class;
+                (
+                    h.class_name.clone(),
+                    vec![h.x_axis.clone(), h.y_axis.clone()],
+                    tmpl,
+                    h.contents.len(),
+                    7usize,
+                )
+            }
+            AnyHistogram::Three(h) => {
+                let class = HistogramClass::from_name(&h.class_name)
+                    .filter(|c| c.dimension() == 3)
+                    .ok_or_else(|| {
+                        Error::Unsupported(format!("path {full_path:?}: unsupported histogram class {}", h.class_name))
+                    })?;
+                let mut tmpl = WriteHistogram::from(h);
+                tmpl.class = class;
+                (
+                    h.class_name.clone(),
+                    vec![h.x_axis.clone(), h.y_axis.clone(), h.z_axis.clone()],
+                    tmpl,
+                    h.contents.len(),
+                    11usize,
+                )
+            }
+        };
+        let mut acc = HistAccum {
+            dim,
+            first_class,
+            axes,
+            template,
+            cells,
+            contents: vec![0.0; cells],
+            sumw2: Vec::new(),
+            sum_abs_contents: vec![0.0; cells],
+            has_sumw2: false,
+            entries: 0.0,
+            stats: vec![0.0; stats_len],
+        };
+        acc.add(full_path, first)?;
+        Ok(acc)
+    }
+
+    fn add(&mut self, full_path: &str, h: &AnyHistogram) -> Result<()> {
+        if h.dimension() != self.dim {
+            return Err(Error::Unsupported(format!(
+                "path {full_path:?}: histogram dimension mismatch ({}D vs {}D)",
+                self.dim,
+                h.dimension()
+            )));
+        }
+        let (c, s, entries, hs) = match h {
+            AnyHistogram::One(h1) => {
+                if !hist_classes_compatible(&self.first_class, &h1.class_name) {
+                    return Err(Error::Unsupported(format!(
+                        "path {full_path:?}: histogram class mismatch across files ({} vs {})",
+                        self.first_class, h1.class_name
+                    )));
+                }
+                check_axis_compat(full_path, "x", &self.axes[0], &h1.x_axis)?;
+                let hs = h1_stats(h1);
+                (h1.contents.as_slice(), h1.sumw2.as_slice(), h1.entries, hs)
+            }
+            AnyHistogram::Two(h2) => {
+                if !hist_classes_compatible(&self.first_class, &h2.class_name) {
+                    return Err(Error::Unsupported(format!(
+                        "path {full_path:?}: histogram class mismatch across files ({} vs {})",
+                        self.first_class, h2.class_name
+                    )));
+                }
+                check_axis_compat(full_path, "x", &self.axes[0], &h2.x_axis)?;
+                check_axis_compat(full_path, "y", &self.axes[1], &h2.y_axis)?;
+                let hs = h2_stats(h2);
+                (h2.contents.as_slice(), h2.sumw2.as_slice(), h2.entries, hs)
+            }
+            AnyHistogram::Three(h3) => {
+                if !hist_classes_compatible(&self.first_class, &h3.class_name) {
+                    return Err(Error::Unsupported(format!(
+                        "path {full_path:?}: histogram class mismatch across files ({} vs {})",
+                        self.first_class, h3.class_name
+                    )));
+                }
+                check_axis_compat(full_path, "x", &self.axes[0], &h3.x_axis)?;
+                check_axis_compat(full_path, "y", &self.axes[1], &h3.y_axis)?;
+                check_axis_compat(full_path, "z", &self.axes[2], &h3.z_axis)?;
+                let hs = h3_stats(h3);
+                (h3.contents.as_slice(), h3.sumw2.as_slice(), h3.entries, hs)
+            }
+        };
+        if c.len() != self.cells {
+            return Err(Error::Unsupported(format!(
+                "path {full_path:?}: histogram cell count mismatch ({} vs {})",
+                self.cells,
+                c.len()
+            )));
+        }
+        if !s.is_empty() && s.len() != self.cells {
+            return Err(Error::Unsupported(format!(
+                "path {full_path:?}: histogram sumw2 length {} disagrees with {} cells",
+                s.len(),
+                self.cells
+            )));
+        }
+        for (dst, &val) in self.contents.iter_mut().zip(c) {
+            *dst += val;
+        }
+        if !self.has_sumw2 {
+            if !s.is_empty() {
+                self.has_sumw2 = true;
+                self.sumw2 = std::mem::take(&mut self.sum_abs_contents);
+                for (dst, &val) in self.sumw2.iter_mut().zip(s) {
+                    *dst += val;
+                }
+            } else {
+                for (dst, &val) in self.sum_abs_contents.iter_mut().zip(c) {
+                    *dst += val.abs();
+                }
+            }
+        } else if s.is_empty() {
+            for (dst, &val) in self.sumw2.iter_mut().zip(c) {
+                *dst += val.abs();
+            }
+        } else {
+            for (dst, &val) in self.sumw2.iter_mut().zip(s) {
+                *dst += val;
+            }
+        }
+        self.entries += entries;
+        for (dst, val) in self.stats.iter_mut().zip(hs) {
+            *dst += val;
+        }
+        Ok(())
+    }
+
+    fn finish(mut self) -> WriteHistogram {
+        self.template.contents = self.contents;
+        self.template.sumw2 = if self.has_sumw2 { self.sumw2 } else { Vec::new() };
+        self.template.entries = Some(self.entries);
+        self.template.stats = Some(self.stats);
+        self.template
+    }
+}
+
+fn h1_stats(h: &Histogram1D) -> Vec<f64> {
+    // Only recompute from bin centers when BOTH tsumw and tsumw2 are zero (SetBinContent without Fill);
+    // signed MC weights that cancel to tsumw == 0 keep tsumw2 > 0 and must preserve their stored stats.
+    if h.tsumw == 0.0 && h.tsumw2 == 0.0 && h.entries > 0.0 {
+        let mut wh = WriteHistogram::from(h);
+        wh.stats = None;
+        wh.statistics().1
+    } else {
+        vec![h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2]
+    }
+}
+
+fn h2_stats(h: &Histogram2D) -> Vec<f64> {
+    if h.tsumw == 0.0 && h.tsumw2 == 0.0 && h.entries > 0.0 {
+        let mut wh = WriteHistogram::from(h);
+        wh.stats = None;
+        wh.statistics().1
+    } else {
+        vec![h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2, h.tsumwy, h.tsumwy2, h.tsumwxy]
+    }
+}
+
+fn h3_stats(h: &Histogram3D) -> Vec<f64> {
+    if h.tsumw == 0.0 && h.tsumw2 == 0.0 && h.entries > 0.0 {
+        let mut wh = WriteHistogram::from(h);
+        wh.stats = None;
+        wh.statistics().1
+    } else {
+        vec![
+            h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2, h.tsumwy, h.tsumwy2, h.tsumwxy, h.tsumwz, h.tsumwz2, h.tsumwxz,
+            h.tsumwyz,
+        ]
+    }
+}
+
+fn merge_histograms<I: InputSet + ?Sized, W: Write + Seek>(
+    inputs: &I,
     dir_path: &str,
     full_path: &str,
     key_name: &str,
@@ -664,295 +1241,133 @@ fn merge_histograms<S: ByteSource, W: Write + Seek>(
     sources: &[(usize, Key)],
     fw: &mut FileWriter<W>,
 ) -> Result<()> {
-    let mut hists = Vec::with_capacity(sources.len());
+    let mut acc: Option<HistAccum> = None;
     for (file_idx, key) in sources {
-        let h = inputs[*file_idx].any_histogram(key)?;
+        let h = inputs.with_file(*file_idx, |f| f.any_histogram(key))?;
         if h.dimension() != dimension {
             return Err(Error::Unsupported(format!(
                 "path {full_path:?}: histogram dimension mismatch ({dimension} vs {})",
                 h.dimension()
             )));
         }
-        hists.push(h);
+        match &mut acc {
+            None => acc = Some(HistAccum::from_first(full_path, &h)?),
+            Some(a) => a.add(full_path, &h)?,
+        }
     }
-    let mut merged = merge_any_histograms(full_path, &hists)?;
+    let mut merged = acc.expect("sources is non-empty").finish();
     merged.name = key_name.to_string();
     fw.add_histogram(dir_path, &merged).map_err(map_write_err)
 }
 
-fn merge_any_histograms(full_path: &str, hists: &[AnyHistogram]) -> Result<WriteHistogram> {
-    match &hists[0] {
-        AnyHistogram::One(first) => {
-            let mut list = Vec::with_capacity(hists.len());
-            for h in hists {
-                match h {
-                    AnyHistogram::One(h1) => list.push(h1),
-                    other => {
-                        return Err(Error::Unsupported(format!(
-                            "path {full_path:?}: histogram dimension mismatch (1D vs {}D)",
-                            other.dimension()
-                        )));
-                    }
-                }
-            }
-            merge_h1_slice(full_path, first, &list)
-        }
-        AnyHistogram::Two(first) => {
-            let mut list = Vec::with_capacity(hists.len());
-            for h in hists {
-                match h {
-                    AnyHistogram::Two(h2) => list.push(h2),
-                    other => {
-                        return Err(Error::Unsupported(format!(
-                            "path {full_path:?}: histogram dimension mismatch (2D vs {}D)",
-                            other.dimension()
-                        )));
-                    }
-                }
-            }
-            merge_h2_slice(full_path, first, &list)
-        }
-        AnyHistogram::Three(first) => {
-            let mut list = Vec::with_capacity(hists.len());
-            for h in hists {
-                match h {
-                    AnyHistogram::Three(h3) => list.push(h3),
-                    other => {
-                        return Err(Error::Unsupported(format!(
-                            "path {full_path:?}: histogram dimension mismatch (3D vs {}D)",
-                            other.dimension()
-                        )));
-                    }
-                }
-            }
-            merge_h3_slice(full_path, first, &list)
-        }
-    }
-}
+// ---------------------------------------------------------------------------
+// Profiles (TProfile / TProfile2D / TProfile3D) — streaming running fold
+// ---------------------------------------------------------------------------
 
-fn merge_hist_cells_and_sumw2(
-    full_path: &str,
+struct ProfileBinsAccum {
     cells: usize,
-    all_contents: &[&[f64]],
-    all_sumw2: &[&[f64]],
-) -> Result<(Vec<f64>, Vec<f64>)> {
-    let mut contents = vec![0.0; cells];
-    let any_sumw2 = all_sumw2.iter().any(|s| !s.is_empty());
-    let mut sumw2 = if any_sumw2 { vec![0.0; cells] } else { Vec::new() };
-    for (&c, &s) in all_contents.iter().zip(all_sumw2) {
-        if c.len() != cells {
-            return Err(Error::Unsupported(format!(
-                "path {full_path:?}: histogram cell count mismatch ({cells} vs {})",
-                c.len()
-            )));
-        }
-        if !s.is_empty() && s.len() != cells {
-            return Err(Error::Unsupported(format!(
-                "path {full_path:?}: histogram sumw2 length {} disagrees with {cells} cells",
-                s.len()
-            )));
-        }
-        for i in 0..cells {
-            contents[i] += c[i];
-        }
-        if any_sumw2 {
-            if s.is_empty() {
-                for i in 0..cells {
-                    sumw2[i] += c[i].abs();
-                }
-            } else {
-                for i in 0..cells {
-                    sumw2[i] += s[i];
-                }
-            }
-        }
-    }
-    Ok((contents, sumw2))
-}
-
-fn merge_h1_slice(full_path: &str, first: &Histogram1D, list: &[&Histogram1D]) -> Result<WriteHistogram> {
-    let class = HistogramClass::from_name(&first.class_name)
-        .filter(|c| c.dimension() == 1)
-        .ok_or_else(|| Error::Unsupported(format!("path {full_path:?}: unsupported histogram class {}", first.class_name)))?;
-    for h in &list[1..] {
-        if h.class_name != first.class_name {
-            return Err(Error::Unsupported(format!(
-                "path {full_path:?}: histogram class mismatch across files ({} vs {})",
-                first.class_name, h.class_name
-            )));
-        }
-        check_axis_compat(full_path, "x", &first.x_axis, &h.x_axis)?;
-    }
-    let contents_refs: Vec<&[f64]> = list.iter().map(|h| h.contents.as_slice()).collect();
-    let sumw2_refs: Vec<&[f64]> = list.iter().map(|h| h.sumw2.as_slice()).collect();
-    let (contents, sumw2) = merge_hist_cells_and_sumw2(full_path, first.contents.len(), &contents_refs, &sumw2_refs)?;
-    let mut stats = [0.0f64; 4];
-    let mut entries = 0.0f64;
-    for h in list {
-        entries += h.entries;
-        let hs = if h.tsumw == 0.0 && h.entries > 0.0 {
-            let mut wh = WriteHistogram::from(*h);
-            wh.stats = None;
-            wh.statistics().1
-        } else {
-            vec![h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2]
-        };
-        for (dst, val) in stats.iter_mut().zip(hs) {
-            *dst += val;
-        }
-    }
-    let mut out = WriteHistogram::from(first);
-    out.class = class;
-    out.contents = contents;
-    out.sumw2 = sumw2;
-    out.entries = Some(entries);
-    out.stats = Some(stats.to_vec());
-    Ok(out)
-}
-
-fn merge_h2_slice(full_path: &str, first: &Histogram2D, list: &[&Histogram2D]) -> Result<WriteHistogram> {
-    let class = HistogramClass::from_name(&first.class_name)
-        .filter(|c| c.dimension() == 2)
-        .ok_or_else(|| Error::Unsupported(format!("path {full_path:?}: unsupported histogram class {}", first.class_name)))?;
-    for h in &list[1..] {
-        if h.class_name != first.class_name {
-            return Err(Error::Unsupported(format!(
-                "path {full_path:?}: histogram class mismatch across files ({} vs {})",
-                first.class_name, h.class_name
-            )));
-        }
-        check_axis_compat(full_path, "x", &first.x_axis, &h.x_axis)?;
-        check_axis_compat(full_path, "y", &first.y_axis, &h.y_axis)?;
-    }
-    let contents_refs: Vec<&[f64]> = list.iter().map(|h| h.contents.as_slice()).collect();
-    let sumw2_refs: Vec<&[f64]> = list.iter().map(|h| h.sumw2.as_slice()).collect();
-    let (contents, sumw2) = merge_hist_cells_and_sumw2(full_path, first.contents.len(), &contents_refs, &sumw2_refs)?;
-    let mut stats = [0.0f64; 7];
-    let mut entries = 0.0f64;
-    for h in list {
-        entries += h.entries;
-        let hs = if h.tsumw == 0.0 && h.entries > 0.0 {
-            let mut wh = WriteHistogram::from(*h);
-            wh.stats = None;
-            wh.statistics().1
-        } else {
-            vec![h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2, h.tsumwy, h.tsumwy2, h.tsumwxy]
-        };
-        for (dst, val) in stats.iter_mut().zip(hs) {
-            *dst += val;
-        }
-    }
-    let mut out = WriteHistogram::from(first);
-    out.class = class;
-    out.contents = contents;
-    out.sumw2 = sumw2;
-    out.entries = Some(entries);
-    out.stats = Some(stats.to_vec());
-    Ok(out)
-}
-
-fn merge_h3_slice(full_path: &str, first: &Histogram3D, list: &[&Histogram3D]) -> Result<WriteHistogram> {
-    let class = HistogramClass::from_name(&first.class_name)
-        .filter(|c| c.dimension() == 3)
-        .ok_or_else(|| Error::Unsupported(format!("path {full_path:?}: unsupported histogram class {}", first.class_name)))?;
-    for h in &list[1..] {
-        if h.class_name != first.class_name {
-            return Err(Error::Unsupported(format!(
-                "path {full_path:?}: histogram class mismatch across files ({} vs {})",
-                first.class_name, h.class_name
-            )));
-        }
-        check_axis_compat(full_path, "x", &first.x_axis, &h.x_axis)?;
-        check_axis_compat(full_path, "y", &first.y_axis, &h.y_axis)?;
-        check_axis_compat(full_path, "z", &first.z_axis, &h.z_axis)?;
-    }
-    let contents_refs: Vec<&[f64]> = list.iter().map(|h| h.contents.as_slice()).collect();
-    let sumw2_refs: Vec<&[f64]> = list.iter().map(|h| h.sumw2.as_slice()).collect();
-    let (contents, sumw2) = merge_hist_cells_and_sumw2(full_path, first.contents.len(), &contents_refs, &sumw2_refs)?;
-    let mut stats = [0.0f64; 11];
-    let mut entries = 0.0f64;
-    for h in list {
-        entries += h.entries;
-        let hs = if h.tsumw == 0.0 && h.entries > 0.0 {
-            let mut wh = WriteHistogram::from(*h);
-            wh.stats = None;
-            wh.statistics().1
-        } else {
-            vec![
-                h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2, h.tsumwy, h.tsumwy2, h.tsumwxy, h.tsumwz, h.tsumwz2,
-                h.tsumwxz, h.tsumwyz,
-            ]
-        };
-        for (dst, val) in stats.iter_mut().zip(hs) {
-            *dst += val;
-        }
-    }
-    let mut out = WriteHistogram::from(first);
-    out.class = class;
-    out.contents = contents;
-    out.sumw2 = sumw2;
-    out.entries = Some(entries);
-    out.stats = Some(stats.to_vec());
-    Ok(out)
-}
-
-// ---------------------------------------------------------------------------
-// Profiles (TProfile / TProfile2D / TProfile3D)
-// ---------------------------------------------------------------------------
-
-struct MergedProfileBins {
+    error_mode: crate::profile::ProfileErrorMode,
     sum_wy: Vec<f64>,
     sum_wy2: Vec<f64>,
     bin_entries: Vec<f64>,
     bin_sumw2: Vec<f64>,
+    has_bin_sumw2: bool,
 }
 
-fn merge_profile_bins(
-    full_path: &str,
-    cells: usize,
-    bins: &[&crate::profile::ProfileBins],
-) -> Result<MergedProfileBins> {
-    let first_mode = bins[0].error_mode;
-    let any_bin_sumw2 = bins.iter().any(|b| !b.bin_sumw2.is_empty());
-    let mut sum_wy = vec![0.0; cells];
-    let mut sum_wy2 = vec![0.0; cells];
-    let mut bin_entries = vec![0.0; cells];
-    let mut bin_sumw2 = if any_bin_sumw2 { vec![0.0; cells] } else { Vec::new() };
-    for b in bins {
-        if b.error_mode != first_mode {
+impl ProfileBinsAccum {
+    fn from_first(full_path: &str, b: &ProfileBins) -> Result<Self> {
+        let cells = b.sum_wy.len();
+        let mut acc = ProfileBinsAccum {
+            cells,
+            error_mode: b.error_mode,
+            sum_wy: vec![0.0; cells],
+            sum_wy2: vec![0.0; cells],
+            bin_entries: vec![0.0; cells],
+            bin_sumw2: Vec::new(),
+            has_bin_sumw2: false,
+        };
+        acc.add(full_path, b)?;
+        Ok(acc)
+    }
+
+    fn add(&mut self, full_path: &str, b: &ProfileBins) -> Result<()> {
+        if b.error_mode != self.error_mode {
             return Err(Error::Unsupported(format!(
                 "path {full_path:?}: profile error mode mismatch ({:?} vs {:?})",
-                first_mode, b.error_mode
+                self.error_mode, b.error_mode
             )));
         }
-        if b.sum_wy.len() != cells || b.sum_wy2.len() != cells || b.bin_entries.len() != cells {
+        if b.sum_wy.len() != self.cells || b.sum_wy2.len() != self.cells || b.bin_entries.len() != self.cells {
             return Err(Error::Unsupported(format!(
                 "path {full_path:?}: profile cell count mismatch across files"
             )));
         }
-        if !b.bin_sumw2.is_empty() && b.bin_sumw2.len() != cells {
+        if !b.bin_sumw2.is_empty() && b.bin_sumw2.len() != self.cells {
             return Err(Error::Unsupported(format!(
-                "path {full_path:?}: profile bin_sumw2 length {} disagrees with {cells} cells",
-                b.bin_sumw2.len()
+                "path {full_path:?}: profile bin_sumw2 length {} disagrees with {} cells",
+                b.bin_sumw2.len(),
+                self.cells
             )));
         }
-        for i in 0..cells {
-            sum_wy[i] += b.sum_wy[i];
-            sum_wy2[i] += b.sum_wy2[i];
-            bin_entries[i] += b.bin_entries[i];
+        if !self.has_bin_sumw2 && !b.bin_sumw2.is_empty() {
+            // Promote all previously accumulated unweighted profiles using their summed bin_entries
+            // BEFORE adding the current profile's bin_entries.
+            self.has_bin_sumw2 = true;
+            self.bin_sumw2 = self.bin_entries.clone();
         }
-        if any_bin_sumw2 {
+        for i in 0..self.cells {
+            self.sum_wy[i] += b.sum_wy[i];
+            self.sum_wy2[i] += b.sum_wy2[i];
+            self.bin_entries[i] += b.bin_entries[i];
+        }
+        if self.has_bin_sumw2 {
             let src = if b.bin_sumw2.is_empty() { &b.bin_entries } else { &b.bin_sumw2 };
-            for (dst, &val) in bin_sumw2.iter_mut().zip(src) {
+            for (dst, &val) in self.bin_sumw2.iter_mut().zip(src) {
                 *dst += val;
             }
         }
+        Ok(())
     }
-    Ok(MergedProfileBins { sum_wy, sum_wy2, bin_entries, bin_sumw2 })
 }
 
-fn merge_profiles<S: ByteSource, W: Write + Seek>(
-    inputs: &[RootFile<S>],
+fn p1_stats(p: &ReadProfile) -> Vec<f64> {
+    let h = &p.histogram;
+    if h.tsumw == 0.0 && h.tsumw2 == 0.0 && h.entries > 0.0 {
+        let mut wp = WriteProfile::from(p);
+        wp.histogram.stats = None;
+        wp.statistics().1
+    } else {
+        vec![h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2, p.tsumwy, p.tsumwy2]
+    }
+}
+
+fn p2_stats(p: &ReadProfile2D) -> Vec<f64> {
+    let h = &p.histogram;
+    if h.tsumw == 0.0 && h.tsumw2 == 0.0 && h.entries > 0.0 {
+        let mut wp = WriteProfile::from(p);
+        wp.histogram.stats = None;
+        wp.statistics().1
+    } else {
+        vec![h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2, h.tsumwy, h.tsumwy2, h.tsumwxy, p.tsumwz, p.tsumwz2]
+    }
+}
+
+fn p3_stats(p: &ReadProfile3D) -> Vec<f64> {
+    let h = &p.histogram;
+    if h.tsumw == 0.0 && h.tsumw2 == 0.0 && h.entries > 0.0 {
+        let mut wp = WriteProfile::from(p);
+        wp.histogram.stats = None;
+        wp.statistics().1
+    } else {
+        vec![
+            h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2, h.tsumwy, h.tsumwy2, h.tsumwxy, h.tsumwz, h.tsumwz2, h.tsumwxz,
+            h.tsumwyz, p.tsumwt, p.tsumwt2,
+        ]
+    }
+}
+
+fn merge_profiles<I: InputSet + ?Sized, W: Write + Seek>(
+    inputs: &I,
     dir_path: &str,
     full_path: &str,
     key_name: &str,
@@ -962,135 +1377,117 @@ fn merge_profiles<S: ByteSource, W: Write + Seek>(
 ) -> Result<()> {
     let mut merged = match dimension {
         1 => {
-            let mut list: Vec<ReadProfile> = Vec::with_capacity(sources.len());
-            for (fi, key) in sources {
-                list.push(inputs[*fi].profile(key)?);
+            let first = inputs.with_file(sources[0].0, |f| f.profile(&sources[0].1))?;
+            let x_axis = first.histogram.x_axis.clone();
+            let (y_min, y_max) = (first.y_min, first.y_max);
+            let mut mb = ProfileBinsAccum::from_first(full_path, &first.bins)?;
+            let mut entries = first.histogram.entries;
+            let mut stats = [0.0f64; 6];
+            for (dst, val) in stats.iter_mut().zip(p1_stats(&first)) {
+                *dst += val;
             }
-            let first = &list[0];
-            for p in &list[1..] {
-                check_axis_compat(full_path, "x", &first.histogram.x_axis, &p.histogram.x_axis)?;
-                if !f64_eq(first.y_min, p.y_min) || !f64_eq(first.y_max, p.y_max) {
+            let mut out = WriteProfile::from(&first);
+            drop(first);
+
+            for (fi, key) in &sources[1..] {
+                let p = inputs.with_file(*fi, |f| f.profile(key))?;
+                check_axis_compat(full_path, "x", &x_axis, &p.histogram.x_axis)?;
+                if !f64_eq(y_min, p.y_min) || !f64_eq(y_max, p.y_max) {
                     return Err(Error::Unsupported(format!(
-                        "path {full_path:?}: TProfile y range mismatch ([{}, {}] vs [{}, {}])",
-                        first.y_min, first.y_max, p.y_min, p.y_max
+                        "path {full_path:?}: TProfile y range mismatch ([{y_min}, {y_max}] vs [{}, {}])",
+                        p.y_min, p.y_max
                     )));
                 }
-            }
-            let bins_refs: Vec<_> = list.iter().map(|p| &p.bins).collect();
-            let mb = merge_profile_bins(full_path, first.bins.sum_wy.len(), &bins_refs)?;
-            let mut stats = [0.0f64; 6];
-            let mut entries = 0.0f64;
-            for p in &list {
-                let h = &p.histogram;
-                entries += h.entries;
-                let ps = if h.tsumw == 0.0 && h.entries > 0.0 {
-                    let mut wp = WriteProfile::from(p);
-                    wp.histogram.stats = None;
-                    wp.statistics().1
-                } else {
-                    vec![h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2, p.tsumwy, p.tsumwy2]
-                };
-                for (dst, val) in stats.iter_mut().zip(ps) {
+                mb.add(full_path, &p.bins)?;
+                entries += p.histogram.entries;
+                for (dst, val) in stats.iter_mut().zip(p1_stats(&p)) {
                     *dst += val;
                 }
             }
-            let mut out = WriteProfile::from(first);
             out.histogram.contents = mb.sum_wy;
             out.histogram.sumw2 = mb.sum_wy2;
             out.histogram.entries = Some(entries);
             out.histogram.stats = Some(stats.to_vec());
             out.bin_entries = mb.bin_entries;
-            out.bin_sumw2 = mb.bin_sumw2;
+            out.bin_sumw2 = if mb.has_bin_sumw2 { mb.bin_sumw2 } else { Vec::new() };
             out
         }
         2 => {
-            let mut list: Vec<ReadProfile2D> = Vec::with_capacity(sources.len());
-            for (fi, key) in sources {
-                list.push(inputs[*fi].profile2d(key)?);
+            let first = inputs.with_file(sources[0].0, |f| f.profile2d(&sources[0].1))?;
+            let x_axis = first.histogram.x_axis.clone();
+            let y_axis = first.histogram.y_axis.clone();
+            let (z_min, z_max) = (first.z_min, first.z_max);
+            let mut mb = ProfileBinsAccum::from_first(full_path, &first.bins)?;
+            let mut entries = first.histogram.entries;
+            let mut stats = [0.0f64; 9];
+            for (dst, val) in stats.iter_mut().zip(p2_stats(&first)) {
+                *dst += val;
             }
-            let first = &list[0];
-            for p in &list[1..] {
-                check_axis_compat(full_path, "x", &first.histogram.x_axis, &p.histogram.x_axis)?;
-                check_axis_compat(full_path, "y", &first.histogram.y_axis, &p.histogram.y_axis)?;
-                if !f64_eq(first.z_min, p.z_min) || !f64_eq(first.z_max, p.z_max) {
+            let mut out = WriteProfile::from(&first);
+            drop(first);
+
+            for (fi, key) in &sources[1..] {
+                let p = inputs.with_file(*fi, |f| f.profile2d(key))?;
+                check_axis_compat(full_path, "x", &x_axis, &p.histogram.x_axis)?;
+                check_axis_compat(full_path, "y", &y_axis, &p.histogram.y_axis)?;
+                if !f64_eq(z_min, p.z_min) || !f64_eq(z_max, p.z_max) {
                     return Err(Error::Unsupported(format!(
-                        "path {full_path:?}: TProfile2D z range mismatch ([{}, {}] vs [{}, {}])",
-                        first.z_min, first.z_max, p.z_min, p.z_max
+                        "path {full_path:?}: TProfile2D z range mismatch ([{z_min}, {z_max}] vs [{}, {}])",
+                        p.z_min, p.z_max
                     )));
                 }
-            }
-            let bins_refs: Vec<_> = list.iter().map(|p| &p.bins).collect();
-            let mb = merge_profile_bins(full_path, first.bins.sum_wy.len(), &bins_refs)?;
-            let mut stats = [0.0f64; 9];
-            let mut entries = 0.0f64;
-            for p in &list {
-                let h = &p.histogram;
-                entries += h.entries;
-                let ps = if h.tsumw == 0.0 && h.entries > 0.0 {
-                    let mut wp = WriteProfile::from(p);
-                    wp.histogram.stats = None;
-                    wp.statistics().1
-                } else {
-                    vec![h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2, h.tsumwy, h.tsumwy2, h.tsumwxy, p.tsumwz, p.tsumwz2]
-                };
-                for (dst, val) in stats.iter_mut().zip(ps) {
+                mb.add(full_path, &p.bins)?;
+                entries += p.histogram.entries;
+                for (dst, val) in stats.iter_mut().zip(p2_stats(&p)) {
                     *dst += val;
                 }
             }
-            let mut out = WriteProfile::from(first);
             out.histogram.contents = mb.sum_wy;
             out.histogram.sumw2 = mb.sum_wy2;
             out.histogram.entries = Some(entries);
             out.histogram.stats = Some(stats.to_vec());
             out.bin_entries = mb.bin_entries;
-            out.bin_sumw2 = mb.bin_sumw2;
+            out.bin_sumw2 = if mb.has_bin_sumw2 { mb.bin_sumw2 } else { Vec::new() };
             out
         }
         3 => {
-            let mut list: Vec<ReadProfile3D> = Vec::with_capacity(sources.len());
-            for (fi, key) in sources {
-                list.push(inputs[*fi].profile3d(key)?);
+            let first = inputs.with_file(sources[0].0, |f| f.profile3d(&sources[0].1))?;
+            let x_axis = first.histogram.x_axis.clone();
+            let y_axis = first.histogram.y_axis.clone();
+            let z_axis = first.histogram.z_axis.clone();
+            let (t_min, t_max) = (first.t_min, first.t_max);
+            let mut mb = ProfileBinsAccum::from_first(full_path, &first.bins)?;
+            let mut entries = first.histogram.entries;
+            let mut stats = [0.0f64; 13];
+            for (dst, val) in stats.iter_mut().zip(p3_stats(&first)) {
+                *dst += val;
             }
-            let first = &list[0];
-            for p in &list[1..] {
-                check_axis_compat(full_path, "x", &first.histogram.x_axis, &p.histogram.x_axis)?;
-                check_axis_compat(full_path, "y", &first.histogram.y_axis, &p.histogram.y_axis)?;
-                check_axis_compat(full_path, "z", &first.histogram.z_axis, &p.histogram.z_axis)?;
-                if !f64_eq(first.t_min, p.t_min) || !f64_eq(first.t_max, p.t_max) {
+            let mut out = WriteProfile::from(&first);
+            drop(first);
+
+            for (fi, key) in &sources[1..] {
+                let p = inputs.with_file(*fi, |f| f.profile3d(key))?;
+                check_axis_compat(full_path, "x", &x_axis, &p.histogram.x_axis)?;
+                check_axis_compat(full_path, "y", &y_axis, &p.histogram.y_axis)?;
+                check_axis_compat(full_path, "z", &z_axis, &p.histogram.z_axis)?;
+                if !f64_eq(t_min, p.t_min) || !f64_eq(t_max, p.t_max) {
                     return Err(Error::Unsupported(format!(
-                        "path {full_path:?}: TProfile3D t range mismatch ([{}, {}] vs [{}, {}])",
-                        first.t_min, first.t_max, p.t_min, p.t_max
+                        "path {full_path:?}: TProfile3D t range mismatch ([{t_min}, {t_max}] vs [{}, {}])",
+                        p.t_min, p.t_max
                     )));
                 }
-            }
-            let bins_refs: Vec<_> = list.iter().map(|p| &p.bins).collect();
-            let mb = merge_profile_bins(full_path, first.bins.sum_wy.len(), &bins_refs)?;
-            let mut stats = [0.0f64; 13];
-            let mut entries = 0.0f64;
-            for p in &list {
-                let h = &p.histogram;
-                entries += h.entries;
-                let ps = if h.tsumw == 0.0 && h.entries > 0.0 {
-                    let mut wp = WriteProfile::from(p);
-                    wp.histogram.stats = None;
-                    wp.statistics().1
-                } else {
-                    vec![
-                        h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2, h.tsumwy, h.tsumwy2, h.tsumwxy, h.tsumwz,
-                        h.tsumwz2, h.tsumwxz, h.tsumwyz, p.tsumwt, p.tsumwt2,
-                    ]
-                };
-                for (dst, val) in stats.iter_mut().zip(ps) {
+                mb.add(full_path, &p.bins)?;
+                entries += p.histogram.entries;
+                for (dst, val) in stats.iter_mut().zip(p3_stats(&p)) {
                     *dst += val;
                 }
             }
-            let mut out = WriteProfile::from(first);
             out.histogram.contents = mb.sum_wy;
             out.histogram.sumw2 = mb.sum_wy2;
             out.histogram.entries = Some(entries);
             out.histogram.stats = Some(stats.to_vec());
             out.bin_entries = mb.bin_entries;
-            out.bin_sumw2 = mb.bin_sumw2;
+            out.bin_sumw2 = if mb.has_bin_sumw2 { mb.bin_sumw2 } else { Vec::new() };
             out
         }
         other => {
@@ -1104,27 +1501,30 @@ fn merge_profiles<S: ByteSource, W: Write + Seek>(
 }
 
 // ---------------------------------------------------------------------------
-// TEfficiency (1D / 2D / 3D)
+// TEfficiency (1D / 2D / 3D) — streaming running fold
 // ---------------------------------------------------------------------------
 
 fn beta_params_eq(a: &[(f64, f64)], b: &[(f64, f64)]) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(&(a1, b1), &(a2, b2))| f64_eq(a1, a2) && f64_eq(b1, b2))
 }
 
-fn merge_efficiencies<S: ByteSource, W: Write + Seek>(
-    inputs: &[RootFile<S>],
+fn merge_efficiencies<I: InputSet + ?Sized, W: Write + Seek>(
+    inputs: &I,
     dir_path: &str,
     full_path: &str,
     key_name: &str,
     sources: &[(usize, Key)],
     fw: &mut FileWriter<W>,
 ) -> Result<()> {
-    let mut effs: Vec<ReadEfficiency> = Vec::with_capacity(sources.len());
-    for (fi, key) in sources {
-        effs.push(inputs[*fi].efficiency(key)?);
-    }
-    let first = &effs[0];
-    for e in &effs[1..] {
+    let first: ReadEfficiency = inputs.with_file(sources[0].0, |f| f.efficiency(&sources[0].1))?;
+    let passed_label = format!("{full_path} (passed)");
+    let total_label = format!("{full_path} (total)");
+    let mut passed_acc = HistAccum::from_first(&passed_label, &first.passed)?;
+    let mut total_acc = HistAccum::from_first(&total_label, &first.total)?;
+    let mut out = WriteEfficiency::from(&first);
+
+    for (fi, key) in &sources[1..] {
+        let e = inputs.with_file(*fi, |f| f.efficiency(key))?;
         if e.statistic != first.statistic
             || !f64_eq(e.confidence_level, first.confidence_level)
             || !f64_eq(e.beta_alpha, first.beta_alpha)
@@ -1141,36 +1541,29 @@ fn merge_efficiencies<S: ByteSource, W: Write + Seek>(
                 "path {full_path:?}: incompatible TEfficiency settings across input files"
             )));
         }
+        passed_acc.add(&passed_label, &e.passed)?;
+        total_acc.add(&total_label, &e.total)?;
     }
-    let passed_list: Vec<AnyHistogram> = effs.iter().map(|e| e.passed.clone()).collect();
-    let total_list: Vec<AnyHistogram> = effs.iter().map(|e| e.total.clone()).collect();
-    let passed = merge_any_histograms(&format!("{full_path} (passed)"), &passed_list)?;
-    let total = merge_any_histograms(&format!("{full_path} (total)"), &total_list)?;
 
-    let mut out = WriteEfficiency::from(first);
     out.name = key_name.to_string();
-    out.passed = passed;
-    out.total = total;
+    out.passed = passed_acc.finish();
+    out.total = total_acc.finish();
     fw.add_efficiency(dir_path, &out).map_err(map_write_err)
 }
 
 // ---------------------------------------------------------------------------
-// Graphs (TGraph / TGraphErrors / TGraphAsymmErrors)
+// Graphs (TGraph / TGraphErrors / TGraphAsymmErrors) — streaming running fold
 // ---------------------------------------------------------------------------
 
-fn merge_graphs<S: ByteSource, W: Write + Seek>(
-    inputs: &[RootFile<S>],
+fn merge_graphs<I: InputSet + ?Sized, W: Write + Seek>(
+    inputs: &I,
     dir_path: &str,
     full_path: &str,
     key_name: &str,
     sources: &[(usize, Key)],
     fw: &mut FileWriter<W>,
 ) -> Result<()> {
-    let mut graphs: Vec<ReadGraph> = Vec::with_capacity(sources.len());
-    for (fi, key) in sources {
-        graphs.push(inputs[*fi].graph(key)?);
-    }
-    let first = &graphs[0];
+    let first: ReadGraph = inputs.with_file(sources[0].0, |f| f.graph(&sources[0].1))?;
     let class = match first.class_name.as_str() {
         "TGraph" => GraphClass::TGraph,
         "TGraphErrors" => GraphClass::TGraphErrors,
@@ -1181,67 +1574,98 @@ fn merge_graphs<S: ByteSource, W: Write + Seek>(
             )));
         }
     };
-    let mut total_pts = 0usize;
-    for g in &graphs {
-        if g.class_name != first.class_name {
-            return Err(Error::Unsupported(format!(
-                "path {full_path:?}: graph class mismatch across files ({} vs {})",
-                first.class_name, g.class_name
-            )));
-        }
-        total_pts = total_pts
-            .checked_add(g.x.len())
-            .filter(|&n| n <= i32::MAX as usize)
-            .ok_or_else(|| Error::Unsupported(format!("path {full_path:?}: merged graph point count overflows")))?;
-    }
     let arrays_per_pt = match class {
         GraphClass::TGraph => 2u64,
         GraphClass::TGraphErrors => 4u64,
         GraphClass::TGraphAsymmErrors => 6u64,
     };
-    let est_bytes = (total_pts as u64)
-        .checked_mul(8 * arrays_per_pt)
-        .and_then(|b| b.checked_add(1024))
-        .ok_or_else(|| Error::Unsupported(format!("path {full_path:?}: merged graph size overflows")))?;
-    if est_bytes > MAX_OBJECT_SIZE as u64 {
-        return Err(Error::Unsupported(format!(
-            "path {full_path:?}: merged graph would take ~{est_bytes} bytes, exceeding single-object limit {MAX_OBJECT_SIZE}"
-        )));
-    }
+    let first_class = first.class_name;
+    let first_title = first.title;
+    let first_min = first.minimum;
+    let first_max = first.maximum;
 
-    let mut x = Vec::with_capacity(total_pts);
-    let mut y = Vec::with_capacity(total_pts);
-    let err_cap = if class == GraphClass::TGraph { 0 } else { total_pts };
-    let mut ex_low = Vec::with_capacity(err_cap);
-    let mut ex_high = Vec::with_capacity(err_cap);
-    let mut ey_low = Vec::with_capacity(err_cap);
-    let mut ey_high = Vec::with_capacity(err_cap);
+    let mut total_pts = 0usize;
+    let mut x = Vec::new();
+    let mut y = Vec::new();
+    let mut ex_low = Vec::new();
+    let mut ex_high = Vec::new();
+    let mut ey_low = Vec::new();
+    let mut ey_high = Vec::new();
 
-    for g in &graphs {
-        x.extend_from_slice(&g.x);
-        y.extend_from_slice(&g.y);
-        if class != GraphClass::TGraph {
-            ex_low.extend_from_slice(&g.ex_low);
-            ex_high.extend_from_slice(&g.ex_high);
-            ey_low.extend_from_slice(&g.ey_low);
-            ey_high.extend_from_slice(&g.ey_high);
+    let mut append_graph = |g_class: &str,
+                            gx: &[f64],
+                            gy: &[f64],
+                            gex_lo: &[f64],
+                            gex_hi: &[f64],
+                            gey_lo: &[f64],
+                            gey_hi: &[f64]|
+     -> Result<()> {
+        if g_class != first_class {
+            return Err(Error::Unsupported(format!(
+                "path {full_path:?}: graph class mismatch across files ({first_class} vs {g_class})"
+            )));
         }
+        total_pts = total_pts
+            .checked_add(gx.len())
+            .filter(|&n| n <= i32::MAX as usize)
+            .ok_or_else(|| Error::Unsupported(format!("path {full_path:?}: merged graph point count overflows")))?;
+        let est_bytes = (total_pts as u64)
+            .checked_mul(8 * arrays_per_pt)
+            .and_then(|b| b.checked_add(1024))
+            .ok_or_else(|| Error::Unsupported(format!("path {full_path:?}: merged graph size overflows")))?;
+        if est_bytes > MAX_OBJECT_SIZE as u64 {
+            return Err(Error::Unsupported(format!(
+                "path {full_path:?}: merged graph would take ~{est_bytes} bytes, exceeding single-object limit {MAX_OBJECT_SIZE}"
+            )));
+        }
+        x.extend_from_slice(gx);
+        y.extend_from_slice(gy);
+        if class != GraphClass::TGraph {
+            ex_low.extend_from_slice(gex_lo);
+            ex_high.extend_from_slice(gex_hi);
+            ey_low.extend_from_slice(gey_lo);
+            ey_high.extend_from_slice(gey_hi);
+        }
+        Ok(())
+    };
+
+    append_graph(
+        &first_class,
+        &first.x,
+        &first.y,
+        &first.ex_low,
+        &first.ex_high,
+        &first.ey_low,
+        &first.ey_high,
+    )?;
+
+    for (fi, key) in &sources[1..] {
+        let g = inputs.with_file(*fi, |f| f.graph(key))?;
+        append_graph(
+            &g.class_name,
+            &g.x,
+            &g.y,
+            &g.ex_low,
+            &g.ex_high,
+            &g.ey_low,
+            &g.ey_high,
+        )?;
     }
 
     let mut out = match class {
-        GraphClass::TGraph => WriteGraph::new(key_name, &first.title, x, y),
-        GraphClass::TGraphErrors => WriteGraph::with_errors(key_name, &first.title, x, y, ex_low, ey_low),
+        GraphClass::TGraph => WriteGraph::new(key_name, &first_title, x, y),
+        GraphClass::TGraphErrors => WriteGraph::with_errors(key_name, &first_title, x, y, ex_low, ey_low),
         GraphClass::TGraphAsymmErrors => {
-            WriteGraph::with_asymmetric_errors(key_name, &first.title, x, y, ex_low, ex_high, ey_low, ey_high)
+            WriteGraph::with_asymmetric_errors(key_name, &first_title, x, y, ex_low, ex_high, ey_low, ey_high)
         }
     };
-    out.minimum = first.minimum;
-    out.maximum = first.maximum;
+    out.minimum = first_min;
+    out.maximum = first_max;
     fw.add_graph(dir_path, &out).map_err(map_write_err)
 }
 
 // ---------------------------------------------------------------------------
-// Metadata keys: TParameter<T>, TObjString, TNamed
+// Metadata keys: TParameter<T> (hadd-compatible merge), TObjString, TNamed
 // ---------------------------------------------------------------------------
 
 fn write_param_value_same_type(a: WriteParameterValue, b: WriteParameterValue) -> bool {
@@ -1259,51 +1683,159 @@ fn write_param_value_eq(a: WriteParameterValue, b: WriteParameterValue) -> bool 
     }
 }
 
-fn merge_parameters<S: ByteSource, W: Write + Seek>(
-    inputs: &[RootFile<S>],
+fn merge_param_values(
+    full_path: &str,
+    acc: WriteParameterValue,
+    next: WriteParameterValue,
+    mode_bits: u32,
+) -> Result<WriteParameterValue> {
+    let multiply = (mode_bits & PARAM_K_MULTIPLY) != 0;
+    let max = (mode_bits & PARAM_K_MAX) != 0;
+    let min = (mode_bits & PARAM_K_MIN) != 0;
+    let first = (mode_bits & PARAM_K_FIRST) != 0;
+    let last = (mode_bits & PARAM_K_LAST) != 0;
+
+    Ok(match (acc, next) {
+        // Exact match to ROOT TParameter<Bool_t>::Merge specialization in TParameter.h.
+        (WriteParameterValue::Bool(a), WriteParameterValue::Bool(b)) => {
+            let v = if multiply || min {
+                a && b
+            } else if last {
+                b
+            } else if !first || max {
+                a || b
+            } else {
+                a
+            };
+            WriteParameterValue::Bool(v)
+        }
+        (WriteParameterValue::I32(a), WriteParameterValue::I32(b)) => {
+            let v = if multiply {
+                a.checked_mul(b).ok_or_else(|| {
+                    Error::Unsupported(format!(
+                        "path {full_path:?}: TParameter<int> multiplication overflow ({a} * {b})"
+                    ))
+                })?
+            } else if max {
+                if b > a { b } else { a }
+            } else if min {
+                if b < a { b } else { a }
+            } else if last {
+                b
+            } else if !first {
+                a.checked_add(b).ok_or_else(|| {
+                    Error::Unsupported(format!(
+                        "path {full_path:?}: TParameter<int> addition overflow ({a} + {b})"
+                    ))
+                })?
+            } else {
+                a
+            };
+            WriteParameterValue::I32(v)
+        }
+        (WriteParameterValue::I64(a), WriteParameterValue::I64(b)) => {
+            let v = if multiply {
+                a.checked_mul(b).ok_or_else(|| {
+                    Error::Unsupported(format!(
+                        "path {full_path:?}: TParameter<Long64_t> multiplication overflow ({a} * {b})"
+                    ))
+                })?
+            } else if max {
+                if b > a { b } else { a }
+            } else if min {
+                if b < a { b } else { a }
+            } else if last {
+                b
+            } else if !first {
+                a.checked_add(b).ok_or_else(|| {
+                    Error::Unsupported(format!(
+                        "path {full_path:?}: TParameter<Long64_t> addition overflow ({a} + {b})"
+                    ))
+                })?
+            } else {
+                a
+            };
+            WriteParameterValue::I64(v)
+        }
+        (WriteParameterValue::F32(a), WriteParameterValue::F32(b)) => {
+            let v = if multiply {
+                a * b
+            } else if max {
+                if b > a { b } else { a }
+            } else if min {
+                if b < a { b } else { a }
+            } else if last {
+                b
+            } else if !first {
+                a + b
+            } else {
+                a
+            };
+            WriteParameterValue::F32(v)
+        }
+        (WriteParameterValue::F64(a), WriteParameterValue::F64(b)) => {
+            let v = if multiply {
+                a * b
+            } else if max {
+                if b > a { b } else { a }
+            } else if min {
+                if b < a { b } else { a }
+            } else if last {
+                b
+            } else if !first {
+                a + b
+            } else {
+                a
+            };
+            WriteParameterValue::F64(v)
+        }
+        (a, b) => {
+            return Err(Error::Unsupported(format!(
+                "path {full_path:?}: TParameter type mismatch across input files ({} vs {})",
+                a.class_name(),
+                b.class_name()
+            )));
+        }
+    })
+}
+
+fn merge_parameters<I: InputSet + ?Sized, W: Write + Seek>(
+    inputs: &I,
     dir_path: &str,
     full_path: &str,
     key_name: &str,
     sources: &[(usize, Key)],
-    options: &MergeOptions,
     fw: &mut FileWriter<W>,
 ) -> Result<()> {
-    let mut params: Vec<WriteParameter> = Vec::with_capacity(sources.len());
-    for (fi, key) in sources {
-        let p: ReadParameter = inputs[*fi].parameter(key)?;
+    let p0: ReadParameter = inputs.with_file(sources[0].0, |f| f.parameter(&sources[0].1))?;
+    let wp0 = WriteParameter::try_from(&p0).map_err(map_write_err)?;
+    let first_val = wp0.value;
+    let first_class = wp0.class_name();
+    let mode_bits = wp0.bits;
+    let mut out_bits = wp0.bits;
+    let mut acc_val = wp0.value;
+
+    for (fi, key) in &sources[1..] {
+        let p: ReadParameter = inputs.with_file(*fi, |f| f.parameter(key))?;
         let wp = WriteParameter::try_from(&p).map_err(map_write_err)?;
-        params.push(wp);
-    }
-    let first = &params[0];
-    for p in &params[1..] {
-        if !write_param_value_same_type(first.value, p.value) {
+        if !write_param_value_same_type(acc_val, wp.value) {
             return Err(Error::Unsupported(format!(
-                "path {full_path:?}: TParameter type mismatch across input files ({} vs {})",
-                first.class_name(),
-                p.class_name()
+                "path {full_path:?}: TParameter type mismatch across input files ({first_class} vs {})",
+                wp.class_name()
             )));
         }
-        if p.name != first.name || !write_param_value_eq(first.value, p.value) {
-            match options.metadata_conflict {
-                MetadataConflictPolicy::KeepFirst => {}
-                MetadataConflictPolicy::ErrorOnMismatch => {
-                    return Err(Error::Unsupported(format!(
-                        "path {full_path:?}: metadata conflict on {} ({:?} vs {:?})",
-                        first.class_name(),
-                        first.value,
-                        p.value
-                    )));
-                }
-            }
+        if !write_param_value_eq(first_val, wp.value) {
+            out_bits &= !PARAM_K_IS_CONST;
         }
+        acc_val = merge_param_values(full_path, acc_val, wp.value, mode_bits)?;
     }
-    let mut out = first.clone();
-    out.name = key_name.to_string();
+
+    let out = WriteParameter::new(key_name, acc_val).with_bits(out_bits);
     fw.add_parameter(dir_path, &out).map_err(map_write_err)
 }
 
-fn merge_obj_strings<S: ByteSource, W: Write + Seek>(
-    inputs: &[RootFile<S>],
+fn merge_obj_strings<I: InputSet + ?Sized, W: Write + Seek>(
+    inputs: &I,
     dir_path: &str,
     full_path: &str,
     key_name: &str,
@@ -1311,12 +1843,9 @@ fn merge_obj_strings<S: ByteSource, W: Write + Seek>(
     options: &MergeOptions,
     fw: &mut FileWriter<W>,
 ) -> Result<()> {
-    let mut list: Vec<ReadObjString> = Vec::with_capacity(sources.len());
-    for (fi, key) in sources {
-        list.push(inputs[*fi].obj_string(key)?);
-    }
-    let first = &list[0];
-    for item in &list[1..] {
+    let first: ReadObjString = inputs.with_file(sources[0].0, |f| f.obj_string(&sources[0].1))?;
+    for (fi, key) in &sources[1..] {
+        let item = inputs.with_file(*fi, |f| f.obj_string(key))?;
         if item != first {
             match options.metadata_conflict {
                 MetadataConflictPolicy::KeepFirst => {}
@@ -1329,12 +1858,12 @@ fn merge_obj_strings<S: ByteSource, W: Write + Seek>(
             }
         }
     }
-    let out = WriteObjString::from(first);
+    let out = WriteObjString::from(&first);
     fw.add_obj_string(dir_path, key_name, &out).map_err(map_write_err)
 }
 
-fn merge_nameds<S: ByteSource, W: Write + Seek>(
-    inputs: &[RootFile<S>],
+fn merge_nameds<I: InputSet + ?Sized, W: Write + Seek>(
+    inputs: &I,
     dir_path: &str,
     full_path: &str,
     key_name: &str,
@@ -1342,12 +1871,9 @@ fn merge_nameds<S: ByteSource, W: Write + Seek>(
     options: &MergeOptions,
     fw: &mut FileWriter<W>,
 ) -> Result<()> {
-    let mut list: Vec<ReadNamed> = Vec::with_capacity(sources.len());
-    for (fi, key) in sources {
-        list.push(inputs[*fi].named(key)?);
-    }
-    let first = &list[0];
-    for item in &list[1..] {
+    let first: ReadNamed = inputs.with_file(sources[0].0, |f| f.named(&sources[0].1))?;
+    for (fi, key) in &sources[1..] {
+        let item = inputs.with_file(*fi, |f| f.named(key))?;
         if item != first {
             match options.metadata_conflict {
                 MetadataConflictPolicy::KeepFirst => {}
@@ -1360,13 +1886,19 @@ fn merge_nameds<S: ByteSource, W: Write + Seek>(
             }
         }
     }
-    let out = WriteNamed::from(first);
+    let out = WriteNamed::from(&first);
     fw.add_named_as(dir_path, key_name, &out).map_err(map_write_err)
 }
 
 // ---------------------------------------------------------------------------
 // TTree merging: schema validation, fast raw-basket copy, and bounded fallback
 // ---------------------------------------------------------------------------
+
+enum TreeMergeResult {
+    FastCopied,
+    Reencoded,
+    Skipped,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CodecFamily {
@@ -1399,8 +1931,10 @@ fn codec_family(setting: i32) -> CodecFamily {
     }
 }
 
+/// ROOT `TBranch::fCompress`: `< 0` (`-1`) inherits the enclosing file's `fCompress`, while `>= 0`
+/// is an explicit per-branch setting (`0` = explicitly uncompressed).
 fn effective_branch_codec(file_compress: u32, branch_compress: i32) -> CodecFamily {
-    let setting = if branch_compress > 0 { branch_compress } else { file_compress as i32 };
+    let setting = if branch_compress >= 0 { branch_compress } else { file_compress as i32 };
     codec_family(setting)
 }
 
@@ -1425,6 +1959,13 @@ fn basic_cpp_kind(name: &str) -> Option<Kind> {
     })
 }
 
+fn is_integer_counter_kind(kind: Kind) -> bool {
+    matches!(
+        kind,
+        Kind::I8 | Kind::U8 | Kind::I16 | Kind::U16 | Kind::I32 | Kind::U32 | Kind::I64 | Kind::U64
+    )
+}
+
 fn branch_to_spec(full_path: &str, branch: &Branch) -> Result<BranchSpec> {
     if !branch.branches.is_empty() {
         return Err(Error::Unsupported(format!(
@@ -1441,7 +1982,12 @@ fn branch_to_spec(full_path: &str, branch: &Branch) -> Result<BranchSpec> {
         )));
     };
     if branch.kind == "TBranchElement" {
-        if !matches!(branch.element_type, -1 | 0) || branch.streamer_type != -1 || leaf.class != "TLeafElement" || leaf.len != 1 || leaf.count.is_some() {
+        if !matches!(branch.element_type, -1 | 0)
+            || branch.streamer_type != -1
+            || leaf.class != "TLeafElement"
+            || leaf.len != 1
+            || leaf.count.is_some()
+        {
             return Err(Error::Unsupported(format!(
                 "tree {full_path:?}: branch {:?} (TBranchElement {}, fType={}, fStreamerType={}) is not supported for merging",
                 branch.name, branch.class_name, branch.element_type, branch.streamer_type
@@ -1505,7 +2051,7 @@ fn branch_to_spec(full_path: &str, branch: &Branch) -> Result<BranchSpec> {
                 Kind::I32
             }
         }
-        "TLeafL" => {
+        "TLeafG" | "TLeafL" => {
             if leaf.unsigned {
                 Kind::U64
             } else {
@@ -1531,7 +2077,10 @@ fn branch_to_spec(full_path: &str, branch: &Branch) -> Result<BranchSpec> {
         BranchKind::CountedArray { kind, counter: counter.clone() }
     } else if leaf.len > 1 {
         let len = usize::try_from(leaf.len).map_err(|_| {
-            Error::Unsupported(format!("tree {full_path:?}: branch {:?} has invalid fixed length {}", branch.name, leaf.len))
+            Error::Unsupported(format!(
+                "tree {full_path:?}: branch {:?} has invalid fixed length {}",
+                branch.name, leaf.len
+            ))
         })?;
         BranchKind::FixedArray { kind, len }
     } else if leaf.len == 1 {
@@ -1546,11 +2095,31 @@ fn branch_to_spec(full_path: &str, branch: &Branch) -> Result<BranchSpec> {
 }
 
 fn tree_to_specs(full_path: &str, tree: &ReadTree) -> Result<Vec<BranchSpec>> {
+    if !tree.unread_branches.is_empty() {
+        let summary: Vec<String> = tree
+            .unread_branches
+            .iter()
+            .take(4)
+            .map(|u| format!("{} ({})", u.name, u.class_name))
+            .collect();
+        return Err(Error::Unsupported(format!(
+            "tree {full_path:?}: contains {} unread branch(es) that cannot be merged ({})",
+            tree.unread_branches.len(),
+            summary.join(", ")
+        )));
+    }
     if tree.branches.is_empty() {
         return Err(Error::Unsupported(format!("tree {full_path:?}: tree has no branches")));
     }
     let mut specs = Vec::with_capacity(tree.branches.len());
+    let mut seen: HashSet<&str> = HashSet::with_capacity(tree.branches.len());
     for b in &tree.branches {
+        if !seen.insert(b.name.as_str()) {
+            return Err(Error::Unsupported(format!(
+                "tree {full_path:?}: duplicate branch name {:?} cannot be merged",
+                b.name
+            )));
+        }
         specs.push(branch_to_spec(full_path, b)?);
     }
     Ok(specs)
@@ -1572,6 +2141,10 @@ struct VerifiedRawBasket {
     global_first_entry: u64,
 }
 
+fn magic_matches_any_valid(magic: &[u8]) -> bool {
+    magic.len() >= 2 && matches!(&magic[..2], b"ZL" | b"L4" | b"ZS" | b"XZ")
+}
+
 fn magic_matches_codec(magic: &[u8], target: CodecFamily) -> bool {
     if magic.len() < 2 {
         return false;
@@ -1580,18 +2153,23 @@ fn magic_matches_codec(magic: &[u8], target: CodecFamily) -> bool {
         CodecFamily::Zlib => &magic[..2] == b"ZL",
         CodecFamily::Lz4 => &magic[..2] == b"L4",
         CodecFamily::Zstd => &magic[..2] == b"ZS",
+        CodecFamily::Lzma => &magic[..2] == b"XZ",
         _ => false,
     }
 }
 
-fn verify_compressed_blocks(payload: &[u8], expected_obj_len: usize, target: CodecFamily) -> bool {
+fn verify_compressed_blocks(payload: &[u8], expected_obj_len: usize, required_codec: Option<CodecFamily>) -> bool {
     let mut pos = 0usize;
     let mut total_uncomp = 0usize;
     while pos < payload.len() {
         let Some(hdr) = payload.get(pos..pos + 9) else {
             return false;
         };
-        if !magic_matches_codec(hdr, target) {
+        let magic_ok = match required_codec {
+            Some(target) => magic_matches_codec(hdr, target),
+            None => magic_matches_any_valid(hdr),
+        };
+        if !magic_ok {
             return false;
         }
         let comp = hdr[3] as usize | ((hdr[4] as usize) << 8) | ((hdr[5] as usize) << 16);
@@ -1616,32 +2194,114 @@ fn dst_basket_key_len(branch: &str, tree: &str) -> usize {
     34 + sl("TBasket") + sl(branch) + sl(tree) + 19
 }
 
+struct SpanSlice {
+    buf: Arc<Vec<u8>>,
+    range: Range<usize>,
+}
+
+impl Deref for SpanSlice {
+    type Target = [u8];
+
+    #[inline]
+    fn deref(&self) -> &[u8] {
+        &self.buf[self.range.clone()]
+    }
+}
+
+/// Read byte spans `(offset, length)` with zero gap joining so preflight basket-header probes
+/// never pull intervening basket payloads into memory or over the network.
+fn read_spans_zero_gap<S: ByteSource>(file: &RootFile<S>, spans: &[(u64, u64)]) -> Result<Vec<SpanSlice>> {
+    if spans.is_empty() {
+        return Ok(Vec::new());
+    }
+    let source = file.source();
+    let size = source.len();
+    let mut asked = Vec::with_capacity(spans.len());
+    for &(offset, len) in spans {
+        let len_usize = usize::try_from(len)
+            .ok()
+            .filter(|_| offset.checked_add(len).is_some_and(|end| end <= size))
+            .ok_or_else(|| {
+                Error::format(
+                    offset,
+                    format!("preflight read of {len} bytes at byte {offset} runs past the end of the file ({size} bytes)"),
+                )
+            })?;
+        asked.push((offset, len_usize));
+    }
+    let ranges = crate::source::joined(&asked, 0);
+    let raws: Vec<Arc<Vec<u8>>> = source.read_ranges(&ranges)?.into_iter().map(Arc::new).collect();
+    if raws.len() != ranges.len() {
+        return Err(Error::SourceChanged(format!(
+            "source returned {} ranges for {} requested",
+            raws.len(),
+            ranges.len()
+        )));
+    }
+    asked
+        .iter()
+        .map(|&(offset, len)| {
+            let at = ranges
+                .partition_point(|(first, _)| *first <= offset)
+                .checked_sub(1)
+                .ok_or_else(|| Error::format(offset, "span missing from joined ranges"))?;
+            let from = usize::try_from(offset - ranges[at].0)
+                .map_err(|_| Error::format(offset, "span offset overflow"))?;
+            let end = from
+                .checked_add(len)
+                .ok_or_else(|| Error::format(offset, "span length overflow"))?;
+            if end > raws[at].len() {
+                return Err(Error::SourceChanged(format!(
+                    "source returned {} bytes for range of {} bytes at byte {}",
+                    raws[at].len(),
+                    ranges[at].1,
+                    ranges[at].0
+                )));
+            }
+            Ok(SpanSlice { buf: Arc::clone(&raws[at]), range: from..end })
+        })
+        .collect()
+}
+
 /// Preflight all baskets of all input trees to decide whether fast raw-basket copying can succeed cleanly.
 /// Returns `Ok(Some(plan))` when every basket passes every invariant, `Ok(None)` when we must fall back
 /// to bounded-batch decode/re-encode, or `Err` on I/O/corruption errors.
-fn preflight_fast_copy<S: ByteSource>(
-    inputs: &[RootFile<S>],
+#[allow(clippy::too_many_arguments)]
+fn preflight_fast_copy<I: InputSet + ?Sized>(
+    inputs: &I,
     sources: &[(usize, Key)],
     trees: &[ReadTree],
+    branch_maps: &[Vec<usize>],
     key_name: &str,
     specs: &[BranchSpec],
-    target_compression: Compression,
+    target_compression: TargetCompression,
 ) -> Result<Option<Vec<VerifiedRawBasket>>> {
-    let target_setting = target_compression.setting().map_err(map_write_err)?;
-    let target_codec = codec_family(target_setting);
-    if matches!(target_codec, CodecFamily::Lzma | CodecFamily::Other(_)) {
-        return Ok(None);
-    }
+    let required_codec: Option<CodecFamily> = match target_compression {
+        TargetCompression::Inherit => None,
+        TargetCompression::Fixed(c) => {
+            let setting = c.setting().map_err(map_write_err)?;
+            let fam = codec_family(setting);
+            if matches!(fam, CodecFamily::Lzma | CodecFamily::Other(_)) {
+                return Ok(None);
+            }
+            Some(fam)
+        }
+    };
 
-    // 1. Metadata eligibility checks across every input tree and branch.
+    // 1. Metadata eligibility checks across every input tree and branch (aligned by canonical branch name).
     let mut pending: Vec<(usize, usize, usize, u64, usize, u64, i64)> = Vec::new();
     let mut global_offset = 0u64;
-    for ((&(file_idx, _), tree), _) in sources.iter().zip(trees).zip(0..trees.len()) {
-        let file = &inputs[file_idx];
+    for ((&(file_idx, _), tree), bmap) in sources.iter().zip(trees).zip(branch_maps) {
+        let file_compress = if required_codec.is_some() {
+            inputs.with_file(file_idx, |f| Ok(f.header().compress))?
+        } else {
+            0
+        };
         let tree_entries = u64::try_from(tree.entries).map_err(|_| {
             Error::format(0, format!("tree {key_name:?} has negative entries {}", tree.entries))
         })?;
-        for (b_idx, (branch, spec)) in tree.branches.iter().zip(specs).enumerate() {
+        for (b_idx, spec) in specs.iter().enumerate() {
+            let branch = &tree.branches[bmap[b_idx]];
             if !branch.embedded_baskets.is_empty() || branch.kept_unread.is_some() {
                 return Ok(None);
             }
@@ -1652,8 +2312,10 @@ fn preflight_fast_copy<S: ByteSource>(
             if is_var != (branch.entry_offset_len > 0) {
                 return Ok(None);
             }
-            if effective_branch_codec(file.header().compress, branch.compress) != target_codec {
-                return Ok(None);
+            if let Some(req_codec) = required_codec {
+                if effective_branch_codec(file_compress, branch.compress) != req_codec {
+                    return Ok(None);
+                }
             }
             let wb = branch.write_basket as usize;
             if tree_entries == 0 {
@@ -1692,176 +2354,188 @@ fn preflight_fast_copy<S: ByteSource>(
         })?;
     }
 
-    // 2. Coalesced header preflight per file in bounded chunks (does not load full basket payloads).
+    // 2. Deterministic zero-gap header preflight per file in bounded chunks (does not load full basket payloads).
     let dst_key_lens: Vec<usize> = specs.iter().map(|s| dst_basket_key_len(&s.name, key_name)).collect();
     let mut verified = Vec::with_capacity(pending.len());
 
-    // Group indices by file_idx while preserving per-branch chronological order in `verified`.
-    let mut per_file: HashMap<usize, Vec<usize>> = HashMap::new();
+    // Group indices by file_idx in deterministic BTreeMap order while preserving chronological order in `verified`.
+    let mut per_file: BTreeMap<usize, Vec<usize>> = BTreeMap::new();
     for (pos, &(file_idx, _, _, _, _, _, _)) in pending.iter().enumerate() {
         per_file.entry(file_idx).or_default().push(pos);
     }
     let mut results: Vec<Option<VerifiedRawBasket>> = vec![None; pending.len()];
 
     for (&file_idx, positions) in &per_file {
-        let file = &inputs[file_idx];
-        for chunk in positions.chunks(PREFLIGHT_BASKET_BATCH) {
-            let spans: Vec<(u64, u64)> = chunk
-                .iter()
-                .map(|&p| {
-                    let (_, _, _, seek, nbytes, _, _) = pending[p];
-                    (seek, (nbytes.min(BASKET_HEADER_PROBE)) as u64)
-                })
-                .collect();
-            let probes = file.read_spans(&spans)?;
-            for (&p, probe) in chunk.iter().zip(probes) {
-                let (_, b_idx, _, seek, nbytes, global_first, expected_nev) = pending[p];
-                let spec = &specs[b_idx];
-                let dst_kl = dst_key_lens[b_idx];
+        let keep_going = inputs.with_file(file_idx, |file| {
+            for chunk in positions.chunks(PREFLIGHT_BASKET_BATCH) {
+                let spans: Vec<(u64, u64)> = chunk
+                    .iter()
+                    .map(|&p| {
+                        let (_, _, _, seek, nbytes, _, _) = pending[p];
+                        (seek, (nbytes.min(BASKET_HEADER_PROBE)) as u64)
+                    })
+                    .collect();
+                let probes = read_spans_zero_gap(file, &spans)?;
+                for (&p, probe) in chunk.iter().zip(probes) {
+                    let (_, b_idx, _, seek, nbytes, global_first, expected_nev) = pending[p];
+                    let spec = &specs[b_idx];
+                    let dst_kl = dst_key_lens[b_idx];
 
-                // Parse TKey + 19-byte TBasket header; if the header + first 9 payload bytes exceeded our initial
-                // 256-byte probe (e.g. very long branch/tree names), re-read just enough bytes.
-                let mut hdr_buf = probe;
-                let parsed_key = match parse_key(&mut Cursor::new(&hdr_buf, seek)) {
-                    Ok(k) => k,
-                    Err(_) => {
-                        let extra = nbytes.min(i16::MAX as usize + 32);
-                        hdr_buf = file.read(seek, extra)?;
-                        match parse_key(&mut Cursor::new(&hdr_buf, seek)) {
-                            Ok(k) => k,
-                            Err(_) => return Ok(None),
-                        }
-                    }
-                };
-                let src_kl = parsed_key.key_len as usize;
-                let need = src_kl.saturating_add(9).min(nbytes);
-                if hdr_buf.len() < need {
-                    hdr_buf = file.read(seek, need)?;
-                }
-
-                let mut c = Cursor::new(&hdr_buf, seek);
-                let Ok(src_key) = parse_key(&mut c) else {
-                    return Ok(None);
-                };
-                if src_key.seek_key != seek
-                    || src_key.nbytes as usize != nbytes
-                    || src_key.class_name != "TBasket"
-                    || src_key.name != spec.name
-                {
-                    return Ok(None);
-                }
-                let (Ok(tb_ver), Ok(buf_size), Ok(nev_buf_size), Ok(nev_buf), Ok(src_last), Ok(flag)) =
-                    (c.u16(), c.i32(), c.i32(), c.i32(), c.i32(), c.u8())
-                else {
-                    return Ok(None);
-                };
-                if !(2..=3).contains(&tb_ver)
-                    || nev_buf_size < 0
-                    || nev_buf <= 0
-                    || i64::from(nev_buf) != expected_nev
-                    || flag != 0
-                    || c.pos() > src_kl
-                    || src_kl > nbytes
-                {
-                    return Ok(None);
-                }
-                let obj_len = src_key.obj_len as usize;
-                let payload_len = nbytes - src_kl;
-                if obj_len > MAX_OBJECT_SIZE || payload_len > obj_len {
-                    return Ok(None);
-                }
-                let Some(src_data_len) = usize::try_from(src_last).ok().and_then(|l| l.checked_sub(src_kl)) else {
-                    return Ok(None);
-                };
-                if src_data_len > obj_len {
-                    return Ok(None);
-                }
-
-                // CRITICAL ROOT FORMAT RULE:
-                // - Fixed-size branches (entry_offset_len <= 0): payload has NO key-length-relative offsets,
-                //   so raw bytes copy verbatim even across 32-bit <-> 64-bit key-length changes; update fLast!
-                // - Variable-size branches (entry_offset_len > 0): entry-offset table inside payload is shifted
-                //   by key_len, so raw bytes can ONLY copy verbatim when src_key_len == dst_key_len and identical
-                //   branch name / tree title; otherwise fall back to re-encode!
-                let dst_last = if spec.kind.is_variable() {
-                    if src_kl != dst_kl || src_key.title != key_name {
-                        return Ok(None);
-                    }
-                    src_last as usize
-                } else {
-                    let Some(width) = spec.kind.fixed_entry_width() else {
-                        return Ok(None);
-                    };
-                    let Some(expected_bytes) = (nev_buf as usize).checked_mul(width) else {
-                        return Ok(None);
-                    };
-                    if src_data_len != obj_len || src_data_len != expected_bytes {
-                        return Ok(None);
-                    }
-                    let Some(l) = dst_kl.checked_add(src_data_len) else {
-                        return Ok(None);
-                    };
-                    l
-                };
-
-                // Compression compatibility check on actual basket payload header(s).
-                let is_compressed = payload_len < obj_len;
-                match target_codec {
-                    CodecFamily::None => {
-                        if is_compressed {
-                            return Ok(None);
-                        }
-                    }
-                    CodecFamily::Zlib | CodecFamily::Lz4 | CodecFamily::Zstd => {
-                        if is_compressed {
-                            let Some(first_hdr) = hdr_buf.get(src_kl..src_kl + 9) else {
-                                return Ok(None);
-                            };
-                            if !magic_matches_codec(first_hdr, target_codec) {
-                                return Ok(None);
-                            }
-                            let comp0 = first_hdr[3] as usize
-                                | ((first_hdr[4] as usize) << 8)
-                                | ((first_hdr[5] as usize) << 16);
-                            let uncomp0 = first_hdr[6] as usize
-                                | ((first_hdr[7] as usize) << 8)
-                                | ((first_hdr[8] as usize) << 16);
-                            let Some(end0) = 9usize.checked_add(comp0) else {
-                                return Ok(None);
-                            };
-                            if end0 == payload_len {
-                                if uncomp0 != obj_len {
-                                    return Ok(None);
-                                }
-                            } else if end0 < payload_len {
-                                // Multi-block (>16 MiB) compressed basket: verify full block chain.
-                                let full_payload = file.read(seek + src_kl as u64, payload_len)?;
-                                if !verify_compressed_blocks(&full_payload, obj_len, target_codec) {
-                                    return Ok(None);
-                                }
-                            } else {
-                                return Ok(None);
+                    // Parse TKey + 19-byte TBasket header; if the header + first 9 payload bytes exceeded our initial
+                    // 256-byte probe (e.g. very long branch/tree names), re-read just enough bytes.
+                    let mut owned_buf: Option<Vec<u8>>;
+                    let mut hdr_slice: &[u8] = &probe;
+                    let parsed_key = match parse_key(&mut Cursor::new(hdr_slice, seek)) {
+                        Ok(k) => k,
+                        Err(_) => {
+                            let extra = nbytes.min(i16::MAX as usize + 32);
+                            owned_buf = Some(file.read(seek, extra)?);
+                            hdr_slice = owned_buf.as_deref().unwrap();
+                            match parse_key(&mut Cursor::new(hdr_slice, seek)) {
+                                Ok(k) => k,
+                                Err(_) => return Ok(false),
                             }
                         }
+                    };
+                    let src_kl = parsed_key.key_len as usize;
+                    let need = src_kl.saturating_add(9).min(nbytes);
+                    if hdr_slice.len() < need {
+                        owned_buf = Some(file.read(seek, need)?);
+                        hdr_slice = owned_buf.as_deref().unwrap();
                     }
-                    _ => return Ok(None),
-                }
 
-                let buffer_size = if buf_size > 0 { buf_size as usize } else { DEFAULT_BASKET_SIZE };
-                results[p] = Some(VerifiedRawBasket {
-                    file_idx,
-                    branch_idx: b_idx,
-                    seek,
-                    nbytes,
-                    src_key_len: src_kl,
-                    obj_len,
-                    dst_last,
-                    buffer_size,
-                    nev_buf_size,
-                    nev_buf: nev_buf as usize,
-                    global_first_entry: global_first,
-                });
+                    let mut c = Cursor::new(hdr_slice, seek);
+                    let Ok(src_key) = parse_key(&mut c) else {
+                        return Ok(false);
+                    };
+                    if src_key.seek_key != seek
+                        || src_key.nbytes as usize != nbytes
+                        || src_key.class_name != "TBasket"
+                        || src_key.name != spec.name
+                    {
+                        return Ok(false);
+                    }
+                    let (Ok(tb_ver), Ok(buf_size), Ok(nev_buf_size), Ok(nev_buf), Ok(src_last), Ok(flag)) =
+                        (c.u16(), c.i32(), c.i32(), c.i32(), c.i32(), c.u8())
+                    else {
+                        return Ok(false);
+                    };
+                    if !(2..=3).contains(&tb_ver)
+                        || nev_buf_size < 0
+                        || nev_buf <= 0
+                        || i64::from(nev_buf) != expected_nev
+                        || flag != 0
+                        || c.pos() > src_kl
+                        || src_kl > nbytes
+                    {
+                        return Ok(false);
+                    }
+                    let obj_len = src_key.obj_len as usize;
+                    let payload_len = nbytes - src_kl;
+                    if obj_len > MAX_OBJECT_SIZE || payload_len > obj_len {
+                        return Ok(false);
+                    }
+                    let Some(src_data_len) = usize::try_from(src_last).ok().and_then(|l| l.checked_sub(src_kl)) else {
+                        return Ok(false);
+                    };
+                    if src_data_len > obj_len {
+                        return Ok(false);
+                    }
+
+                    // CRITICAL ROOT FORMAT RULE:
+                    // - Fixed-size branches (entry_offset_len <= 0): payload has NO key-length-relative offsets,
+                    //   so raw bytes copy verbatim even across 32-bit <-> 64-bit key-length changes; update fLast!
+                    // - Variable-size branches (entry_offset_len > 0): entry-offset table inside payload is shifted
+                    //   by key_len, so raw bytes can ONLY copy verbatim when src_key_len == dst_key_len and identical
+                    //   branch name / tree title; otherwise fall back to re-encode!
+                    let dst_last = if spec.kind.is_variable() {
+                        if src_kl != dst_kl || src_key.title != key_name {
+                            return Ok(false);
+                        }
+                        src_last as usize
+                    } else {
+                        let Some(width) = spec.kind.fixed_entry_width() else {
+                            return Ok(false);
+                        };
+                        let Some(expected_bytes) = (nev_buf as usize).checked_mul(width) else {
+                            return Ok(false);
+                        };
+                        if src_data_len != obj_len || src_data_len != expected_bytes {
+                            return Ok(false);
+                        }
+                        let Some(l) = dst_kl.checked_add(src_data_len) else {
+                            return Ok(false);
+                        };
+                        l
+                    };
+
+                    // Compression compatibility check on actual basket payload header(s).
+                    let is_compressed = payload_len < obj_len;
+                    match required_codec {
+                        Some(CodecFamily::None) => {
+                            if is_compressed {
+                                return Ok(false);
+                            }
+                        }
+                        Some(CodecFamily::Zlib | CodecFamily::Lz4 | CodecFamily::Zstd) | None => {
+                            if is_compressed {
+                                let Some(first_hdr) = hdr_slice.get(src_kl..src_kl + 9) else {
+                                    return Ok(false);
+                                };
+                                let magic_ok = match required_codec {
+                                    Some(tc) => magic_matches_codec(first_hdr, tc),
+                                    None => magic_matches_any_valid(first_hdr),
+                                };
+                                if !magic_ok {
+                                    return Ok(false);
+                                }
+                                let comp0 = first_hdr[3] as usize
+                                    | ((first_hdr[4] as usize) << 8)
+                                    | ((first_hdr[5] as usize) << 16);
+                                let uncomp0 = first_hdr[6] as usize
+                                    | ((first_hdr[7] as usize) << 8)
+                                    | ((first_hdr[8] as usize) << 16);
+                                let Some(end0) = 9usize.checked_add(comp0) else {
+                                    return Ok(false);
+                                };
+                                if end0 == payload_len {
+                                    if uncomp0 != obj_len {
+                                        return Ok(false);
+                                    }
+                                } else if end0 < payload_len {
+                                    // Multi-block (>16 MiB) compressed basket: verify full block chain.
+                                    let full_payload = file.read(seek + src_kl as u64, payload_len)?;
+                                    if !verify_compressed_blocks(&full_payload, obj_len, required_codec) {
+                                        return Ok(false);
+                                    }
+                                } else {
+                                    return Ok(false);
+                                }
+                            }
+                        }
+                        _ => return Ok(false),
+                    }
+
+                    let buffer_size = if buf_size > 0 { buf_size as usize } else { DEFAULT_BASKET_SIZE };
+                    results[p] = Some(VerifiedRawBasket {
+                        file_idx,
+                        branch_idx: b_idx,
+                        seek,
+                        nbytes,
+                        src_key_len: src_kl,
+                        obj_len,
+                        dst_last,
+                        buffer_size,
+                        nev_buf_size,
+                        nev_buf: nev_buf as usize,
+                        global_first_entry: global_first,
+                    });
+                }
             }
+            Ok(true)
+        })?;
+        if !keep_going {
+            return Ok(None);
         }
     }
 
@@ -1874,8 +2548,9 @@ fn preflight_fast_copy<S: ByteSource>(
     Ok(Some(verified))
 }
 
-/// Extract `TLeafI::fMaximum` for counter branches directly from a `TTree`/`TNtuple` record without reading baskets.
-/// Returns `None` for any counter whose `TLeafI` does not have `fIsRange` set (caller then scans the counter column).
+/// Extract `fMaximum` for integer counter branches (`TLeafB`/`TLeafS`/`TLeafI`/`TLeafL`/`TLeafG`)
+/// directly from a `TTree`/`TNtuple` record without reading baskets.
+/// Omits any counter whose leaf does not have `fIsRange` set (caller then scans the counter column).
 fn extract_counter_maxima_from_tree_record<S: ByteSource>(
     file: &RootFile<S>,
     key: &Key,
@@ -2030,23 +2705,67 @@ fn scan_branches_for_counter_maxima(
                     let want = counter_names.contains(bname.as_str());
                     for _ in 0..ln {
                         if let RawObjAny::Object { class: lcls, end: lend } = scan_object_any(c, classes)? {
-                            if want && lcls == "TLeafI" {
+                            if want && matches!(lcls.as_str(), "TLeafB" | "TLeafS" | "TLeafI" | "TLeafL" | "TLeafG") {
                                 let lv = c.version()?;
                                 if lv.version == 1 {
                                     let base = c.version()?;
                                     let _ = c.tnamed()?;
                                     let _ = (c.i32()?, c.i32()?, c.i32()?);
                                     let is_range = c.u8()?;
-                                    let _unsigned = c.u8()?;
+                                    let unsigned = c.u8()? != 0;
                                     if let Some(base_end) = base.end {
                                         c.seek(base_end)?;
                                     }
-                                    let _min = c.i32()?;
-                                    let max = c.i32()?;
-                                    if is_range != 0 && max >= 0 {
-                                        let entry = maxima.entry(bname.clone()).or_insert(0);
-                                        if max > *entry {
-                                            *entry = max;
+                                    let max_opt: Option<u64> = match lcls.as_str() {
+                                        "TLeafB" => {
+                                            let _min = c.u8()?;
+                                            let max = c.u8()?;
+                                            if unsigned {
+                                                Some(u64::from(max))
+                                            } else {
+                                                let s = max as i8;
+                                                (s >= 0).then_some(s as u64)
+                                            }
+                                        }
+                                        "TLeafS" => {
+                                            let _min = c.u16()?;
+                                            let max = c.u16()?;
+                                            if unsigned {
+                                                Some(u64::from(max))
+                                            } else {
+                                                let s = max as i16;
+                                                (s >= 0).then_some(s as u64)
+                                            }
+                                        }
+                                        "TLeafI" => {
+                                            let _min = c.u32()?;
+                                            let max = c.u32()?;
+                                            if unsigned {
+                                                Some(u64::from(max))
+                                            } else {
+                                                let s = max as i32;
+                                                (s >= 0).then_some(s as u64)
+                                            }
+                                        }
+                                        "TLeafL" | "TLeafG" => {
+                                            let _min = c.u64()?;
+                                            let max = c.u64()?;
+                                            if unsigned {
+                                                Some(max)
+                                            } else {
+                                                let s = max as i64;
+                                                (s >= 0).then_some(s as u64)
+                                            }
+                                        }
+                                        _ => None,
+                                    };
+                                    if is_range != 0 {
+                                        if let Some(val) = max_opt {
+                                            let clamped = val.min(i32::MAX as u64) as i32;
+                                            let entry = maxima.entry(bname.clone()).or_insert(0);
+                                            if clamped > *entry {
+                                                *entry = clamped;
+                                            }
                                         }
                                     }
                                 }
@@ -2068,30 +2787,106 @@ fn scan_branches_for_counter_maxima(
     Ok(())
 }
 
-/// Merge a `TTree`/`TNtuple`/`TNtupleD`. Returns `Ok(true)` when fast raw-basket copying was used,
-/// `Ok(false)` when bounded-batch decode/re-encode fallback was used.
-fn merge_trees<S: ByteSource, W: Write + Seek>(
-    inputs: &[RootFile<S>],
+/// Merge a `TTree`/`TNtuple`/`TNtupleD`.
+fn merge_trees<I: InputSet + ?Sized, W: Write + Seek>(
+    inputs: &I,
     dir_path: &str,
     full_path: &str,
     key_name: &str,
     sources: &[(usize, Key)],
     options: &MergeOptions,
     fw: &mut FileWriter<W>,
-) -> Result<bool> {
+) -> Result<TreeMergeResult> {
     let mut trees = Vec::with_capacity(sources.len());
     for (fi, _) in sources {
-        trees.push(inputs[*fi].tree_at(full_path)?);
-    }
-    let specs = tree_to_specs(full_path, &trees[0])?;
-    for (idx, t) in trees.iter().enumerate().skip(1) {
-        let other_specs = tree_to_specs(full_path, t)?;
-        if other_specs != specs {
-            return Err(Error::Unsupported(format!(
-                "tree {full_path:?}: branch schema mismatch in input file {idx}"
-            )));
+        match inputs.with_file(*fi, |f| f.tree_at(full_path)) {
+            Ok(t) => trees.push(t),
+            Err(Error::Unsupported(_)) if options.unsupported_policy == UnsupportedObjectPolicy::Skip => {
+                return Ok(TreeMergeResult::Skipped);
+            }
+            Err(e) => return Err(e),
         }
     }
+
+    // Validate first tree's branch specs (skippable under UnsupportedObjectPolicy::Skip).
+    let specs = match tree_to_specs(full_path, &trees[0]) {
+        Ok(s) => s,
+        Err(Error::Unsupported(_)) if options.unsupported_policy == UnsupportedObjectPolicy::Skip => {
+            return Ok(TreeMergeResult::Skipped);
+        }
+        Err(e) => return Err(e),
+    };
+
+    // Align every input tree's branches by name (independent of branch ordering across files).
+    let mut branch_maps: Vec<Vec<usize>> = Vec::with_capacity(trees.len());
+    branch_maps.push((0..specs.len()).collect());
+
+    for (idx, t) in trees.iter().enumerate().skip(1) {
+        let other_specs = match tree_to_specs(full_path, t) {
+            Ok(s) => s,
+            Err(Error::Unsupported(_)) if options.unsupported_policy == UnsupportedObjectPolicy::Skip => {
+                return Ok(TreeMergeResult::Skipped);
+            }
+            Err(e) => return Err(e),
+        };
+        if other_specs.len() != specs.len() {
+            return Err(Error::Unsupported(format!(
+                "tree {full_path:?}: branch count mismatch in input file {idx} ({} vs {})",
+                other_specs.len(),
+                specs.len()
+            )));
+        }
+        let by_name: HashMap<&str, usize> = other_specs
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (s.name.as_str(), i))
+            .collect();
+        let mut bmap = Vec::with_capacity(specs.len());
+        for spec in &specs {
+            let Some(&src_idx) = by_name.get(spec.name.as_str()) else {
+                return Err(Error::Unsupported(format!(
+                    "tree {full_path:?}: branch {:?} missing in input file {idx}",
+                    spec.name
+                )));
+            };
+            if other_specs[src_idx] != *spec {
+                return Err(Error::Unsupported(format!(
+                    "tree {full_path:?}: branch {:?} schema mismatch in input file {idx}",
+                    spec.name
+                )));
+            }
+            bmap.push(src_idx);
+        }
+        branch_maps.push(bmap);
+    }
+
+    // Pre-validate counted-array counter ordering/type before creating a TreeWriter so unsupported
+    // layouts (e.g. counter declared after counted branch or non-integer counter) can be cleanly
+    // skipped under UnsupportedObjectPolicy::Skip without touching FileWriter.
+    {
+        let mut seen_counters: HashMap<&str, Kind> = HashMap::with_capacity(specs.len());
+        for spec in &specs {
+            if let BranchKind::CountedArray { counter, .. } = &spec.kind {
+                let valid = seen_counters
+                    .get(counter.as_str())
+                    .copied()
+                    .is_some_and(is_integer_counter_kind);
+                if !valid {
+                    if options.unsupported_policy == UnsupportedObjectPolicy::Skip {
+                        return Ok(TreeMergeResult::Skipped);
+                    }
+                    return Err(Error::Unsupported(format!(
+                        "tree {full_path:?}: counted branch {:?} references counter {counter:?}, which must appear as an earlier integer scalar branch",
+                        spec.name
+                    )));
+                }
+            }
+            if let BranchKind::Scalar(k) = spec.kind {
+                seen_counters.insert(spec.name.as_str(), k);
+            }
+        }
+    }
+
     let mut total_entries = 0u64;
     for t in &trees {
         let e = u64::try_from(t.entries).map_err(|_| {
@@ -2104,12 +2899,27 @@ fn merge_trees<S: ByteSource, W: Write + Seek>(
     }
     let tree_title = trees[0].title.clone();
 
-    // Identify counter branches (referenced by any CountedArray branch).
-    let counter_branch_indices: HashMap<&str, usize> = specs
+    // Preserve input fBasketSize unless caller explicitly requested a custom basket size.
+    let inherited_basket_size = if options.explicit_basket_size
+        || (options.write.basket_size != DEFAULT_BASKET_SIZE && options.write.basket_size != 0)
+    {
+        options.write.basket_size
+    } else {
+        trees[0]
+            .branches
+            .iter()
+            .filter_map(|b| usize::try_from(b.basket_size).ok().filter(|&sz| sz > 0))
+            .max()
+            .map(|sz| sz.min(MAX_INHERITED_BASKET_SIZE))
+            .unwrap_or(DEFAULT_BASKET_SIZE)
+    };
+
+    // Identify counter branches across all 8 integer scalar kinds (referenced by any CountedArray branch).
+    let counter_branch_indices: HashMap<&str, (usize, Kind)> = specs
         .iter()
         .enumerate()
         .filter_map(|(i, s)| match s.kind {
-            BranchKind::Scalar(Kind::I32) => Some((s.name.as_str(), i)),
+            BranchKind::Scalar(k) if is_integer_counter_kind(k) => Some((s.name.as_str(), (i, k))),
             _ => None,
         })
         .collect();
@@ -2122,35 +2932,53 @@ fn merge_trees<S: ByteSource, W: Write + Seek>(
 
     // Try fast raw compressed-basket copy when enabled.
     if options.fast_tree_copy {
-        if let Some(plan) = preflight_fast_copy(inputs, sources, &trees, key_name, &specs, options.write.compression)? {
-            // Compute counter leaf maxima across all input trees (from TLeafI::fMaximum, zero basket reads
+        if let Some(plan) = preflight_fast_copy(
+            inputs,
+            sources,
+            &trees,
+            &branch_maps,
+            key_name,
+            &specs,
+            options.target_compression,
+        )? {
+            // Compute counter leaf maxima across all input trees (from TLeaf*::fMaximum, zero basket reads
             // when available; falling back to scanning only the counter column if fIsRange was unset).
             let mut counter_max: HashMap<usize, i32> = HashMap::new();
             if !used_counters.is_empty() {
-                for ((fi, key), tree) in sources.iter().zip(&trees) {
-                    let parsed = extract_counter_maxima_from_tree_record(&inputs[*fi], key, &used_counters)?;
-                    for &cname in &used_counters {
-                        let Some(&b_idx) = counter_branch_indices.get(cname) else {
-                            continue;
-                        };
-                        let m = if let Some(&v) = parsed.get(cname) {
-                            v
-                        } else {
-                            scan_counter_branch_max(&inputs[*fi], &tree.branches[b_idx], tree.entries, options.tree_batch_entries)?
-                        };
-                        let slot = counter_max.entry(b_idx).or_insert(0);
-                        if m > *slot {
-                            *slot = m;
+                for (((fi, key), tree), bmap) in sources.iter().zip(&trees).zip(&branch_maps) {
+                    inputs.with_file(*fi, |file| {
+                        let parsed = extract_counter_maxima_from_tree_record(file, key, &used_counters)?;
+                        for &cname in &used_counters {
+                            let Some(&(b_idx, kind)) = counter_branch_indices.get(cname) else {
+                                continue;
+                            };
+                            let m = if let Some(&v) = parsed.get(cname) {
+                                v
+                            } else {
+                                scan_counter_branch_max(
+                                    file,
+                                    &tree.branches[bmap[b_idx]],
+                                    kind,
+                                    tree.entries,
+                                    options.tree_batch_entries,
+                                )?
+                            };
+                            let slot = counter_max.entry(b_idx).or_insert(0);
+                            if m > *slot {
+                                *slot = m;
+                            }
                         }
-                    }
+                        Ok(())
+                    })?;
                 }
             }
 
             let mut tw = fw
                 .create_tree(dir_path, key_name, &tree_title, specs)
                 .map_err(map_write_err)?;
+            tw.basket_size = inherited_basket_size;
 
-            // Stream baskets in bounded read chunks per file (no decompression, no recompression).
+            // Stream baskets in bounded read chunks per file (no decompression, no recompression, zero-copy views).
             let mut cursor = 0usize;
             while cursor < plan.len() {
                 let file_idx = plan[cursor].file_idx;
@@ -2168,23 +2996,26 @@ fn merge_trees<S: ByteSource, W: Write + Seek>(
                     .iter()
                     .map(|b| (b.seek, b.nbytes as u64))
                     .collect();
-                let raws = inputs[file_idx].read_spans(&spans)?;
-                for (bk, raw) in plan[cursor..batch_end].iter().zip(raws) {
-                    let payload = raw.get(bk.src_key_len..).ok_or_else(|| {
-                        Error::format(bk.seek, "raw basket shorter than its key header during fast copy")
-                    })?;
-                    tw.append_raw_basket(
-                        bk.branch_idx,
-                        bk.buffer_size,
-                        bk.nev_buf_size,
-                        bk.nev_buf,
-                        bk.global_first_entry,
-                        bk.obj_len,
-                        bk.dst_last,
-                        payload,
-                    )
-                    .map_err(map_write_err)?;
-                }
+                inputs.with_file(file_idx, |file| {
+                    let raws = file.read_span_slices(&spans)?;
+                    for (bk, raw) in plan[cursor..batch_end].iter().zip(raws) {
+                        let payload = raw.as_slice().get(bk.src_key_len..).ok_or_else(|| {
+                            Error::format(bk.seek, "raw basket shorter than its key header during fast copy")
+                        })?;
+                        tw.append_raw_basket(
+                            bk.branch_idx,
+                            bk.buffer_size,
+                            bk.nev_buf_size,
+                            bk.nev_buf,
+                            bk.global_first_entry,
+                            bk.obj_len,
+                            bk.dst_last,
+                            payload,
+                        )
+                        .map_err(map_write_err)?;
+                    }
+                    Ok(())
+                })?;
                 cursor = batch_end;
             }
             for (b_idx, max_val) in counter_max {
@@ -2192,35 +3023,82 @@ fn merge_trees<S: ByteSource, W: Write + Seek>(
             }
             tw.set_total_entries(total_entries).map_err(map_write_err)?;
             tw.finish().map_err(map_write_err)?;
-            return Ok(true);
+            return Ok(TreeMergeResult::FastCopied);
         }
     }
 
-    // Fallback path: bounded-batch decode and re-encode.
+    // Fallback path: bounded-batch decode and re-encode with coalesced multi-branch numeric reads.
+    let numeric_spec_indices: Vec<usize> = specs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| match s.kind {
+            BranchKind::Scalar(_)
+            | BranchKind::FixedArray { .. }
+            | BranchKind::CountedArray { .. }
+            | BranchKind::Vector(_) => Some(i),
+            BranchKind::StdString | BranchKind::TString | BranchKind::VectorString => None,
+        })
+        .collect();
+    let string_spec_indices: Vec<usize> = specs
+        .iter()
+        .enumerate()
+        .filter_map(|(i, s)| match s.kind {
+            BranchKind::StdString | BranchKind::TString | BranchKind::VectorString => Some(i),
+            _ => None,
+        })
+        .collect();
+
     let mut tw = fw
         .create_tree(dir_path, key_name, &tree_title, specs.clone())
         .map_err(map_write_err)?;
+    tw.basket_size = inherited_basket_size;
+
     let batch_size = i64::try_from(options.tree_batch_entries).unwrap_or(i64::MAX).max(1);
-    for ((fi, _), tree) in sources.iter().zip(&trees) {
-        let file = &inputs[*fi];
-        let mut start = 0i64;
-        while start < tree.entries {
-            let stop = start.saturating_add(batch_size).min(tree.entries);
-            let mut cols = Vec::with_capacity(specs.len());
-            for (branch, spec) in tree.branches.iter().zip(&specs) {
-                cols.push(read_branch_column(file, branch, spec, start, stop)?);
-            }
-            tw.fill_batch(&cols).map_err(map_write_err)?;
-            start = stop;
+    for (((fi, _), tree), bmap) in sources.iter().zip(&trees).zip(&branch_maps) {
+        if tree.entries == 0 {
+            continue;
         }
+        let numeric_branches: Vec<&Branch> = numeric_spec_indices
+            .iter()
+            .map(|&si| &tree.branches[bmap[si]])
+            .collect();
+        inputs.with_file(*fi, |file| {
+            let mut start = 0i64;
+            while start < tree.entries {
+                let stop = start.saturating_add(batch_size).min(tree.entries);
+                let mut col_slots: Vec<Option<Column>> = vec![None; specs.len()];
+                if !numeric_branches.is_empty() {
+                    let batch_vals = file.read_branches(&numeric_branches, start, stop)?;
+                    for (&si, vals) in numeric_spec_indices.iter().zip(batch_vals) {
+                        let branch = &tree.branches[bmap[si]];
+                        col_slots[si] = Some(values_to_branch_column(branch, &specs[si], vals)?);
+                    }
+                }
+                for &si in &string_spec_indices {
+                    let branch = &tree.branches[bmap[si]];
+                    let col = match &specs[si].kind {
+                        BranchKind::StdString => Column::StdString(file.read_strings(branch, start, stop)?),
+                        BranchKind::TString => Column::TString(file.read_strings(branch, start, stop)?),
+                        BranchKind::VectorString => Column::VectorString(file.read_string_vectors(branch, start, stop)?),
+                        _ => unreachable!("string_spec_indices only holds string kinds"),
+                    };
+                    col_slots[si] = Some(col);
+                }
+                let cols: Vec<Column> = col_slots.into_iter().map(|c| c.expect("every column populated")).collect();
+                tw.fill_batch(&cols).map_err(map_write_err)?;
+                start = stop;
+            }
+            Ok(())
+        })?;
     }
     tw.finish().map_err(map_write_err)?;
-    Ok(false)
+    Ok(TreeMergeResult::Reencoded)
 }
 
 fn scan_counter_branch_max<S: ByteSource>(
     file: &RootFile<S>,
     branch: &Branch,
+    kind: Kind,
     entries: i64,
     batch_entries: usize,
 ) -> Result<i32> {
@@ -2230,12 +3108,68 @@ fn scan_counter_branch_max<S: ByteSource>(
     while start < entries {
         let stop = start.saturating_add(step).min(entries);
         let vals = file.read_range(branch, start, stop)?;
-        for v in vals.to_i32_vec()? {
+        let update_signed = |v: i64, max_val: &mut i32| -> Result<()> {
             if v < 0 {
                 return Err(Error::format(0, format!("counter branch {:?} has negative count {v}", branch.name)));
             }
-            if v > max_val {
-                max_val = v;
+            let clamped = (v as u64).min(i32::MAX as u64) as i32;
+            if clamped > *max_val {
+                *max_val = clamped;
+            }
+            Ok(())
+        };
+        let update_unsigned = |v: u64, max_val: &mut i32| {
+            let clamped = v.min(i32::MAX as u64) as i32;
+            if clamped > *max_val {
+                *max_val = clamped;
+            }
+        };
+        match kind {
+            Kind::I8 => {
+                for v in vals.to_i8_vec()? {
+                    update_signed(i64::from(v), &mut max_val)?;
+                }
+            }
+            Kind::U8 => {
+                for v in vals.to_u8_vec()? {
+                    update_unsigned(u64::from(v), &mut max_val);
+                }
+            }
+            Kind::I16 => {
+                for v in vals.to_i16_vec()? {
+                    update_signed(i64::from(v), &mut max_val)?;
+                }
+            }
+            Kind::U16 => {
+                for v in vals.to_u16_vec()? {
+                    update_unsigned(u64::from(v), &mut max_val);
+                }
+            }
+            Kind::I32 => {
+                for v in vals.to_i32_vec()? {
+                    update_signed(i64::from(v), &mut max_val)?;
+                }
+            }
+            Kind::U32 => {
+                for v in vals.to_u32_vec()? {
+                    update_unsigned(u64::from(v), &mut max_val);
+                }
+            }
+            Kind::I64 => {
+                for v in vals.to_i64_vec()? {
+                    update_signed(v, &mut max_val)?;
+                }
+            }
+            Kind::U64 => {
+                for v in vals.to_u64_vec()? {
+                    update_unsigned(v, &mut max_val);
+                }
+            }
+            _ => {
+                return Err(Error::Unsupported(format!(
+                    "counter branch {:?} has non-integer kind {:?}",
+                    branch.name, kind
+                )));
             }
         }
         start = stop;
@@ -2259,39 +3193,23 @@ fn values_to_scalar_column(vals: Values, kind: Kind) -> Result<Column> {
     })
 }
 
-fn read_branch_column<S: ByteSource>(
-    file: &RootFile<S>,
-    branch: &Branch,
-    spec: &BranchSpec,
-    start: i64,
-    stop: i64,
-) -> Result<Column> {
+fn values_to_branch_column(branch: &Branch, spec: &BranchSpec, vals: Values) -> Result<Column> {
     match &spec.kind {
-        BranchKind::Scalar(kind) => {
-            let vals = file.read_range(branch, start, stop)?;
-            values_to_scalar_column(vals, *kind)
-        }
-        BranchKind::FixedArray { kind, len } => {
-            let vals = file.read_range(branch, start, stop)?;
-            Ok(Column::FixedArray { kind: *kind, len: *len, values: vals.bytes })
-        }
+        BranchKind::Scalar(kind) => values_to_scalar_column(vals, *kind),
+        BranchKind::FixedArray { kind, len } => Ok(Column::FixedArray { kind: *kind, len: *len, values: vals.bytes }),
         BranchKind::CountedArray { kind, counter } => {
-            let vals = file.read_range(branch, start, stop)?;
             let counts = vals
                 .counts
                 .ok_or_else(|| Error::format(0, format!("counted branch {:?} read without entry counts", branch.name)))?;
             Ok(Column::Counted { counter: counter.clone(), kind: *kind, counts, values: vals.bytes })
         }
         BranchKind::Vector(kind) => {
-            let vals = file.read_range(branch, start, stop)?;
             let counts = vals
                 .counts
                 .ok_or_else(|| Error::format(0, format!("vector branch {:?} read without entry counts", branch.name)))?;
             Ok(Column::Vector { kind: *kind, counts, values: vals.bytes })
         }
-        BranchKind::StdString => Ok(Column::StdString(file.read_strings(branch, start, stop)?)),
-        BranchKind::TString => Ok(Column::TString(file.read_strings(branch, start, stop)?)),
-        BranchKind::VectorString => Ok(Column::VectorString(file.read_string_vectors(branch, start, stop)?)),
+        _ => unreachable!("values_to_branch_column only called for numeric branch kinds"),
     }
 }
 
@@ -2577,7 +3495,14 @@ fn apply_agreed_encoding(
 
 fn reconstruct_rntuple_schema(nt: &RNTuple, full_path: &str) -> Result<RNTupleSchema> {
     let mut schema = RNTupleSchema::new().with_description(&nt.description);
+    let mut seen: HashSet<&str> = HashSet::new();
     for top in nt.top_fields() {
+        if !seen.insert(top.name.as_str()) {
+            return Err(Error::Unsupported(format!(
+                "RNTuple {full_path:?}: duplicate top-level field {:?} cannot be merged",
+                top.name
+            )));
+        }
         let (spec, _) = reconstruct_field_spec(nt, top.id, full_path, 1)?;
         schema.add_field(&top.name, spec);
     }
@@ -2604,45 +3529,86 @@ fn rntuple_field_trees_equal(a: &RNTuple, a_id: usize, b: &RNTuple, b_id: usize,
         .all(|(&ca, &cb)| rntuple_field_trees_equal(a, ca, b, cb, depth + 1))
 }
 
-fn rntuple_schemas_equal(a: &RNTuple, b: &RNTuple) -> bool {
+/// Compare two RNTuple schemas aligning top-level fields by name (independent of field order).
+fn rntuple_schemas_equal_by_name(a: &RNTuple, b: &RNTuple) -> bool {
     let ta = a.top_fields();
     let tb = b.top_fields();
     if ta.len() != tb.len() {
         return false;
     }
-    ta.iter()
-        .zip(&tb)
-        .all(|(fa, fb)| rntuple_field_trees_equal(a, fa.id, b, fb.id, 1))
+    let mut b_by_name: HashMap<&str, usize> = HashMap::with_capacity(tb.len());
+    for fb in &tb {
+        if b_by_name.insert(fb.name.as_str(), fb.id).is_some() {
+            return false;
+        }
+    }
+    ta.iter().all(|fa| {
+        b_by_name
+            .get(fa.name.as_str())
+            .is_some_and(|&fb_id| rntuple_field_trees_equal(a, fa.id, b, fb_id, 1))
+    })
 }
 
-fn merge_rntuples<S: ByteSource, W: Write + Seek>(
-    inputs: &[RootFile<S>],
+/// Merge a Format 1.0 `ROOT::RNTuple`. Returns `Ok(true)` when merged, `Ok(false)` when skipped
+/// under [`UnsupportedObjectPolicy::Skip`].
+#[allow(clippy::too_many_arguments)]
+fn merge_rntuples<I: InputSet + ?Sized, W: Write + Seek>(
+    inputs: &I,
     dir_path: &str,
     full_path: &str,
     key_name: &str,
     sources: &[(usize, Key)],
     options: &MergeOptions,
+    eff_rntuple: &RNTupleWriteOptions,
     fw: &mut FileWriter<W>,
-) -> Result<()> {
+) -> Result<bool> {
     let mut ntuples: Vec<RNTuple> = Vec::with_capacity(sources.len());
     for (fi, key) in sources {
-        ntuples.push(inputs[*fi].rntuple(key)?);
+        match inputs.with_file(*fi, |f| f.rntuple(key)) {
+            Ok(nt) => ntuples.push(nt),
+            Err(Error::Unsupported(_)) if options.unsupported_policy == UnsupportedObjectPolicy::Skip => {
+                return Ok(false);
+            }
+            Err(e) => return Err(e),
+        }
     }
-    let base_schema = reconstruct_rntuple_schema(&ntuples[0], full_path)?;
+    let base_schema = match reconstruct_rntuple_schema(&ntuples[0], full_path) {
+        Ok(s) => s,
+        Err(Error::Unsupported(_)) if options.unsupported_policy == UnsupportedObjectPolicy::Skip => {
+            return Ok(false);
+        }
+        Err(e) => return Err(e),
+    };
     for (idx, nt) in ntuples.iter().enumerate().skip(1) {
-        if !rntuple_schemas_equal(&ntuples[0], nt) {
+        // Validate reconstructibility first so unsupported fields (e.g. projected/variant/streamer)
+        // honor UnsupportedObjectPolicy::Skip cleanly.
+        match reconstruct_rntuple_schema(nt, full_path) {
+            Ok(_) => {}
+            Err(Error::Unsupported(_)) if options.unsupported_policy == UnsupportedObjectPolicy::Skip => {
+                return Ok(false);
+            }
+            Err(e) => return Err(e),
+        }
+        if !rntuple_schemas_equal_by_name(&ntuples[0], nt) {
             return Err(Error::Unsupported(format!(
                 "RNTuple {full_path:?}: schema mismatch in input file {idx}"
             )));
         }
-        // Also validate reconstructibility (e.g. rejects projected fields if any differ).
-        let _ = reconstruct_rntuple_schema(nt, full_path)?;
     }
+
+    // Map each input RNTuple's top-level field names to field IDs for name-aligned encoding checks.
+    let top_id_maps: Vec<HashMap<&str, usize>> = ntuples
+        .iter()
+        .map(|nt| nt.top_fields().into_iter().map(|f| (f.name.as_str(), f.id)).collect())
+        .collect();
 
     // Preserve agreed writable column encodings when all inputs use the same column types.
     let mut final_schema = RNTupleSchema::new().with_description(&base_schema.description);
-    for (top_idx, (fname, fspec)) in base_schema.fields.into_iter().enumerate() {
-        let top_ids: Vec<usize> = ntuples.iter().map(|nt| nt.top_fields()[top_idx].id).collect();
+    for (fname, fspec) in base_schema.fields {
+        let top_ids: Vec<usize> = top_id_maps
+            .iter()
+            .map(|m| *m.get(fname.as_str()).expect("validated matching top-level field names"))
+            .collect();
         let encoded_spec = apply_agreed_encoding(&ntuples, &top_ids, fspec, 1);
         final_schema.add_field(fname, encoded_spec);
     }
@@ -2650,39 +3616,45 @@ fn merge_rntuples<S: ByteSource, W: Write + Seek>(
     let top_names: Vec<String> = final_schema.fields.iter().map(|(n, _)| n.clone()).collect();
     let top_refs: Vec<&str> = top_names.iter().map(String::as_str).collect();
     let mut stream = fw
-        .create_rntuple(dir_path, key_name, final_schema, options.rntuple.clone())
+        .create_rntuple(dir_path, key_name, final_schema, eff_rntuple.clone())
         .map_err(map_write_err)?;
 
     let chunk_entries = options.tree_batch_entries.max(1) as u64;
-    let preserve_input_clusters = options.rntuple.cluster_entries == 0;
+    let preserve_input_clusters = eff_rntuple.cluster_entries == 0;
 
     for ((fi, _), nt) in sources.iter().zip(&ntuples) {
-        let file = &inputs[*fi];
-        for cluster in &nt.clusters {
-            if cluster.entries == 0 {
-                continue;
-            }
-            if top_names.is_empty() {
-                // Empty-schema RNTuple: advance cluster entries in O(clusters) with strict cluster bound
-                // (avoids infinite loop on huge cluster.entries and preserves entry counts on valid empty RNTuples).
-                stream.fill_empty(cluster.entries).map_err(map_write_err)?;
-            } else {
-                let cluster_end = cluster.first_entry.checked_add(cluster.entries).ok_or_else(|| {
-                    Error::format(nt.anchor.seek_footer, format!("RNTuple {full_path:?}: cluster entry range overflow"))
-                })?;
-                let mut cur = cluster.first_entry;
-                while cur < cluster_end {
-                    let next = cur.saturating_add(chunk_entries).min(cluster_end);
-                    let cols = file.read_fields(nt, &top_refs, cur, next)?;
-                    stream.fill_batch(&cols).map_err(map_write_err)?;
-                    cur = next;
+        inputs.with_file(*fi, |file| {
+            for cluster in &nt.clusters {
+                if cluster.entries == 0 {
+                    continue;
+                }
+                if top_names.is_empty() {
+                    // Empty-schema RNTuple: advance cluster entries in O(clusters) with strict cluster bound
+                    // (avoids infinite loop on huge cluster.entries and preserves entry counts on valid empty RNTuples).
+                    stream.fill_empty(cluster.entries).map_err(map_write_err)?;
+                } else {
+                    let cluster_end = cluster.first_entry.checked_add(cluster.entries).ok_or_else(|| {
+                        Error::format(
+                            nt.anchor.seek_footer,
+                            format!("RNTuple {full_path:?}: cluster entry range overflow"),
+                        )
+                    })?;
+                    let mut cur = cluster.first_entry;
+                    while cur < cluster_end {
+                        let next = cur.saturating_add(chunk_entries).min(cluster_end);
+                        let cols = file.read_fields(nt, &top_refs, cur, next)?;
+                        stream.fill_batch(&cols).map_err(map_write_err)?;
+                        cur = next;
+                    }
+                }
+                if preserve_input_clusters {
+                    stream.commit_cluster().map_err(map_write_err)?;
                 }
             }
-            if preserve_input_clusters {
-                stream.commit_cluster().map_err(map_write_err)?;
-            }
-        }
+            Ok(())
+        })?;
     }
 
-    stream.finish().map_err(map_write_err)
+    stream.finish().map_err(map_write_err)?;
+    Ok(true)
 }
