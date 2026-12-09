@@ -1,6 +1,6 @@
 [package]
 name = "hep-root"
-version = "0.7.1"
+version = "0.8.0"
 description = "ROOT files in pure Rust: read, write, merge (hadd-style), and convert TTrees, Format 1.0 RNTuples, histograms, profiles, efficiencies, graphs, analysis objects, and RooFit/RooStats workspaces without ROOT (with optional WLCG/EOS remote HTTPS/WebDAV/root:// I/O)"
 keywords = ["root", "cern", "hep", "ttree", "physics"]
 categories = ["science", "parser-implementations", "encoding"]

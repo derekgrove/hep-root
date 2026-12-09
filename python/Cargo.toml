@@ -2,7 +2,7 @@
 
 [package]
 name = "hep-root-py"
-version = "0.7.1"
+version = "0.8.0"
 description = "Python bindings for hep-root: pure-Rust ROOT file I/O, native WLCG/EOS remote root:// & davs:// with VOMS proxy auth, hadd-style merging, Format 1.0 RNTuple reading/writing, TTree-to-RNTuple and Parquet conversion, TEfficiency intervals, and RooFit/RooStats workspace extraction without ROOT"
 authors = ["Derek Grove <derek.william.grove@cern.ch>"]
 repository = "https://gitlab.cern.ch/dgrove/hep-root"
