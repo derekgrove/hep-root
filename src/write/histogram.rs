@@ -859,7 +859,7 @@ impl From<&Histogram1D> for Histogram {
         w.contents = h.contents.clone();
         w.sumw2 = h.sumw2.clone();
         w.entries = Some(h.entries);
-        w.stats = Some(h.stored_stats());
+        w.stats = Some(h.stored_stats().to_vec());
         w.bin_error_option = h.bin_error_option;
         w
     }
@@ -887,7 +887,7 @@ impl From<&Histogram2D> for Histogram {
         w.contents = h.contents.clone();
         w.sumw2 = h.sumw2.clone();
         w.entries = Some(h.entries);
-        w.stats = Some(h.stored_stats());
+        w.stats = Some(h.stored_stats().to_vec());
         w.bin_error_option = h.bin_error_option;
         w
     }
@@ -919,7 +919,7 @@ impl From<&Histogram3D> for Histogram {
         w.contents = h.contents.clone();
         w.sumw2 = h.sumw2.clone();
         w.entries = Some(h.entries);
-        w.stats = Some(h.stored_stats());
+        w.stats = Some(h.stored_stats().to_vec());
         w.bin_error_option = h.bin_error_option;
         w
     }

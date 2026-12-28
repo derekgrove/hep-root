@@ -72,6 +72,16 @@ impl Key {
     pub fn compressed(&self) -> bool {
         (self.nbytes as u64) < self.key_len as u64 + self.obj_len as u64
     }
+
+    /// The error of reading this key's object, naming the key.
+    pub(crate) fn error(&self, error: Error) -> Error {
+        let named = |message| format!("{} {}: {message}", self.class_name, self.name);
+        match error {
+            Error::Format { offset, message } => Error::format(offset, named(message)),
+            Error::Unsupported(message) => Error::Unsupported(named(message)),
+            other => other,
+        }
+    }
 }
 
 /// Parse a `TKey` header at the cursor.

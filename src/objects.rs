@@ -5,7 +5,7 @@ use crate::analysis::{
     is_collection, is_matrix, is_nd_histogram, is_parameter, is_sparse_histogram, is_vector,
 };
 use crate::efficiency::{parse_efficiency, Efficiency};
-use crate::error::{Error, Result};
+use crate::error::Result;
 use crate::file::{is_rntuple, is_tree, Key, RootFile};
 use crate::graph::{is_graph, is_graph2d, parse_graph, parse_graph2d, Graph, Graph2D};
 use crate::histogram::{
@@ -195,18 +195,13 @@ pub fn classify(class: &str) -> ObjectKind {
 
 impl<S: ByteSource> RootFile<S> {
     /// The object behind `key` read by `parse`; a malformed object's error names the key.
-    fn parsed<T>(&self, key: &Key, parse: fn(&str, &[u8], u64) -> Result<T>) -> Result<T> {
+    pub(crate) fn parsed<T>(
+        &self,
+        key: &Key,
+        parse: fn(&str, &[u8], u64) -> Result<T>,
+    ) -> Result<T> {
         let (object, origin) = self.read_object(key)?;
-        parse(&key.class_name, &object, origin).map_err(|e| match e {
-            Error::Format { offset, message } => Error::format(
-                offset,
-                format!("{} {}: {message}", key.class_name, key.name),
-            ),
-            Error::Unsupported(message) => {
-                Error::Unsupported(format!("{} {}: {message}", key.class_name, key.name))
-            }
-            other => other,
-        })
+        parse(&key.class_name, &object, origin).map_err(|e| key.error(e))
     }
 
     /// The histogram of any dimension (`TH1C` ... `TH3D`) behind `key`.

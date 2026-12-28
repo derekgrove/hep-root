@@ -239,7 +239,7 @@ pub(crate) fn nested_vector_too_deep(branch: &Branch) -> bool {
 
 /// A basic C++ type by any of ROOT's spellings (the class names ROOT writes normalise `Int_t` to `int` but keep
 /// `Long64_t`).
-fn basic(name: &str) -> Option<Kind> {
+pub(crate) fn basic(name: &str) -> Option<Kind> {
     Some(match name.strip_prefix("std::").unwrap_or(name) {
         "bool" | "Bool_t" => Kind::Bool,
         "char" | "signed char" | "Char_t" | "int8_t" => Kind::I8,

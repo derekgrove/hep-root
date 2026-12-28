@@ -17,7 +17,9 @@ use crate::cursor::Cursor;
 use crate::error::{Error, Result};
 use crate::file::{object_from_raw, parse_key, RootFile};
 use crate::source::ByteSource;
-use crate::streamed::{count, counted_version, exact, finish, pointer, tobject, Pointer};
+use crate::streamed::{
+    count, counted_version, exact, finish, object_array, pointer, tobject, Pointer,
+};
 
 /// `TStreamerElement::fType` codes (`TVirtualStreamerInfo::EReadWrite`).
 pub mod types {
@@ -376,28 +378,22 @@ fn streamer_info(c: &mut Cursor, version: u16, end: usize) -> Result<StreamerInf
             if class != "TObjArray" {
                 return Err(c.error(format!("streamer info of {name}: elements in a {class}")));
             }
-            let (array_version, array_end) = counted_version(c, "TObjArray")?;
-            if array_version != 3 {
-                return Err(Error::Unsupported(format!(
-                    "TObjArray version {array_version}"
-                )));
-            }
-            tobject(c)?;
-            let _name = c.string()?;
-            let n = count(c, "TObjArray size")?;
-            let _lower_bound = c.i32()?;
-            for _ in 0..n {
-                match pointer(c)? {
-                    Pointer::Null => {}
-                    Pointer::Reference => {
-                        return Err(c.error(format!(
-                            "streamer info of {name}: an element is a reference"
-                        )))
+            object_array(c, 3..=3, "TObjArray size", |c, n| {
+                for _ in 0..n {
+                    match pointer(c)? {
+                        Pointer::Null => {}
+                        Pointer::Reference => {
+                            return Err(c.error(format!(
+                                "streamer info of {name}: an element is a reference"
+                            )))
+                        }
+                        Pointer::Object { class, end } => {
+                            elements.push(element(c, &class, end)?);
+                        }
                     }
-                    Pointer::Object { class, end } => elements.push(element(c, &class, end)?),
                 }
-            }
-            exact(c, array_end, "TObjArray", array_version)?;
+                Ok(())
+            })?;
             finish(c, end, "TObjArray")?;
         }
     }

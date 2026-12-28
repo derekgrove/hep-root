@@ -31,7 +31,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::bulk::Values;
-use crate::columns::{vector_element, Kind};
+use crate::columns::{basic, vector_element, Kind};
 use crate::cursor::{Cursor, BYTE_COUNT_MASK, CLASS_MASK, MAP_OFFSET, NEW_CLASS_TAG};
 use crate::efficiency::Efficiency as ReadEfficiency;
 use crate::error::{Error, Result};
@@ -1608,24 +1608,6 @@ fn bare_type(name: &str) -> &str {
     name.strip_prefix("std::").unwrap_or(name)
 }
 
-fn basic_cpp_kind(name: &str) -> Option<Kind> {
-    Some(match bare_type(name) {
-        "bool" | "Bool_t" => Kind::Bool,
-        "char" | "signed char" | "Char_t" | "int8_t" => Kind::I8,
-        "unsigned char" | "UChar_t" | "uint8_t" => Kind::U8,
-        "short" | "short int" | "Short_t" | "int16_t" => Kind::I16,
-        "unsigned short" | "unsigned short int" | "UShort_t" | "uint16_t" => Kind::U16,
-        "int" | "Int_t" | "int32_t" => Kind::I32,
-        "unsigned int" | "unsigned" | "UInt_t" | "uint32_t" => Kind::U32,
-        "long" | "long int" | "long long" | "Long_t" | "Long64_t" | "int64_t" => Kind::I64,
-        "unsigned long" | "unsigned long int" | "unsigned long long" | "ULong_t" | "ULong64_t"
-        | "uint64_t" => Kind::U64,
-        "float" | "Float_t" => Kind::F32,
-        "double" | "Double_t" => Kind::F64,
-        _ => return None,
-    })
-}
-
 fn branch_to_spec(full_path: &str, branch: &Branch) -> Result<BranchSpec> {
     let name = &branch.name;
     let unsupported = |what: String| Error::Unsupported(format!("tree {full_path:?}: {what}"));
@@ -1657,7 +1639,7 @@ fn branch_to_spec(full_path: &str, branch: &Branch) -> Result<BranchSpec> {
         let kind = match bare_type(class) {
             "string" => Some(BranchKind::StdString),
             "TString" => Some(BranchKind::TString),
-            _ => vector_element(class).and_then(|element| match basic_cpp_kind(element) {
+            _ => vector_element(class).and_then(|element| match basic(bare_type(element)) {
                 Some(kind) => Some(BranchKind::Vector(kind)),
                 None => (bare_type(element) == "string").then_some(BranchKind::VectorString),
             }),

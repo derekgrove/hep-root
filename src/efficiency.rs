@@ -30,15 +30,18 @@
 //! read; calling `SetStatisticOption(GetStatisticOption())` on the object read (for a frequentist option) gives
 //! these numbers again.
 
-use crate::cursor::Cursor;
-use crate::cursor::STREAMED_MEMBER_WISE;
+use crate::columns::Kind;
+use crate::cursor::{Cursor, STREAMED_MEMBER_WISE};
 use crate::error::{Error, Result};
 use crate::histogram::{read_histogram, AnyHistogram, Layout};
 use crate::special::{
     beta_cdf, beta_cdf_c, beta_pdf, beta_quantile, beta_quantile_c, binomial_pdf, brent_minimum,
     normal_quantile, normal_quantile_c,
 };
-use crate::streamed::{count, counted_version, exact, finish, pointer, tnamed, values, Pointer};
+use crate::streamed::{
+    count, counted_version, finish, numbers, pointer, record, skip_drawing_attributes, tnamed,
+    Pointer,
+};
 
 /// `TEfficiency::EStatOption`: how ROOT computes the confidence interval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -573,8 +576,8 @@ fn pairs(c: &mut Cursor) -> Result<Vec<(f64, f64)>> {
     }
     let n = count(c, "fBeta_bin_params")?;
     let what = "fBeta_bin_params";
-    let firsts = values(c, n, 8, what, |c| c.f64())?;
-    let seconds = values(c, n, 8, what, |c| c.f64())?;
+    let firsts = numbers(c, Kind::F64, n, what)?;
+    let seconds = numbers(c, Kind::F64, n, what)?;
     finish(c, end, what)?;
     Ok(firsts.into_iter().zip(seconds).collect())
 }
@@ -607,50 +610,46 @@ pub fn parse_efficiency(class: &str, object: &[u8], origin: u64) -> Result<Effic
     if class != "TEfficiency" {
         return Err(c.error(format!("{class} is not a TEfficiency")));
     }
-    let (version, end) = counted_version(&mut c, "TEfficiency")?;
-    if version != 2 {
-        return Err(Error::Unsupported(format!(
-            "TEfficiency class version {version}"
-        )));
-    }
-    let (name, title, bits) = tnamed(&mut c)?;
-    c.skip_versioned("TAttLine")?;
-    c.skip_versioned("TAttFill")?;
-    c.skip_versioned("TAttMarker")?;
-    let beta_alpha = c.f64()?;
-    let beta_beta = c.f64()?;
-    let beta_bin_parameters = pairs(&mut c)?;
-    let confidence_level = c.f64()?;
-    c.skip_versioned("TEfficiency::fFunctions")?;
-    let passed = histogram_pointer(&mut c, "fPassedHistogram")?;
-    let option = c.i32()?;
-    let statistic = statistic(&c, option)?;
-    let total = histogram_pointer(&mut c, "fTotalHistogram")?;
-    let weight = c.f64()?;
-    exact(&mut c, end, "TEfficiency", version)?;
+    let efficiency = record(&mut c, class, 2..=2, |c, _| {
+        let (name, title, bits) = tnamed(c)?;
+        skip_drawing_attributes(c)?;
+        let beta_alpha = c.f64()?;
+        let beta_beta = c.f64()?;
+        let beta_bin_parameters = pairs(c)?;
+        let confidence_level = c.f64()?;
+        c.skip_versioned("TEfficiency::fFunctions")?;
+        let passed = histogram_pointer(c, "fPassedHistogram")?;
+        let option = c.i32()?;
+        let statistic = statistic(c, option)?;
+        let total = histogram_pointer(c, "fTotalHistogram")?;
+        let weight = c.f64()?;
+        let bit = |n: u32| bits & (1 << n) != 0;
+        Ok(Efficiency {
+            class_name: class.to_string(),
+            name,
+            title,
+            passed,
+            total,
+            statistic,
+            confidence_level,
+            beta_alpha,
+            beta_beta,
+            beta_bin_parameters,
+            weight,
+            is_bayesian: bit(14),
+            posterior_mode: bit(15),
+            shortest_interval: bit(16),
+            uses_bin_prior: bit(17),
+            uses_weights: bit(18),
+        })
+    })?;
+    let (passed, total) = (&efficiency.passed, &efficiency.total);
     if passed.dimension() != total.dimension() || passed.contents().len() != total.contents().len()
     {
         return Err(c.error(format!(
-            "TEfficiency {name}: passed and total histograms of different binning"
+            "TEfficiency {}: passed and total histograms of different binning",
+            efficiency.name
         )));
     }
-    let bit = |n: u32| bits & (1 << n) != 0;
-    Ok(Efficiency {
-        class_name: class.to_string(),
-        name,
-        title,
-        passed,
-        total,
-        statistic,
-        confidence_level,
-        beta_alpha,
-        beta_beta,
-        beta_bin_parameters,
-        weight,
-        is_bayesian: bit(14),
-        posterior_mode: bit(15),
-        shortest_interval: bit(16),
-        uses_bin_prior: bit(17),
-        uses_weights: bit(18),
-    })
+    Ok(efficiency)
 }

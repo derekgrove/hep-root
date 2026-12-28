@@ -3,8 +3,22 @@
 //!
 //! Every count read from the file is checked against the bytes left before anything is allocated for it.
 
+use std::ops::RangeInclusive;
+
+use crate::columns::{self, Kind};
 use crate::cursor::{Cursor, BYTE_COUNT_MASK, CLASS_MASK, MAP_OFFSET, NEW_CLASS_TAG};
 use crate::error::{Error, Result};
+
+/// The bytes of `n` values of `width` bytes each.
+fn value_bytes<'a>(c: &mut Cursor<'a>, n: usize, width: usize, what: &str) -> Result<&'a [u8]> {
+    match n.checked_mul(width) {
+        Some(bytes) if bytes <= c.remaining() => c.bytes(bytes),
+        _ => Err(c.error(format!(
+            "{what}: {n} values of {width} bytes, {} bytes remain",
+            c.remaining()
+        ))),
+    }
+}
 
 /// `n` values of `width` bytes each, read by `read`, after checking that the bytes are there.
 pub(crate) fn values<T>(
@@ -14,13 +28,13 @@ pub(crate) fn values<T>(
     what: &str,
     read: impl Fn(&mut Cursor) -> Result<T>,
 ) -> Result<Vec<T>> {
-    match n.checked_mul(width) {
-        Some(bytes) if bytes <= c.remaining() => (0..n).map(|_| read(c)).collect(),
-        _ => Err(c.error(format!(
-            "{what}: {n} values of {width} bytes, {} bytes remain",
-            c.remaining()
-        ))),
-    }
+    let mut values = Cursor::new(value_bytes(c, n, width, what)?, 0);
+    (0..n).map(|_| read(&mut values)).collect()
+}
+
+/// `n` numbers of `kind`, widened to `f64` (a 64-bit integer above 2^53 is rounded to the nearest).
+pub(crate) fn numbers(c: &mut Cursor, kind: Kind, n: usize, what: &str) -> Result<Vec<f64>> {
+    columns::values(kind, value_bytes(c, n, kind.size(), what)?)
 }
 
 /// A non-negative count (`Int_t`) as `usize`.
@@ -32,7 +46,7 @@ pub(crate) fn count(c: &mut Cursor, what: &str) -> Result<usize> {
 /// `TArrayD` as a member or base (its own streamer): `fN`, then `fN` doubles, no version header.
 pub(crate) fn array_f64(c: &mut Cursor, what: &str) -> Result<Vec<f64>> {
     let n = count(c, what)?;
-    values(c, n, 8, what, |c| c.f64())
+    numbers(c, Kind::F64, n, what)
 }
 
 /// `TObject::Streamer`: version, `fUniqueID`, `fBits`, and the process ID when the object is referenced.
@@ -94,6 +108,58 @@ pub(crate) fn exact(c: &mut Cursor, end: usize, class: &str, version: u16) -> Re
         )));
     }
     finish(c, end, class)
+}
+
+/// The record of a `class` in one of the `accepted` class versions, whose members `read` (given the version) reads
+/// up to exactly its byte count.
+pub(crate) fn record<'a, T>(
+    c: &mut Cursor<'a>,
+    class: &str,
+    accepted: RangeInclusive<u16>,
+    read: impl FnOnce(&mut Cursor<'a>, u16) -> Result<T>,
+) -> Result<T> {
+    let (version, end) = counted_version(c, class)?;
+    if !accepted.contains(&version) {
+        return Err(Error::Unsupported(format!(
+            "{class} class version {version}"
+        )));
+    }
+    let value = read(c, version)?;
+    exact(c, end, class, version)?;
+    Ok(value)
+}
+
+/// A `TObjArray` in one of the `accepted` versions (1 to 3): `elements` is given its size (the member `what`) and
+/// reads its elements up to exactly its byte count.
+pub(crate) fn object_array<T>(
+    c: &mut Cursor,
+    accepted: RangeInclusive<u16>,
+    what: &str,
+    elements: impl FnOnce(&mut Cursor, usize) -> Result<T>,
+) -> Result<T> {
+    let (version, end) = counted_version(c, "TObjArray")?;
+    if !accepted.contains(&version) {
+        return Err(Error::Unsupported(format!("TObjArray version {version}")));
+    }
+    if version > 2 {
+        tobject(c)?;
+    }
+    if version > 1 {
+        let _name = c.string()?;
+    }
+    let n = count(c, what)?;
+    let _lower_bound = c.i32()?;
+    let read = elements(c, n)?;
+    exact(c, end, "TObjArray", version)?;
+    Ok(read)
+}
+
+/// Skip the `TAttLine`, `TAttFill` and `TAttMarker` bases of an object that is drawn.
+pub(crate) fn skip_drawing_attributes(c: &mut Cursor) -> Result<()> {
+    for base in ["TAttLine", "TAttFill", "TAttMarker"] {
+        c.skip_versioned(base)?;
+    }
+    Ok(())
 }
 
 /// What an object pointer (`TBufferFile::WriteObjectAny`) holds.
@@ -228,7 +294,7 @@ pub(crate) fn counted_f64(c: &mut Cursor, n: usize, what: &str) -> Result<Option
     if c.u8()? == 0 {
         return Ok(None);
     }
-    values(c, n, 8, what, |c| c.f64()).map(Some)
+    numbers(c, Kind::F64, n, what).map(Some)
 }
 
 #[cfg(test)]

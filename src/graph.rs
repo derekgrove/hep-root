@@ -8,8 +8,8 @@
 //! versions are refused with `Error::Unsupported`.
 
 use crate::cursor::Cursor;
-use crate::error::{Error, Result};
-use crate::streamed::{count, counted_f64, counted_version, exact, skip_pointer, tnamed};
+use crate::error::Result;
+use crate::streamed::{count, counted_f64, record, skip_drawing_attributes, skip_pointer, tnamed};
 
 /// A `TGraph`, `TGraphErrors` or `TGraphAsymmErrors`, as written. Every vector has one value per point, except
 /// the errors of a plain `TGraph`, which are empty.
@@ -51,79 +51,62 @@ fn points(c: &mut Cursor, n: usize, what: &str) -> Result<Vec<f64>> {
 
 /// The `TGraph` record at the cursor, as a `Graph` of class `class` without errors.
 fn tgraph(c: &mut Cursor, class: &str) -> Result<Graph> {
-    let (version, end) = counted_version(c, "TGraph")?;
-    if !(4..=5).contains(&version) {
-        return Err(Error::Unsupported(format!(
-            "TGraph class version {version}"
-        )));
-    }
-    let (name, title, _) = tnamed(c)?;
-    c.skip_versioned("TAttLine")?;
-    c.skip_versioned("TAttFill")?;
-    c.skip_versioned("TAttMarker")?;
-    let n = count(c, "TGraph::fNpoints")?;
-    let x = points(c, n, "TGraph::fX")?;
-    let y = points(c, n, "TGraph::fY")?;
-    skip_pointer(c)?;
-    skip_pointer(c)?;
-    let minimum = c.f64()?;
-    let maximum = c.f64()?;
-    if version >= 5 {
-        let _option = c.string()?;
-    }
-    exact(c, end, "TGraph", version)?;
-    let none = Vec::new;
-    Ok(Graph {
-        class_name: class.to_string(),
-        name,
-        title,
-        x,
-        y,
-        ex_low: none(),
-        ex_high: none(),
-        ey_low: none(),
-        ey_high: none(),
-        minimum,
-        maximum,
+    record(c, "TGraph", 4..=5, |c, version| {
+        let (name, title, _) = tnamed(c)?;
+        skip_drawing_attributes(c)?;
+        let n = count(c, "TGraph::fNpoints")?;
+        let x = points(c, n, "TGraph::fX")?;
+        let y = points(c, n, "TGraph::fY")?;
+        skip_pointer(c)?;
+        skip_pointer(c)?;
+        let minimum = c.f64()?;
+        let maximum = c.f64()?;
+        if version >= 5 {
+            let _option = c.string()?;
+        }
+        Ok(Graph {
+            class_name: class.to_string(),
+            name,
+            title,
+            x,
+            y,
+            ex_low: Vec::new(),
+            ex_high: Vec::new(),
+            ey_low: Vec::new(),
+            ey_high: Vec::new(),
+            minimum,
+            maximum,
+        })
     })
 }
 
 /// The graph in a key's object bytes (`RootFile::read_object`); `class` is the key's class name.
 pub fn parse_graph(class: &str, object: &[u8], origin: u64) -> Result<Graph> {
     let mut c = Cursor::new(object, origin);
-    if !is_graph(class) {
-        return Err(c.error(format!(
+    match class {
+        "TGraph" => tgraph(&mut c, class),
+        "TGraphErrors" => record(&mut c, class, 3..=3, |c, _| {
+            let mut g = tgraph(c, class)?;
+            let n = g.x.len();
+            g.ex_low = points(c, n, "TGraphErrors::fEX")?;
+            g.ey_low = points(c, n, "TGraphErrors::fEY")?;
+            g.ex_high = g.ex_low.clone();
+            g.ey_high = g.ey_low.clone();
+            Ok(g)
+        }),
+        "TGraphAsymmErrors" => record(&mut c, class, 3..=3, |c, _| {
+            let mut g = tgraph(c, class)?;
+            let n = g.x.len();
+            g.ex_low = points(c, n, "TGraphAsymmErrors::fEXlow")?;
+            g.ex_high = points(c, n, "TGraphAsymmErrors::fEXhigh")?;
+            g.ey_low = points(c, n, "TGraphAsymmErrors::fEYlow")?;
+            g.ey_high = points(c, n, "TGraphAsymmErrors::fEYhigh")?;
+            Ok(g)
+        }),
+        _ => Err(c.error(format!(
             "{class} is not a TGraph, TGraphErrors or TGraphAsymmErrors"
-        )));
+        ))),
     }
-    let outer = if class == "TGraph" {
-        None
-    } else {
-        let (version, end) = counted_version(&mut c, class)?;
-        if version != 3 {
-            return Err(Error::Unsupported(format!(
-                "{class} class version {version}"
-            )));
-        }
-        Some((version, end))
-    };
-    let mut g = tgraph(&mut c, class)?;
-    let n = g.x.len();
-    if class == "TGraphErrors" {
-        g.ex_low = points(&mut c, n, "TGraphErrors::fEX")?;
-        g.ey_low = points(&mut c, n, "TGraphErrors::fEY")?;
-        g.ex_high = g.ex_low.clone();
-        g.ey_high = g.ey_low.clone();
-    } else if class == "TGraphAsymmErrors" {
-        g.ex_low = points(&mut c, n, "TGraphAsymmErrors::fEXlow")?;
-        g.ex_high = points(&mut c, n, "TGraphAsymmErrors::fEXhigh")?;
-        g.ey_low = points(&mut c, n, "TGraphAsymmErrors::fEYlow")?;
-        g.ey_high = points(&mut c, n, "TGraphAsymmErrors::fEYhigh")?;
-    }
-    if let Some((version, end)) = outer {
-        exact(&mut c, end, class, version)?;
-    }
-    Ok(g)
 }
 
 /// A `TGraph2D`, `TGraph2DErrors` or `TGraph2DAsymmErrors`, as written. Every vector has one value per point,
@@ -162,46 +145,38 @@ pub fn is_graph2d(class: &str) -> bool {
 
 /// The `TGraph2D` record at the cursor, as a `Graph2D` of class `class` without errors.
 fn tgraph2d(c: &mut Cursor, class: &str) -> Result<Graph2D> {
-    let (version, end) = counted_version(c, "TGraph2D")?;
-    if version != 1 {
-        return Err(Error::Unsupported(format!(
-            "TGraph2D class version {version}"
-        )));
-    }
-    let (name, title, _) = tnamed(c)?;
-    c.skip_versioned("TAttLine")?;
-    c.skip_versioned("TAttFill")?;
-    c.skip_versioned("TAttMarker")?;
-    let n = count(c, "TGraph2D::fNpoints")?;
-    let _npx = c.i32()?;
-    let _npy = c.i32()?;
-    let _max_iter = c.i32()?;
-    let x = points(c, n, "TGraph2D::fX")?;
-    let y = points(c, n, "TGraph2D::fY")?;
-    let z = points(c, n, "TGraph2D::fZ")?;
-    let minimum = c.f64()?;
-    let maximum = c.f64()?;
-    let _margin = c.f64()?;
-    let _zout = c.f64()?;
-    skip_pointer(c)?;
-    let _user_histo = c.u8()?;
-    exact(c, end, "TGraph2D", version)?;
-    let none = Vec::new;
-    Ok(Graph2D {
-        class_name: class.to_string(),
-        name,
-        title,
-        x,
-        y,
-        z,
-        ex_low: none(),
-        ex_high: none(),
-        ey_low: none(),
-        ey_high: none(),
-        ez_low: none(),
-        ez_high: none(),
-        minimum,
-        maximum,
+    record(c, "TGraph2D", 1..=1, |c, _| {
+        let (name, title, _) = tnamed(c)?;
+        skip_drawing_attributes(c)?;
+        let n = count(c, "TGraph2D::fNpoints")?;
+        let _npx = c.i32()?;
+        let _npy = c.i32()?;
+        let _max_iter = c.i32()?;
+        let x = points(c, n, "TGraph2D::fX")?;
+        let y = points(c, n, "TGraph2D::fY")?;
+        let z = points(c, n, "TGraph2D::fZ")?;
+        let minimum = c.f64()?;
+        let maximum = c.f64()?;
+        let _margin = c.f64()?;
+        let _zout = c.f64()?;
+        skip_pointer(c)?;
+        let _user_histo = c.u8()?;
+        Ok(Graph2D {
+            class_name: class.to_string(),
+            name,
+            title,
+            x,
+            y,
+            z,
+            ex_low: Vec::new(),
+            ex_high: Vec::new(),
+            ey_low: Vec::new(),
+            ey_high: Vec::new(),
+            ez_low: Vec::new(),
+            ez_high: Vec::new(),
+            minimum,
+            maximum,
+        })
     })
 }
 
@@ -209,41 +184,32 @@ fn tgraph2d(c: &mut Cursor, class: &str) -> Result<Graph2D> {
 /// (`RootFile::read_object`); `class` is the key's class name.
 pub fn parse_graph2d(class: &str, object: &[u8], origin: u64) -> Result<Graph2D> {
     let mut c = Cursor::new(object, origin);
-    if !is_graph2d(class) {
-        return Err(c.error(format!(
+    match class {
+        "TGraph2D" => tgraph2d(&mut c, class),
+        "TGraph2DErrors" => record(&mut c, class, 1..=1, |c, _| {
+            let mut g = tgraph2d(c, class)?;
+            let n = g.x.len();
+            g.ex_low = points(c, n, "TGraph2DErrors::fEX")?;
+            g.ey_low = points(c, n, "TGraph2DErrors::fEY")?;
+            g.ez_low = points(c, n, "TGraph2DErrors::fEZ")?;
+            g.ex_high = g.ex_low.clone();
+            g.ey_high = g.ey_low.clone();
+            g.ez_high = g.ez_low.clone();
+            Ok(g)
+        }),
+        "TGraph2DAsymmErrors" => record(&mut c, class, 1..=1, |c, _| {
+            let mut g = tgraph2d(c, class)?;
+            let n = g.x.len();
+            g.ex_low = points(c, n, "TGraph2DAsymmErrors::fEXlow")?;
+            g.ex_high = points(c, n, "TGraph2DAsymmErrors::fEXhigh")?;
+            g.ey_low = points(c, n, "TGraph2DAsymmErrors::fEYlow")?;
+            g.ey_high = points(c, n, "TGraph2DAsymmErrors::fEYhigh")?;
+            g.ez_low = points(c, n, "TGraph2DAsymmErrors::fEZlow")?;
+            g.ez_high = points(c, n, "TGraph2DAsymmErrors::fEZhigh")?;
+            Ok(g)
+        }),
+        _ => Err(c.error(format!(
             "{class} is not a TGraph2D, TGraph2DErrors or TGraph2DAsymmErrors"
-        )));
+        ))),
     }
-    let outer = if class == "TGraph2D" {
-        None
-    } else {
-        let (version, end) = counted_version(&mut c, class)?;
-        if version != 1 {
-            return Err(Error::Unsupported(format!(
-                "{class} class version {version}"
-            )));
-        }
-        Some((version, end))
-    };
-    let mut g = tgraph2d(&mut c, class)?;
-    let n = g.x.len();
-    if class == "TGraph2DErrors" {
-        g.ex_low = points(&mut c, n, "TGraph2DErrors::fEX")?;
-        g.ey_low = points(&mut c, n, "TGraph2DErrors::fEY")?;
-        g.ez_low = points(&mut c, n, "TGraph2DErrors::fEZ")?;
-        g.ex_high = g.ex_low.clone();
-        g.ey_high = g.ey_low.clone();
-        g.ez_high = g.ez_low.clone();
-    } else if class == "TGraph2DAsymmErrors" {
-        g.ex_low = points(&mut c, n, "TGraph2DAsymmErrors::fEXlow")?;
-        g.ex_high = points(&mut c, n, "TGraph2DAsymmErrors::fEXhigh")?;
-        g.ey_low = points(&mut c, n, "TGraph2DAsymmErrors::fEYlow")?;
-        g.ey_high = points(&mut c, n, "TGraph2DAsymmErrors::fEYhigh")?;
-        g.ez_low = points(&mut c, n, "TGraph2DAsymmErrors::fEZlow")?;
-        g.ez_high = points(&mut c, n, "TGraph2DAsymmErrors::fEZhigh")?;
-    }
-    if let Some((version, end)) = outer {
-        exact(&mut c, end, class, version)?;
-    }
-    Ok(g)
 }
