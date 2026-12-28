@@ -29,6 +29,8 @@ use numpy::{IntoPyArray, PyArrayMethods, PyReadonlyArray1, PyUntypedArray, PyUnt
 use pyo3::exceptions::{PyTypeError, PyValueError};
 use pyo3::prelude::*;
 use pyo3::types::{PyBool, PyBytes, PyDict, PyList, PyTuple};
+use pyo3::IntoPyObjectExt;
+use std::collections::HashMap;
 
 pub fn object_kind_label(kind: ObjectKind) -> String {
     match kind {
@@ -328,68 +330,140 @@ pub fn decoded_nested_to_py<'py>(py: Python<'py>, decoded: DecodedNested) -> PyR
     .unbind())
 }
 
+/// Turns the objects of one streamed record into dicts.
+///
+/// Every object read through a pointer becomes one dict that all pointers to it share, also when objects point back
+/// at each other (a workspace's functions and variables do): copying the target at each pointer instead would grow
+/// exponentially with the size of the file.
+struct ObjectDicts<'py, 'o> {
+    py: Python<'py>,
+    objects: &'o [Option<Object>],
+    dicts: Vec<Option<Bound<'py, PyDict>>>,
+    /// Objects that have a dict which is still empty.
+    unfilled: Vec<usize>,
+}
+
+impl<'py, 'o> ObjectDicts<'py, 'o> {
+    fn new(py: Python<'py>, objects: &'o [Option<Object>]) -> Self {
+        ObjectDicts {
+            py,
+            objects,
+            dicts: vec![None; objects.len()],
+            unfilled: Vec::new(),
+        }
+    }
+
+    /// The dict of object `index`, filled in by the next [`Self::fill_all`]; `None` for a null pointer.
+    fn pointee(&mut self, index: Option<usize>) -> Option<Bound<'py, PyDict>> {
+        let index = index.filter(|&i| matches!(self.objects.get(i), Some(Some(_))))?;
+        let dict = self.dicts[index].get_or_insert_with(|| {
+            self.unfilled.push(index);
+            PyDict::new(self.py)
+        });
+        Some(dict.clone())
+    }
+
+    fn fill_all(&mut self) -> PyResult<()> {
+        let objects = self.objects;
+        while let Some(index) = self.unfilled.pop() {
+            if let (Some(dict), Some(object)) = (self.dicts[index].clone(), &objects[index]) {
+                self.fill(&dict, object)?;
+            }
+        }
+        Ok(())
+    }
+
+    fn fill(&mut self, dict: &Bound<'py, PyDict>, object: &Object) -> PyResult<()> {
+        dict.set_item("_class", object.class.as_str())?;
+        if !object.bases.is_empty() {
+            let bases = PyList::empty(self.py);
+            for base in &object.bases {
+                bases.append(self.embedded(base)?)?;
+            }
+            dict.set_item("_bases", bases)?;
+        }
+        for (name, value) in &object.members {
+            dict.set_item(name.as_str(), self.value(value)?)?;
+        }
+        Ok(())
+    }
+
+    /// An object held by value; the reader bounds how deep these nest.
+    fn embedded(&mut self, object: &Object) -> PyResult<Bound<'py, PyDict>> {
+        let dict = PyDict::new(self.py);
+        self.fill(&dict, object)?;
+        Ok(dict)
+    }
+
+    fn value(&mut self, value: &Value) -> PyResult<Bound<'py, PyAny>> {
+        let py = self.py;
+        match value {
+            Value::Bool(b) => b.into_bound_py_any(py),
+            Value::Int(i) => i.into_bound_py_any(py),
+            Value::UInt(u) => u.into_bound_py_any(py),
+            Value::Float(f) => f.into_bound_py_any(py),
+            Value::Str(s) => s.into_bound_py_any(py),
+            Value::Doubles(v) => Ok(v.clone().into_pyarray(py).into_any()),
+            Value::Array(items) => {
+                let list = PyList::empty(py);
+                for item in items {
+                    list.append(self.value(item)?)?;
+                }
+                Ok(list.into_any())
+            }
+            Value::Object(object) => Ok(self.embedded(object)?.into_any()),
+            Value::Pointer(index) => self.pointee(Some(*index)).into_bound_py_any(py),
+            _ => Ok(py.None().into_bound(py)),
+        }
+    }
+}
+
 /// Convert a `StreamedObject` (from `read_streamed`, unsplit tree branches, or RNTuple `Structure::Streamer`)
 /// into nested Python dicts/lists/NumPy arrays.
-pub fn streamed_to_py<'py>(py: Python<'py>, obj: &StreamedObject) -> PyResult<Py<PyAny>> {
-    object_to_py(py, obj.root(), obj.objects(), 0)
+pub fn streamed_to_py(py: Python<'_>, obj: &StreamedObject) -> PyResult<Py<PyAny>> {
+    let root = obj
+        .objects()
+        .iter()
+        .position(|o| o.as_ref().is_some_and(|o| std::ptr::eq(o, obj.root())));
+    let mut dicts = ObjectDicts::new(py, obj.objects());
+    let dict = dicts.pointee(root);
+    dicts.fill_all()?;
+    dict.into_py_any(py)
 }
 
-pub fn object_to_py<'py>(
-    py: Python<'py>,
-    obj: &Object,
-    pool: &[Option<Object>],
-    depth: usize,
-) -> PyResult<Py<PyAny>> {
-    if depth > 64 {
-        return Ok(py.None());
+/// Whether a value made of dicts and lists contains itself.
+#[pyfunction]
+pub fn contains_itself(value: Bound<'_, PyAny>) -> bool {
+    enum State {
+        Open,
+        Finished,
     }
-    let d = PyDict::new(py);
-    d.set_item("_class", obj.class.as_str())?;
-    if !obj.bases.is_empty() {
-        let bases: Vec<Py<PyAny>> = obj
-            .bases
-            .iter()
-            .map(|b| object_to_py(py, b, pool, depth + 1))
-            .collect::<PyResult<_>>()?;
-        d.set_item("_bases", PyList::new(py, bases)?)?;
-    }
-    for (name, val) in &obj.members {
-        d.set_item(name.as_str(), value_to_py(py, val, pool, depth + 1)?)?;
-    }
-    Ok(d.into_any().unbind())
-}
-
-fn value_to_py<'py>(
-    py: Python<'py>,
-    val: &Value,
-    pool: &[Option<Object>],
-    depth: usize,
-) -> PyResult<Py<PyAny>> {
-    if depth > 64 {
-        return Ok(py.None());
-    }
-    match val {
-        Value::Null => Ok(py.None()),
-        Value::Bool(b) => Ok(PyBool::new(py, *b).to_owned().into_any().unbind()),
-        Value::Int(i) => Ok(i.into_pyobject(py)?.into_any().unbind()),
-        Value::UInt(u) => Ok(u.into_pyobject(py)?.into_any().unbind()),
-        Value::Float(f) => Ok(f.into_pyobject(py)?.into_any().unbind()),
-        Value::Str(s) => Ok(s.into_pyobject(py)?.into_any().unbind()),
-        Value::Doubles(v) => Ok(v.clone().into_pyarray(py).into_any().unbind()),
-        Value::Array(items) => {
-            let list: Vec<Py<PyAny>> = items
-                .iter()
-                .map(|x| value_to_py(py, x, pool, depth + 1))
-                .collect::<PyResult<_>>()?;
-            Ok(PyList::new(py, list)?.into_any().unbind())
+    let mut states: HashMap<*mut pyo3::ffi::PyObject, State> = HashMap::new();
+    let mut stack = vec![(value, false)];
+    while let Some((item, leaving)) = stack.pop() {
+        let id = item.as_ptr();
+        if leaving {
+            states.insert(id, State::Finished);
+            continue;
         }
-        Value::Object(o) => object_to_py(py, o, pool, depth + 1),
-        Value::Pointer(idx) => match pool.get(*idx).and_then(Option::as_ref) {
-            Some(o) => object_to_py(py, o, pool, depth + 1),
-            None => Ok(py.None()),
-        },
-        _ => Ok(py.None()),
+        let children = if let Ok(dict) = item.cast::<PyDict>() {
+            dict.values()
+        } else if let Ok(list) = item.cast::<PyList>() {
+            list.clone()
+        } else {
+            continue;
+        };
+        match states.get(&id) {
+            Some(State::Open) => return true,
+            Some(State::Finished) => {}
+            None => {
+                states.insert(id, State::Open);
+                stack.push((item, true));
+                stack.extend(children.iter().map(|child| (child, false)));
+            }
+        }
     }
+    false
 }
 
 /// Convert pre-decoded RNTuple `DecodedFieldData` into a tagged Python structure with zero-copy NumPy buffers.
@@ -1803,38 +1877,26 @@ pub fn nd_to_dict<'py>(py: Python<'py>, h: NdHistogram) -> PyResult<Py<PyAny>> {
     Ok(d.into_any().unbind())
 }
 
-pub fn collection_to_list<'py>(py: Python<'py>, list: &ObjectList) -> PyResult<Py<PyAny>> {
-    let pool = list.store.objects();
-    let mut out = Vec::with_capacity(list.len());
-    for (obj, opt) in list.iter() {
-        let py_obj = match obj {
-            Some(o) => object_to_py(py, o, pool, 0)?,
-            None => py.None(),
-        };
-        out.push(
-            PyTuple::new(py, &[py_obj, opt.into_pyobject(py)?.into_any().unbind()])?
-                .into_any()
-                .unbind(),
-        );
-    }
-    Ok(PyList::new(py, out)?.into_any().unbind())
+pub fn collection_to_list(py: Python<'_>, list: &ObjectList) -> PyResult<Py<PyAny>> {
+    let mut dicts = ObjectDicts::new(py, list.store.objects());
+    let items: Vec<_> = list
+        .items
+        .iter()
+        .map(|(object, option)| (dicts.pointee(*object), option))
+        .collect();
+    dicts.fill_all()?;
+    items.into_py_any(py)
 }
 
-pub fn map_to_list<'py>(py: Python<'py>, map: &ObjectMap) -> PyResult<Py<PyAny>> {
-    let pool = map.store.objects();
-    let mut out = Vec::with_capacity(map.len());
-    for (k, v) in map.iter() {
-        let py_k = match k {
-            Some(o) => object_to_py(py, o, pool, 0)?,
-            None => py.None(),
-        };
-        let py_v = match v {
-            Some(o) => object_to_py(py, o, pool, 0)?,
-            None => py.None(),
-        };
-        out.push(PyTuple::new(py, &[py_k, py_v])?.into_any().unbind());
-    }
-    Ok(PyList::new(py, out)?.into_any().unbind())
+pub fn map_to_list(py: Python<'_>, map: &ObjectMap) -> PyResult<Py<PyAny>> {
+    let mut dicts = ObjectDicts::new(py, map.store.objects());
+    let entries: Vec<_> = map
+        .entries
+        .iter()
+        .map(|&(key, value)| (dicts.pointee(key), dicts.pointee(value)))
+        .collect();
+    dicts.fill_all()?;
+    entries.into_py_any(py)
 }
 
 // ---------------------------------------------------------------------------

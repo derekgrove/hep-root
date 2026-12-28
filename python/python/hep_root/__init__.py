@@ -1774,6 +1774,8 @@ def _convert_tree_branch(tagged: tuple[str, Any], library: str) -> Any:
     if tag in ("strings", "string_vectors", "objects"):
         if lib in ("np", "py"):
             return payload
+        if tag == "objects" and lib != "pd":
+            _refuse_cycles(payload)
         if lib == "arrow":
             import pyarrow as pa
 
@@ -1791,6 +1793,13 @@ def _convert_tree_branch(tagged: tuple[str, Any], library: str) -> Any:
         return pl.Series(values=payload)
 
     raise ValueError(f"unexpected branch payload tag {tag!r}")
+
+
+def _refuse_cycles(rows: list[Any]) -> list[Any]:
+    """Awkward, Arrow and Polars follow references for ever (and crash) when an object contains itself."""
+    if _ext.contains_itself(rows):
+        raise ValueError("these objects refer back to themselves; read them with library='py', 'np' or 'pd'")
+    return rows
 
 
 def _decode_rntuple_strings(offsets: _np.ndarray, raw: bytes) -> list[str]:
@@ -1886,7 +1895,7 @@ def _rntuple_to_arrow(tagged: tuple[str, Any]) -> Any:
         arrays = [_rntuple_to_arrow(fd) for _, fd in fields]
         names = [name for name, _ in fields]
         return pa.StructArray.from_arrays(arrays, names=names)
-    return pa.array(_rntuple_to_py(tagged))
+    return pa.array(_refuse_cycles(_rntuple_to_py(tagged)))
 
 
 def _convert_rntuple_field(tagged: tuple[str, Any], library: str) -> Any:
@@ -1917,7 +1926,7 @@ def _convert_rntuple_field(tagged: tuple[str, Any], library: str) -> Any:
         if tag == "collection" and payload[1][0] == "values":
             return JaggedArray(payload[0], payload[1][1]).to_awkward()
         if tag in ("variant", "streamed"):
-            return ak.Array(_rntuple_to_py(tagged))
+            return ak.Array(_refuse_cycles(_rntuple_to_py(tagged)))
         return ak.from_arrow(_rntuple_to_arrow(tagged))
     if lib == "pd":
         import pandas as pd
@@ -2869,7 +2878,11 @@ class RootFile:
         return self._inner.map(path)
 
     def streamed(self, path: str) -> dict[str, Any]:
-        """Decode any ``TStreamerInfo``-described ``TKey`` into nested Python dicts/lists/arrays."""
+        """Decode any ``TStreamerInfo``-described ``TKey`` into nested Python dicts/lists/arrays.
+
+        An object that several others point to is one shared dict, so objects that point back at each other
+        (for example in a ``RooWorkspace``) give dicts that contain themselves.
+        """
         return self._inner.streamed(path)
 
 

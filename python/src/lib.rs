@@ -136,6 +136,7 @@ fn _hep_root(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add("__version__", env!("CARGO_PKG_VERSION"))?;
     m.add_function(wrap_pyfunction!(classify, m)?)?;
     m.add_function(wrap_pyfunction!(run_cli, m)?)?;
+    m.add_function(wrap_pyfunction!(convert::contains_itself, m)?)?;
     read::register(m)?;
     write::register(m)?;
     Ok(())

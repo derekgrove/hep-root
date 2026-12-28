@@ -173,6 +173,50 @@ class TestEfficiencyAndAnalysisObjects(unittest.TestCase):
             bundle = f.streamed("track_bundle")
             self.assertEqual(bundle["_class"], "TrackBundle")
 
+    def test_streamed_objects_that_point_back_at_each_other(self) -> None:
+        """Pointers share one dict: copying the target at each pointer grew without limit for these files."""
+
+        def containers(value: object) -> list[object]:
+            found: dict[int, object] = {}
+            stack = [value]
+            while stack:
+                item = stack.pop()
+                if isinstance(item, (dict, list)) and id(item) not in found:
+                    found[id(item)] = item
+                    stack.extend(item.values() if isinstance(item, dict) else item)
+            return list(found.values())
+
+        for file, key, class_name in (
+            ("roofit-6.38.root", "w", "RooWorkspace"),
+            ("roofit_v06.root", "standalone_histpdf", "RooHistPdf"),
+            ("roofit_v06.root", "standalone_formula", "RooFormulaVar"),
+            ("tree_v05.root", "Events", "TTree"),
+        ):
+            with self.subTest(key=key), hep_root.open(VECTORS / file) as f:
+                value = f.streamed(key)
+                self.assertEqual(value["_class"], class_name)
+                self.assertLess(len(containers(value)), 20_000)
+                self.assertTrue(hep_root._ext.contains_itself(value))
+
+        with hep_root.open(VECTORS / "tree_v05.root") as f:
+            split = f.streamed("Events")["fBranches"]["objects"][10]
+            member = split["_bases"][0]["fBranches"]["objects"][0]
+            self.assertIs(member["fBranchCount"], split)
+
+    def test_self_referencing_rows_are_refused_by_columnar_libraries(self) -> None:
+        shared = {"x": 1.0}
+        plain = [{"_class": "A", "a": shared, "b": [shared, shared]}]
+        node: dict[str, object] = {"_class": "Node"}
+        node["next"] = [node]
+        for tag, convert in (("objects", hep_root._convert_tree_branch), ("streamed", hep_root._convert_rntuple_field)):
+            for library in ("ak", "arrow"):
+                with self.subTest(tag=tag, library=library):
+                    self.assertEqual(convert((tag, plain), library).tolist()[0]["b"], [shared, shared])
+                    with self.assertRaisesRegex(ValueError, "refer back to themselves"):
+                        convert((tag, [node]), library)
+            self.assertIs(convert((tag, [node]), "py")[0], node)
+            self.assertIs(convert((tag, [node]), "pd").iloc[0], node)
+
 
 class TestTreeReadingAndEcosystemInterop(unittest.TestCase):
     def test_tree_v05_nested_strings_compressed_floats_and_libraries(self) -> None:
