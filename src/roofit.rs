@@ -25,72 +25,23 @@
 //! [`crate::members::StreamerTable`] (`RootFile::streamer_table`) across calls, so the `TStreamerInfo` record
 //! is read and indexed at most once per opened file.
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
-use crate::cursor::Cursor;
+use crate::columns::Kind;
 use crate::error::{Error, Result};
 use crate::file::{Key, RootFile};
-use crate::members::{kind_of, Infos, Object, Reader, Value};
+use crate::members::{
+    kind_of, memory_budget, parse_with, Object, StreamedObject, StreamerTable, Value,
+};
 use crate::source::ByteSource;
-use crate::special::normal_quantile_c;
 use crate::streamer_info::StreamerInfo;
 use crate::tree::Tree;
 
+mod limits;
+
 /// Upper bound on generated axis bin count for a single `RooDataHist` axis when `_arrSize` is not tighter.
 const MAX_AXIS_BINS: usize = 10_000_000;
-
-/// Upper bound on limit-distribution samples built when computing `HypoTestInverterResult` expected bands.
-const MAX_LIMIT_DIST_SAMPLES: usize = 100_000;
-
-/// Extraction memory budget mirroring `members.rs` (`BUDGET_PER_BYTE = 64`, `BUDGET_FLOOR = 1 MiB`),
-/// preventing ROOT pointer back-reference DAG amplification from turning a tiny buffer into an OOM.
-struct ExtractBudget {
-    remaining: usize,
-}
-
-impl ExtractBudget {
-    fn for_buffer(len: usize) -> Self {
-        ExtractBudget {
-            remaining: len.saturating_mul(64).saturating_add(1 << 20),
-        }
-    }
-
-    fn charge(&mut self, bytes: usize, what: &str) -> Result<()> {
-        match self.remaining.checked_sub(bytes) {
-            Some(left) => {
-                self.remaining = left;
-                Ok(())
-            }
-            None => Err(Error::format(
-                0,
-                format!("{what}: extracted data exceeds memory budget (possible back-reference amplification)"),
-            )),
-        }
-    }
-
-    fn charge_n(&mut self, count: usize, elem_size: usize, what: &str) -> Result<()> {
-        self.charge(count.saturating_mul(elem_size), what)
-    }
-
-    fn clone_str(&mut self, s: &str, what: &str) -> Result<String> {
-        self.charge(s.len(), what)?;
-        Ok(s.to_owned())
-    }
-
-    fn clone_f64_slice(&mut self, slice: &[f64], what: &str) -> Result<Vec<f64>> {
-        self.charge_n(slice.len(), std::mem::size_of::<f64>(), what)?;
-        Ok(slice.to_vec())
-    }
-
-    fn clone_strings(&mut self, slice: &[String], what: &str) -> Result<Vec<String>> {
-        let mut total = slice.len().saturating_mul(std::mem::size_of::<String>());
-        for s in slice {
-            total = total.saturating_add(s.len());
-        }
-        self.charge(total, what)?;
-        Ok(slice.to_vec())
-    }
-}
 
 /// A `RooRealVar`: its value, errors, range and whether it is constant.
 #[derive(Debug, Clone, PartialEq)]
@@ -291,17 +242,13 @@ impl DataHist {
     /// Per-bin symmetric weight errors matching `RooDataHist::weightError(RooAbsData::SumW2)`:
     /// `sqrt(sumw2[i])` when `sumw2` is stored, else `sqrt(weights[i])` (standard Poisson `sqrt(N)` error).
     pub fn bin_errors(&self) -> Vec<f64> {
-        if self.sumw2.len() == self.weights.len() {
-            self.sumw2
-                .iter()
-                .map(|&w2| if w2 > 0.0 { w2.sqrt() } else { 0.0 })
-                .collect()
+        let variances = if self.sumw2.len() == self.weights.len() {
+            &self.sumw2
         } else {
-            self.weights
-                .iter()
-                .map(|&w| if w > 0.0 { w.sqrt() } else { 0.0 })
-                .collect()
-        }
+            &self.weights
+        };
+        let error = |&v: &f64| if v > 0.0 { v.sqrt() } else { 0.0 };
+        variances.iter().map(error).collect()
     }
 }
 
@@ -461,19 +408,19 @@ pub struct HypoTestResult {
 impl HypoTestResult {
     /// `CLb()`: confidence level of the background-only hypothesis.
     pub fn cl_b(&self) -> f64 {
-        if !self.background_is_alt {
-            self.null_pvalue
-        } else {
+        if self.background_is_alt {
             self.alternate_pvalue
+        } else {
+            self.null_pvalue
         }
     }
 
     /// `CLsplusb()`: confidence level of the signal+background hypothesis.
     pub fn cls_b(&self) -> f64 {
-        if !self.background_is_alt {
-            self.alternate_pvalue
-        } else {
+        if self.background_is_alt {
             self.null_pvalue
+        } else {
+            self.alternate_pvalue
         }
     }
 
@@ -591,21 +538,7 @@ pub struct WorkspaceDiff {
 impl WorkspaceDiff {
     /// Whether the two workspaces have no differences across variables, categories, nodes, datasets, or snapshots.
     pub fn is_empty(&self) -> bool {
-        self.variables_added.is_empty()
-            && self.variables_removed.is_empty()
-            && self.variables_changed.is_empty()
-            && self.categories_added.is_empty()
-            && self.categories_removed.is_empty()
-            && self.categories_changed.is_empty()
-            && self.nodes_added.is_empty()
-            && self.nodes_removed.is_empty()
-            && self.nodes_changed.is_empty()
-            && self.datasets_added.is_empty()
-            && self.datasets_removed.is_empty()
-            && self.datasets_changed.is_empty()
-            && self.snapshots_added.is_empty()
-            && self.snapshots_removed.is_empty()
-            && self.snapshots_changed.is_empty()
+        *self == WorkspaceDiff::default()
     }
 }
 
@@ -708,486 +641,591 @@ impl Workspace {
     /// Compare `self` (old/baseline) against `other` (new/modified) across variables, categories,
     /// nodes, datasets, and snapshots.
     pub fn diff(&self, other: &Workspace) -> WorkspaceDiff {
-        let mut out = WorkspaceDiff::default();
-
-        // Variables
-        let old_vars: HashMap<&str, &Variable> = self
-            .variables
-            .iter()
-            .map(|v| (v.name.as_str(), v))
-            .collect();
-        let new_vars: HashMap<&str, &Variable> = other
-            .variables
-            .iter()
-            .map(|v| (v.name.as_str(), v))
-            .collect();
-        for v in &other.variables {
-            if !old_vars.contains_key(v.name.as_str()) {
-                out.variables_added.push(v.clone());
-            }
+        let (variables_added, variables_removed, variables_changed) = diff_by_name(
+            &self.variables,
+            &other.variables,
+            |v| &v.name,
+            diff_variable,
+        );
+        let (categories_added, categories_removed, categories_changed) = diff_by_name(
+            &self.categories,
+            &other.categories,
+            |c| &c.name,
+            diff_category,
+        );
+        let (nodes_added, nodes_removed, nodes_changed) = diff_by_name(
+            &self.nodes,
+            &other.nodes,
+            |n| &n.name,
+            |old, new| {
+                (old.class_name != new.class_name).then(|| NodeDiff {
+                    name: old.name.clone(),
+                    old_class: old.class_name.clone(),
+                    new_class: new.class_name.clone(),
+                })
+            },
+        );
+        // Both what the workspace lists of a dataset and what was read of it.
+        let same_dataset = |old: &Dataset, new: &Dataset| {
+            old.class_name == new.class_name
+                && old.entries == new.entries
+                && old.sum_entries.same(&new.sum_entries)
+                && old.weight_variable == new.weight_variable
+                && self.data_hist(&old.name).same(&other.data_hist(&old.name))
+                && self.data_set(&old.name).same(&other.data_set(&old.name))
+        };
+        let (datasets_added, datasets_removed, datasets_changed) = diff_by_name(
+            &self.datasets,
+            &other.datasets,
+            |d| &d.name,
+            |old, new| {
+                (!same_dataset(old, new)).then(|| DatasetDiff {
+                    name: old.name.clone(),
+                    old: old.clone(),
+                    new: new.clone(),
+                })
+            },
+        );
+        let (snapshots_added, snapshots_removed, snapshots_changed) = diff_by_name(
+            &self.snapshots,
+            &other.snapshots,
+            |s| &s.name,
+            diff_snapshot,
+        );
+        WorkspaceDiff {
+            variables_added,
+            variables_removed,
+            variables_changed,
+            categories_added,
+            categories_removed,
+            categories_changed,
+            nodes_added,
+            nodes_removed,
+            nodes_changed,
+            datasets_added,
+            datasets_removed,
+            datasets_changed,
+            snapshots_added,
+            snapshots_removed,
+            snapshots_changed,
         }
-        for v in &self.variables {
-            match new_vars.get(v.name.as_str()) {
-                None => out.variables_removed.push(v.clone()),
-                Some(nv) => {
-                    if let Some(d) = diff_variable(v, nv) {
-                        out.variables_changed.push(d);
-                    }
-                }
-            }
-        }
-
-        // Categories
-        let old_cats: HashMap<&str, &Category> = self
-            .categories
-            .iter()
-            .map(|c| (c.name.as_str(), c))
-            .collect();
-        let new_cats: HashMap<&str, &Category> = other
-            .categories
-            .iter()
-            .map(|c| (c.name.as_str(), c))
-            .collect();
-        for c in &other.categories {
-            if !old_cats.contains_key(c.name.as_str()) {
-                out.categories_added.push(c.clone());
-            }
-        }
-        for c in &self.categories {
-            match new_cats.get(c.name.as_str()) {
-                None => out.categories_removed.push(c.clone()),
-                Some(nc) => {
-                    let states_changed = c.states != nc.states;
-                    let index_changed = c.index != nc.index;
-                    if states_changed || index_changed {
-                        out.categories_changed.push(CategoryDiff {
-                            name: c.name.clone(),
-                            old: c.clone(),
-                            new: (*nc).clone(),
-                            states_changed,
-                            index_changed,
-                        });
-                    }
-                }
-            }
-        }
-
-        // Nodes
-        let old_nodes: HashMap<&str, &Node> =
-            self.nodes.iter().map(|n| (n.name.as_str(), n)).collect();
-        let new_nodes: HashMap<&str, &Node> =
-            other.nodes.iter().map(|n| (n.name.as_str(), n)).collect();
-        for n in &other.nodes {
-            if !old_nodes.contains_key(n.name.as_str()) {
-                out.nodes_added.push(n.clone());
-            }
-        }
-        for n in &self.nodes {
-            match new_nodes.get(n.name.as_str()) {
-                None => out.nodes_removed.push(n.clone()),
-                Some(nn) if n.class_name != nn.class_name => {
-                    out.nodes_changed.push(NodeDiff {
-                        name: n.name.clone(),
-                        old_class: n.class_name.clone(),
-                        new_class: nn.class_name.clone(),
-                    });
-                }
-                Some(_) => {}
-            }
-        }
-
-        // Datasets (compare both metadata and extracted DataHist / DataSetData payloads)
-        let old_ds: HashMap<&str, &Dataset> =
-            self.datasets.iter().map(|d| (d.name.as_str(), d)).collect();
-        let new_ds: HashMap<&str, &Dataset> = other
-            .datasets
-            .iter()
-            .map(|d| (d.name.as_str(), d))
-            .collect();
-        for d in &other.datasets {
-            if !old_ds.contains_key(d.name.as_str()) {
-                out.datasets_added.push(d.clone());
-            }
-        }
-        for d in &self.datasets {
-            match new_ds.get(d.name.as_str()) {
-                None => out.datasets_removed.push(d.clone()),
-                Some(nd) => {
-                    let meta_changed = d.class_name != nd.class_name
-                        || d.entries != nd.entries
-                        || !opt_float_eq(d.sum_entries, nd.sum_entries)
-                        || d.weight_variable != nd.weight_variable;
-                    let dh_changed = match (self.data_hist(&d.name), other.data_hist(&d.name)) {
-                        (Some(a), Some(b)) => !data_hist_eq(a, b),
-                        (None, None) => false,
-                        _ => true,
-                    };
-                    let ds_changed = match (self.data_set(&d.name), other.data_set(&d.name)) {
-                        (Some(a), Some(b)) => !data_set_eq(a, b),
-                        (None, None) => false,
-                        _ => true,
-                    };
-                    if meta_changed || dh_changed || ds_changed {
-                        out.datasets_changed.push(DatasetDiff {
-                            name: d.name.clone(),
-                            old: d.clone(),
-                            new: (*nd).clone(),
-                        });
-                    }
-                }
-            }
-        }
-
-        // Snapshots
-        let old_snaps: HashMap<&str, &NamedSet> = self
-            .snapshots
-            .iter()
-            .map(|s| (s.name.as_str(), s))
-            .collect();
-        let new_snaps: HashMap<&str, &NamedSet> = other
-            .snapshots
-            .iter()
-            .map(|s| (s.name.as_str(), s))
-            .collect();
-        for s in &other.snapshots {
-            if !old_snaps.contains_key(s.name.as_str()) {
-                out.snapshots_added.push(s.clone());
-            }
-        }
-        for s in &self.snapshots {
-            match new_snaps.get(s.name.as_str()) {
-                None => out.snapshots_removed.push(s.clone()),
-                Some(ns) => {
-                    let old_m: HashSet<&str> = s.members.iter().map(String::as_str).collect();
-                    let new_m: HashSet<&str> = ns.members.iter().map(String::as_str).collect();
-                    let members_added: Vec<String> = ns
-                        .members
-                        .iter()
-                        .filter(|m| !old_m.contains(m.as_str()))
-                        .cloned()
-                        .collect();
-                    let members_removed: Vec<String> = s
-                        .members
-                        .iter()
-                        .filter(|m| !new_m.contains(m.as_str()))
-                        .cloned()
-                        .collect();
-                    let new_sv: HashMap<&str, &Variable> =
-                        ns.variables.iter().map(|v| (v.name.as_str(), v)).collect();
-                    let mut variables_changed = Vec::new();
-                    for v in &s.variables {
-                        if let Some(nv) = new_sv.get(v.name.as_str()) {
-                            if let Some(d) = diff_variable(v, nv) {
-                                variables_changed.push(d);
-                            }
-                        }
-                    }
-                    if !members_added.is_empty()
-                        || !members_removed.is_empty()
-                        || !variables_changed.is_empty()
-                    {
-                        out.snapshots_changed.push(SnapshotDiff {
-                            name: s.name.clone(),
-                            members_added,
-                            members_removed,
-                            variables_changed,
-                        });
-                    }
-                }
-            }
-        }
-
-        out
     }
 }
 
-fn float_eq(a: f64, b: f64) -> bool {
-    (a.is_nan() && b.is_nan()) || (a == 0.0 && b == 0.0) || a.to_bits() == b.to_bits()
-}
-
-fn opt_float_eq(a: Option<f64>, b: Option<f64>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(x), Some(y)) => float_eq(x, y),
-        _ => false,
+/// The items of `new` with a name `old` does not have, those of `old` with a name `new` does not have, and what
+/// `change` makes of each other item of `old` and the last one of `new` with its name.
+fn diff_by_name<T: Clone, D>(
+    old: &[T],
+    new: &[T],
+    name: impl Fn(&T) -> &str,
+    change: impl Fn(&T, &T) -> Option<D>,
+) -> (Vec<T>, Vec<T>, Vec<D>) {
+    let old_names: HashSet<&str> = old.iter().map(&name).collect();
+    let new_by_name: HashMap<&str, &T> = new.iter().map(|item| (name(item), item)).collect();
+    let added = new.iter().filter(|item| !old_names.contains(name(item)));
+    let (mut removed, mut changed) = (Vec::new(), Vec::new());
+    for item in old {
+        match new_by_name.get(name(item)) {
+            None => removed.push(item.clone()),
+            Some(new_item) => changed.extend(change(item, new_item)),
+        }
     }
-}
-
-fn slice_float_eq(a: &[f64], b: &[f64]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| float_eq(x, y))
-}
-
-fn opt_vec_float_eq(a: &Option<Vec<f64>>, b: &Option<Vec<f64>>) -> bool {
-    match (a, b) {
-        (None, None) => true,
-        (Some(x), Some(y)) => slice_float_eq(x, y),
-        _ => false,
-    }
-}
-
-fn data_hist_eq(a: &DataHist, b: &DataHist) -> bool {
-    a.name == b.name
-        && a.axes.len() == b.axes.len()
-        && a.axes.iter().zip(&b.axes).all(|(x, y)| match (x, y) {
-            (
-                DataHistAxis::Real {
-                    name: n1,
-                    bins: b1,
-                    min: lo1,
-                    max: hi1,
-                    edges: e1,
-                    uniform: u1,
-                    ..
-                },
-                DataHistAxis::Real {
-                    name: n2,
-                    bins: b2,
-                    min: lo2,
-                    max: hi2,
-                    edges: e2,
-                    uniform: u2,
-                    ..
-                },
-            ) => {
-                n1 == n2
-                    && b1 == b2
-                    && float_eq(*lo1, *lo2)
-                    && float_eq(*hi1, *hi2)
-                    && slice_float_eq(e1, e2)
-                    && u1 == u2
-            }
-            (
-                DataHistAxis::Category {
-                    name: n1,
-                    states: s1,
-                    ..
-                },
-                DataHistAxis::Category {
-                    name: n2,
-                    states: s2,
-                    ..
-                },
-            ) => n1 == n2 && s1 == s2,
-            _ => false,
-        })
-        && slice_float_eq(&a.weights, &b.weights)
-        && slice_float_eq(&a.sumw2, &b.sumw2)
-        && slice_float_eq(&a.errors_low, &b.errors_low)
-        && slice_float_eq(&a.errors_high, &b.errors_high)
-        && slice_float_eq(&a.bin_volumes, &b.bin_volumes)
-        && float_eq(a.sum_entries, b.sum_entries)
-}
-
-fn data_set_eq(a: &DataSetData, b: &DataSetData) -> bool {
-    a.name == b.name
-        && a.store_class == b.store_class
-        && a.entries == b.entries
-        && opt_float_eq(a.sum_entries, b.sum_entries)
-        && a.weight_variable == b.weight_variable
-        && opt_vec_float_eq(&a.weights, &b.weights)
-        && opt_vec_float_eq(&a.weight_errors_low, &b.weight_errors_low)
-        && opt_vec_float_eq(&a.weight_errors_high, &b.weight_errors_high)
-        && a.columns.len() == b.columns.len()
-        && a.columns.iter().zip(&b.columns).all(|(x, y)| match (x, y) {
-            (
-                DataColumn::Real {
-                    name: n1,
-                    values: v1,
-                    ..
-                },
-                DataColumn::Real {
-                    name: n2,
-                    values: v2,
-                    ..
-                },
-            ) => n1 == n2 && slice_float_eq(v1, v2),
-            (
-                DataColumn::Category {
-                    name: n1,
-                    states: s1,
-                    indices: i1,
-                    ..
-                },
-                DataColumn::Category {
-                    name: n2,
-                    states: s2,
-                    indices: i2,
-                    ..
-                },
-            ) => n1 == n2 && s1 == s2 && i1 == i2,
-            _ => false,
-        })
+    (added.cloned().collect(), removed, changed)
 }
 
 fn diff_variable(old: &Variable, new: &Variable) -> Option<VariableDiff> {
-    let value_changed = !float_eq(old.value, new.value);
-    let error_changed = !float_eq(old.error, new.error)
+    let value_changed = !old.value.same(&new.value);
+    let error_changed = !old.error.same(&new.error)
         || old.has_error != new.has_error
-        || !float_eq(old.error_low, new.error_low)
-        || !float_eq(old.error_high, new.error_high)
+        || !old.error_low.same(&new.error_low)
+        || !old.error_high.same(&new.error_high)
         || old.has_asym_error != new.has_asym_error;
-    let range_changed = !float_eq(old.min, new.min) || !float_eq(old.max, new.max);
+    let range_changed = !old.min.same(&new.min) || !old.max.same(&new.max);
     let constant_changed = old.constant != new.constant;
-    if value_changed || error_changed || range_changed || constant_changed {
-        Some(VariableDiff {
-            name: old.name.clone(),
-            old: old.clone(),
-            new: new.clone(),
-            value_changed,
-            error_changed,
-            range_changed,
-            constant_changed,
+    let changed = value_changed || error_changed || range_changed || constant_changed;
+    changed.then(|| VariableDiff {
+        name: old.name.clone(),
+        old: old.clone(),
+        new: new.clone(),
+        value_changed,
+        error_changed,
+        range_changed,
+        constant_changed,
+    })
+}
+
+fn diff_category(old: &Category, new: &Category) -> Option<CategoryDiff> {
+    let states_changed = old.states != new.states;
+    let index_changed = old.index != new.index;
+    (states_changed || index_changed).then(|| CategoryDiff {
+        name: old.name.clone(),
+        old: old.clone(),
+        new: new.clone(),
+        states_changed,
+        index_changed,
+    })
+}
+
+fn diff_snapshot(old: &NamedSet, new: &NamedSet) -> Option<SnapshotDiff> {
+    let (members_added, members_removed, _) =
+        diff_by_name(&old.members, &new.members, |m| m, |_, _| None::<()>);
+    let (_, _, variables_changed) =
+        diff_by_name(&old.variables, &new.variables, |v| &v.name, diff_variable);
+    let same =
+        members_added.is_empty() && members_removed.is_empty() && variables_changed.is_empty();
+    (!same).then(|| SnapshotDiff {
+        name: old.name.clone(),
+        members_added,
+        members_removed,
+        variables_changed,
+    })
+}
+
+/// Equality for `Workspace::diff`: a `NaN` is the same as any other `NaN`, and the titles of a dataset and its
+/// observables do not count.
+trait Same {
+    fn same(&self, other: &Self) -> bool;
+}
+
+impl Same for f64 {
+    fn same(&self, other: &f64) -> bool {
+        self == other || (self.is_nan() && other.is_nan())
+    }
+}
+
+impl<T: Same> Same for &T {
+    fn same(&self, other: &Self) -> bool {
+        T::same(self, other)
+    }
+}
+
+impl<T: Same> Same for Option<T> {
+    fn same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Some(a), Some(b)) => a.same(b),
+            (None, None) => true,
+            _ => false,
+        }
+    }
+}
+
+impl<T: Same> Same for Vec<T> {
+    fn same(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.iter().zip(other).all(|(a, b)| a.same(b))
+    }
+}
+
+impl Same for DataHistAxis {
+    fn same(&self, other: &Self) -> bool {
+        use DataHistAxis::{Category, Real};
+        self.name() == other.name()
+            && self.len() == other.len()
+            && match (self, other) {
+                (
+                    Real {
+                        min,
+                        max,
+                        edges,
+                        uniform,
+                        ..
+                    },
+                    Real {
+                        min: other_min,
+                        max: other_max,
+                        edges: other_edges,
+                        uniform: other_uniform,
+                        ..
+                    },
+                ) => {
+                    min.same(other_min)
+                        && max.same(other_max)
+                        && edges.same(other_edges)
+                        && uniform == other_uniform
+                }
+                (Category { states: a, .. }, Category { states: b, .. }) => a == b,
+                _ => false,
+            }
+    }
+}
+
+impl Same for DataHist {
+    fn same(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.axes.same(&other.axes)
+            && self.weights.same(&other.weights)
+            && self.sumw2.same(&other.sumw2)
+            && self.errors_low.same(&other.errors_low)
+            && self.errors_high.same(&other.errors_high)
+            && self.bin_volumes.same(&other.bin_volumes)
+            && self.sum_entries.same(&other.sum_entries)
+    }
+}
+
+impl Same for DataColumn {
+    fn same(&self, other: &Self) -> bool {
+        use DataColumn::{Category, Real};
+        self.name() == other.name()
+            && match (self, other) {
+                (Real { values: a, .. }, Real { values: b, .. }) => a.same(b),
+                (
+                    Category {
+                        states, indices, ..
+                    },
+                    Category {
+                        states: other_states,
+                        indices: other_indices,
+                        ..
+                    },
+                ) => states == other_states && indices == other_indices,
+                _ => false,
+            }
+    }
+}
+
+impl Same for DataSetData {
+    fn same(&self, other: &Self) -> bool {
+        self.name == other.name
+            && self.store_class == other.store_class
+            && self.entries == other.entries
+            && self.sum_entries.same(&other.sum_entries)
+            && self.weight_variable == other.weight_variable
+            && self.weights.same(&other.weights)
+            && self.weight_errors_low.same(&other.weight_errors_low)
+            && self.weight_errors_high.same(&other.weight_errors_high)
+            && self.columns.same(&other.columns)
+    }
+}
+
+// ===========================================================================
+// Streamed objects and their members
+// ===========================================================================
+
+fn unsupported(message: String) -> Error {
+    Error::Unsupported(message)
+}
+
+/// What may still be done with what a buffer holds: the bytes of memory to make from it, as many as the buffer may
+/// take when it is read (`members::memory_budget`), and as many references to follow. Pointers let many objects share
+/// one, so without it a tiny buffer whose objects refer to one large object again and again would take gigabytes, and
+/// one whose objects lead to others in many ways would never be done.
+struct Budget {
+    memory: Cell<usize>,
+    references: Cell<usize>,
+}
+
+impl Budget {
+    fn new(limit: usize) -> Budget {
+        Budget {
+            memory: Cell::new(limit),
+            references: Cell::new(limit),
+        }
+    }
+
+    fn charge(&self, bytes: usize, what: &str) -> Result<()> {
+        Budget::take(&self.memory, bytes, || {
+            format!("{what}: extracted data exceeds memory budget")
         })
-    } else {
-        None
+    }
+
+    fn follow(&self, what: &str) -> Result<()> {
+        Budget::take(&self.references, 1, || {
+            format!("{what}: too many references to follow")
+        })
+    }
+
+    fn take(left: &Cell<usize>, n: usize, excess: impl FnOnce() -> String) -> Result<()> {
+        let rest = left.get().checked_sub(n).ok_or_else(|| {
+            let excess = excess();
+            Error::format(
+                0,
+                format!("{excess} (possible back-reference amplification)"),
+            )
+        })?;
+        left.set(rest);
+        Ok(())
     }
 }
 
-// ===========================================================================
-// Low-level member extraction helpers
-// ===========================================================================
+/// An object of a streamed record, with the record its pointers lead into, the budget for what is made from it,
+/// and the name errors about that budget give.
+#[derive(Clone, Copy)]
+struct View<'r> {
+    object: &'r Object,
+    record: &'r StreamedObject,
+    budget: &'r Budget,
+    what: &'r str,
+}
 
-/// The object of class `class` in a key's object bytes, and its reader.
-fn read_top<'i>(
-    infos: &'i Infos,
+impl std::ops::Deref for View<'_> {
+    type Target = Object;
+    fn deref(&self) -> &Object {
+        self.object
+    }
+}
+
+/// Reads the object of class `class` in a key's object bytes and makes a `T` of it.
+fn read<T>(
+    infos: &StreamerTable,
     class: &str,
-    object: &[u8],
+    bytes: &[u8],
     origin: u64,
-) -> Result<(Reader<'i>, usize)> {
-    let mut c = Cursor::new(object, origin);
-    let mut reader = Reader::new(infos, object.len());
-    let index = reader.top(&mut c, class)?;
-    if !c.at_end() {
-        return Err(c.error(format!("{} bytes after the {class}", c.remaining())));
+    make: impl FnOnce(View) -> Result<T>,
+) -> Result<T> {
+    let record = parse_with(infos, class, bytes, origin, |r, c, class| {
+        let object = r.object(c, class, false)?;
+        if !c.at_end() {
+            return Err(c.error(format!("{} bytes after the {class}", c.remaining())));
+        }
+        Ok(object)
+    })?;
+    make(View {
+        object: record.root(),
+        record: &record,
+        budget: &Budget::new(memory_budget(bytes.len())),
+        what: class,
+    })
+}
+
+impl<'r> View<'r> {
+    /// The same object, with `what` as the name in errors about the budget.
+    fn labelled(self, what: &'r str) -> View<'r> {
+        View { what, ..self }
     }
-    Ok((reader, index))
-}
 
-fn str_ref<'a>(o: &'a Object, name: &str) -> Result<&'a str> {
-    match o.get(name) {
-        Some(Value::Str(s)) => Ok(s.as_str()),
-        other => Err(missing(o, name, other)),
+    /// The object as a `class`, charged for the `T` made of it.
+    fn expect<T>(self, class: &str, what: &'r str) -> Result<View<'r>> {
+        if !self.is(class) {
+            return Err(unsupported(format!(
+                "{} where a {class} is expected",
+                self.class
+            )));
+        }
+        let view = self.labelled(what);
+        view.charge_n::<T>(1)?;
+        Ok(view)
     }
-}
 
-fn opt_str_ref<'a>(o: &'a Object, name: &str) -> Result<&'a str> {
-    match o.get(name) {
-        None => Ok(""),
-        Some(Value::Str(s)) => Ok(s.as_str()),
-        other => Err(missing(o, name, other)),
+    fn charge(&self, bytes: usize) -> Result<()> {
+        self.budget.charge(bytes, self.what)
     }
-}
 
-fn charged_string(
-    o: &Object,
-    name: &str,
-    budget: &mut ExtractBudget,
-    what: &str,
-) -> Result<String> {
-    budget.clone_str(str_ref(o, name)?, what)
-}
-
-fn charged_opt_string(
-    o: &Object,
-    name: &str,
-    budget: &mut ExtractBudget,
-    what: &str,
-) -> Result<String> {
-    budget.clone_str(opt_str_ref(o, name)?, what)
-}
-
-fn float(o: &Object, name: &str) -> Result<f64> {
-    match o.get(name) {
-        Some(Value::Float(v)) => Ok(*v),
-        other => Err(missing(o, name, other)),
+    /// Charges for `n` values of type `T`.
+    fn charge_n<T>(&self, n: usize) -> Result<()> {
+        self.charge(n.saturating_mul(size_of::<T>()))
     }
-}
 
-fn int(o: &Object, name: &str) -> Result<i64> {
-    match o.get(name) {
-        Some(Value::Int(v)) => Ok(*v),
-        other => Err(missing(o, name, other)),
+    fn copy(&self, s: &str) -> Result<String> {
+        self.charge(s.len())?;
+        Ok(s.to_owned())
     }
-}
 
-fn boolean(o: &Object, name: &str) -> Result<bool> {
-    match o.get(name) {
-        Some(Value::Bool(v)) => Ok(*v),
-        other => Err(missing(o, name, other)),
+    /// The error for a member `name` that is absent or not what this reader expects.
+    fn missing(&self, name: &str) -> Error {
+        missing(self.object, name, self.object.get(name))
     }
-}
 
-fn charged_opt_doubles(
-    o: &Object,
-    name: &str,
-    budget: &mut ExtractBudget,
-    what: &str,
-) -> Result<Vec<f64>> {
-    match o.get(name) {
-        None | Some(Value::Null) => Ok(Vec::new()),
-        Some(Value::Doubles(v)) => budget.clone_f64_slice(v, what),
-        other => Err(missing(o, name, other)),
+    /// The member `name` as `kind` gives it (`Value::as_f64`, ...).
+    fn member<T>(&self, name: &str, kind: impl FnOnce(&'r Value) -> Option<T>) -> Result<T> {
+        let value = self.object.get(name).and_then(kind);
+        value.ok_or_else(|| self.missing(name))
+    }
+
+    /// `member`, or `None` when the object has none of this name.
+    fn optional<T>(
+        &self,
+        name: &str,
+        kind: impl FnOnce(&'r Value) -> Option<T>,
+    ) -> Result<Option<T>> {
+        match self.object.get(name) {
+            None => Ok(None),
+            Some(_) => self.member(name, kind).map(Some),
+        }
+    }
+
+    fn str(&self, name: &str) -> Result<&'r str> {
+        self.member(name, Value::as_str)
+    }
+
+    fn string(&self, name: &str) -> Result<String> {
+        self.copy(self.str(name)?)
+    }
+
+    /// The string member `name`, empty in a class version without it.
+    fn optional_string(&self, name: &str) -> Result<String> {
+        self.copy(self.optional(name, Value::as_str)?.unwrap_or_default())
+    }
+
+    fn float(&self, name: &str) -> Result<f64> {
+        self.member(name, Value::as_f64)
+    }
+
+    fn int(&self, name: &str) -> Result<i64> {
+        self.member(name, Value::as_i64)
+    }
+
+    fn int32(&self, name: &str) -> Result<i32> {
+        Ok(self.int(name)? as i32)
+    }
+
+    fn boolean(&self, name: &str) -> Result<bool> {
+        self.member(name, Value::as_bool)
+    }
+
+    /// The array member `name`, empty when it is null or the class version has none.
+    fn doubles(&self, name: &str) -> Result<Vec<f64>> {
+        if self.object.get(name).is_none_or(Value::is_null) {
+            return Ok(Vec::new());
+        }
+        let values = self.member(name, Value::as_doubles)?;
+        self.charge_n::<f64>(values.len())?;
+        Ok(values.to_vec())
+    }
+
+    /// The name and title, charged together with the `T` they are for.
+    fn name_and_title<T>(&self) -> Result<(String, String)> {
+        let (name, title) = (self.str("fName")?, self.str("fTitle")?);
+        self.charge(size_of::<T>() + name.len() + title.len())?;
+        Ok((name.to_owned(), title.to_owned()))
+    }
+
+    /// `fName` of a `TNamed` or `_name` of a collection, else empty.
+    fn node_name(&self) -> &'r str {
+        let name = |member| self.object.get_str(member);
+        name("fName").or_else(|| name("_name")).unwrap_or_default()
+    }
+
+    /// Its class, name and title. An object that is neither a `TNamed` nor a collection has an empty name and title
+    /// (ROOT's `GetName` and `GetTitle` give its class's name and description, which are not in the file).
+    fn node(&self) -> Result<Node> {
+        let class = self.class.as_str();
+        let name = self.node_name();
+        let title = self.get_str("fTitle").unwrap_or_default();
+        self.charge(size_of::<Node>() + class.len() + name.len() + title.len())?;
+        Ok(Node {
+            class_name: class.to_owned(),
+            name: name.to_owned(),
+            title: title.to_owned(),
+        })
+    }
+
+    fn with(&self, object: &'r Object) -> View<'r> {
+        View { object, ..*self }
+    }
+
+    /// The object embedded as member `name`.
+    fn embedded(&self, name: &str) -> Result<View<'r>> {
+        Ok(self.with(self.member(name, Value::as_object)?))
+    }
+
+    /// The object `value` leads to, `None` for a null pointer; `what` names it in errors.
+    fn follow(&self, value: &'r Value, what: &str) -> Result<Option<View<'r>>> {
+        self.budget.follow(self.what)?;
+        match self.record.resolve(value) {
+            Ok(found) => Ok(found.map(|object| self.with(object))),
+            Err(_) => Err(unsupported(format!(
+                "{what} is not an object ({})",
+                kind_of(value)
+            ))),
+        }
+    }
+
+    /// The object an object pointer member leads to, `None` for a null pointer. `what` is the member's name, after
+    /// its class where errors give that (`RooAbsData::_dstore`).
+    fn pointee(&self, what: &str) -> Result<Option<View<'r>>> {
+        let name = what.rsplit_once("::").map_or(what, |(_, name)| name);
+        self.follow(self.member(name, Some)?, what)
+    }
+
+    /// `pointee`, also `None` when the object has no such member.
+    fn optional_pointee(&self, what: &str) -> Result<Option<View<'r>>> {
+        let name = what.rsplit_once("::").map_or(what, |(_, name)| name);
+        match self.object.get(name) {
+            Some(value) => self.follow(value, what),
+            None => Ok(None),
+        }
+    }
+
+    /// The objects a list of object pointers leads to; a null pointer is an error.
+    fn each<'a>(
+        self,
+        items: &'r [Value],
+        what: &'a str,
+    ) -> impl Iterator<Item = Result<View<'r>>> + 'a
+    where
+        'r: 'a,
+    {
+        items.iter().map(move |value| {
+            self.follow(value, what)?
+                .ok_or_else(|| unsupported(format!("{what} holds a null pointer")))
+        })
+    }
+
+    /// The objects of a `RooAbsCollection` (`RooArgSet`, `RooArgList`, `RooSetProxy`, `RooListProxy`, ...): its
+    /// `_list`, a `vector<RooAbsArg*>` (class version 3) or a `RooLinkedList` (1 and 2).
+    fn collection(&self) -> Result<Vec<View<'r>>> {
+        let items = match self.object.get("_list") {
+            Some(Value::Array(items)) => items,
+            Some(Value::Object(list)) if list.class == "RooLinkedList" => list
+                .get_array("objects")
+                .ok_or_else(|| unsupported("RooLinkedList without objects".into()))?,
+            _ => return Err(self.missing("_list")),
+        };
+        self.each(items, &self.object.class).collect()
+    }
+
+    /// The objects of the `RooLinkedList` member `name`.
+    fn linked_list(&self, name: &str) -> Result<Vec<View<'r>>> {
+        match self.object.get(name) {
+            Some(Value::Object(list)) if list.class == "RooLinkedList" => {
+                let items = list.get_array("objects");
+                let items = items.ok_or_else(|| unsupported(format!("{name} without objects")))?;
+                self.each(items, name).collect()
+            }
+            _ => Err(self.missing(name)),
+        }
+    }
+
+    /// The objects of the `TList` or `TObjArray` member `name`, `None` for its null pointers.
+    fn pointers(&self, name: &str) -> Result<Vec<Option<View<'r>>>> {
+        let items = self.embedded(name)?.member("objects", Value::as_array)?;
+        items.iter().map(|value| self.follow(value, name)).collect()
+    }
+
+    fn strings<'s>(&self, strings: impl ExactSizeIterator<Item = &'s str>) -> Result<Vec<String>> {
+        self.charge_n::<String>(strings.len())?;
+        strings.map(|s| self.copy(s)).collect()
+    }
+
+    fn names(&self, objects: &[View]) -> Result<Vec<String>> {
+        self.strings(objects.iter().map(|o| o.node_name()))
+    }
+
+    /// An element of a container of objects; the error for anything else is `wrong` and what it is.
+    fn element(&self, value: &'r Value, wrong: &str) -> Result<View<'r>> {
+        match value.as_object() {
+            Some(object) => Ok(self.with(object)),
+            None => Err(unsupported(format!("{wrong} {}", kind_of(value)))),
+        }
+    }
+
+    /// The `pair<string,int>`s of a container.
+    fn labels(&self, pairs: &'r [Value], wrong: &str) -> Result<Vec<(String, i32)>> {
+        self.charge_n::<(String, i32)>(pairs.len())?;
+        let mut labels = Vec::with_capacity(pairs.len());
+        for pair in pairs {
+            let pair = self.element(pair, wrong)?;
+            labels.push((pair.string("first")?, pair.int32("second")?));
+        }
+        Ok(labels)
     }
 }
 
 fn missing(o: &Object, name: &str, found: Option<&Value>) -> Error {
-    match found {
-        None => Error::Unsupported(format!("{} version {} without {name}", o.class, o.version)),
-        Some(v) => Error::Unsupported(format!(
-            "{} version {}: {name} is {}",
-            o.class,
-            o.version,
-            kind_of(v)
-        )),
-    }
-}
-
-/// The objects of a `RooAbsCollection` (`RooArgSet`, `RooArgList`, `RooSetProxy`, `RooListProxy`, ...):
-/// its `_list`, a `vector<RooAbsArg*>` (class version 3) or a `RooLinkedList` (1 and 2).
-fn collection<'r>(r: &'r Reader, set: &'r Object) -> Result<Vec<&'r Object>> {
-    let list = match set.get("_list") {
-        Some(Value::Array(items)) => items,
-        Some(Value::Object(list)) if list.class == "RooLinkedList" => match list.get("objects") {
-            Some(Value::Array(items)) => items,
-            _ => return Err(Error::Unsupported("RooLinkedList without objects".into())),
-        },
-        other => return Err(missing(set, "_list", other)),
-    };
-    linked(r, list, &set.class)
-}
-
-/// The objects behind a list of object pointers; a null pointer is an error.
-fn linked<'r>(r: &'r Reader, items: &'r [Value], what: &str) -> Result<Vec<&'r Object>> {
-    items
-        .iter()
-        .map(|v| {
-            r.pointee(v, what)?
-                .ok_or_else(|| Error::Unsupported(format!("{what} holds a null pointer")))
-        })
-        .collect()
-}
-
-/// The objects of a `RooLinkedList` member.
-fn linked_list<'r>(r: &'r Reader, o: &'r Object, name: &str) -> Result<Vec<&'r Object>> {
-    match o.get(name) {
-        Some(Value::Object(list)) if list.class == "RooLinkedList" => match list.get("objects") {
-            Some(Value::Array(items)) => linked(r, items, name),
-            _ => Err(Error::Unsupported(format!("{name} without objects"))),
-        },
-        other => Err(missing(o, name, other)),
-    }
-}
-
-/// A `TList` or `TObjArray` member's object pointers (allowing nulls, returned as `Option<&Object>`).
-fn ptr_list<'r>(r: &'r Reader, o: &'r Object, name: &str) -> Result<Vec<Option<&'r Object>>> {
-    let items = match o.get(name) {
-        Some(Value::Object(list)) => match list.get("objects") {
-            Some(Value::Array(items)) => items,
-            other => return Err(missing(list, "objects", other)),
-        },
-        other => return Err(missing(o, name, other)),
-    };
-    items.iter().map(|v| r.pointee(v, name)).collect()
+    let (class, version) = (&o.class, o.version);
+    unsupported(match found {
+        None => format!("{class} version {version} without {name}"),
+        Some(value) => format!("{class} version {version}: {name} is {}", kind_of(value)),
+    })
 }
 
 /// ROOT's `KahanSum<double, 1>`: compensated sum matching `RooDataHist::sumEntries()`.
@@ -1203,63 +1241,59 @@ fn kahan_sum(values: &[f64]) -> f64 {
 }
 
 // ===========================================================================
-// Variable, FitResult, Category
+// Variables, fit results and categories
 // ===========================================================================
 
-/// Extract `(min, max)` bounds of a `RooRealVar` without cloning its name/title.
-fn variable_bounds(r: &Reader, v: &Object) -> Result<(f64, f64)> {
-    match v.get("_binning") {
-        None => Ok((float(v, "fitMin")?, float(v, "fitMax")?)),
-        Some(binning) => match r.pointee(binning, "RooRealVar::_binning")? {
-            None => Err(Error::Unsupported(format!(
-                "RooRealVar {} without a binning",
-                str_ref(v, "fName")?
-            ))),
-            Some(b) => match b.class.as_str() {
-                "RooUniformBinning" | "RooBinning" => Ok((float(b, "_xlo")?, float(b, "_xhi")?)),
-                "RooRangeBinning" => match b.get("_range") {
-                    Some(Value::Doubles(range)) if range.len() == 2 => Ok((range[0], range[1])),
-                    other => Err(missing(b, "_range", other)),
-                },
-                other => Err(Error::Unsupported(format!(
-                    "RooRealVar {} with a {other}",
-                    str_ref(v, "fName")?
-                ))),
-            },
-        },
+/// The binning of a `RooRealVar`; `None` for class version 1, which holds its range and bins itself.
+fn binning<'r>(v: &View<'r>) -> Result<Option<View<'r>>> {
+    if v.get("_binning").is_none() {
+        return Ok(None);
+    }
+    match v.pointee("RooRealVar::_binning")? {
+        Some(binning) => Ok(Some(binning)),
+        None => Err(unsupported(format!(
+            "RooRealVar {} without a binning",
+            v.str("fName")?
+        ))),
     }
 }
 
-/// A `RooRealVar` read as an object.
-fn variable(r: &Reader, v: &Object, budget: &mut ExtractBudget) -> Result<Variable> {
+/// The bounds of a `RooRealVar`.
+fn variable_bounds(v: &View) -> Result<(f64, f64)> {
+    let Some(binning) = binning(v)? else {
+        return Ok((v.float("fitMin")?, v.float("fitMax")?));
+    };
+    match binning.class.as_str() {
+        "RooUniformBinning" | "RooBinning" => Ok((binning.float("_xlo")?, binning.float("_xhi")?)),
+        "RooRangeBinning" => match binning.get_doubles("_range") {
+            Some(&[min, max]) => Ok((min, max)),
+            _ => Err(binning.missing("_range")),
+        },
+        other => Err(unsupported(format!(
+            "RooRealVar {} with a {other}",
+            v.str("fName")?
+        ))),
+    }
+}
+
+fn variable(v: View) -> Result<Variable> {
     if v.class != "RooRealVar" {
-        return Err(Error::Unsupported(format!(
+        return Err(unsupported(format!(
             "{} {} where a RooRealVar is expected",
             v.class,
-            str_ref(v, "fName").unwrap_or_default()
+            v.str("fName").unwrap_or_default()
         )));
     }
-    let (min, max) = variable_bounds(r, v)?;
-    let constant = match v.get("_boolAttrib") {
-        Some(Value::Array(attributes)) => attributes
-            .iter()
-            .any(|a| matches!(a, Value::Str(s) if s == "Constant")),
-        other => return Err(missing(v, "_boolAttrib", other)),
-    };
-    let error = float(v, "_error")?;
-    let (low, high) = (float(v, "_asymErrLo")?, float(v, "_asymErrHi")?);
-    let raw_name = str_ref(v, "fName")?;
-    let raw_title = str_ref(v, "fTitle")?;
-    budget.charge(
-        std::mem::size_of::<Variable>()
-            .saturating_add(raw_name.len())
-            .saturating_add(raw_title.len()),
-        "RooRealVar",
-    )?;
+    let v = v.labelled("RooRealVar");
+    let (min, max) = variable_bounds(&v)?;
+    let attributes = v.member("_boolAttrib", Value::as_array)?;
+    let error = v.float("_error")?;
+    let (low, high) = (v.float("_asymErrLo")?, v.float("_asymErrHi")?);
+    let (name, title) = v.name_and_title::<Variable>()?;
     Ok(Variable {
-        name: raw_name.to_owned(),
-        title: raw_title.to_owned(),
-        value: float(v, "_value")?,
+        name,
+        title,
+        value: v.float("_value")?,
         // RooRealVar::getError, hasError, getAsymErrorLo, getAsymErrorHi, hasAsymError.
         error: if error >= 0.0 { error } else { 0.0 },
         has_error: error >= 0.0,
@@ -1268,119 +1302,63 @@ fn variable(r: &Reader, v: &Object, budget: &mut ExtractBudget) -> Result<Variab
         has_asym_error: high >= 0.0 && low <= 0.0,
         min,
         max,
-        constant,
+        constant: attributes.iter().any(|a| a.as_str() == Some("Constant")),
     })
 }
 
-/// The variables of a `RooArgSet` or `RooArgList` pointer member (none for a null pointer).
-fn variables_of(
-    r: &Reader,
-    o: &Object,
-    name: &str,
-    budget: &mut ExtractBudget,
-) -> Result<Vec<Variable>> {
-    match o.get(name) {
-        Some(v) => match r.pointee(v, name)? {
-            None => Ok(Vec::new()),
-            Some(set) => collection(r, set)?
-                .into_iter()
-                .map(|v| variable(r, v, budget))
-                .collect(),
-        },
-        None => Err(missing(o, name, None)),
+/// The variables of a `RooArgSet` or `RooArgList`.
+fn variables(set: View) -> Result<Vec<Variable>> {
+    set.collection()?.into_iter().map(variable).collect()
+}
+
+fn fit_result(fit: View) -> Result<FitResult> {
+    if !(4..=5).contains(&fit.version) {
+        return Err(unsupported(format!("RooFitResult version {}", fit.version)));
     }
-}
-
-/// A `TMatrixTSym<double>` or `TVectorT<double>` pointer member's elements (none for a null pointer).
-fn elements(r: &Reader, o: &Object, name: &str, budget: &mut ExtractBudget) -> Result<Vec<f64>> {
-    match o.get(name) {
-        Some(v) => match r.pointee(v, name)? {
-            None => Ok(Vec::new()),
-            Some(m) => match m.get("fElements") {
-                Some(Value::Doubles(values)) => budget.clone_f64_slice(values, name),
-                Some(Value::Null) => Ok(Vec::new()),
-                other => Err(missing(m, "fElements", other)),
-            },
-        },
-        None => Err(missing(o, name, None)),
-    }
-}
-
-/// The `RooFitResult` in a key's object bytes (`RootFile::read_object`), with the file's streamer infos.
-pub fn parse_fit_result(infos: &[StreamerInfo], object: &[u8], origin: u64) -> Result<FitResult> {
-    let table = Infos::new(infos);
-    parse_fit_result_with_table(&table, object, origin)
-}
-
-fn parse_fit_result_with_table(infos: &Infos, object: &[u8], origin: u64) -> Result<FitResult> {
-    read_fit_result(infos, object, origin)
-}
-
-fn read_fit_result(infos: &Infos, object: &[u8], origin: u64) -> Result<FitResult> {
-    let (r, top) = read_top(infos, "RooFitResult", object, origin)?;
-    let mut budget = ExtractBudget::for_buffer(object.len());
-    let o = r.object(top)?;
-    if !(4..=5).contains(&o.version) {
-        return Err(Error::Unsupported(format!(
-            "RooFitResult version {}",
-            o.version
-        )));
-    }
-    let history = match o.get("_statusHistory") {
+    let status_history = match fit.optional("_statusHistory", Value::as_array)? {
+        Some(steps) => fit
+            .labelled("RooFitResult::_statusHistory")
+            .labels(steps, "RooFitResult::_statusHistory holds")?,
         None => Vec::new(),
-        Some(Value::Array(steps)) => {
-            budget.charge_n(
-                steps.len(),
-                std::mem::size_of::<(String, i32)>(),
-                "RooFitResult::_statusHistory",
-            )?;
-            steps
-                .iter()
-                .map(|s| match s {
-                    Value::Object(p) => Ok((
-                        charged_string(p, "first", &mut budget, "RooFitResult::_statusHistory")?,
-                        int(p, "second")? as i32,
-                    )),
-                    other => Err(Error::Unsupported(format!(
-                        "RooFitResult::_statusHistory holds {}",
-                        kind_of(other)
-                    ))),
-                })
-                .collect::<Result<_>>()?
-        }
-        Some(other) => return Err(missing(o, "_statusHistory", Some(other))),
     };
-    budget.charge(std::mem::size_of::<FitResult>(), "RooFitResult")?;
+    fit.charge_n::<FitResult>(1)?;
+    // What a member points to, nothing for a null pointer.
+    let variables = |name| fit.pointee(name)?.map_or(Ok(Vec::new()), variables);
+    let elements = |name| match fit.pointee(name)? {
+        Some(matrix) if matrix.get("fElements").is_none() => Err(matrix.missing("fElements")),
+        Some(matrix) => matrix.labelled(name).doubles("fElements"),
+        None => Ok(Vec::new()),
+    };
     let fit = FitResult {
-        name: charged_string(o, "fName", &mut budget, "RooFitResult")?,
-        title: charged_string(o, "fTitle", &mut budget, "RooFitResult")?,
-        status: int(o, "_status")? as i32,
-        covariance_quality: int(o, "_covQual")? as i32,
-        min_nll: float(o, "_minNLL")?,
-        edm: float(o, "_edm")?,
-        invalid_nll: int(o, "_numBadNLL")? as i32,
-        status_history: history,
-        constant_parameters: variables_of(&r, o, "_constPars", &mut budget)?,
-        initial_parameters: variables_of(&r, o, "_initPars", &mut budget)?,
-        final_parameters: variables_of(&r, o, "_finalPars", &mut budget)?,
-        correlation: elements(&r, o, "_CM", &mut budget)?,
-        covariance: elements(&r, o, "_VM", &mut budget)?,
-        global_correlations: elements(&r, o, "_GC", &mut budget)?,
+        name: fit.string("fName")?,
+        title: fit.string("fTitle")?,
+        status: fit.int32("_status")?,
+        covariance_quality: fit.int32("_covQual")?,
+        min_nll: fit.float("_minNLL")?,
+        edm: fit.float("_edm")?,
+        invalid_nll: fit.int32("_numBadNLL")?,
+        status_history,
+        constant_parameters: variables("_constPars")?,
+        initial_parameters: variables("_initPars")?,
+        final_parameters: variables("_finalPars")?,
+        correlation: elements("_CM")?,
+        covariance: elements("_VM")?,
+        global_correlations: elements("_GC")?,
     };
     let n = fit.final_parameters.len();
-    let nn = n.checked_mul(n).ok_or_else(|| {
-        Error::Unsupported(format!(
+    let square = n.checked_mul(n).ok_or_else(|| {
+        unsupported(format!(
             "RooFitResult {}: {n} parameters overflow matrix size",
             fit.name
         ))
     })?;
-    for (what, values, len) in [
-        ("correlation", &fit.correlation, nn),
-        ("covariance", &fit.covariance, nn),
+    for (what, values, expected) in [
+        ("correlation", &fit.correlation, square),
+        ("covariance", &fit.covariance, square),
         ("global correlations", &fit.global_correlations, n),
     ] {
-        if !values.is_empty() && values.len() != len {
-            return Err(Error::Unsupported(format!(
+        if !values.is_empty() && values.len() != expected {
+            return Err(unsupported(format!(
                 "RooFitResult {}: {} {what} values for {n} parameters",
                 fit.name,
                 values.len()
@@ -1390,6 +1368,12 @@ fn read_fit_result(infos: &Infos, object: &[u8], origin: u64) -> Result<FitResul
     Ok(fit)
 }
 
+/// The `RooFitResult` in a key's object bytes (`RootFile::read_object`), with the file's streamer infos.
+pub fn parse_fit_result(infos: &[StreamerInfo], object: &[u8], origin: u64) -> Result<FitResult> {
+    let table = StreamerTable::new(infos);
+    read(&table, "RooFitResult", object, origin, fit_result)
+}
+
 /// The `RooRealVar`s of the `RooArgSet` or `RooArgList` (`class`) in a key's object bytes, in its order.
 pub fn parse_variables(
     infos: &[StreamerInfo],
@@ -1397,191 +1381,56 @@ pub fn parse_variables(
     object: &[u8],
     origin: u64,
 ) -> Result<Vec<Variable>> {
-    let table = Infos::new(infos);
-    parse_variables_with_table(&table, class, object, origin)
-}
-
-fn parse_variables_with_table(
-    infos: &Infos,
-    class: &str,
-    object: &[u8],
-    origin: u64,
-) -> Result<Vec<Variable>> {
-    read_variables(infos, class, object, origin)
-}
-
-fn read_variables(infos: &Infos, class: &str, object: &[u8], origin: u64) -> Result<Vec<Variable>> {
     if class != "RooArgSet" && class != "RooArgList" {
-        return Err(Error::Unsupported(format!(
+        return Err(unsupported(format!(
             "{class} is not a RooArgSet or RooArgList"
         )));
     }
-    let (r, top) = read_top(infos, class, object, origin)?;
-    let mut budget = ExtractBudget::for_buffer(object.len());
-    let set = r.object(top)?;
-    collection(&r, set)?
-        .into_iter()
-        .map(|v| variable(&r, v, &mut budget))
-        .collect()
+    read(&StreamerTable::new(infos), class, object, origin, variables)
 }
 
-/// Borrow an object's name (`fName` or `_name`) without allocating.
-fn node_name_str(o: &Object) -> &str {
-    o.get_str("fName")
-        .or_else(|| o.get_str("_name"))
-        .unwrap_or("")
-}
-
-/// An object's class, name and title: `fName` and `fTitle` of a `TNamed`, `_name` of a collection; an object of
-/// neither kind has an empty name and title (ROOT's `GetName` and `GetTitle` give its class's name and description,
-/// which are not in the file).
-fn charged_node(o: &Object, budget: &mut ExtractBudget, what: &str) -> Result<Node> {
-    let class_name = o.class.as_str();
-    let name = node_name_str(o);
-    let title = o.get_str("fTitle").unwrap_or("");
-    budget.charge(
-        std::mem::size_of::<Node>()
-            .saturating_add(class_name.len())
-            .saturating_add(name.len())
-            .saturating_add(title.len()),
-        what,
-    )?;
-    Ok(Node {
-        class_name: class_name.to_owned(),
-        name: name.to_owned(),
-        title: title.to_owned(),
-    })
-}
-
-/// Count states of a `RooCategory` without allocating/cloning state labels (for `hist_sum`).
-fn category_state_count(r: &Reader, o: &Object) -> Result<usize> {
-    if let Some(Value::Array(pairs)) = o.get("_stateNames") {
-        return Ok(pairs.len());
-    }
-    let types = match o.get("_types") {
-        Some(Value::Object(array)) => match array.get("objects") {
-            Some(Value::Array(items)) => linked(r, items, "RooAbsCategory::_types")?,
-            _ => {
-                return Err(Error::Unsupported(
-                    "RooAbsCategory::_types without objects".into(),
-                ))
-            }
-        },
-        Some(Value::Array(items)) => linked(r, items, "RooAbsCategory::_types")?,
-        other => return Err(missing(o, "_types", other)),
+/// The `RooCatType`s of a category: a `TObjArray` in class version 1 of `RooAbsCategory`, a `vector<RooCatType*>`
+/// in version 2.
+fn category_types<'r>(o: &View<'r>) -> Result<Vec<View<'r>>> {
+    let what = "RooAbsCategory::_types";
+    let items = match o.object.get("_types") {
+        Some(Value::Object(array)) => array
+            .get_array("objects")
+            .ok_or_else(|| unsupported(format!("{what} without objects")))?,
+        Some(Value::Array(items)) => items,
+        _ => return Err(o.missing("_types")),
     };
-    Ok(types.len())
+    o.each(items, what).collect()
 }
 
 /// The states of a `RooCategory` (or other `RooAbsCategory`): from `_stateNames` and `_insertionOrder` (class
-/// version 3 and later of `RooAbsCategory`), else from the `RooCatType`s of `_types` (a `TObjArray` in version 1,
-/// a `vector<RooCatType*>` in version 2) and `_value`.
-fn category(r: &Reader, o: &Object, budget: &mut ExtractBudget) -> Result<Category> {
-    let raw_name = str_ref(o, "fName")?;
-    let raw_title = str_ref(o, "fTitle")?;
-    budget.charge(
-        std::mem::size_of::<Category>()
-            .saturating_add(raw_name.len())
-            .saturating_add(raw_title.len()),
-        "RooCategory",
-    )?;
-    let name = raw_name.to_owned();
-    let title = raw_title.to_owned();
-    if let Some(Value::Array(pairs)) = o.get("_stateNames") {
-        budget.charge_n(
-            pairs.len(),
-            std::mem::size_of::<(String, i32)>(),
-            "RooCategory",
-        )?;
-        let mut states = Vec::with_capacity(pairs.len());
-        for p in pairs {
-            let Value::Object(p) = p else {
-                return Err(Error::Unsupported(format!(
-                    "RooAbsCategory {name}: a state is {}",
-                    kind_of(p)
-                )));
-            };
-            states.push((
-                charged_string(p, "first", budget, "RooCategory")?,
-                int(p, "second")? as i32,
-            ));
+/// version 3 and later of `RooAbsCategory`), else from the `RooCatType`s of `_types` and `_value`.
+fn category(o: View) -> Result<Category> {
+    let o = o.labelled("RooCategory");
+    let (name, title) = o.name_and_title::<Category>()?;
+    let mut states = Vec::new();
+    let index;
+    if let Some(pairs) = o.object.get_array("_stateNames") {
+        states = o.labels(pairs, &format!("RooAbsCategory {name}: a state is"))?;
+        if let Some(order) = o.get_array("_insertionOrder") {
+            sort_states(&mut states, order);
         }
-        if let Some(Value::Array(order)) = o.get("_insertionOrder") {
-            let order: Vec<&str> = order
+        index = o.int32("_currentIndex")?;
+    } else {
+        let types = category_types(&o)?;
+        o.charge_n::<(String, i32)>(types.len())?;
+        for state in types {
+            let label = state.member("_label", Value::as_array)?;
+            state.charge(label.len())?;
+            let label: Vec<u8> = label
                 .iter()
-                .filter_map(|v| {
-                    if let Value::Str(s) = v {
-                        Some(s.as_str())
-                    } else {
-                        None
-                    }
-                })
+                .map_while(|c| c.as_i64().filter(|&c| c != 0).map(|c| c as u8))
                 .collect();
-            let mut place: HashMap<&str, usize> = HashMap::with_capacity(order.len());
-            for (i, l) in order.iter().enumerate() {
-                place.entry(l).or_insert(i);
-            }
-            let labels: HashSet<&str> = states.iter().map(|(s, _)| s.as_str()).collect();
-            if order.len() == states.len() && order.iter().all(|l| labels.contains(l)) {
-                let mut sorted: Vec<(usize, (String, i32))> = states
-                    .into_iter()
-                    .map(|s| (place.get(s.0.as_str()).copied().unwrap_or(usize::MAX), s))
-                    .collect();
-                sorted.sort_by_key(|(i, _)| *i);
-                states = sorted.into_iter().map(|(_, s)| s).collect();
-            }
+            let label = String::from_utf8_lossy(&label).into_owned();
+            states.push((label, state.int32("_value")?));
         }
-        return Ok(Category {
-            name,
-            title,
-            states,
-            index: int(o, "_currentIndex")? as i32,
-        });
+        index = o.embedded("_value")?.int32("_value")?;
     }
-    let cat_type = |t: &Object, budget: &mut ExtractBudget| -> Result<(String, i32)> {
-        let label = match t.get("_label") {
-            Some(Value::Array(chars)) => {
-                budget.charge(chars.len(), "RooCategory")?;
-                chars
-                    .iter()
-                    .map_while(|c| match c {
-                        Value::Int(b) if *b != 0 => Some(*b as u8),
-                        _ => None,
-                    })
-                    .collect::<Vec<u8>>()
-            }
-            other => return Err(missing(t, "_label", other)),
-        };
-        Ok((
-            String::from_utf8_lossy(&label).into_owned(),
-            int(t, "_value")? as i32,
-        ))
-    };
-    let types = match o.get("_types") {
-        Some(Value::Object(array)) => match array.get("objects") {
-            Some(Value::Array(items)) => linked(r, items, "RooAbsCategory::_types")?,
-            _ => {
-                return Err(Error::Unsupported(
-                    "RooAbsCategory::_types without objects".into(),
-                ))
-            }
-        },
-        Some(Value::Array(items)) => linked(r, items, "RooAbsCategory::_types")?,
-        other => return Err(missing(o, "_types", other)),
-    };
-    budget.charge_n(
-        types.len(),
-        std::mem::size_of::<(String, i32)>(),
-        "RooCategory",
-    )?;
-    let mut states = Vec::with_capacity(types.len());
-    for t in types {
-        states.push(cat_type(t, budget)?);
-    }
-    let index = match o.get("_value") {
-        Some(Value::Object(t)) => int(t, "_value")? as i32,
-        other => return Err(missing(o, "_value", other)),
-    };
     Ok(Category {
         name,
         title,
@@ -1590,1055 +1439,663 @@ fn category(r: &Reader, o: &Object, budget: &mut ExtractBudget) -> Result<Catego
     })
 }
 
+/// Sorts states into the order of the labels in `order`, if those are the states' labels.
+fn sort_states(states: &mut [(String, i32)], order: &[Value]) {
+    let order: Vec<&str> = order.iter().filter_map(Value::as_str).collect();
+    let known: HashSet<&str> = states.iter().map(|(label, _)| label.as_str()).collect();
+    if order.len() != states.len() || !order.iter().all(|label| known.contains(label)) {
+        return;
+    }
+    let mut places = HashMap::with_capacity(order.len());
+    for (i, label) in order.into_iter().enumerate() {
+        places.entry(label).or_insert(i);
+    }
+    states.sort_by_key(|(label, _)| places.get(label.as_str()).copied().unwrap_or(usize::MAX));
+}
+
 // ===========================================================================
-// RooDataHist extraction
+// RooDataHist
 // ===========================================================================
 
-/// Extract one `DataHistAxis` from a `RooRealVar` or `RooAbsCategory` in `RooDataHist::_vars`.
-/// `max_bins` bounds edge allocation against `_arrSize` so hostile files cannot OOM.
-fn data_hist_axis(
-    r: &Reader,
-    v: &Object,
-    max_bins: usize,
-    budget: &mut ExtractBudget,
-) -> Result<DataHistAxis> {
-    if v.class == "RooRealVar" {
-        let name = charged_string(v, "fName", budget, "RooDataHist")?;
-        let title = charged_string(v, "fTitle", budget, "RooDataHist")?;
-        budget.charge(std::mem::size_of::<DataHistAxis>(), "RooDataHist")?;
-        let cap = max_bins.min(MAX_AXIS_BINS);
-        let (bins, min, max, edges, uniform) = match v.get("_binning") {
-            None => {
-                // RooRealVar v1: fitMin, fitMax, fitBins.
-                let min = float(v, "fitMin")?;
-                let max = float(v, "fitMax")?;
-                let n = usize::try_from(int(v, "fitBins")?).map_err(|_| {
-                    Error::Unsupported(format!("RooRealVar {name} with negative fitBins"))
-                })?;
-                if n > cap {
-                    return Err(Error::Unsupported(format!(
-                        "RooRealVar {name} has {n} bins exceeding bound {cap}"
-                    )));
-                }
-                budget.charge_n(n.saturating_add(1), 8, "RooDataHist")?;
-                let edges = uniform_edges(min, max, n, None);
-                (n, min, max, edges, true)
-            }
-            Some(binning) => match r.pointee(binning, "RooRealVar::_binning")? {
-                None => {
-                    return Err(Error::Unsupported(format!(
-                        "RooRealVar {name} without a binning"
-                    )))
-                }
-                Some(b) => match b.class.as_str() {
-                    "RooUniformBinning" => {
-                        let min = float(b, "_xlo")?;
-                        let max = float(b, "_xhi")?;
-                        let n = usize::try_from(int(b, "_nbins")?).map_err(|_| {
-                            Error::Unsupported(format!(
-                                "RooUniformBinning on {name} with negative _nbins"
-                            ))
-                        })?;
-                        if n > cap {
-                            return Err(Error::Unsupported(format!(
-                                "RooUniformBinning on {name} has {n} bins exceeding bound {cap}"
-                            )));
-                        }
-                        budget.charge_n(n.saturating_add(1), 8, "RooDataHist")?;
-                        let binw = b.get("_binw").and_then(Value::as_f64);
-                        let edges = uniform_edges(min, max, n, binw);
-                        (n, min, max, edges, true)
-                    }
-                    "RooBinning" => {
-                        let min = float(b, "_xlo")?;
-                        let max = float(b, "_xhi")?;
-                        let n = usize::try_from(int(b, "_nbins")?).map_err(|_| {
-                            Error::Unsupported(format!("RooBinning on {name} with negative _nbins"))
-                        })?;
-                        if n > cap {
-                            return Err(Error::Unsupported(format!(
-                                "RooBinning on {name} has {n} bins exceeding bound {cap}"
-                            )));
-                        }
-                        let edges = match b.get("_boundaries") {
-                            Some(Value::Doubles(bounds)) => {
-                                if bounds.len() > MAX_AXIS_BINS {
-                                    return Err(Error::Unsupported(format!(
-                                        "RooBinning on {name} has {} boundaries exceeding bound {MAX_AXIS_BINS}",
-                                        bounds.len()
-                                    )));
-                                }
-                                budget.charge_n(
-                                    bounds.len().saturating_add(2),
-                                    8,
-                                    "RooDataHist",
-                                )?;
-                                variable_edges(min, max, bounds)
-                            }
-                            Some(Value::Object(list)) if list.class == "TList" => {
-                                // RooBinning v1: TList of RooDouble objects.
-                                let items = match list.get("objects") {
-                                    Some(Value::Array(items)) => items,
-                                    other => return Err(missing(list, "objects", other)),
-                                };
-                                if items.len() > MAX_AXIS_BINS {
-                                    return Err(Error::Unsupported(format!(
-                                        "RooBinning on {name} has {} TList boundaries exceeding bound {MAX_AXIS_BINS}",
-                                        items.len()
-                                    )));
-                                }
-                                budget.charge_n(items.len().saturating_add(2), 8, "RooDataHist")?;
-                                let mut vals = Vec::with_capacity(items.len());
-                                for item in items {
-                                    if let Some(dobj) =
-                                        r.pointee(item, "RooBinning::_boundaries")?
-                                    {
-                                        let v = dobj
-                                            .get("_value")
-                                            .or_else(|| dobj.get("fVal"))
-                                            .and_then(Value::as_f64)
-                                            .ok_or_else(|| {
-                                                Error::Unsupported(format!(
-                                                    "RooBinning v1 boundary {}",
-                                                    dobj.class
-                                                ))
-                                            })?;
-                                        vals.push(v);
-                                    }
-                                }
-                                variable_edges(min, max, &vals)
-                            }
-                            other => return Err(missing(b, "_boundaries", other)),
-                        };
-                        let bins = if n > 0 {
-                            n
-                        } else {
-                            edges.len().saturating_sub(1)
-                        };
-                        if bins > cap || edges.len().saturating_sub(1) > cap {
-                            return Err(Error::Unsupported(format!(
-                                "RooBinning on {name} has {bins} bins ({} edges) exceeding bound {cap}",
-                                edges.len()
-                            )));
-                        }
-                        (bins, min, max, edges, false)
-                    }
-                    "RooRangeBinning" => match b.get("_range") {
-                        Some(Value::Doubles(range)) if range.len() == 2 => {
-                            let (min, max) = (range[0], range[1]);
-                            budget.charge_n(2, 8, "RooDataHist")?;
-                            (1, min, max, vec![min, max], false)
-                        }
-                        other => return Err(missing(b, "_range", other)),
-                    },
-                    other => {
-                        return Err(Error::Unsupported(format!(
-                            "RooRealVar {name} with binning {other}"
-                        )))
-                    }
-                },
-            },
-        };
-        Ok(DataHistAxis::Real {
-            name,
-            title,
-            bins,
-            min,
-            max,
-            edges,
-            uniform,
-        })
-    } else if v.is("RooAbsCategory") {
-        let c = category(r, v, budget)?;
-        budget.charge(std::mem::size_of::<DataHistAxis>(), "RooDataHist")?;
-        Ok(DataHistAxis::Category {
-            name: c.name,
-            title: c.title,
-            states: c.states,
-        })
-    } else {
-        Err(Error::Unsupported(format!(
-            "RooDataHist observable {} of class {}",
-            node_name_str(v),
-            v.class
-        )))
+/// One axis of a `RooDataHist`, from a variable of its `_vars`. `max_bins` bounds the edges made for it by the
+/// weights there are.
+fn data_hist_axis(v: View, max_bins: usize) -> Result<DataHistAxis> {
+    if v.class != "RooRealVar" {
+        if !v.is("RooAbsCategory") {
+            return Err(unsupported(format!(
+                "RooDataHist observable {} of class {}",
+                v.node_name(),
+                v.class
+            )));
+        }
+        let category = category(v)?;
+        v.charge_n::<DataHistAxis>(1)?;
+        return Ok(DataHistAxis::Category {
+            name: category.name,
+            title: category.title,
+            states: category.states,
+        });
     }
+    let (name, title) = (v.string("fName")?, v.string("fTitle")?);
+    v.charge_n::<DataHistAxis>(1)?;
+    let binning = binning(&v)?;
+    let kind = binning.map(|b| b.object.class.as_str());
+    if let Some(other) = kind {
+        if !["RooUniformBinning", "RooBinning", "RooRangeBinning"].contains(&other) {
+            return Err(unsupported(format!(
+                "RooRealVar {name} with binning {other}"
+            )));
+        }
+    }
+    let (min, max) = variable_bounds(&v)?;
+    let cap = max_bins.min(MAX_AXIS_BINS);
+    // The number of bins kept in member `member` of `from`, `of` in errors.
+    let count = |from: &View, member: &str, of: &str| {
+        let n = usize::try_from(from.int(member)?)
+            .map_err(|_| unsupported(format!("{of} with negative {member}")))?;
+        if n > cap {
+            return Err(unsupported(format!(
+                "{of} has {n} bins exceeding bound {cap}"
+            )));
+        }
+        Ok(n)
+    };
+    let (bins, edges, uniform) = match (binning, kind) {
+        (Some(_), Some("RooRangeBinning")) => {
+            v.charge_n::<f64>(2)?;
+            (1, vec![min, max], false)
+        }
+        (Some(b), Some("RooBinning")) => {
+            let of = format!("RooBinning on {name}");
+            let n = count(&b, "_nbins", &of)?;
+            let edges = variable_edges(min, max, boundaries(&v, &b, &of)?);
+            let bins = if n > 0 { n } else { edges.len() - 1 };
+            if bins > cap || edges.len() - 1 > cap {
+                return Err(unsupported(format!(
+                    "{of} has {bins} bins ({} edges) exceeding bound {cap}",
+                    edges.len()
+                )));
+            }
+            (bins, edges, false)
+        }
+        _ => {
+            let (n, width) = match binning {
+                Some(b) => (
+                    count(&b, "_nbins", &format!("RooUniformBinning on {name}"))?,
+                    b.get_f64("_binw"),
+                ),
+                None => (count(&v, "fitBins", &format!("RooRealVar {name}"))?, None),
+            };
+            v.charge_n::<f64>(n + 1)?;
+            (n, uniform_edges(min, max, n, width), true)
+        }
+    };
+    Ok(DataHistAxis::Real {
+        name,
+        title,
+        bins,
+        min,
+        max,
+        edges,
+        uniform,
+    })
+}
+
+/// The boundaries of the `RooBinning` `b` of the variable `v`: an array, or in class version 1 a `TList` of
+/// `RooDouble`s.
+fn boundaries(v: &View, b: &View, of: &str) -> Result<Vec<f64>> {
+    let check = |n: usize, what: &str| {
+        if n > MAX_AXIS_BINS {
+            return Err(unsupported(format!(
+                "{of} has {n} {what} exceeding bound {MAX_AXIS_BINS}"
+            )));
+        }
+        v.charge_n::<f64>(n + 2)
+    };
+    let list = match b.object.get("_boundaries") {
+        Some(Value::Doubles(bounds)) => {
+            check(bounds.len(), "boundaries")?;
+            return Ok(bounds.clone());
+        }
+        Some(Value::Object(list)) if list.class == "TList" => b.with(list),
+        _ => return Err(b.missing("_boundaries")),
+    };
+    let items = list.member("objects", Value::as_array)?;
+    check(items.len(), "TList boundaries")?;
+    let mut bounds = Vec::with_capacity(items.len());
+    for item in items {
+        if let Some(bound) = b.follow(item, "RooBinning::_boundaries")? {
+            let value = bound.get("_value").or_else(|| bound.get("fVal"));
+            bounds.push(
+                value.and_then(Value::as_f64).ok_or_else(|| {
+                    unsupported(format!("RooBinning v1 boundary {}", bound.class))
+                })?,
+            );
+        }
+    }
+    Ok(bounds)
 }
 
 /// Uniform bin edges matching `RooUniformBinning::array()`.
-fn uniform_edges(min: f64, max: f64, nbins: usize, stored_binw: Option<f64>) -> Vec<f64> {
-    if nbins == 0 {
+fn uniform_edges(min: f64, max: f64, bins: usize, stored_width: Option<f64>) -> Vec<f64> {
+    if bins == 0 {
         return vec![min];
     }
-    let binw = stored_binw
+    let width = stored_width
         .filter(|w| w.is_finite() && *w != 0.0)
-        .unwrap_or_else(|| (max - min) / nbins as f64);
-    let mut edges = Vec::with_capacity(nbins + 1);
-    for i in 0..nbins {
-        edges.push(min + (i as f64) * binw);
-    }
-    edges.push(max);
-    edges
+        .unwrap_or_else(|| (max - min) / bins as f64);
+    let lower_edges = (0..bins).map(|i| min + i as f64 * width);
+    lower_edges.chain([max]).collect()
 }
 
 /// Variable bin edges matching `RooBinning::array()` restricted to `[min, max]`.
-fn variable_edges(min: f64, max: f64, boundaries: &[f64]) -> Vec<f64> {
-    let mut inner: Vec<f64> = boundaries
-        .iter()
-        .copied()
-        .filter(|&b| b > min && b < max)
-        .collect();
-    inner.sort_by(f64::total_cmp);
-    inner.dedup_by(|a, b| a.to_bits() == b.to_bits());
-    let mut edges = Vec::with_capacity(inner.len() + 2);
+fn variable_edges(min: f64, max: f64, mut boundaries: Vec<f64>) -> Vec<f64> {
+    boundaries.retain(|&b| b > min && b < max);
+    boundaries.sort_by(f64::total_cmp);
+    boundaries.dedup_by(|a, b| a.to_bits() == b.to_bits());
+    let mut edges = Vec::with_capacity(boundaries.len() + 2);
     edges.push(min);
-    edges.extend(inner);
+    edges.extend(boundaries);
     edges.push(max);
     edges
 }
 
-/// Extract a full `DataHist` from a streamed `RooDataHist` `Object`.
-fn extract_data_hist(r: &Reader, d: &Object, budget: &mut ExtractBudget) -> Result<DataHist> {
-    if !d.is("RooDataHist") {
-        return Err(Error::Unsupported(format!(
-            "{} where a RooDataHist is expected",
-            d.class
-        )));
-    }
-    budget.charge(std::mem::size_of::<DataHist>(), "RooDataHist")?;
-    let name = charged_string(d, "fName", budget, "RooDataHist")?;
-    let title = charged_string(d, "fTitle", budget, "RooDataHist")?;
-    let arr_size = usize::try_from(int(d, "_arrSize")?)
-        .map_err(|_| Error::Unsupported(format!("RooDataHist {name} with negative _arrSize")))?;
-    let weights = charged_opt_doubles(d, "_wgt", budget, "RooDataHist")?;
-    if arr_size > 0 && weights.len() != arr_size {
-        return Err(Error::Unsupported(format!(
-            "RooDataHist {name}: {} weights for _arrSize {arr_size}",
+fn data_hist(d: View) -> Result<DataHist> {
+    let d = d.expect::<DataHist>("RooDataHist", "RooDataHist")?;
+    let (name, title) = (d.string("fName")?, d.string("fTitle")?);
+    let size = usize::try_from(d.int("_arrSize")?)
+        .map_err(|_| unsupported(format!("RooDataHist {name} with negative _arrSize")))?;
+    let weights = d.doubles("_wgt")?;
+    if size > 0 && weights.len() != size {
+        return Err(unsupported(format!(
+            "RooDataHist {name}: {} weights for _arrSize {size}",
             weights.len()
         )));
     }
-    let sumw2 = charged_opt_doubles(d, "_sumw2", budget, "RooDataHist")?;
-    let errors_low = charged_opt_doubles(d, "_errLo", budget, "RooDataHist")?;
-    let errors_high = charged_opt_doubles(d, "_errHi", budget, "RooDataHist")?;
-    let bin_volumes = charged_opt_doubles(d, "_binv", budget, "RooDataHist")?;
-    for (field, arr) in [
-        ("_sumw2", &sumw2),
-        ("_errLo", &errors_low),
-        ("_errHi", &errors_high),
-        ("_binv", &bin_volumes),
-    ] {
-        if !arr.is_empty() && arr.len() != weights.len() {
-            return Err(Error::Unsupported(format!(
+    let fields = ["_sumw2", "_errLo", "_errHi", "_binv"];
+    let mut arrays = fields.map(|_| Vec::new());
+    for (field, array) in fields.iter().zip(&mut arrays) {
+        *array = d.doubles(field)?;
+    }
+    for (field, array) in fields.iter().zip(&arrays) {
+        if !array.is_empty() && array.len() != weights.len() {
+            return Err(unsupported(format!(
                 "RooDataHist {name}: {field} has {} entries, expected {}",
-                arr.len(),
+                array.len(),
                 weights.len()
             )));
         }
     }
-    let vars_obj = match d.get("_vars") {
-        Some(Value::Object(v)) => v,
-        other => return Err(missing(d, "_vars", other)),
-    };
-    let axis_cap = arr_size.max(1);
+    let [sumw2, errors_low, errors_high, bin_volumes] = arrays;
     let mut axes = Vec::new();
     let mut product: usize = 1;
-    for v in collection(r, vars_obj)? {
-        let ax = data_hist_axis(r, v, axis_cap, budget)?;
-        product = product.checked_mul(ax.len()).ok_or_else(|| {
-            Error::Unsupported(format!("RooDataHist {name}: axis bin product overflows"))
+    for v in d.embedded("_vars")?.collection()? {
+        let axis = data_hist_axis(v, size.max(1))?;
+        product = product.checked_mul(axis.len()).ok_or_else(|| {
+            unsupported(format!("RooDataHist {name}: axis bin product overflows"))
         })?;
-        axes.push(ax);
+        axes.push(axis);
     }
-    if !axes.is_empty() && arr_size > 0 && product != arr_size {
-        return Err(Error::Unsupported(format!(
-            "RooDataHist {name}: axis bin product {product} does not match _arrSize {arr_size}"
+    if !axes.is_empty() && size > 0 && product != size {
+        return Err(unsupported(format!(
+            "RooDataHist {name}: axis bin product {product} does not match _arrSize {size}"
         )));
     }
-    let sum_entries = kahan_sum(&weights);
     Ok(DataHist {
         name,
         title,
         axes,
+        sum_entries: kahan_sum(&weights),
         weights,
         sumw2,
         errors_low,
         errors_high,
         bin_volumes,
-        sum_entries,
     })
 }
 
 /// The `RooDataHist` in a key's object bytes (`RootFile::read_object`), with the file's streamer infos.
 pub fn parse_data_hist(infos: &[StreamerInfo], object: &[u8], origin: u64) -> Result<DataHist> {
-    let table = Infos::new(infos);
-    parse_data_hist_with_table(&table, object, origin)
-}
-
-fn parse_data_hist_with_table(infos: &Infos, object: &[u8], origin: u64) -> Result<DataHist> {
-    let (r, top) = read_top(infos, "RooDataHist", object, origin)?;
-    let mut budget = ExtractBudget::for_buffer(object.len());
-    extract_data_hist(&r, r.object(top)?, &mut budget)
+    let table = StreamerTable::new(infos);
+    read(&table, "RooDataHist", object, origin, data_hist)
 }
 
 // ===========================================================================
-// RooDataSet extraction (RooVectorDataStore & RooTreeDataStore & RooCompositeDataStore)
+// RooDataSet (RooVectorDataStore, RooTreeDataStore)
 // ===========================================================================
 
-/// Pending external tree reference for a `RooTreeDataStore` whose `_tree` was saved as a separate key.
-#[derive(Debug, Clone)]
-struct ExternalTreeRef {
-    tree_key: String,
-    weight_variable: Option<String>,
-}
-
-type WeightErrorPair = (Option<Vec<f64>>, Option<Vec<f64>>);
-
-/// Resolve per-entry `(lo, hi)` weight errors from optional `(_vecE, _vecEL, _vecEH)` arrays,
-/// matching `RooDataSet::weightError(lo, hi, RooAbsData::SumW2)`.
-fn resolve_weight_errors(
-    n: usize,
-    sym: &[f64],
-    low: &[f64],
-    high: &[f64],
-    budget: Option<&mut ExtractBudget>,
-) -> Result<WeightErrorPair> {
-    let has_sym = sym.len() == n && !sym.is_empty();
-    let has_asym = low.len() == n && high.len() == n && !low.is_empty();
-    if !has_sym && !has_asym {
-        return Ok((None, None));
+impl DataSetData {
+    /// Sets the weights and, from the symmetric, low and high errors kept with them, their errors as
+    /// `RooDataSet::weightError(lo, hi, RooAbsData::SumW2)` gives them.
+    fn set_weights(
+        &mut self,
+        weights: Vec<f64>,
+        [symmetric, low, high]: [Vec<f64>; 3],
+        budget: &Budget,
+    ) -> Result<()> {
+        let n = weights.len();
+        self.weights = Some(weights);
+        let has_symmetric = n > 0 && symmetric.len() == n;
+        let has_asymmetric = n > 0 && low.len() == n && high.len() == n;
+        if !has_symmetric && !has_asymmetric {
+            return Ok(());
+        }
+        budget.charge(n.saturating_mul(16), "RooDataSet weight errors")?;
+        let errors = (0..n).map(|i| {
+            if has_asymmetric && low[i] <= 0.0 && high[i] >= 0.0 {
+                (low[i], high[i])
+            } else if has_symmetric && symmetric[i] >= 0.0 {
+                (symmetric[i], symmetric[i])
+            } else {
+                (0.0, 0.0)
+            }
+        });
+        let (low, high) = errors.unzip();
+        self.weight_errors_low = Some(low);
+        self.weight_errors_high = Some(high);
+        Ok(())
     }
-    if let Some(b) = budget {
-        b.charge_n(n.saturating_mul(2), 8, "RooDataSet weight errors")?;
-    }
-    let mut out_lo = Vec::with_capacity(n);
-    let mut out_hi = Vec::with_capacity(n);
-    for i in 0..n {
-        let asym_valid = has_asym && low[i] <= 0.0 && high[i] >= 0.0;
-        let (lo, hi) = if asym_valid {
-            (low[i], high[i])
-        } else if has_sym && sym[i] >= 0.0 {
-            (sym[i], sym[i])
-        } else {
-            (0.0, 0.0)
+
+    /// Fills the columns and weights from the tree with the dataset's `entries`. `read` gives the values of one of
+    /// its branches, `None` when there is no such branch; `tree` names it in errors.
+    fn fill(
+        &mut self,
+        entries: u64,
+        tree: &str,
+        budget: &Budget,
+        read: impl Fn(&str) -> Result<Option<Vec<f64>>>,
+    ) -> Result<()> {
+        let branch = |name: &str| match entries {
+            0 => Ok(Some(Vec::new())),
+            _ => read(name),
         };
-        out_lo.push(lo);
-        out_hi.push(hi);
-    }
-    Ok((Some(out_lo), Some(out_hi)))
-}
-
-/// Extract a scalar `f64` or `i32` column from an inline `TTree`'s `TBranch` via its embedded `TBasket`s.
-fn inline_branch_values(
-    r: &Reader,
-    branch: &Object,
-    expected_entries: usize,
-    budget: &mut ExtractBudget,
-) -> Result<Vec<f64>> {
-    let branch_name = str_ref(branch, "fName")?;
-    let write_basket = int(branch, "fWriteBasket").unwrap_or(0);
-    if write_basket > 0 {
-        if let Some(Value::Array(seeks)) = branch.get("fBasketSeek") {
-            let has_on_disk = seeks
-                .iter()
-                .take(write_basket as usize)
-                .any(|v| matches!(v, Value::Int(s) if *s > 0));
-            if has_on_disk {
-                return Err(Error::Unsupported(format!(
-                    "inline TTree branch {branch_name} references on-disk baskets (fWriteBasket={write_basket})"
-                )));
+        let missing = |what: &str, name: &str| unsupported(format!("{tree} missing {what} {name}"));
+        self.entries = entries;
+        self.sum_entries = Some(entries as f64);
+        for column in &mut self.columns {
+            match column {
+                DataColumn::Real { name, values, .. } => {
+                    *values = branch(name)?.ok_or_else(|| missing("branch", name))?;
+                }
+                DataColumn::Category { name, indices, .. } => {
+                    let index_name = format!("{name}_idx");
+                    let found = match branch(&index_name)? {
+                        Some(found) => found,
+                        None => branch(name)?.ok_or_else(|| missing("branch", &index_name))?,
+                    };
+                    budget.charge(found.len().saturating_mul(4), "inline RooTreeDataStore")?;
+                    *indices = found.into_iter().map(|v| v as i32).collect();
+                }
             }
         }
+        if let Some(name) = self.weight_variable.clone() {
+            let weights = branch(&name)?.ok_or_else(|| missing("weight branch", &name))?;
+            self.sum_entries = Some(kahan_sum(&weights));
+            let errors = |suffix| branch(&format!("{name}{suffix}")).map(Option::unwrap_or_default);
+            let errors = [errors("_err")?, errors("_aerr_lo")?, errors("_aerr_hi")?];
+            self.set_weights(weights, errors, budget)?;
+        }
+        Ok(())
     }
-    let leaves = ptr_list(r, branch, "fLeaves")?;
-    let leaf = leaves.into_iter().flatten().next().ok_or_else(|| {
-        Error::Unsupported(format!("inline TTree branch {branch_name} has no leaf"))
-    })?;
-    let leaf_len = int(leaf, "fLen").unwrap_or(1);
-    if leaf_len != 1 {
-        return Err(Error::Unsupported(format!(
-            "inline TTree branch {branch_name} leaf {} has non-scalar fLen {leaf_len}",
-            leaf.class
+}
+
+/// The values of a branch of a tree inside a `RooTreeDataStore`'s record, from the baskets kept in it.
+fn inline_branch(branch: View, entries: usize) -> Result<Vec<f64>> {
+    let name = branch.str("fName")?;
+    let branch_error = |what: String| unsupported(format!("inline TTree branch {name}{what}"));
+    let basket_error = |what: String| unsupported(format!("inline TBasket of {name}{what}"));
+    let written = branch.get_i64("fWriteBasket").unwrap_or(0);
+    let seeks = branch.get_array("fBasketSeek").unwrap_or_default();
+    let mut seeks = seeks.iter().take(usize::try_from(written).unwrap_or(0));
+    if seeks.any(|seek| seek.as_i64().is_some_and(|at| at > 0)) {
+        return Err(branch_error(format!(
+            " references on-disk baskets (fWriteBasket={written})"
         )));
     }
-    let unsigned = leaf
-        .get("fIsUnsigned")
-        .and_then(Value::as_bool)
-        .unwrap_or(false);
-    let width: usize = match leaf.class.as_str() {
-        "TLeafD" | "TLeafL" | "TLeafG" => 8,
-        "TLeafF" | "TLeafI" => 4,
-        "TLeafS" => 2,
-        "TLeafB" | "TLeafO" => 1,
-        other => {
-            return Err(Error::Unsupported(format!(
-                "inline TTree branch {branch_name} leaf class {other}"
-            )))
-        }
+    let leaves = branch.pointers("fLeaves")?;
+    let leaf = leaves.into_iter().flatten().next();
+    let leaf = leaf.ok_or_else(|| branch_error(" has no leaf".into()))?;
+    let class = leaf.class.as_str();
+    let len = leaf.get_i64("fLen").unwrap_or(1);
+    if len != 1 {
+        return Err(branch_error(format!(
+            " leaf {class} has non-scalar fLen {len}"
+        )));
+    }
+    let kind = match (class, leaf.get_bool("fIsUnsigned").unwrap_or(false)) {
+        ("TLeafO", _) => Kind::Bool,
+        ("TLeafB", false) => Kind::I8,
+        ("TLeafB", true) => Kind::U8,
+        ("TLeafS", false) => Kind::I16,
+        ("TLeafS", true) => Kind::U16,
+        ("TLeafI", false) => Kind::I32,
+        ("TLeafI", true) => Kind::U32,
+        ("TLeafL" | "TLeafG", false) => Kind::I64,
+        ("TLeafL" | "TLeafG", true) => Kind::U64,
+        ("TLeafF", _) => Kind::F32,
+        ("TLeafD", _) => Kind::F64,
+        _ => return Err(branch_error(format!(" leaf class {class}"))),
     };
+    let width = kind.size();
 
-    let baskets = ptr_list(r, branch, "fBaskets")?;
-    let mut out = Vec::with_capacity(expected_entries.min(65_536));
-    for basket_opt in baskets {
-        let Some(basket) = basket_opt else { continue };
-        let nev = usize::try_from(int(basket, "fNevBuf")?).map_err(|_| {
-            Error::Unsupported(format!(
-                "inline TBasket of {branch_name} has negative fNevBuf"
-            ))
-        })?;
-        if nev == 0 {
+    let mut bytes = Vec::new();
+    for basket in branch.pointers("fBaskets")?.into_iter().flatten() {
+        let size = |member: &str| {
+            usize::try_from(basket.int(member)?)
+                .map_err(|_| basket_error(format!(" has negative {member}")))
+        };
+        let n = size("fNevBuf")?;
+        if n == 0 {
             continue;
         }
-        budget.charge(nev.saturating_mul(8), "inline RooTreeDataStore")?;
-        if out.len().saturating_add(nev) > expected_entries {
-            return Err(Error::Unsupported(format!(
-                "inline TTree branch {branch_name}: basket entries exceed expected {expected_entries}"
+        branch
+            .labelled("inline RooTreeDataStore")
+            .charge_n::<f64>(n)?;
+        if n > entries - bytes.len() / width {
+            return Err(branch_error(format!(
+                ": basket entries exceed expected {entries}"
             )));
         }
-        let key_len = usize::try_from(int(basket, "fKeylen")?).map_err(|_| {
-            Error::Unsupported(format!(
-                "inline TBasket of {branch_name} has negative fKeylen"
+        let (key_len, last) = (size("fKeylen")?, size("fLast")?);
+        let buffer = basket
+            .get_bytes("fBuffer")
+            .ok_or_else(|| basket_error(" has no buffer".into()))?;
+        let data = buffer.get(key_len..last).ok_or_else(|| {
+            basket_error(format!(
+                ": invalid fKeylen {key_len} / fLast {last} for {} buffer bytes",
+                buffer.len()
             ))
         })?;
-        let last = usize::try_from(int(basket, "fLast")?).map_err(|_| {
-            Error::Unsupported(format!(
-                "inline TBasket of {branch_name} has negative fLast"
-            ))
-        })?;
-        let buf = basket.get_bytes("fBuffer").ok_or_else(|| {
-            Error::Unsupported(format!("inline TBasket of {branch_name} has no buffer"))
-        })?;
-        if key_len > last || last > buf.len() {
-            return Err(Error::Unsupported(format!(
-                "inline TBasket of {branch_name}: invalid fKeylen {key_len} / fLast {last} for {} buffer bytes",
-                buf.len()
-            )));
-        }
-        let data = &buf[key_len..last];
-        let need = nev.checked_mul(width).ok_or_else(|| {
-            Error::Unsupported(format!(
-                "inline TBasket of {branch_name}: byte count overflows"
-            ))
-        })?;
-        if let Some(off_bytes) = basket.get_bytes("fEntryOffset") {
-            if off_bytes.len() < nev.saturating_mul(4) {
-                return Err(Error::Unsupported(format!(
-                    "inline TBasket of {branch_name}: truncated fEntryOffset"
-                )));
-            }
-            for i in 0..nev {
-                let raw_off = i32::from_be_bytes(off_bytes[i * 4..i * 4 + 4].try_into().unwrap());
-                let start = usize::try_from(raw_off)
+        if let Some(offsets) = basket.get_bytes("fEntryOffset") {
+            let offsets = offsets
+                .get(..n * 4)
+                .ok_or_else(|| basket_error(": truncated fEntryOffset".into()))?;
+            for (i, offset) in offsets.chunks_exact(4).enumerate() {
+                let offset = i32::from_be_bytes([offset[0], offset[1], offset[2], offset[3]]);
+                let start = usize::try_from(offset)
                     .ok()
-                    .and_then(|o| o.checked_sub(key_len))
-                    .ok_or_else(|| {
-                        Error::Unsupported(format!(
-                            "inline TBasket of {branch_name}: entry offset before key"
-                        ))
-                    })?;
-                let slice = data.get(start..start + width).ok_or_else(|| {
-                    Error::Unsupported(format!(
-                        "inline TBasket of {branch_name}: entry {i} out of bounds"
-                    ))
-                })?;
-                out.push(decode_be_scalar(&leaf.class, unsigned, slice)?);
+                    .and_then(|offset| offset.checked_sub(key_len))
+                    .ok_or_else(|| basket_error(": entry offset before key".into()))?;
+                let value = data
+                    .get(start..start + width)
+                    .ok_or_else(|| basket_error(format!(": entry {i} out of bounds")))?;
+                bytes.extend_from_slice(value);
             }
         } else {
-            if data.len() < need {
-                return Err(Error::Unsupported(format!(
-                    "inline TBasket of {branch_name}: {} bytes for {nev} entries of {width} bytes",
+            let values = data.get(..n * width).ok_or_else(|| {
+                basket_error(format!(
+                    ": {} bytes for {n} entries of {width} bytes",
                     data.len()
-                )));
-            }
-            for chunk in data[..need].chunks_exact(width) {
-                out.push(decode_be_scalar(&leaf.class, unsigned, chunk)?);
-            }
+                ))
+            })?;
+            bytes.extend_from_slice(values);
         }
     }
-    if out.len() != expected_entries {
-        return Err(Error::Unsupported(format!(
-            "inline TTree branch {branch_name}: decoded {} entries, expected {expected_entries}",
+    let mut out = crate::columns::values(kind, &bytes)?;
+    if kind == Kind::Bool {
+        // Any byte but 0 is true.
+        out.iter_mut().for_each(|v| *v = v.min(1.0));
+    }
+    if out.len() != entries {
+        return Err(branch_error(format!(
+            ": decoded {} entries, expected {entries}",
             out.len()
         )));
     }
     Ok(out)
 }
 
-fn decode_be_scalar(leaf_class: &str, unsigned: bool, bytes: &[u8]) -> Result<f64> {
-    Ok(match leaf_class {
-        "TLeafD" => f64::from_be_bytes(bytes.try_into().unwrap()),
-        "TLeafF" => f32::from_be_bytes(bytes.try_into().unwrap()) as f64,
-        "TLeafI" => {
-            if unsigned {
-                u32::from_be_bytes(bytes.try_into().unwrap()) as f64
-            } else {
-                i32::from_be_bytes(bytes.try_into().unwrap()) as f64
-            }
-        }
-        "TLeafL" | "TLeafG" => {
-            if unsigned {
-                u64::from_be_bytes(bytes.try_into().unwrap()) as f64
-            } else {
-                i64::from_be_bytes(bytes.try_into().unwrap()) as f64
-            }
-        }
-        "TLeafS" => {
-            if unsigned {
-                u16::from_be_bytes(bytes.try_into().unwrap()) as f64
-            } else {
-                i16::from_be_bytes(bytes.try_into().unwrap()) as f64
-            }
-        }
-        "TLeafB" => {
-            if unsigned {
-                bytes[0] as f64
-            } else {
-                bytes[0] as i8 as f64
-            }
-        }
-        "TLeafO" => {
-            if bytes[0] != 0 {
-                1.0
-            } else {
-                0.0
-            }
-        }
-        other => {
-            return Err(Error::Unsupported(format!(
-                "unsupported inline TTree leaf class {other}"
-            )))
-        }
-    })
-}
-
-/// Extract observable schema (excluding `weight_variable`) from a `RooDataSet`'s `_varsNoWgt` or `_vars`.
-fn dataset_schema(
-    r: &Reader,
-    d: &Object,
-    weight_var: Option<&str>,
-    budget: &mut ExtractBudget,
-) -> Result<Vec<DataColumn>> {
-    let vars_obj = match d.get("_varsNoWgt").or_else(|| d.get("_vars")) {
-        Some(Value::Object(set)) => set,
-        other => return Err(missing(d, "_vars", other)),
+/// The observables of a `RooDataSet` without its weight variable (`_varsNoWgt`, or `_vars` in class versions without
+/// it), as columns still to be filled.
+fn data_set_columns(d: &View, weight_variable: Option<&str>) -> Result<Vec<DataColumn>> {
+    let set = match d.object.get("_varsNoWgt").or_else(|| d.object.get("_vars")) {
+        Some(Value::Object(set)) => d.with(set).labelled("RooDataSet schema"),
+        other => return Err(missing(d.object, "_vars", other)),
     };
-    let mut cols = Vec::new();
-    for v in collection(r, vars_obj)? {
-        let name = node_name_str(v);
-        if weight_var.is_some_and(|w| w == name) {
+    let mut columns = Vec::new();
+    for v in set.collection()? {
+        let name = v.node_name();
+        if weight_variable == Some(name) {
             continue;
         }
-        if v.is("RooAbsCategory") {
-            let cat = category(r, v, budget)?;
-            budget.charge(std::mem::size_of::<DataColumn>(), "RooDataSet schema")?;
-            cols.push(DataColumn::Category {
-                name: cat.name,
-                title: cat.title,
-                states: cat.states,
+        columns.push(if v.is("RooAbsCategory") {
+            let category = category(v)?;
+            DataColumn::Category {
+                name: category.name,
+                title: category.title,
+                states: category.states,
                 indices: Vec::new(),
-            });
+            }
         } else if v.is("RooAbsReal") {
-            let n = charged_node(v, budget, "RooDataSet schema")?;
-            budget.charge(std::mem::size_of::<DataColumn>(), "RooDataSet schema")?;
-            cols.push(DataColumn::Real {
-                name: n.name,
-                title: n.title,
+            let node = v.node()?;
+            DataColumn::Real {
+                name: node.name,
+                title: node.title,
                 values: Vec::new(),
-            });
+            }
         } else {
-            return Err(Error::Unsupported(format!(
+            return Err(unsupported(format!(
                 "RooDataSet observable {name} of unsupported class {}",
                 v.class
             )));
-        }
+        });
+        v.charge_n::<DataColumn>(1)?;
     }
-    Ok(cols)
+    Ok(columns)
 }
 
-/// Extract a `DataSetData` plus an optional pending `ExternalTreeRef` from a streamed `RooDataSet`.
-fn extract_data_set(
-    r: &Reader,
-    d: &Object,
-    budget: &mut ExtractBudget,
-) -> Result<(DataSetData, Option<ExternalTreeRef>)> {
-    if !d.is("RooDataSet") {
-        return Err(Error::Unsupported(format!(
-            "{} where a RooDataSet is expected",
-            d.class
+/// The columns kept in a `RooVectorDataStore`, in its order: the reals, each with the symmetric, low and high errors
+/// of its values, then the categories. Of two of a kind with one name, the later takes the place of the earlier.
+#[derive(Default)]
+struct StoredColumns {
+    columns: Vec<Option<(DataColumn, [Vec<f64>; 3])>>,
+    places: HashMap<(bool, String), usize>,
+}
+
+impl StoredColumns {
+    fn read(store: &View) -> Result<StoredColumns> {
+        let mut stored = StoredColumns::default();
+        for list in ["_realStoreList", "_realfStoreList"] {
+            for column in columns_of(store, list) {
+                let column = column?;
+                let native = column
+                    .optional_pointee("_nativeReal")?
+                    .ok_or_else(|| unsupported(format!("{list} element without _nativeReal")))?;
+                let node = native.node()?;
+                let real = DataColumn::Real {
+                    name: node.name,
+                    title: node.title,
+                    values: column.doubles("_vec")?,
+                };
+                let errors = [
+                    column.doubles("_vecE")?,
+                    column.doubles("_vecEL")?,
+                    column.doubles("_vecEH")?,
+                ];
+                stored.insert(store, false, real, errors)?;
+            }
+        }
+        for column in columns_of(store, "_catStoreList") {
+            let column = column?;
+            let native = column
+                .optional_pointee("CatVector::_cat")?
+                .ok_or_else(|| unsupported("CatVector without _cat".into()))?;
+            let category = category(native)?;
+            let indices = column.member("_vec", Value::as_array)?;
+            store.charge_n::<i32>(indices.len())?;
+            let index = |value: &Value| match value {
+                Value::Int(index) => Ok(*index as i32),
+                _ => column
+                    .element(value, "CatVector::_vec element is")?
+                    .int32("_value"),
+            };
+            let category = DataColumn::Category {
+                name: category.name,
+                title: category.title,
+                states: category.states,
+                indices: indices.iter().map(index).collect::<Result<_>>()?,
+            };
+            stored.insert(store, true, category, Default::default())?;
+        }
+        Ok(stored)
+    }
+
+    fn insert(
+        &mut self,
+        store: &View,
+        is_category: bool,
+        column: DataColumn,
+        errors: [Vec<f64>; 3],
+    ) -> Result<()> {
+        let key = (is_category, column.name().to_owned());
+        let place = match self.places.get(&key) {
+            Some(&place) => place,
+            None => {
+                store.charge(size_of::<String>() + key.1.len())?;
+                self.places.insert(key, self.columns.len());
+                self.columns.push(None);
+                self.columns.len() - 1
+            }
+        };
+        self.columns[place] = Some((column, errors));
+        Ok(())
+    }
+
+    fn take(&mut self, is_category: bool, name: &str) -> Option<(DataColumn, [Vec<f64>; 3])> {
+        let place = *self.places.get(&(is_category, name.to_owned()))?;
+        self.columns[place].take()
+    }
+}
+
+/// The columns in a list of a `RooVectorDataStore`, none when its class version has no such list.
+fn columns_of<'a>(store: &View<'a>, list: &'a str) -> impl Iterator<Item = Result<View<'a>>> {
+    let items = store.object.get_array(list).unwrap_or_default();
+    store.each(items, list)
+}
+
+fn weight_variable(owner: &View) -> Result<Option<String>> {
+    let variable = owner.optional_pointee("_wgtVar")?;
+    variable.map(|v| owner.copy(v.node_name())).transpose()
+}
+
+/// The name of the key of the tree ROOT 6 writes beside a `RooTreeDataStore` (`RooTreeDataStore::makeTreeName`).
+fn tree_key(store: &View) -> Result<String> {
+    let (name, title) = (store.str("fName")?, store.str("fTitle")?);
+    store.charge("RooTreeDataStore__".len() + name.len() + title.len())?;
+    let title = title.replace([' ', '-'], "_");
+    Ok(format!("RooTreeDataStore_{name}_{title}"))
+}
+
+/// A `RooDataSet` and, when its entries are in a tree with a key of its own, the name of that key.
+fn data_set(d: View) -> Result<(DataSetData, Option<String>)> {
+    let d = d.expect::<DataSetData>("RooDataSet", "RooDataSet")?;
+    let mut data = DataSetData {
+        name: d.string("fName")?,
+        title: d.string("fTitle")?,
+        store_class: String::new(),
+        entries: 0,
+        sum_entries: Some(0.0),
+        weight_variable: None,
+        columns: Vec::new(),
+        weights: None,
+        weight_errors_low: None,
+        weight_errors_high: None,
+    };
+    let Some(store) = d.pointee("RooAbsData::_dstore")? else {
+        data.columns = data_set_columns(&d, None)?;
+        return Ok((data, None));
+    };
+    data.store_class = d.copy(&store.class)?;
+    let class = store.object.class.as_str();
+    if class != "RooVectorDataStore" && class != "RooTreeDataStore" {
+        return Err(unsupported(format!(
+            "RooDataSet {}: unsupported data store {class}",
+            data.name
         )));
     }
-    budget.charge(std::mem::size_of::<DataSetData>(), "RooDataSet")?;
-    let name = charged_string(d, "fName", budget, "RooDataSet")?;
-    let title = charged_string(d, "fTitle", budget, "RooDataSet")?;
-    let store = match d.get("_dstore") {
-        Some(s) => r.pointee(s, "RooAbsData::_dstore")?,
-        None => return Err(missing(d, "_dstore", None)),
-    };
-    let Some(store) = store else {
-        let columns = dataset_schema(r, d, None, budget)?;
-        return Ok((
-            DataSetData {
-                name,
-                title,
-                store_class: String::new(),
-                entries: 0,
-                sum_entries: Some(0.0),
-                weight_variable: None,
-                columns,
-                weights: None,
-                weight_errors_low: None,
-                weight_errors_high: None,
-            },
-            None,
-        ));
-    };
-
-    let store_class = budget.clone_str(store.class.as_str(), "RooDataSet")?;
-    match store.class.as_str() {
-        "RooVectorDataStore" => {
-            let weight_variable = match store
-                .get("_wgtVar")
-                .or_else(|| d.get("_wgtVar"))
-                .map(|v| r.pointee(v, "_wgtVar"))
-                .transpose()?
-                .flatten()
-            {
-                Some(v) => Some(budget.clone_str(node_name_str(v), "RooVectorDataStore")?),
-                None => None,
-            };
-            let sum_entries = store.get("_sumWeight").and_then(Value::as_f64);
-
-            // Real vectors: name -> (title, vec, vecE, vecEL, vecEH)
-            type RealEntry = (String, Vec<f64>, Vec<f64>, Vec<f64>, Vec<f64>);
-            let mut reals: HashMap<String, RealEntry> = HashMap::new();
-            let mut real_order: Vec<String> = Vec::new();
-            for list_name in ["_realStoreList", "_realfStoreList"] {
-                if let Some(Value::Array(items)) = store.get(list_name) {
-                    for item in items {
-                        let col = r.pointee(item, list_name)?.ok_or_else(|| {
-                            Error::Unsupported(format!("{list_name} holds a null pointer"))
-                        })?;
-                        let native = col
-                            .get("_nativeReal")
-                            .map(|v| r.pointee(v, "_nativeReal"))
-                            .transpose()?
-                            .flatten()
-                            .ok_or_else(|| {
-                                Error::Unsupported(format!(
-                                    "{list_name} element without _nativeReal"
-                                ))
-                            })?;
-                        let n = charged_node(native, budget, "RooVectorDataStore")?;
-                        let values =
-                            charged_opt_doubles(col, "_vec", budget, "RooVectorDataStore")?;
-                        let ve = charged_opt_doubles(col, "_vecE", budget, "RooVectorDataStore")?;
-                        let vel = charged_opt_doubles(col, "_vecEL", budget, "RooVectorDataStore")?;
-                        let veh = charged_opt_doubles(col, "_vecEH", budget, "RooVectorDataStore")?;
-                        if !reals.contains_key(&n.name) {
-                            budget.charge(
-                                n.name.len().saturating_add(std::mem::size_of::<String>()),
-                                "RooVectorDataStore",
-                            )?;
-                            real_order.push(n.name.clone());
-                        }
-                        reals.insert(n.name, (n.title, values, ve, vel, veh));
-                    }
-                }
-            }
-
-            // Category vectors: name -> (title, states, indices)
-            type CatEntry = (String, Vec<(String, i32)>, Vec<i32>);
-            let mut cats: HashMap<String, CatEntry> = HashMap::new();
-            let mut cat_order: Vec<String> = Vec::new();
-            if let Some(Value::Array(items)) = store.get("_catStoreList") {
-                for item in items {
-                    let col = r.pointee(item, "_catStoreList")?.ok_or_else(|| {
-                        Error::Unsupported("_catStoreList holds a null pointer".into())
-                    })?;
-                    let cat_obj = col
-                        .get("_cat")
-                        .map(|v| r.pointee(v, "CatVector::_cat"))
-                        .transpose()?
-                        .flatten()
-                        .ok_or_else(|| Error::Unsupported("CatVector without _cat".into()))?;
-                    let cat_info = category(r, cat_obj, budget)?;
-                    let indices = match col.get("_vec") {
-                        Some(Value::Array(vals)) => {
-                            budget.charge_n(vals.len(), 4, "RooVectorDataStore")?;
-                            vals.iter()
-                                .map(|v| match v {
-                                    Value::Int(i) => Ok(*i as i32),
-                                    Value::Object(ct) => Ok(int(ct, "_value")? as i32),
-                                    other => Err(Error::Unsupported(format!(
-                                        "CatVector::_vec element is {}",
-                                        kind_of(other)
-                                    ))),
-                                })
-                                .collect::<Result<Vec<i32>>>()?
-                        }
-                        other => return Err(missing(col, "_vec", other)),
-                    };
-                    if !cats.contains_key(&cat_info.name) {
-                        budget.charge(
-                            cat_info
-                                .name
-                                .len()
-                                .saturating_add(std::mem::size_of::<String>()),
-                            "RooVectorDataStore",
-                        )?;
-                        cat_order.push(cat_info.name.clone());
-                    }
-                    cats.insert(cat_info.name, (cat_info.title, cat_info.states, indices));
-                }
-            }
-
-            let entries = store_entries(r, store, 0)?.unwrap_or(0);
-            let (weights, weight_errors_low, weight_errors_high) =
-                if let Some(ref wname) = weight_variable {
-                    if let Some((_, wvec, we, wel, weh)) = reals.remove(wname) {
-                        let n = wvec.len();
-                        let (lo, hi) = resolve_weight_errors(n, &we, &wel, &weh, Some(budget))?;
-                        (Some(wvec), lo, hi)
-                    } else {
-                        (None, None, None)
-                    }
-                } else {
-                    (None, None, None)
-                };
-
-            // Build columns in canonical dataset observable order from `_varsNoWgt` / `_vars`.
-            let schema = dataset_schema(r, d, weight_variable.as_deref(), budget)?;
-            let mut columns = Vec::with_capacity(schema.len());
-            let mut used: HashSet<String> = HashSet::new();
-            for col in schema {
-                match col {
-                    DataColumn::Real {
-                        name: cn,
-                        title: ct,
-                        ..
-                    } => {
-                        let values = reals
-                            .remove(&cn)
-                            .map(|(_, v, _, _, _)| v)
-                            .unwrap_or_default();
-                        used.insert(cn.clone());
-                        columns.push(DataColumn::Real {
-                            name: cn,
-                            title: ct,
-                            values,
-                        });
-                    }
-                    DataColumn::Category {
-                        name: cn,
-                        title: ct,
-                        states,
-                        ..
-                    } => {
-                        let (st, indices) = cats
-                            .remove(&cn)
-                            .map(|(_, s, idx)| (s, idx))
-                            .unwrap_or((states, Vec::new()));
-                        used.insert(cn.clone());
-                        columns.push(DataColumn::Category {
-                            name: cn,
-                            title: ct,
-                            states: st,
-                            indices,
-                        });
-                    }
-                }
-            }
-            for cn in real_order {
-                if !used.contains(&cn) && weight_variable.as_deref() != Some(cn.as_str()) {
-                    if let Some((ct, values, _, _, _)) = reals.remove(&cn) {
-                        columns.push(DataColumn::Real {
-                            name: cn,
-                            title: ct,
-                            values,
-                        });
-                    }
-                }
-            }
-            for cn in cat_order {
-                if !used.contains(&cn) {
-                    if let Some((ct, states, indices)) = cats.remove(&cn) {
-                        columns.push(DataColumn::Category {
-                            name: cn,
-                            title: ct,
-                            states,
-                            indices,
-                        });
-                    }
-                }
-            }
-
-            let sum_entries = sum_entries.or_else(|| {
-                weights
-                    .as_ref()
-                    .map(|w| kahan_sum(w))
-                    .or(Some(entries as f64))
-            });
-            Ok((
-                DataSetData {
-                    name,
-                    title,
-                    store_class,
-                    entries,
-                    sum_entries,
-                    weight_variable,
-                    columns,
-                    weights,
-                    weight_errors_low,
-                    weight_errors_high,
-                },
-                None,
-            ))
-        }
-        "RooTreeDataStore" => {
-            let weight_variable = match store
-                .get("_wgtVar")
-                .or_else(|| d.get("_wgtVar"))
-                .map(|v| r.pointee(v, "_wgtVar"))
-                .transpose()?
-                .flatten()
-            {
-                Some(v) => Some(budget.clone_str(node_name_str(v), "RooTreeDataStore")?),
-                None => None,
-            };
-            let mut columns = dataset_schema(r, d, weight_variable.as_deref(), budget)?;
-            let tree_ptr = match store.get("_tree") {
-                Some(t) => r.pointee(t, "RooTreeDataStore::_tree")?,
-                None => return Err(missing(store, "_tree", None)),
-            };
-            match tree_ptr {
-                None => {
-                    // External TTree stored beside the dataset / workspace.
-                    let sname = str_ref(store, "fName")?;
-                    let stitle = str_ref(store, "fTitle")?;
-                    budget.charge(
-                        "RooTreeDataStore__"
-                            .len()
-                            .saturating_add(sname.len())
-                            .saturating_add(stitle.len()),
-                        "RooTreeDataStore",
-                    )?;
-                    let tree_key = format!(
-                        "RooTreeDataStore_{sname}_{}",
-                        stitle.replace([' ', '-'], "_")
-                    );
-                    Ok((
-                        DataSetData {
-                            name,
-                            title,
-                            store_class,
-                            entries: 0,
-                            sum_entries: None,
-                            weight_variable: weight_variable.clone(),
-                            columns,
-                            weights: None,
-                            weight_errors_low: None,
-                            weight_errors_high: None,
-                        },
-                        Some(ExternalTreeRef {
-                            tree_key,
-                            weight_variable,
-                        }),
-                    ))
-                }
-                Some(tree_obj) => {
-                    // Inline TTree streamed inside the RooTreeDataStore object!
-                    let entries = usize::try_from(int(tree_obj, "fEntries")?).map_err(|_| {
-                        Error::Unsupported(format!(
-                            "RooDataSet {name}: negative inline TTree fEntries"
-                        ))
-                    })?;
-                    let branches: HashMap<&str, &Object> = ptr_list(r, tree_obj, "fBranches")?
-                        .into_iter()
-                        .flatten()
-                        .filter_map(|b| str_ref(b, "fName").ok().map(|bn| (bn, b)))
-                        .collect();
-                    if entries > 0 {
-                        for col in &mut columns {
-                            match col {
-                                DataColumn::Real {
-                                    name: cn, values, ..
-                                } => {
-                                    let b = branches.get(cn.as_str()).ok_or_else(|| {
-                                        Error::Unsupported(format!(
-                                            "inline RooTreeDataStore {name} missing branch {cn}"
-                                        ))
-                                    })?;
-                                    *values = inline_branch_values(r, b, entries, budget)?;
-                                }
-                                DataColumn::Category {
-                                    name: cn, indices, ..
-                                } => {
-                                    let idx_name = format!("{cn}_idx");
-                                    let b = branches.get(idx_name.as_str()).or_else(|| branches.get(cn.as_str())).ok_or_else(|| {
-                                        Error::Unsupported(format!(
-                                            "inline RooTreeDataStore {name} missing branch {idx_name}"
-                                        ))
-                                    })?;
-                                    let raw = inline_branch_values(r, b, entries, budget)?;
-                                    budget.charge_n(raw.len(), 4, "inline RooTreeDataStore")?;
-                                    *indices = raw.into_iter().map(|v| v as i32).collect();
-                                }
-                            }
-                        }
-                    }
-                    let (weights, weight_errors_low, weight_errors_high, sum_entries) =
-                        if let Some(ref wname) = weight_variable {
-                            let wvec = if entries > 0 {
-                                let b = branches.get(wname.as_str()).ok_or_else(|| {
-                                    Error::Unsupported(format!(
-                                        "inline RooTreeDataStore {name} missing weight branch {wname}"
-                                    ))
-                                })?;
-                                inline_branch_values(r, b, entries, budget)?
-                            } else {
-                                Vec::new()
-                            };
-                            let sum = kahan_sum(&wvec);
-                            let mut read_opt = |suffix: &str| -> Result<Vec<f64>> {
-                                let bname = format!("{wname}{suffix}");
-                                match branches.get(bname.as_str()) {
-                                    Some(b) if entries > 0 => {
-                                        inline_branch_values(r, b, entries, budget)
-                                    }
-                                    _ => Ok(Vec::new()),
-                                }
-                            };
-                            let sym = read_opt("_err")?;
-                            let aerr_lo = read_opt("_aerr_lo")?;
-                            let aerr_hi = read_opt("_aerr_hi")?;
-                            let (lo, hi) = resolve_weight_errors(
-                                entries,
-                                &sym,
-                                &aerr_lo,
-                                &aerr_hi,
-                                Some(budget),
-                            )?;
-                            (Some(wvec), lo, hi, Some(sum))
-                        } else {
-                            (None, None, None, Some(entries as f64))
-                        };
-                    Ok((
-                        DataSetData {
-                            name,
-                            title,
-                            store_class,
-                            entries: entries as u64,
-                            sum_entries,
-                            weight_variable,
-                            columns,
-                            weights,
-                            weight_errors_low,
-                            weight_errors_high,
-                        },
-                        None,
-                    ))
-                }
-            }
-        }
-        other => Err(Error::Unsupported(format!(
-            "RooDataSet {name}: unsupported data store {other}"
-        ))),
-    }
-}
-
-/// Hydrate a `DataSetData` whose `RooTreeDataStore` kept its `TTree` in an external key of `file`.
-fn hydrate_tree_dataset<S: ByteSource>(
-    file: &RootFile<S>,
-    tree: &Tree,
-    ds: &mut DataSetData,
-    ext: &ExternalTreeRef,
-) -> Result<()> {
-    let entries = u64::try_from(tree.entries).map_err(|_| {
-        Error::Unsupported(format!("tree {} of {} entries", tree.name, tree.entries))
-    })?;
-    ds.entries = entries;
-    let n = tree.entries;
-    if n > 0 {
-        for col in &mut ds.columns {
-            match col {
-                DataColumn::Real {
-                    name: cn, values, ..
-                } => {
-                    let b = tree.branch(cn).ok_or_else(|| {
-                        Error::Unsupported(format!(
-                            "RooTreeDataStore tree {} missing branch {cn}",
-                            tree.name
-                        ))
-                    })?;
-                    *values = file.read_range(b, 0, n)?.to_f64_lossy();
-                }
-                DataColumn::Category {
-                    name: cn, indices, ..
-                } => {
-                    let idx_name = format!("{cn}_idx");
-                    let b = tree
-                        .branch(&idx_name)
-                        .or_else(|| tree.branch(cn))
-                        .ok_or_else(|| {
-                            Error::Unsupported(format!(
-                                "RooTreeDataStore tree {} missing branch {idx_name}",
-                                tree.name
-                            ))
-                        })?;
-                    let vals = file.read_range(b, 0, n)?;
-                    *indices = match vals.to_i32_vec() {
-                        Ok(v) => v,
-                        Err(_) => vals.to_f64_lossy().into_iter().map(|v| v as i32).collect(),
-                    };
-                }
-            }
-        }
-    }
-    if let Some(ref wname) = ext.weight_variable {
-        let wvec = if n > 0 {
-            let b = tree.branch(wname).ok_or_else(|| {
-                Error::Unsupported(format!(
-                    "RooTreeDataStore tree {} missing weight branch {wname}",
-                    tree.name
-                ))
-            })?;
-            file.read_range(b, 0, n)?.to_f64_lossy()
-        } else {
-            Vec::new()
-        };
-        let sum = kahan_sum(&wvec);
-        let read_opt = |suffix: &str| -> Result<Vec<f64>> {
-            let bname = format!("{wname}{suffix}");
-            match tree.branch(&bname) {
-                Some(b) if n > 0 => Ok(file.read_range(b, 0, n)?.to_f64_lossy()),
-                _ => Ok(Vec::new()),
-            }
-        };
-        let (lo, hi) = resolve_weight_errors(
-            wvec.len(),
-            &read_opt("_err")?,
-            &read_opt("_aerr_lo")?,
-            &read_opt("_aerr_hi")?,
-            None,
-        )?;
-        ds.weights = Some(wvec);
-        ds.weight_errors_low = lo;
-        ds.weight_errors_high = hi;
-        ds.sum_entries = Some(sum);
+    let store = store.labelled(class);
+    let weights_in = if store.get("_wgtVar").is_some() {
+        store
     } else {
-        ds.sum_entries = Some(entries as f64);
+        d.labelled(class)
+    };
+    data.weight_variable = weight_variable(&weights_in)?;
+    if class == "RooVectorDataStore" {
+        let mut stored = StoredColumns::read(&store)?;
+        data.entries = store_entries(&store, 0)?.unwrap_or(0);
+        data.sum_entries = Some(data.entries as f64);
+        let weights = data.weight_variable.as_ref();
+        if let Some((DataColumn::Real { values, .. }, errors)) =
+            weights.and_then(|name| stored.take(false, name))
+        {
+            data.sum_entries = Some(kahan_sum(&values));
+            data.set_weights(values, errors, d.budget)?;
+        }
+        if let Some(sum) = store.get_f64("_sumWeight") {
+            data.sum_entries = Some(sum);
+        }
+        // The observables in the dataset's order, then what else the store has.
+        data.columns = data_set_columns(&d, data.weight_variable.as_deref())?;
+        for column in &mut data.columns {
+            let is_category = matches!(column, DataColumn::Category { .. });
+            match (stored.take(is_category, column.name()), column) {
+                (
+                    Some((DataColumn::Real { values: found, .. }, _)),
+                    DataColumn::Real { values, .. },
+                ) => {
+                    *values = found;
+                }
+                (
+                    Some((
+                        DataColumn::Category {
+                            states: found_states,
+                            indices: found,
+                            ..
+                        },
+                        _,
+                    )),
+                    DataColumn::Category {
+                        states, indices, ..
+                    },
+                ) => {
+                    *states = found_states;
+                    *indices = found;
+                }
+                _ => {}
+            }
+        }
+        let known: HashSet<&str> = data.columns.iter().map(DataColumn::name).collect();
+        let others = stored
+            .columns
+            .into_iter()
+            .flatten()
+            .map(|(column, _)| column);
+        let others: Vec<DataColumn> = others.filter(|c| !known.contains(c.name())).collect();
+        data.columns.extend(others);
+        return Ok((data, None));
     }
-    Ok(())
-}
-
-/// Parse a `RooDataSet` from raw object bytes, returning the dataset and any pending external tree reference.
-fn parse_data_set_with_ext_table(
-    infos: &Infos,
-    object: &[u8],
-    origin: u64,
-) -> Result<(DataSetData, Option<ExternalTreeRef>)> {
-    let (r, top) = read_top(infos, "RooDataSet", object, origin)?;
-    let mut budget = ExtractBudget::for_buffer(object.len());
-    extract_data_set(&r, r.object(top)?, &mut budget)
+    data.columns = data_set_columns(&d, data.weight_variable.as_deref())?;
+    let Some(tree) = store.pointee("RooTreeDataStore::_tree")? else {
+        data.sum_entries = None;
+        return Ok((data, Some(tree_key(&store)?)));
+    };
+    let entries = usize::try_from(tree.int("fEntries")?).map_err(|_| {
+        unsupported(format!(
+            "RooDataSet {}: negative inline TTree fEntries",
+            data.name
+        ))
+    })?;
+    let branches = tree.pointers("fBranches")?;
+    let branches = branches.iter().flatten();
+    let branches: HashMap<&str, &View> = branches
+        .filter_map(|branch| Some((branch.object.get_str("fName")?, branch)))
+        .collect();
+    let what = format!("inline RooTreeDataStore {}", data.name);
+    data.fill(entries as u64, &what, d.budget, |name| {
+        let branch = branches.get(name);
+        branch.map(|b| inline_branch(**b, entries)).transpose()
+    })?;
+    Ok((data, None))
 }
 
 /// The `RooDataSet` in a key's object bytes (`RootFile::read_object`), with the file's streamer infos.
@@ -2646,230 +2103,120 @@ fn parse_data_set_with_ext_table(
 /// Supports `RooVectorDataStore` and inline `RooTreeDataStore` directly; for a `RooTreeDataStore` whose tree
 /// is stored externally as a separate key in the file, use `RootFile::data_set` or `RootFile::data_set_at`.
 pub fn parse_data_set(infos: &[StreamerInfo], object: &[u8], origin: u64) -> Result<DataSetData> {
-    let table = Infos::new(infos);
-    let (ds, ext) = parse_data_set_with_ext_table(&table, object, origin)?;
-    if let Some(ext) = ext {
-        return Err(Error::Unsupported(format!(
-            "RooDataSet {} stores its entries in external tree {}; use RootFile::data_set or data_set_at",
-            ds.name, ext.tree_key
-        )));
+    let table = StreamerTable::new(infos);
+    match read(&table, "RooDataSet", object, origin, data_set)? {
+        (data, None) => Ok(data),
+        (data, Some(tree)) => Err(unsupported(format!(
+            "RooDataSet {} stores its entries in external tree {tree}; use RootFile::data_set or data_set_at",
+            data.name
+        ))),
     }
-    Ok(ds)
 }
 
 // ===========================================================================
-// RooHistPdf & RooFormulaVar extraction
+// RooHistPdf and RooFormulaVar
 // ===========================================================================
 
-fn extract_hist_pdf(r: &Reader, o: &Object, budget: &mut ExtractBudget) -> Result<HistPdf> {
-    if !o.is("RooHistPdf") {
-        return Err(Error::Unsupported(format!(
-            "{} where a RooHistPdf is expected",
-            o.class
-        )));
-    }
-    budget.charge(std::mem::size_of::<HistPdf>(), "RooHistPdf")?;
-    let name = charged_string(o, "fName", budget, "RooHistPdf")?;
-    let title = charged_string(o, "fTitle", budget, "RooHistPdf")?;
-    let dh_obj = match o.get("_dataHist") {
-        Some(v) => r
-            .pointee(v, "RooHistPdf::_dataHist")?
-            .ok_or_else(|| Error::Unsupported(format!("RooHistPdf {name} has a null _dataHist")))?,
-        None => return Err(missing(o, "_dataHist", None)),
+fn hist_pdf(o: View) -> Result<HistPdf> {
+    let o = o.expect::<HistPdf>("RooHistPdf", "RooHistPdf")?;
+    let (name, title) = (o.string("fName")?, o.string("fTitle")?);
+    let hist = o
+        .pointee("RooHistPdf::_dataHist")?
+        .ok_or_else(|| unsupported(format!("RooHistPdf {name} has a null _dataHist")))?;
+    let flag = |member| {
+        o.optional(member, Value::as_bool)
+            .map(Option::unwrap_or_default)
     };
-    let data_hist = extract_data_hist(r, dh_obj, budget)?;
-    let interpolation_order = int(o, "_intOrder")? as i32;
-    let unit_norm = match o.get("_unitNorm") {
-        Some(Value::Bool(b)) => *b,
-        None => false,
-        other => return Err(missing(o, "_unitNorm", other)),
-    };
-    let cdf_boundaries = match o.get("_cdfBoundaries") {
-        Some(Value::Bool(b)) => *b,
-        None => false,
-        other => return Err(missing(o, "_cdfBoundaries", other)),
-    };
-    let mut collect_names = |field: &str| -> Result<Vec<String>> {
-        let items = match o.get(field) {
-            Some(Value::Object(set)) => collection(r, set)?,
-            other => return Err(missing(o, field, other)),
-        };
-        budget.charge_n(items.len(), std::mem::size_of::<String>(), "RooHistPdf")?;
-        items
-            .into_iter()
-            .map(|a| budget.clone_str(node_name_str(a), "RooHistPdf"))
-            .collect()
-    };
-    let pdf_observables = collect_names("_pdfObsList")?;
-    let hist_observables = collect_names("_histObsList")?;
+    let names = |member| o.names(&o.embedded(member)?.collection()?);
     Ok(HistPdf {
         name,
         title,
-        data_hist,
-        interpolation_order,
-        unit_norm,
-        cdf_boundaries,
-        pdf_observables,
-        hist_observables,
+        data_hist: data_hist(hist)?,
+        interpolation_order: o.int32("_intOrder")?,
+        unit_norm: flag("_unitNorm")?,
+        cdf_boundaries: flag("_cdfBoundaries")?,
+        pdf_observables: names("_pdfObsList")?,
+        hist_observables: names("_histObsList")?,
     })
 }
 
 /// The `RooHistPdf` in a key's object bytes (`RootFile::read_object`), with the file's streamer infos.
 pub fn parse_hist_pdf(infos: &[StreamerInfo], object: &[u8], origin: u64) -> Result<HistPdf> {
-    let table = Infos::new(infos);
-    parse_hist_pdf_with_table(&table, object, origin)
+    let table = StreamerTable::new(infos);
+    read(&table, "RooHistPdf", object, origin, hist_pdf)
 }
 
-fn parse_hist_pdf_with_table(infos: &Infos, object: &[u8], origin: u64) -> Result<HistPdf> {
-    let (r, top) = read_top(infos, "RooHistPdf", object, origin)?;
-    let mut budget = ExtractBudget::for_buffer(object.len());
-    extract_hist_pdf(&r, r.object(top)?, &mut budget)
-}
-
-fn extract_servers(r: &Reader, o: &Object, budget: &mut ExtractBudget) -> Result<Vec<String>> {
-    let items = match o.get("_serverList") {
-        Some(Value::Object(list)) if list.class.starts_with("RooSTLRefCountList") => {
-            match list.get("_storage") {
-                Some(Value::Array(items)) => linked(r, items, "_serverList")?,
-                other => return Err(missing(list, "_storage", other)),
-            }
-        }
-        Some(Value::Object(list)) if list.class == "RooLinkedList" => match list.get("objects") {
-            Some(Value::Array(items)) => linked(r, items, "_serverList")?,
-            other => return Err(missing(list, "objects", other)),
-        },
-        other => return Err(missing(o, "_serverList", other)),
-    };
-    budget.charge_n(items.len(), std::mem::size_of::<String>(), "RooFormulaVar")?;
-    items
-        .into_iter()
-        .map(|a| budget.clone_str(node_name_str(a), "RooFormulaVar"))
-        .collect()
-}
-
-fn extract_formula_var(r: &Reader, o: &Object, budget: &mut ExtractBudget) -> Result<FormulaVar> {
-    if !o.is("RooFormulaVar") {
-        return Err(Error::Unsupported(format!(
-            "{} where a RooFormulaVar is expected",
-            o.class
-        )));
-    }
-    budget.charge(std::mem::size_of::<FormulaVar>(), "RooFormulaVar")?;
-    let name = charged_string(o, "fName", budget, "RooFormulaVar")?;
-    let title = charged_string(o, "fTitle", budget, "RooFormulaVar")?;
-    let raw_expr = opt_str_ref(o, "_formExpr")?;
-    let expression = if raw_expr.is_empty() {
-        budget.clone_str(&title, "RooFormulaVar")?
+fn formula_var(o: View) -> Result<FormulaVar> {
+    let o = o.expect::<FormulaVar>("RooFormulaVar", "RooFormulaVar")?;
+    let (name, title) = (o.string("fName")?, o.string("fTitle")?);
+    let expression = o.optional("_formExpr", Value::as_str)?.unwrap_or_default();
+    let expression = o.copy(if expression.is_empty() {
+        &title
     } else {
-        budget.clone_str(raw_expr, "RooFormulaVar")?
+        expression
+    })?;
+    let dependents = o.names(&o.embedded("_actualVars")?.collection()?)?;
+    let servers = match o.object.get("_serverList") {
+        Some(Value::Object(list)) if list.class.starts_with("RooSTLRefCountList") => {
+            o.with(list).member("_storage", Value::as_array)?
+        }
+        Some(Value::Object(list)) if list.class == "RooLinkedList" => {
+            o.with(list).member("objects", Value::as_array)?
+        }
+        _ => return Err(o.missing("_serverList")),
     };
-    let dep_objs = match o.get("_actualVars") {
-        Some(Value::Object(list)) => collection(r, list)?,
-        other => return Err(missing(o, "_actualVars", other)),
-    };
-    budget.charge_n(
-        dep_objs.len(),
-        std::mem::size_of::<String>(),
-        "RooFormulaVar",
-    )?;
-    let dependents = dep_objs
-        .into_iter()
-        .map(|a| budget.clone_str(node_name_str(a), "RooFormulaVar"))
-        .collect::<Result<Vec<_>>>()?;
-    let servers = extract_servers(r, o, budget)?;
+    let servers = o.each(servers, "_serverList").collect::<Result<Vec<_>>>()?;
     Ok(FormulaVar {
         name,
         title,
         expression,
         dependents,
-        servers,
+        servers: o.names(&servers)?,
     })
 }
 
 /// The `RooFormulaVar` in a key's object bytes (`RootFile::read_object`), with the file's streamer infos.
 pub fn parse_formula_var(infos: &[StreamerInfo], object: &[u8], origin: u64) -> Result<FormulaVar> {
-    let table = Infos::new(infos);
-    parse_formula_var_with_table(&table, object, origin)
-}
-
-fn parse_formula_var_with_table(infos: &Infos, object: &[u8], origin: u64) -> Result<FormulaVar> {
-    let (r, top) = read_top(infos, "RooFormulaVar", object, origin)?;
-    let mut budget = ExtractBudget::for_buffer(object.len());
-    extract_formula_var(&r, r.object(top)?, &mut budget)
+    let table = StreamerTable::new(infos);
+    read(&table, "RooFormulaVar", object, origin, formula_var)
 }
 
 // ===========================================================================
 // RooStats: ModelConfig, SamplingDistribution, HypoTestResult, HypoTestInverterResult
 // ===========================================================================
 
-fn extract_model_config(
-    o: &Object,
-    named_sets: &[NamedSet],
-    budget: &mut ExtractBudget,
-) -> Result<ModelConfig> {
-    if !o.is("RooStats::ModelConfig") {
-        return Err(Error::Unsupported(format!(
-            "{} where a RooStats::ModelConfig is expected",
-            o.class
-        )));
-    }
-    budget.charge(std::mem::size_of::<ModelConfig>(), "RooStats::ModelConfig")?;
-    let poi_set = charged_opt_string(o, "fPOIName", budget, "RooStats::ModelConfig")?;
-    let nuisance_set = charged_opt_string(o, "fNuisParamsName", budget, "RooStats::ModelConfig")?;
-    let observables_set =
-        charged_opt_string(o, "fObservablesName", budget, "RooStats::ModelConfig")?;
-    let global_observables_set =
-        charged_opt_string(o, "fGlobalObsName", budget, "RooStats::ModelConfig")?;
-
-    let mut resolve = |set_name: &str| -> Result<Vec<String>> {
-        if set_name.is_empty() {
-            return Ok(Vec::new());
-        }
-        match named_sets.iter().find(|s| s.name == set_name) {
-            Some(s) => budget.clone_strings(&s.members, "RooStats::ModelConfig"),
-            None => Ok(Vec::new()),
-        }
+/// A `ModelConfig`, with the members of the sets it names found in `named_sets`.
+fn model_config(o: View, named_sets: &[NamedSet]) -> Result<ModelConfig> {
+    let o = o.expect::<ModelConfig>("RooStats::ModelConfig", "RooStats::ModelConfig")?;
+    let poi_set = o.optional_string("fPOIName")?;
+    let nuisance_set = o.optional_string("fNuisParamsName")?;
+    let observables_set = o.optional_string("fObservablesName")?;
+    let global_observables_set = o.optional_string("fGlobalObsName")?;
+    let members = |name: &str| {
+        let mut sets = named_sets.iter().filter(|_| !name.is_empty());
+        let set = sets.find(|set| set.name == name);
+        let members = set.map_or(&[][..], |set| &set.members[..]);
+        o.strings(members.iter().map(String::as_str))
     };
-
-    let poi = resolve(&poi_set)?;
-    let nuisance_parameters = resolve(&nuisance_set)?;
-    let observables = resolve(&observables_set)?;
-    let global_observables = resolve(&global_observables_set)?;
-
     Ok(ModelConfig {
-        name: charged_string(o, "fName", budget, "RooStats::ModelConfig")?,
-        title: charged_string(o, "fTitle", budget, "RooStats::ModelConfig")?,
-        pdf_name: charged_opt_string(o, "fPdfName", budget, "RooStats::ModelConfig")?,
-        prior_pdf_name: charged_opt_string(o, "fPriorPdfName", budget, "RooStats::ModelConfig")?,
-        data_name: charged_opt_string(o, "fDataName", budget, "RooStats::ModelConfig")?,
-        proto_data_name: charged_opt_string(o, "fProtoDataName", budget, "RooStats::ModelConfig")?,
-        snapshot_name: charged_opt_string(o, "fSnapshotName", budget, "RooStats::ModelConfig")?,
-        poi,
-        nuisance_parameters,
-        observables,
-        global_observables,
+        poi: members(&poi_set)?,
+        nuisance_parameters: members(&nuisance_set)?,
+        observables: members(&observables_set)?,
+        global_observables: members(&global_observables_set)?,
+        name: o.string("fName")?,
+        title: o.string("fTitle")?,
+        pdf_name: o.optional_string("fPdfName")?,
+        prior_pdf_name: o.optional_string("fPriorPdfName")?,
+        data_name: o.optional_string("fDataName")?,
+        proto_data_name: o.optional_string("fProtoDataName")?,
+        snapshot_name: o.optional_string("fSnapshotName")?,
         poi_set,
         nuisance_set,
         observables_set,
         global_observables_set,
-        conditional_observables_set: charged_opt_string(
-            o,
-            "fConditionalObsName",
-            budget,
-            "RooStats::ModelConfig",
-        )?,
-        constraint_parameters_set: charged_opt_string(
-            o,
-            "fConstrParamsName",
-            budget,
-            "RooStats::ModelConfig",
-        )?,
-        external_constraints_set: charged_opt_string(
-            o,
-            "fExtConstraintsName",
-            budget,
-            "RooStats::ModelConfig",
-        )?,
+        conditional_observables_set: o.optional_string("fConditionalObsName")?,
+        constraint_parameters_set: o.optional_string("fConstrParamsName")?,
+        external_constraints_set: o.optional_string("fExtConstraintsName")?,
     })
 }
 
@@ -2879,93 +2226,43 @@ pub fn parse_model_config(
     object: &[u8],
     origin: u64,
 ) -> Result<ModelConfig> {
-    let table = Infos::new(infos);
-    parse_model_config_with_table(&table, object, origin)
-}
-
-fn parse_model_config_with_table(infos: &Infos, object: &[u8], origin: u64) -> Result<ModelConfig> {
-    let (r, top) = read_top(infos, "RooStats::ModelConfig", object, origin)?;
-    let mut budget = ExtractBudget::for_buffer(object.len());
-    extract_model_config(r.object(top)?, &[], &mut budget)
-}
-
-fn extract_sampling_distribution(
-    o: &Object,
-    budget: &mut ExtractBudget,
-) -> Result<SamplingDistribution> {
-    if !o.is("RooStats::SamplingDistribution") {
-        return Err(Error::Unsupported(format!(
-            "{} where a RooStats::SamplingDistribution is expected",
-            o.class
-        )));
-    }
-    budget.charge(
-        std::mem::size_of::<SamplingDistribution>(),
-        "SamplingDistribution",
-    )?;
-    let name = charged_string(o, "fName", budget, "SamplingDistribution")?;
-    let title = charged_string(o, "fTitle", budget, "SamplingDistribution")?;
-    let var_name = charged_opt_string(o, "fVarName", budget, "SamplingDistribution")?;
-    let values = charged_opt_doubles(o, "fSamplingDist", budget, "SamplingDistribution")?;
-    let weights = charged_opt_doubles(o, "fSampleWeights", budget, "SamplingDistribution")?;
-    Ok(SamplingDistribution {
-        name,
-        title,
-        var_name,
-        values,
-        weights,
+    let table = StreamerTable::new(infos);
+    read(&table, "RooStats::ModelConfig", object, origin, |o| {
+        model_config(o, &[])
     })
 }
 
-fn extract_hypo_test_result(
-    r: &Reader,
-    o: &Object,
-    budget: &mut ExtractBudget,
-) -> Result<HypoTestResult> {
-    if !o.is("RooStats::HypoTestResult") {
-        return Err(Error::Unsupported(format!(
-            "{} where a RooStats::HypoTestResult is expected",
-            o.class
-        )));
-    }
-    budget.charge(std::mem::size_of::<HypoTestResult>(), "HypoTestResult")?;
-    let name = charged_string(o, "fName", budget, "HypoTestResult")?;
-    let title = charged_string(o, "fTitle", budget, "HypoTestResult")?;
-    let null_distribution = match o.get("fNullDistr") {
-        Some(v) => r
-            .pointee(v, "HypoTestResult::fNullDistr")?
-            .map(|sd| extract_sampling_distribution(sd, budget))
-            .transpose()?,
-        None => None,
+fn sampling_distribution(o: View) -> Result<SamplingDistribution> {
+    let class = "RooStats::SamplingDistribution";
+    let o = o.expect::<SamplingDistribution>(class, "SamplingDistribution")?;
+    Ok(SamplingDistribution {
+        name: o.string("fName")?,
+        title: o.string("fTitle")?,
+        var_name: o.optional_string("fVarName")?,
+        values: o.doubles("fSamplingDist")?,
+        weights: o.doubles("fSampleWeights")?,
+    })
+}
+
+fn hypo_test_result(o: View) -> Result<HypoTestResult> {
+    let o = o.expect::<HypoTestResult>("RooStats::HypoTestResult", "HypoTestResult")?;
+    let distribution = |what| {
+        let found = o.optional_pointee(what)?;
+        found.map(sampling_distribution).transpose()
     };
-    let alt_distribution = match o.get("fAltDistr") {
-        Some(v) => r
-            .pointee(v, "HypoTestResult::fAltDistr")?
-            .map(|sd| extract_sampling_distribution(sd, budget))
-            .transpose()?,
-        None => None,
-    };
+    let optional_float = |name| o.get_f64(name).unwrap_or(0.0);
     Ok(HypoTestResult {
-        name,
-        title,
-        null_pvalue: float(o, "fNullPValue")?,
-        alternate_pvalue: float(o, "fAlternatePValue")?,
-        null_pvalue_error: o
-            .get("fNullPValueError")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0),
-        alternate_pvalue_error: o
-            .get("fAlternatePValueError")
-            .and_then(Value::as_f64)
-            .unwrap_or(0.0),
-        test_statistic_data: float(o, "fTestStatisticData")?,
-        pvalue_is_right_tail: boolean(o, "fPValueIsRightTail")?,
-        background_is_alt: o
-            .get("fBackgroundIsAlt")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
-        null_distribution,
-        alt_distribution,
+        name: o.string("fName")?,
+        title: o.string("fTitle")?,
+        null_distribution: distribution("HypoTestResult::fNullDistr")?,
+        alt_distribution: distribution("HypoTestResult::fAltDistr")?,
+        null_pvalue: o.float("fNullPValue")?,
+        alternate_pvalue: o.float("fAlternatePValue")?,
+        null_pvalue_error: optional_float("fNullPValueError"),
+        alternate_pvalue_error: optional_float("fAlternatePValueError"),
+        test_statistic_data: o.float("fTestStatisticData")?,
+        pvalue_is_right_tail: o.boolean("fPValueIsRightTail")?,
+        background_is_alt: o.get_bool("fBackgroundIsAlt").unwrap_or(false),
     })
 }
 
@@ -2975,849 +2272,79 @@ pub fn parse_hypo_test_result(
     object: &[u8],
     origin: u64,
 ) -> Result<HypoTestResult> {
-    let table = Infos::new(infos);
-    parse_hypo_test_result_with_table(&table, object, origin)
+    let table = StreamerTable::new(infos);
+    let class = "RooStats::HypoTestResult";
+    read(&table, class, object, origin, hypo_test_result)
 }
 
-fn parse_hypo_test_result_with_table(
-    infos: &Infos,
-    object: &[u8],
-    origin: u64,
-) -> Result<HypoTestResult> {
-    let (r, top) = read_top(infos, "RooStats::HypoTestResult", object, origin)?;
-    let mut budget = ExtractBudget::for_buffer(object.len());
-    extract_hypo_test_result(&r, r.object(top)?, &mut budget)
-}
+fn hypo_test_inverter_result(o: View) -> Result<HypoTestInverterResult> {
+    let class = "RooStats::HypoTestInverterResult";
+    let o = o.expect::<HypoTestInverterResult>(class, "HypoTestInverterResult")?;
+    let (name, title) = (o.string("fName")?, o.string("fTitle")?);
+    let confidence_level = o.float("fConfidenceLevel")?;
+    let use_cls = o.boolean("fUseCLs")?;
+    let is_two_sided = o.boolean("fIsTwoSided")?;
+    let mut upper_limit = o.float("fUpperLimit")?;
+    let mut lower_limit = o.float("fLowerLimit")?;
 
-// ---------------------------------------------------------------------------
-// HypoTestInverterResult math: exact ROOT 6.38 asymptotic + toy expected limits
-// ---------------------------------------------------------------------------
-
-/// Complementary error function `erfc(x)` using W. J. Cody's rational Chebyshev approximations
-/// (matching IEEE 754 `erfc` to ~1-2 ULPs across all `f64`).
-#[allow(clippy::excessive_precision)]
-fn erfc_approx(x: f64) -> f64 {
-    if x.is_nan() {
-        return f64::NAN;
-    }
-    if x == f64::INFINITY {
-        return 0.0;
-    }
-    if x == f64::NEG_INFINITY {
-        return 2.0;
-    }
-    let ax = x.abs();
-    if ax < 0.46875 {
-        const A: [f64; 5] = [
-            3.16112374387056560e00,
-            1.13864154151050156e02,
-            3.77485237685302021e02,
-            3.20937758913846947e03,
-            1.85777706184603153e-1,
-        ];
-        const B: [f64; 4] = [
-            2.36012909523441209e01,
-            2.44024637934444173e02,
-            1.28261652607737228e03,
-            2.84423683343917062e03,
-        ];
-        let ysq = x * x;
-        let mut xnum = A[4] * ysq;
-        let mut xden = ysq;
-        for i in 0..3 {
-            xnum = (xnum + A[i]) * ysq;
-            xden = (xden + B[i]) * ysq;
-        }
-        let erf_x = x * (xnum + A[3]) / (xden + B[3]);
-        return 1.0 - erf_x;
-    }
-    let res = if ax <= 4.0 {
-        const C: [f64; 9] = [
-            5.64188496988670089e-1,
-            8.88314979438837594e00,
-            6.61191906371416295e01,
-            2.98635138197400131e02,
-            8.81952221241769090e02,
-            1.71204761263407058e03,
-            2.05107837782607147e03,
-            1.23033935479799725e03,
-            2.15311535474403846e-8,
-        ];
-        const D: [f64; 8] = [
-            1.57449261107098347e01,
-            1.17693950891312499e02,
-            5.37181101862009858e02,
-            1.62138957456669019e03,
-            3.29079923573345963e03,
-            4.36261909014324716e03,
-            3.43936767414372164e03,
-            1.23033935480374942e03,
-        ];
-        let mut xnum = C[8] * ax;
-        let mut xden = ax;
-        for i in 0..7 {
-            xnum = (xnum + C[i]) * ax;
-            xden = (xden + D[i]) * ax;
-        }
-        let r = (xnum + C[7]) / (xden + D[7]);
-        let ysq = (ax * 16.0).floor() / 16.0;
-        let del = (ax - ysq) * (ax + ysq);
-        (-ysq * ysq).exp() * (-del).exp() * r
-    } else if ax < 26.543 {
-        const P: [f64; 6] = [
-            3.05326634961232344e-1,
-            3.60344899949804439e-1,
-            1.25781726111229246e-1,
-            1.60837851487422766e-2,
-            6.58749161529837803e-4,
-            1.63153871373020978e-2,
-        ];
-        const Q: [f64; 5] = [
-            2.56852019228982242e00,
-            1.87295284992346047e00,
-            5.27905102951428412e-1,
-            6.05183413124413191e-2,
-            2.33520497626869185e-3,
-        ];
-        let ysq = 1.0 / (ax * ax);
-        let mut xnum = P[5] * ysq;
-        let mut xden = ysq;
-        for i in 0..4 {
-            xnum = (xnum + P[i]) * ysq;
-            xden = (xden + Q[i]) * ysq;
-        }
-        let r = ysq * (xnum + P[4]) / (xden + Q[4]);
-        let r = (0.5 * std::f64::consts::FRAC_2_SQRT_PI - r) / ax;
-        let ysq = (ax * 16.0).floor() / 16.0;
-        let del = (ax - ysq) * (ax + ysq);
-        (-ysq * ysq).exp() * (-del).exp() * r
-    } else {
-        0.0
+    // The range of the parameter of interest, when `SimpleInterval::fParameters` has it.
+    let parameters = match o.object.get("fParameters") {
+        Some(Value::Object(set)) => o.with(set).collection()?,
+        _ => Vec::new(),
     };
-    if x < 0.0 {
-        2.0 - res
-    } else {
-        res
-    }
-}
+    let poi = parameters.iter().find(|v| v.class == "RooRealVar");
+    let poi_bounds = poi
+        .and_then(|v| variable_bounds(v).ok())
+        .filter(|(min, max)| min.is_finite() && max.is_finite());
 
-/// `ROOT::Math::normal_cdf(x, 1.0)`.
-fn normal_cdf(x: f64) -> f64 {
-    0.5 * erfc_approx(-x * std::f64::consts::FRAC_1_SQRT_2)
-}
-
-/// `ROOT::Math::normal_cdf_c(x, 1.0)`.
-fn normal_cdf_c(x: f64) -> f64 {
-    0.5 * erfc_approx(x * std::f64::consts::FRAC_1_SQRT_2)
-}
-
-/// `RooStats::AsymptoticCalculator::GetExpectedPValues(pnull, palt, nsigma, usecls, oneSided)`.
-///
-/// For one-sided scans, computes `Phi_c(Phi_c^{-1}(pnull) - Phi_c^{-1}(palt) - nsigma)` (divided by
-/// `Phi(nsigma)` when `use_cls`). For two-sided scans, matches ROOT 6.38's non-central chi-square
-/// `AsymptoticCalculator::GetExpectedPValues`: solves `Phi_c(sq - B) + Phi_c(sq + B) = palt` for
-/// `B >= 0` (where `sq = Phi_c^{-1}(pnull / 2)`), then solves `Phi_c(x - B) + Phi_c(x + B) = Phi(nsigma)`
-/// for `x >= 0`, returning `2 * Phi_c(x)` (or `-1.0` when no root exists, e.g. `palt < pnull`).
-fn asymptotic_expected_pvalue(
-    pnull: f64,
-    palt: f64,
-    nsigma: f64,
-    use_cls: bool,
-    one_sided: bool,
-) -> f64 {
-    if !pnull.is_finite()
-        || !palt.is_finite()
-        || pnull < 0.0
-        || palt < 0.0
-        || pnull > 1.0
-        || palt > 1.0
-    {
-        return -1.0;
-    }
-    if one_sided {
-        let d = normal_quantile_c(pnull, 1.0) - normal_quantile_c(palt, 1.0);
-        if d.is_nan() {
-            return -1.0;
-        }
-        let clsb = normal_cdf_c(d - nsigma);
-        if use_cls {
-            let clb = normal_cdf(nsig_clamped(nsigma));
-            if clb == 0.0 {
-                0.0
-            } else {
-                clsb / clb
-            }
-        } else {
-            clsb
-        }
-    } else {
-        // Two-sided: ROOT's AsymptoticCalculator returns p_sb from the non-central chi-square
-        // distribution (and returns identical values for use_cls = true/false).
-        if pnull == 0.0 || palt < pnull {
-            return -1.0;
-        }
-        let sq = normal_quantile_c(0.5 * pnull, 1.0);
-        if !sq.is_finite() {
-            return -1.0;
-        }
-        // Step 1: solve f(B) = normal_cdf_c(sq - B) + normal_cdf_c(sq + B) - palt == 0 for B >= 0.
-        // f(0) = pnull - palt <= 0, and f(B) increases monotonically toward 1 - palt >= 0.
-        let b = if (palt - pnull).abs() == 0.0 {
-            0.0
-        } else if palt >= 1.0 {
-            return -1.0;
-        } else {
-            let f = |bv: f64| normal_cdf_c(sq - bv) + normal_cdf_c(sq + bv) - palt;
-            let (mut lo, mut hi) = (0.0f64, 20.0f64);
-            while f(hi) < 0.0 && hi < 200.0 {
-                hi *= 2.0;
-            }
-            if f(hi) < 0.0 {
-                return -1.0;
-            }
-            for _ in 0..80 {
-                let mid = 0.5 * (lo + hi);
-                if f(mid) <= 0.0 {
-                    lo = mid;
-                } else {
-                    hi = mid;
-                }
-            }
-            0.5 * (lo + hi)
-        };
-        // Step 2: solve g(x) = normal_cdf_c(x - B) + normal_cdf_c(x + B) - normal_cdf(nsigma) == 0 for x >= 0.
-        // g(0) = 1 - Phi(nsigma) >= 0, and g(x) decreases monotonically toward -Phi(nsigma) <= 0.
-        let target_alt = normal_cdf(nsigma);
-        let g = |x: f64| normal_cdf_c(x - b) + normal_cdf_c(x + b) - target_alt;
-        let (mut lo, mut hi) = (0.0f64, (b + nsigma.abs() + 10.0).max(20.0));
-        while g(hi) > 0.0 && hi < 200.0 {
-            hi *= 2.0;
-        }
-        for _ in 0..80 {
-            let mid = 0.5 * (lo + hi);
-            if g(mid) >= 0.0 {
-                lo = mid;
-            } else {
-                hi = mid;
-            }
-        }
-        let x = 0.5 * (lo + hi);
-        (2.0 * normal_cdf_c(x)).clamp(0.0, 1.0)
-    }
-}
-
-fn nsig_clamped(nsigma: f64) -> f64 {
-    nsigma
-}
-
-/// `ROOT::TMath::Quantiles` (Hyndman & Fan Type 7, `alpha = 1, beta = 1`) on a sorted slice.
-fn tmath_quantile(sorted: &[f64], prob: f64) -> f64 {
-    if sorted.is_empty() {
-        return f64::NAN;
-    }
-    if sorted.len() == 1 || prob <= 0.0 {
-        return sorted[0];
-    }
-    if prob >= 1.0 {
-        return sorted[sorted.len() - 1];
-    }
-    let x = (sorted.len() - 1) as f64 * prob;
-    let lo = x.floor() as usize;
-    let frac = x - lo as f64;
-    if lo + 1 >= sorted.len() {
-        sorted[sorted.len() - 1]
-    } else {
-        (1.0 - frac) * sorted[lo] + frac * sorted[lo + 1]
-    }
-}
-
-/// `RooStats::SamplingDistribution::Integral(x, +inf)` (right tail, `lowClosed = true`)
-/// or `Integral(-inf, x)` (left tail, `highClosed = true`).
-fn sampling_dist_tail(sd: &SamplingDistribution, x: f64, right_tail: bool) -> f64 {
-    let mut sum = 0.0;
-    let mut total = 0.0;
-    let has_w = sd.weights.len() == sd.values.len();
-    for (i, &v) in sd.values.iter().enumerate() {
-        let w = if has_w { sd.weights[i] } else { 1.0 };
-        total += w;
-        if (right_tail && v >= x) || (!right_tail && v <= x) {
-            sum += w;
-        }
-    }
-    if total == 0.0 {
-        0.0
-    } else {
-        sum / total
-    }
-}
-
-/// Pre-sorted prefix/suffix weight index for `O(log N)` tail queries on large `SamplingDistribution`s.
-struct TailIndex {
-    vals: Vec<f64>,
-    prefix: Vec<f64>,
-    suffix: Vec<f64>,
-    total: f64,
-}
-
-impl TailIndex {
-    fn new(sd: &SamplingDistribution) -> Self {
-        let has_w = sd.weights.len() == sd.values.len();
-        let mut pairs: Vec<(f64, f64)> = Vec::with_capacity(sd.values.len());
-        let mut total = 0.0;
-        for (i, &v) in sd.values.iter().enumerate() {
-            let w = if has_w { sd.weights[i] } else { 1.0 };
-            total += w;
-            if !v.is_nan() {
-                pairs.push((v, w));
-            }
-        }
-        pairs.sort_by(|a, b| a.0.total_cmp(&b.0));
-        let n = pairs.len();
-        let mut vals = Vec::with_capacity(n);
-        let mut prefix = Vec::with_capacity(n + 1);
-        prefix.push(0.0);
-        let mut acc = 0.0;
-        for &(v, w) in &pairs {
-            vals.push(v);
-            acc += w;
-            prefix.push(acc);
-        }
-        let mut suffix = vec![0.0; n + 1];
-        let mut racc = 0.0;
-        for i in (0..n).rev() {
-            racc += pairs[i].1;
-            suffix[i] = racc;
-        }
-        TailIndex {
-            vals,
-            prefix,
-            suffix,
-            total,
-        }
-    }
-
-    fn tail(&self, x: f64, right_tail: bool) -> f64 {
-        if self.total == 0.0 || x.is_nan() {
-            return 0.0;
-        }
-        let sum = if right_tail {
-            let idx = self.vals.partition_point(|&v| v < x);
-            self.suffix[idx]
-        } else {
-            let idx = self.vals.partition_point(|&v| v <= x);
-            self.prefix[idx]
-        };
-        sum / self.total
-    }
-}
-
-/// Not-a-knot cubic spline coefficients matching ROOT's default `TSpline3` (used for `kSpline`).
-struct NaturalSpline<'a> {
-    xs: &'a [f64],
-    ys: &'a [f64],
-    b: Vec<f64>,
-    c: Vec<f64>,
-    d: Vec<f64>,
-}
-
-impl<'a> NaturalSpline<'a> {
-    fn build(xs: &'a [f64], ys: &'a [f64]) -> Option<Self> {
-        let n = xs.len();
-        if n < 3 || ys.len() != n {
-            return None;
-        }
-        if !xs.iter().all(|x| x.is_finite()) || !ys.iter().all(|y| y.is_finite()) {
-            return None;
-        }
-        let mut h = vec![0.0; n - 1];
-        for i in 0..n - 1 {
-            h[i] = xs[i + 1] - xs[i];
-            if !h[i].is_finite() || h[i] <= 0.0 {
-                return None;
-            }
-        }
-        let mut rhs = vec![0.0; n];
-        for i in 1..n - 1 {
-            rhs[i] = 3.0 * ((ys[i + 1] - ys[i]) / h[i] - (ys[i] - ys[i - 1]) / h[i - 1]);
-        }
-        let mut c = vec![0.0; n];
-        if n == 3 {
-            let denom = 3.0 * (h[0] + h[1]);
-            if denom == 0.0 {
-                return None;
-            }
-            let c0 = rhs[1] / denom;
-            c = vec![c0, c0, c0];
-        } else {
-            // Eliminate c[0] and c[n-1] via not-a-knot conditions (d[0] = d[1] and d[n-3] = d[n-2]),
-            // leaving an (n-2)x(n-2) tridiagonal system for c[1..n-1].
-            let m = n - 2;
-            let mut sub = vec![0.0; m];
-            let mut diag = vec![0.0; m];
-            let mut sup = vec![0.0; m];
-            let mut r = vec![0.0; m];
-            for k in 0..m {
-                sub[k] = h[k];
-                diag[k] = 2.0 * (h[k] + h[k + 1]);
-                sup[k] = h[k + 1];
-                r[k] = rhs[k + 1];
-            }
-            diag[0] += sub[0] * (h[0] + h[1]) / h[1];
-            sup[0] -= sub[0] * h[0] / h[1];
-            sub[0] = 0.0;
-            diag[m - 1] += sup[m - 1] * (h[n - 3] + h[n - 2]) / h[n - 3];
-            sub[m - 1] -= sup[m - 1] * h[n - 2] / h[n - 3];
-            sup[m - 1] = 0.0;
-
-            for k in 1..m {
-                if diag[k - 1] == 0.0 || !diag[k - 1].is_finite() {
-                    return None;
-                }
-                let w = sub[k] / diag[k - 1];
-                diag[k] -= w * sup[k - 1];
-                r[k] -= w * r[k - 1];
-            }
-            if diag[m - 1] == 0.0 || !diag[m - 1].is_finite() {
-                return None;
-            }
-            let mut cm = vec![0.0; m];
-            cm[m - 1] = r[m - 1] / diag[m - 1];
-            for k in (0..m - 1).rev() {
-                if diag[k] == 0.0 || !diag[k].is_finite() {
-                    return None;
-                }
-                cm[k] = (r[k] - sup[k] * cm[k + 1]) / diag[k];
-            }
-            c[1..n - 1].copy_from_slice(&cm);
-            c[0] = ((h[0] + h[1]) * c[1] - h[0] * c[2]) / h[1];
-            c[n - 1] = ((h[n - 3] + h[n - 2]) * c[n - 2] - h[n - 2] * c[n - 3]) / h[n - 3];
-        }
-        let mut b = vec![0.0; n - 1];
-        let mut d = vec![0.0; n - 1];
-        for j in 0..n - 1 {
-            b[j] = (ys[j + 1] - ys[j]) / h[j] - h[j] * (c[j + 1] + 2.0 * c[j]) / 3.0;
-            d[j] = (c[j + 1] - c[j]) / (3.0 * h[j]);
-        }
-        if !b.iter().all(|v| v.is_finite())
-            || !c.iter().all(|v| v.is_finite())
-            || !d.iter().all(|v| v.is_finite())
-        {
-            return None;
-        }
-        Some(NaturalSpline { xs, ys, b, c, d })
-    }
-
-    fn eval(&self, x: f64) -> f64 {
-        let n = self.xs.len();
-        let i = self
-            .xs
-            .partition_point(|&xi| xi <= x)
-            .saturating_sub(1)
-            .min(n - 2);
-        let dx = x - self.xs[i];
-        self.ys[i] + self.b[i] * dx + self.c[i] * dx * dx + self.d[i] * dx * dx * dx
-    }
-}
-
-/// Find crossing `y(x) = target` on sorted `(xs, ys)`, matching `HypoTestInverterResult::GetGraphX`
-/// and `FindInterpolatedLimit` in ROOT 6.38.
-fn find_graph_crossing(
-    raw_xs: &[f64],
-    raw_ys: &[f64],
-    target: f64,
-    low_search: bool,
-    use_spline: bool,
-    poi_bounds: Option<(f64, f64)>,
-) -> f64 {
-    if !target.is_finite() {
-        return f64::NAN;
-    }
-    // Filter out invalid scan points (negative p-values such as CLs == -1 when CLb == 0, or non-finite values).
-    let mut xs = Vec::with_capacity(raw_xs.len());
-    let mut ys = Vec::with_capacity(raw_ys.len());
-    for (&x, &y) in raw_xs.iter().zip(raw_ys.iter()) {
-        if x.is_finite() && y.is_finite() && y >= 0.0 {
-            xs.push(x);
-            ys.push(y);
-        }
-    }
-    let n = xs.len();
-    if n == 0 {
-        return f64::NAN;
-    }
-    if n == 1 {
-        return xs[0];
-    }
-    let (poi_min, poi_max) = poi_bounds.unwrap_or((xs[0], xs[n - 1]));
-
-    // Locate the peak p-value (`imax`): lower-limit crossings lie to the left (`0..imax`),
-    // upper-limit crossings to the right (`imax..n`).
-    let mut imax = 0usize;
-    for i in 1..n {
-        if ys[i] > ys[imax] {
-            imax = i;
-        }
-    }
-
-    // Check out-of-range cases matching ROOT 6.38 `FindInterpolatedLimit`.
-    if ys.iter().all(|&y| y > target) {
-        return if low_search { poi_min } else { poi_max };
-    }
-    if ys[imax] < target {
-        // All p-values are below target: return the same bound for both lower and upper
-        // limits (matching ROOT and never producing an inverted interval `lower > upper`).
-        return if imax < n / 2 { poi_min } else { poi_max };
-    }
-
-    // Search ONLY on the appropriate side of `imax`:
-    // - `low_search = true`: rising crossing in `0..imax`; if none (e.g. falling curve), return `poi_min`.
-    // - `low_search = false`: falling crossing in `imax..n - 1`; if none (e.g. rising curve), return `poi_max`.
-    let seg = if low_search {
-        (0..imax)
-            .rev()
-            .find(|&i| ys[i] <= target && ys[i + 1] >= target)
-    } else {
-        (imax..n - 1)
-            .rev()
-            .find(|&i| ys[i] >= target && ys[i + 1] <= target)
-    };
-    let Some(i) = seg else {
-        return if low_search { poi_min } else { poi_max };
-    };
-    let (x0, x1) = (xs[i], xs[i + 1]);
-    let (y0, y1) = (ys[i], ys[i + 1]);
-    if (y0 - target).abs() == 0.0 {
-        return x0;
-    }
-    if (y1 - target).abs() == 0.0 {
-        return x1;
-    }
-    let linear = || {
-        let dy = y1 - y0;
-        if dy == 0.0 {
-            0.5 * (x0 + x1)
-        } else {
-            x0 + (x1 - x0) * (target - y0) / dy
-        }
-    };
-    if !use_spline || n < 3 {
-        return linear();
-    }
-    let Some(spline) = NaturalSpline::build(&xs, &ys) else {
-        return linear();
-    };
-    let (mut a, mut b) = (x0, x1);
-    let mut fa = spline.eval(a) - target;
-    let fb = spline.eval(b) - target;
-    if !fa.is_finite() || !fb.is_finite() || (fa > 0.0) == (fb > 0.0) {
-        return linear();
-    }
-    for _ in 0..80 {
-        let mid = 0.5 * (a + b);
-        let fm = spline.eval(mid) - target;
-        if !fm.is_finite() {
-            return linear();
-        }
-        if fm == 0.0 || (b - a).abs() <= 1e-12 * (1.0 + mid.abs()) {
-            return mid;
-        }
-        if (fa > 0.0) == (fm > 0.0) {
-            a = mid;
-            fa = fm;
-        } else {
-            b = mid;
-        }
-    }
-    0.5 * (a + b)
-}
-
-/// Compute `(exp_m2, exp_m1, exp_0, exp_p1, exp_p2)` matching `HypoTestInverterResult::GetExpectedUpperLimit`.
-fn compute_expected_limits(
-    points: &[HypoTestInverterPoint],
-    confidence_level: f64,
-    use_cls: bool,
-    is_two_sided: bool,
-    use_spline: bool,
-    poi_bounds: Option<(f64, f64)>,
-) -> [f64; 5] {
-    if points.is_empty() {
-        return [f64::NAN; 5];
-    }
-    // ROOT crosses at `alpha = 1 - CL` for both one-sided and two-sided scans (two-sided p-values are already two-sided).
-    let target = 1.0 - confidence_level;
-
-    // Sort scan points by x ascending.
-    let mut order: Vec<usize> = (0..points.len()).collect();
-    order.sort_by(|&a, &b| points[a].x.total_cmp(&points[b].x));
-
-    let has_bg_dist = points.iter().any(|p| {
-        if p.result.background_is_alt {
-            p.result
-                .alt_distribution
-                .as_ref()
-                .is_some_and(|d| !d.values.is_empty())
-        } else {
-            p.result
-                .null_distribution
-                .as_ref()
-                .is_some_and(|d| !d.values.is_empty())
-        }
-    });
-    let is_asymptotic = !has_bg_dist;
-
-    // Gather expected p-value distributions per scan point (in sorted-x order).
-    let mut xs: Vec<f64> = Vec::with_capacity(order.len());
-    let mut exp_dists: Vec<Vec<f64>> = Vec::with_capacity(order.len());
-    for &idx in &order {
-        let p = &points[idx];
-        let mut vals = if let Some(ref sd) = p.expected_pvalues {
-            sd.values.clone()
-        } else if let (Some(ref nd), Some(ref ad)) =
-            (&p.result.null_distribution, &p.result.alt_distribution)
-        {
-            let bg = if p.result.background_is_alt { ad } else { nd };
-            let mut v = Vec::with_capacity(bg.values.len());
-            let use_index = nd.values.len() > 64 || ad.values.len() > 64;
-            let nd_idx = use_index.then(|| TailIndex::new(nd));
-            let ad_idx = use_index.then(|| TailIndex::new(ad));
-            for &t in &bg.values {
-                let p_null = match &nd_idx {
-                    Some(idx) => idx.tail(t, p.result.pvalue_is_right_tail),
-                    None => sampling_dist_tail(nd, t, p.result.pvalue_is_right_tail),
-                };
-                let p_alt = match &ad_idx {
-                    Some(idx) => idx.tail(t, p.result.pvalue_is_right_tail),
-                    None => sampling_dist_tail(ad, t, p.result.pvalue_is_right_tail),
-                };
-                let clsb = if p.result.background_is_alt {
-                    p_null
-                } else {
-                    p_alt
-                };
-                let clb = if p.result.background_is_alt {
-                    p_alt
-                } else {
-                    p_null
-                };
-                if use_cls {
-                    if clb > 0.0 {
-                        v.push(clsb / clb);
-                    }
-                } else {
-                    v.push(clsb);
-                }
-            }
-            v
-        } else {
-            // AsymptoticCalculator expected p-values for nsig = -5, -4, ..., +5 (11 points).
-            // Respect `background_is_alt`: pass (p_s+b, p_b) = (cls_b, cl_b).
-            let p_sb = p.result.cls_b();
-            let p_b = p.result.cl_b();
-            (0..11)
-                .map(|k| {
-                    let nsig = -5.0 + k as f64;
-                    asymptotic_expected_pvalue(p_sb, p_b, nsig, use_cls, !is_two_sided)
-                })
-                .collect()
-        };
-        if !is_asymptotic {
-            vals.retain(|v| v.is_finite() && *v >= 0.0);
-            vals.sort_by(f64::total_cmp);
-        }
-        if !vals.is_empty() {
-            xs.push(p.x);
-            exp_dists.push(vals);
-        }
-    }
-
-    if exp_dists.is_empty() {
-        return [f64::NAN; 5];
-    }
-
-    let total_len: usize = exp_dists.iter().map(Vec::len).sum();
-    let n_samples = (total_len / exp_dists.len()).clamp(10, MAX_LIMIT_DIST_SAMPLES);
-    let uniform_len = exp_dists.iter().all(|v| v.len() == n_samples);
-
-    let mut limit_dist = Vec::with_capacity(n_samples);
-    let mut ys = vec![0.0; xs.len()];
-    for j in 0..n_samples {
-        for (i, dist) in exp_dists.iter().enumerate() {
-            ys[i] = if uniform_len {
-                dist[j]
-            } else {
-                // Match ROOT `GetLimitDistribution` / `TMath::Quantiles` type 1 at p = (j + 1) / n_samples.
-                let nppm = dist.len() as f64 * ((j + 1) as f64 / n_samples as f64).min(1.0);
-                let eps = 4.0 * f64::EPSILON;
-                let jj = (nppm + eps).floor();
-                let g = nppm - jj;
-                let k = if g < eps {
-                    (jj as usize).saturating_sub(1)
-                } else {
-                    jj as usize
-                }
-                .min(dist.len() - 1);
-                dist[k]
-            };
-        }
-        limit_dist.push(find_graph_crossing(
-            &xs, &ys, target, false, use_spline, poi_bounds,
-        ));
-    }
-
-    let sigmas = [-2.0f64, -1.0, 0.0, 1.0, 2.0];
-    let mut out = [f64::NAN; 5];
-    if is_asymptotic {
-        // Asymptotic mode indexes the limit distribution over [-fgAsymptoticMaxSigma, +fgAsymptoticMaxSigma] ([-5, +5]).
-        let m = limit_dist.len();
-        for (k, &nsig) in sigmas.iter().enumerate() {
-            let idx = if m == 11 {
-                ((nsig + 5.0).round() as isize).clamp(0, 10) as usize
-            } else {
-                let p = (nsig + 5.0) / 10.0;
-                ((p * m as f64).floor() as isize).clamp(0, (m - 1) as isize) as usize
-            };
-            out[k] = limit_dist[idx];
-        }
-    } else {
-        limit_dist.retain(|v| v.is_finite());
-        limit_dist.sort_by(f64::total_cmp);
-        for (k, &nsig) in sigmas.iter().enumerate() {
-            out[k] = tmath_quantile(&limit_dist, normal_cdf(nsig));
-        }
-    }
-    out
-}
-
-fn extract_hypo_test_inverter_result(
-    r: &Reader,
-    o: &Object,
-    budget: &mut ExtractBudget,
-) -> Result<HypoTestInverterResult> {
-    if !o.is("RooStats::HypoTestInverterResult") {
-        return Err(Error::Unsupported(format!(
-            "{} where a RooStats::HypoTestInverterResult is expected",
-            o.class
-        )));
-    }
-    budget.charge(
-        std::mem::size_of::<HypoTestInverterResult>(),
-        "HypoTestInverterResult",
-    )?;
-    let name = charged_string(o, "fName", budget, "HypoTestInverterResult")?;
-    let title = charged_string(o, "fTitle", budget, "HypoTestInverterResult")?;
-    let confidence_level = float(o, "fConfidenceLevel")?;
-    let use_cls = boolean(o, "fUseCLs")?;
-    let is_two_sided = boolean(o, "fIsTwoSided")?;
-    let use_spline = o
-        .get("fInterpolOption")
-        .and_then(Value::as_i64)
-        .unwrap_or(0)
-        == 1;
-    let raw_upper = float(o, "fUpperLimit")?;
-    let raw_lower = float(o, "fLowerLimit")?;
-    let upper_limit_error = o
-        .get("fUpperLimitError")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-    let lower_limit_error = o
-        .get("fLowerLimitError")
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-
-    // Optional POI range from SimpleInterval::fParameters.
-    let poi_bounds = match o.get("fParameters") {
-        Some(Value::Object(set)) => collection(r, set)?
-            .into_iter()
-            .find(|v| v.class == "RooRealVar")
-            .and_then(|v| variable_bounds(r, v).ok())
-            .filter(|(lo, hi)| lo.is_finite() && hi.is_finite()),
-        _ => None,
-    };
-
-    let xs = charged_opt_doubles(o, "fXValues", budget, "HypoTestInverterResult")?;
-    let y_objs = ptr_list(r, o, "fYObjects")?;
-    if y_objs.len() != xs.len() {
-        return Err(Error::Unsupported(format!(
+    let xs = o.doubles("fXValues")?;
+    let results = o.pointers("fYObjects")?;
+    if results.len() != xs.len() {
+        return Err(unsupported(format!(
             "HypoTestInverterResult {name}: {} fYObjects for {} fXValues",
-            y_objs.len(),
+            results.len(),
             xs.len()
         )));
     }
-    let exp_objs = if o.get("fExpPValues").is_some() {
-        ptr_list(r, o, "fExpPValues")?
-    } else {
-        Vec::new()
+    let expected = match o.get("fExpPValues") {
+        Some(_) => o.pointers("fExpPValues")?,
+        None => Vec::new(),
     };
-
-    budget.charge_n(
-        xs.len(),
-        std::mem::size_of::<HypoTestInverterPoint>(),
-        "HypoTestInverterResult",
-    )?;
+    let expected = expected.into_iter().chain(std::iter::repeat(None));
+    o.charge_n::<HypoTestInverterPoint>(xs.len())?;
     let mut points = Vec::with_capacity(xs.len());
-    for i in 0..xs.len() {
-        let htr_obj = y_objs[i].ok_or_else(|| {
-            Error::Unsupported(format!(
+    for (i, ((x, result), expected)) in xs.into_iter().zip(results).zip(expected).enumerate() {
+        let result = result.ok_or_else(|| {
+            unsupported(format!(
                 "HypoTestInverterResult {name}: null HypoTestResult at index {i}"
             ))
         })?;
-        let result = extract_hypo_test_result(r, htr_obj, budget)?;
-        let expected_pvalues = match exp_objs.get(i).and_then(|opt| *opt) {
-            Some(sd_obj) => Some(extract_sampling_distribution(sd_obj, budget)?),
-            None => None,
-        };
         points.push(HypoTestInverterPoint {
-            x: xs[i],
-            result,
-            expected_pvalues,
+            x,
+            result: hypo_test_result(result)?,
+            expected_pvalues: expected.map(sampling_distribution).transpose()?,
         });
     }
 
-    // Compute observed limits if SimpleInterval stored NaN (i.e. UpperLimit()/LowerLimit() not called before Write).
-    let (upper_limit, lower_limit) =
-        if (raw_upper.is_nan() || raw_lower.is_nan()) && !points.is_empty() {
-            let mut order: Vec<usize> = (0..points.len()).collect();
-            order.sort_by(|&a, &b| points[a].x.total_cmp(&points[b].x));
-            let sxs: Vec<f64> = order.iter().map(|&i| points[i].x).collect();
-            let sys: Vec<f64> = order
-                .iter()
-                .map(|&i| {
-                    if use_cls {
-                        points[i].result.cl_s()
-                    } else {
-                        points[i].result.cls_b()
-                    }
-                })
-                .collect();
-            let target = 1.0 - confidence_level;
-            let ul = if raw_upper.is_nan() {
-                find_graph_crossing(&sxs, &sys, target, false, use_spline, poi_bounds)
-            } else {
-                raw_upper
-            };
-            let ll = if raw_lower.is_nan() {
-                if is_two_sided {
-                    find_graph_crossing(&sxs, &sys, target, true, use_spline, poi_bounds)
-                } else {
-                    poi_bounds.map_or(0.0, |(lo, _)| lo)
-                }
-            } else {
-                raw_lower
-            };
-            (ul, ll)
-        } else {
-            (raw_upper, raw_lower)
-        };
-
-    let [exp_m2, exp_m1, exp_0, exp_p1, exp_p2] = compute_expected_limits(
+    let scan = limits::Scan::new(
         &points,
         confidence_level,
         use_cls,
         is_two_sided,
-        use_spline,
+        o.get_i64("fInterpolOption") == Some(1),
         poi_bounds,
     );
-
+    // The limits are NaN in a result written before `UpperLimit()` or `LowerLimit()` was called.
+    if !points.is_empty() {
+        if upper_limit.is_nan() {
+            upper_limit = scan.observed_upper_limit();
+        }
+        if lower_limit.is_nan() {
+            lower_limit = scan.observed_lower_limit();
+        }
+    }
+    let [minus_2sigma, minus_1sigma, median, plus_1sigma, plus_2sigma] =
+        scan.expected_upper_limits();
     Ok(HypoTestInverterResult {
         name,
         title,
@@ -3825,15 +2352,15 @@ fn extract_hypo_test_inverter_result(
         use_cls,
         is_two_sided,
         upper_limit,
-        upper_limit_error,
+        upper_limit_error: o.get_f64("fUpperLimitError").unwrap_or(0.0),
         lower_limit,
-        lower_limit_error,
+        lower_limit_error: o.get_f64("fLowerLimitError").unwrap_or(0.0),
         points,
-        expected_limit: exp_0,
-        expected_limit_minus_2sigma: exp_m2,
-        expected_limit_minus_1sigma: exp_m1,
-        expected_limit_plus_1sigma: exp_p1,
-        expected_limit_plus_2sigma: exp_p2,
+        expected_limit: median,
+        expected_limit_minus_2sigma: minus_2sigma,
+        expected_limit_minus_1sigma: minus_1sigma,
+        expected_limit_plus_1sigma: plus_1sigma,
+        expected_limit_plus_2sigma: plus_2sigma,
     })
 }
 
@@ -3844,168 +2371,109 @@ pub fn parse_hypo_test_inverter_result(
     object: &[u8],
     origin: u64,
 ) -> Result<HypoTestInverterResult> {
-    let table = Infos::new(infos);
-    parse_hypo_test_inverter_result_with_table(&table, object, origin)
-}
-
-fn parse_hypo_test_inverter_result_with_table(
-    infos: &Infos,
-    object: &[u8],
-    origin: u64,
-) -> Result<HypoTestInverterResult> {
-    let (r, top) = read_top(infos, "RooStats::HypoTestInverterResult", object, origin)?;
-    let mut budget = ExtractBudget::for_buffer(object.len());
-    extract_hypo_test_inverter_result(&r, r.object(top)?, &mut budget)
+    let table = StreamerTable::new(infos);
+    let class = "RooStats::HypoTestInverterResult";
+    read(&table, class, object, origin, hypo_test_inverter_result)
 }
 
 // ===========================================================================
-// Workspace extraction
+// RooWorkspace
 // ===========================================================================
 
 /// The entries of a data store: a `RooVectorDataStore`'s `_nEntries` (ROOT 5) or the length of its first column, a
 /// `RooTreeDataStore`'s tree's `fEntries`, the sum over a `RooCompositeDataStore`'s components.
-fn store_entries(r: &Reader, store: &Object, depth: usize) -> Result<Option<u64>> {
+fn store_entries(store: &View, depth: usize) -> Result<Option<u64>> {
     let unsigned = |n: i64| {
-        u64::try_from(n)
-            .map_err(|_| Error::Unsupported(format!("{} with {n} entries", store.class)))
+        u64::try_from(n).map_err(|_| unsupported(format!("{} with {n} entries", store.class)))
     };
     match store.class.as_str() {
         "RooVectorDataStore" => {
-            if let Some(Value::Int(n)) = store.get("_nEntries") {
-                return unsigned(*n).map(Some);
+            if let Some(n) = store.get_i64("_nEntries") {
+                return unsigned(n).map(Some);
             }
-            for list in ["_realStoreList", "_realfStoreList", "_catStoreList"] {
-                if let Some(Value::Array(columns)) = store.get(list) {
-                    if let Some(first) = columns.first() {
-                        let column = r.pointee(first, list)?.ok_or_else(|| {
-                            Error::Unsupported(format!("{list} holds a null pointer"))
-                        })?;
-                        return match column.get("_vec") {
-                            Some(Value::Doubles(v)) => Ok(Some(v.len() as u64)),
-                            Some(Value::Array(v)) => Ok(Some(v.len() as u64)),
-                            other => Err(missing(column, "_vec", other)),
-                        };
-                    }
-                }
-            }
-            Ok(Some(0))
+            let mut columns = ["_realStoreList", "_realfStoreList", "_catStoreList"]
+                .into_iter()
+                .flat_map(|list| columns_of(store, list));
+            let Some(column) = columns.next().transpose()? else {
+                return Ok(Some(0));
+            };
+            let len = column.member("_vec", |values| match values {
+                Value::Doubles(values) => Some(values.len()),
+                _ => values.as_array().map(<[Value]>::len),
+            })?;
+            Ok(Some(len as u64))
         }
-        "RooTreeDataStore" => match store.get("_tree") {
-            Some(tree) => match r.pointee(tree, "RooTreeDataStore::_tree")? {
-                None => Ok(None),
-                Some(t) => unsigned(int(t, "fEntries")?).map(Some),
-            },
-            None => Err(missing(store, "_tree", None)),
+        "RooTreeDataStore" => match store.pointee("RooTreeDataStore::_tree")? {
+            Some(tree) => unsigned(tree.int("fEntries")?).map(Some),
+            None => Ok(None),
         },
         "RooCompositeDataStore" if depth < 8 => {
-            let Some(Value::Array(pairs)) = store.get("_dataMap") else {
-                return Err(missing(store, "_dataMap", store.get("_dataMap")));
-            };
+            let what = "RooCompositeDataStore::_dataMap";
             let mut total = 0u64;
-            for p in pairs {
-                let Value::Object(p) = p else {
-                    return Err(Error::Unsupported("RooCompositeDataStore::_dataMap".into()));
+            for pair in store.member("_dataMap", Value::as_array)? {
+                let pair = pair.as_object().ok_or_else(|| unsupported(what.into()))?;
+                let component = match pair.get("second") {
+                    Some(component) => store.follow(component, what)?,
+                    None => None,
                 };
-                let component = p
-                    .get("second")
-                    .map(|v| r.pointee(v, "RooCompositeDataStore::_dataMap"))
-                    .transpose()?
-                    .flatten();
-                let Some(component) = component else {
-                    return Err(Error::Unsupported(
-                        "RooCompositeDataStore with a null component".into(),
-                    ));
+                let component = component.ok_or_else(|| {
+                    unsupported("RooCompositeDataStore with a null component".into())
+                })?;
+                let Some(n) = store_entries(&component, depth + 1)? else {
+                    return Ok(None);
                 };
-                match store_entries(r, component, depth + 1)? {
-                    Some(n) => {
-                        total = total.checked_add(n).ok_or_else(|| {
-                            Error::Unsupported("RooCompositeDataStore entry count overflows".into())
-                        })?;
-                    }
-                    None => return Ok(None),
-                }
+                total = total.checked_add(n).ok_or_else(|| {
+                    unsupported("RooCompositeDataStore entry count overflows".into())
+                })?;
             }
             Ok(Some(total))
         }
-        other => Err(Error::Unsupported(format!("data store {other}"))),
+        other => Err(unsupported(format!("data store {other}"))),
     }
 }
 
-fn dataset(r: &Reader, d: &Object, budget: &mut ExtractBudget) -> Result<Dataset> {
-    budget.charge(std::mem::size_of::<Dataset>(), "RooWorkspace dataset")?;
-    let Node {
-        class_name,
-        name,
-        title,
-    } = charged_node(d, budget, "RooWorkspace dataset")?;
+/// What a workspace lists of a dataset.
+fn dataset(d: View) -> Result<Dataset> {
+    let d = d.labelled("RooWorkspace dataset");
+    d.charge_n::<Dataset>(1)?;
+    let node = d.node()?;
     if !d.is("RooAbsData") {
-        return Err(Error::Unsupported(format!(
-            "{class_name} {name} in a workspace's data list"
+        return Err(unsupported(format!(
+            "{} {} in a workspace's data list",
+            node.class_name, node.name
         )));
     }
-    let store = match d.get("_dstore") {
-        Some(store) => r.pointee(store, "RooAbsData::_dstore")?,
-        None => return Err(missing(d, "_dstore", None)),
-    };
-    let entries = match store {
-        Some(store) => store_entries(r, store, 0)?,
+    let store = d.pointee("RooAbsData::_dstore")?;
+    let store_class = store.map_or("", |store| store.object.class.as_str());
+    let is_data_set = d.class == "RooDataSet";
+    let entries = match &store {
+        Some(store) => store_entries(store, 0)?,
         None => Some(0),
     };
-    // RooTreeDataStore::makeTreeName.
-    let tree = match store {
-        Some(store) if entries.is_none() && store.class == "RooTreeDataStore" => {
-            let sname = str_ref(store, "fName")?;
-            let stitle = str_ref(store, "fTitle")?;
-            budget.charge(
-                "RooTreeDataStore__"
-                    .len()
-                    .saturating_add(sname.len())
-                    .saturating_add(stitle.len()),
-                "RooWorkspace dataset",
-            )?;
-            Some(format!(
-                "RooTreeDataStore_{sname}_{}",
-                stitle.replace([' ', '-'], "_")
-            ))
+    let tree = match &store {
+        Some(store) if entries.is_none() && store_class == "RooTreeDataStore" => {
+            Some(tree_key(store)?)
         }
         _ => None,
     };
-    let weight_variable = match store {
-        Some(store)
-            if d.class == "RooDataSet"
-                && (store.class == "RooVectorDataStore" || store.class == "RooTreeDataStore") =>
-        {
-            match store
-                .get("_wgtVar")
-                .map(|v| r.pointee(v, "_wgtVar"))
-                .transpose()?
-                .flatten()
-            {
-                Some(v) => Some(budget.clone_str(node_name_str(v), "RooWorkspace dataset")?),
-                None => None,
-            }
+    let weight_variable = match (&store, store_class) {
+        (Some(store), "RooVectorDataStore" | "RooTreeDataStore") if is_data_set => {
+            weight_variable(store)?
         }
         _ => None,
     };
-    let sum_entries = match (d.class.as_str(), store) {
-        ("RooDataHist", _) => hist_sum(r, d)?,
-        ("RooDataSet", Some(store)) if store.class == "RooVectorDataStore" => {
-            match store.get("_sumWeight") {
-                Some(Value::Float(sum)) => Some(*sum),
-                _ => None,
-            }
-        }
-        ("RooDataSet", Some(store))
-            if store.class == "RooTreeDataStore" && weight_variable.is_none() =>
-        {
+    let sum_entries = match (&store, store_class) {
+        _ if d.class == "RooDataHist" => hist_sum(&d)?,
+        (Some(store), "RooVectorDataStore") if is_data_set => store.get_f64("_sumWeight"),
+        (_, "RooTreeDataStore") if is_data_set && weight_variable.is_none() => {
             entries.map(|n| n as f64)
         }
         _ => None,
     };
     Ok(Dataset {
-        class_name,
-        name,
-        title,
+        class_name: node.class_name,
+        name: node.name,
+        title: node.title,
         entries,
         tree,
         sum_entries,
@@ -4016,267 +2484,196 @@ fn dataset(r: &Reader, d: &Object, budget: &mut ExtractBudget) -> Result<Dataset
 /// `RooDataHist::sumEntries()`: `ROOT::Math::KahanSum<double>::Accumulate(_wgt, _wgt + _arrSize).Sum()`, where
 /// `_arrSize` is what `RooDataHist::initialize` recomputes on reading, the product of its variables' bin counts.
 /// `None` when those cannot be counted here or do not match the weights in the file.
-fn hist_sum(r: &Reader, d: &Object) -> Result<Option<f64>> {
-    let (Some(Value::Doubles(weights)), Some(Value::Int(size))) =
-        (d.get("_wgt"), d.get("_arrSize"))
-    else {
+fn hist_sum(d: &View) -> Result<Option<f64>> {
+    let (Some(weights), Some(size)) = (d.get_doubles("_wgt"), d.get_i64("_arrSize")) else {
         return Ok(None);
     };
-    let Some(Value::Object(vars)) = d.get("_vars") else {
+    let Some(Value::Object(vars)) = d.object.get("_vars") else {
         return Ok(None);
     };
     let mut bins: u64 = 1;
-    for v in collection(r, vars)? {
+    for v in d.with(vars).collection()? {
         let n = match v.class.as_str() {
-            "RooRealVar" => match v
-                .get("_binning")
-                .map(|b| r.pointee(b, "RooRealVar::_binning"))
-                .transpose()?
-                .flatten()
-            {
-                Some(b) if b.class == "RooUniformBinning" || b.class == "RooBinning" => {
-                    match b.get("_nbins") {
-                        Some(Value::Int(n)) if *n >= 0 => *n as u64,
-                        _ => return Ok(None),
+            "RooRealVar" => {
+                let binning = v.optional_pointee("RooRealVar::_binning")?;
+                binning.and_then(|b| match b.class.as_str() {
+                    "RooUniformBinning" | "RooBinning" => {
+                        b.get_i64("_nbins").and_then(|n| u64::try_from(n).ok())
                     }
-                }
-                Some(b) if b.class == "RooRangeBinning" => 1,
-                _ => return Ok(None),
-            },
-            "RooCategory" => category_state_count(r, v)? as u64,
-            _ => return Ok(None),
+                    "RooRangeBinning" => Some(1),
+                    _ => None,
+                })
+            }
+            "RooCategory" => Some(match v.get_array("_stateNames") {
+                Some(states) => states.len() as u64,
+                None => category_types(&v)?.len() as u64,
+            }),
+            _ => None,
+        };
+        let Some(n) = n else {
+            return Ok(None);
         };
         bins = bins.saturating_mul(n);
     }
-    if u64::try_from(*size).ok() != Some(bins) || weights.len() as u64 != bins {
-        return Ok(None);
-    }
-    Ok(Some(kahan_sum(weights)))
+    let counted = u64::try_from(size) == Ok(bins) && weights.len() as u64 == bins;
+    Ok(counted.then(|| kahan_sum(weights)))
 }
 
-/// Unwrap a `RooTObjWrap` (returning its first wrapped object) or return the object itself.
-fn unwrap_generic<'r>(r: &'r Reader, o: &'r Object) -> Result<&'r Object> {
-    if o.class != "RooTObjWrap" {
-        return Ok(o);
+/// The set or snapshot `set`, whose name is the member `name` of `named`.
+fn named_set(named: View, name: &str, set: View, is_snapshot: bool) -> Result<NamedSet> {
+    let members = set.collection()?;
+    named.charge_n::<NamedSet>(1)?;
+    let name = named.string(name)?;
+    let mut variables = Vec::new();
+    for v in members
+        .iter()
+        .filter(|v| is_snapshot && v.class == "RooRealVar")
+    {
+        variables.push(variable(*v)?);
     }
-    match linked_list(r, o, "_list")?.first() {
-        Some(payload) => Ok(payload),
-        None => Err(Error::Unsupported(format!(
-            "RooTObjWrap {} wrapping nothing",
-            node_name_str(o)
-        ))),
-    }
+    Ok(NamedSet {
+        name,
+        members: named.names(&members)?,
+        variables,
+    })
 }
 
-/// The `RooWorkspace` in a key's object bytes (`RootFile::read_object`), with the file's streamer infos.
-pub fn parse_workspace(infos: &[StreamerInfo], object: &[u8], origin: u64) -> Result<Workspace> {
-    let table = Infos::new(infos);
-    read_workspace_with_ext(&table, object, origin).map(|(w, _)| w)
-}
-
-fn read_workspace_with_ext(
-    infos: &Infos,
-    object: &[u8],
-    origin: u64,
-) -> Result<(Workspace, Vec<(usize, ExternalTreeRef)>)> {
-    let (r, top) = read_top(infos, "RooWorkspace", object, origin)?;
-    let mut budget = ExtractBudget::for_buffer(object.len());
-    let w = r.object(top)?;
-    let owned = match w.get("_allOwnedNodes") {
-        Some(Value::Object(set)) => collection(&r, set)?,
-        other => return Err(missing(w, "_allOwnedNodes", other)),
-    };
+/// A `RooWorkspace`, and for each of its `data_sets` with its entries in a tree of its own the dataset's place and
+/// the name of the tree's key.
+fn workspace(w: View) -> Result<(Workspace, Vec<(usize, String)>)> {
     let mut nodes = Vec::new();
     let mut variables = Vec::new();
     let mut categories = Vec::new();
     let mut hist_pdfs = Vec::new();
     let mut formulas = Vec::new();
-    for o in owned {
-        nodes.push(charged_node(
-            o,
-            &mut budget,
-            "RooWorkspace::_allOwnedNodes",
-        )?);
+    for o in w.embedded("_allOwnedNodes")?.collection()? {
+        nodes.push(o.labelled("RooWorkspace::_allOwnedNodes").node()?);
         match o.class.as_str() {
-            "RooRealVar" => variables.push(variable(&r, o, &mut budget)?),
-            "RooCategory" => categories.push(category(&r, o, &mut budget)?),
-            "RooHistPdf" => hist_pdfs.push(extract_hist_pdf(&r, o, &mut budget)?),
-            "RooFormulaVar" => formulas.push(extract_formula_var(&r, o, &mut budget)?),
+            "RooRealVar" => variables.push(variable(o)?),
+            "RooCategory" => categories.push(category(o)?),
+            "RooHistPdf" => hist_pdfs.push(hist_pdf(o)?),
+            "RooFormulaVar" => formulas.push(formula_var(o)?),
             _ => {}
         }
     }
     // A list that the workspace's class version does not have (its streamer info has no such member: embedded data
     // and snapshots came with version 8 of ROOT 5.26 and later) is empty.
-    let list = |name| {
-        if w.get(name).is_none() {
-            Ok(Vec::new())
-        } else {
-            linked_list(&r, w, name)
-        }
+    let list = |name| match w.get(name) {
+        Some(_) => w.linked_list(name),
+        None => Ok(Vec::new()),
     };
 
-    let raw_data = list("_dataList")?;
-    let mut datasets = Vec::with_capacity(raw_data.len());
+    let mut datasets = Vec::new();
     let mut data_hists = Vec::new();
     let mut data_sets = Vec::new();
-    let mut pending_trees: Vec<(usize, ExternalTreeRef)> = Vec::new();
-    for d in raw_data {
-        datasets.push(dataset(&r, d, &mut budget)?);
+    let mut trees = Vec::new();
+    for d in list("_dataList")? {
+        datasets.push(dataset(d)?);
         if d.class == "RooDataHist" {
-            data_hists.push(extract_data_hist(&r, d, &mut budget)?);
+            data_hists.push(data_hist(d)?);
         } else if d.class == "RooDataSet" {
-            // Only extract Vector / Tree stores into `data_sets`; CompositeDataStore remains listed in `datasets`.
-            let is_extractable = d
-                .get("_dstore")
-                .and_then(|s| r.pointee(s, "RooAbsData::_dstore").ok().flatten())
-                .is_none_or(|s| {
-                    matches!(s.class.as_str(), "RooVectorDataStore" | "RooTreeDataStore")
-                });
-            if is_extractable {
-                let (ds, ext) = extract_data_set(&r, d, &mut budget)?;
-                let idx = data_sets.len();
-                data_sets.push(ds);
-                if let Some(ext) = ext {
-                    pending_trees.push((idx, ext));
-                }
+            // The entries of a composite store are not read; the dataset is only listed.
+            let store = d.pointee("RooAbsData::_dstore")?;
+            let classes = ["RooVectorDataStore", "RooTreeDataStore"];
+            if store.is_none_or(|store| classes.contains(&store.class.as_str())) {
+                let (data, tree) = data_set(d)?;
+                trees.extend(tree.map(|tree| (data_sets.len(), tree)));
+                data_sets.push(data);
             }
         }
     }
+    let embedded_datasets = list("_embeddedDataList")?.into_iter().map(dataset);
+    let embedded_datasets = embedded_datasets.collect::<Result<_>>()?;
 
-    let embedded_datasets = list("_embeddedDataList")?
-        .into_iter()
-        .map(|d| dataset(&r, d, &mut budget))
-        .collect::<Result<Vec<_>>>()?;
-
-    let snapshots = list("_snapshots")?
-        .into_iter()
-        .map(|s| {
-            let items = collection(&r, s)?;
-            budget.charge(std::mem::size_of::<NamedSet>(), "RooWorkspace::_snapshots")?;
-            let snap_name = charged_string(s, "_name", &mut budget, "RooWorkspace::_snapshots")?;
-            let variables = items
-                .iter()
-                .filter(|v| v.class == "RooRealVar")
-                .map(|v| variable(&r, v, &mut budget))
-                .collect::<Result<Vec<_>>>()?;
-            budget.charge_n(
-                items.len(),
-                std::mem::size_of::<String>(),
-                "RooWorkspace::_snapshots",
-            )?;
-            let members = items
-                .iter()
-                .map(|o| budget.clone_str(node_name_str(o), "RooWorkspace::_snapshots"))
-                .collect::<Result<Vec<_>>>()?;
-            Ok(NamedSet {
-                name: snap_name,
-                members,
-                variables,
-            })
-        })
-        .collect::<Result<Vec<_>>>()?;
-    let named_sets = match w.get("_namedSets") {
-        Some(Value::Array(pairs)) => pairs
-            .iter()
-            .map(|p| match p {
-                Value::Object(p) => match p.get("second") {
-                    Some(Value::Object(set)) => {
-                        let items = collection(&r, set)?;
-                        budget
-                            .charge(std::mem::size_of::<NamedSet>(), "RooWorkspace::_namedSets")?;
-                        let set_name =
-                            charged_string(p, "first", &mut budget, "RooWorkspace::_namedSets")?;
-                        budget.charge_n(
-                            items.len(),
-                            std::mem::size_of::<String>(),
-                            "RooWorkspace::_namedSets",
-                        )?;
-                        let members = items
-                            .iter()
-                            .map(|o| budget.clone_str(node_name_str(o), "RooWorkspace::_namedSets"))
-                            .collect::<Result<Vec<_>>>()?;
-                        Ok(NamedSet {
-                            name: set_name,
-                            members,
-                            variables: Vec::new(),
-                        })
-                    }
-                    other => Err(missing(p, "second", other)),
-                },
-                other => Err(Error::Unsupported(format!(
-                    "RooWorkspace::_namedSets holds {}",
-                    kind_of(other)
-                ))),
-            })
-            .collect::<Result<Vec<_>>>()?,
-        None => Vec::new(),
-        other => return Err(missing(w, "_namedSets", other)),
-    };
+    let snapshots = list("_snapshots")?.into_iter().map(|set| {
+        let set = set.labelled("RooWorkspace::_snapshots");
+        named_set(set, "_name", set, true)
+    });
+    let snapshots = snapshots.collect::<Result<_>>()?;
+    let sets = w.optional("_namedSets", Value::as_array)?;
+    let named_sets = sets.unwrap_or_default().iter().map(|pair| {
+        let what = "RooWorkspace::_namedSets";
+        let pair = w.element(pair, &format!("{what} holds"))?.labelled(what);
+        named_set(pair, "first", pair.embedded("second")?, false)
+    });
+    let named_sets: Vec<NamedSet> = named_sets.collect::<Result<_>>()?;
 
     let mut generic_objects = Vec::new();
     let mut model_configs = Vec::new();
     let mut hypo_test_results = Vec::new();
     let mut hypo_test_inverter_results = Vec::new();
-    for raw in list("_genObjects")? {
-        let payload = unwrap_generic(&r, raw)?;
-        generic_objects.push(charged_node(
-            payload,
-            &mut budget,
-            "RooWorkspace::_genObjects",
-        )?);
-        match payload.class.as_str() {
-            "RooStats::ModelConfig" => {
-                model_configs.push(extract_model_config(payload, &named_sets, &mut budget)?)
-            }
-            "RooStats::HypoTestResult" => {
-                hypo_test_results.push(extract_hypo_test_result(&r, payload, &mut budget)?)
-            }
+    for mut o in list("_genObjects")? {
+        if o.class == "RooTObjWrap" {
+            let wrapped = o.linked_list("_list")?.into_iter().next();
+            o = wrapped.ok_or_else(|| {
+                unsupported(format!("RooTObjWrap {} wrapping nothing", o.node_name()))
+            })?;
+        }
+        generic_objects.push(o.labelled("RooWorkspace::_genObjects").node()?);
+        match o.class.as_str() {
+            "RooStats::ModelConfig" => model_configs.push(model_config(o, &named_sets)?),
+            "RooStats::HypoTestResult" => hypo_test_results.push(hypo_test_result(o)?),
             "RooStats::HypoTestInverterResult" => {
-                hypo_test_inverter_results.push(extract_hypo_test_inverter_result(
-                    &r,
-                    payload,
-                    &mut budget,
-                )?);
+                hypo_test_inverter_results.push(hypo_test_inverter_result(o)?)
             }
             _ => {}
         }
     }
+    let workspace = Workspace {
+        name: w.string("fName")?,
+        title: w.string("fTitle")?,
+        nodes,
+        variables,
+        categories,
+        datasets,
+        embedded_datasets,
+        snapshots,
+        named_sets,
+        generic_objects,
+        data_hists,
+        data_sets,
+        hist_pdfs,
+        formulas,
+        model_configs,
+        hypo_test_results,
+        hypo_test_inverter_results,
+    };
+    Ok((workspace, trees))
+}
 
-    Ok((
-        Workspace {
-            name: charged_string(w, "fName", &mut budget, "RooWorkspace")?,
-            title: charged_string(w, "fTitle", &mut budget, "RooWorkspace")?,
-            nodes,
-            variables,
-            categories,
-            datasets,
-            embedded_datasets,
-            snapshots,
-            named_sets,
-            generic_objects,
-            data_hists,
-            data_sets,
-            hist_pdfs,
-            formulas,
-            model_configs,
-            hypo_test_results,
-            hypo_test_inverter_results,
-        },
-        pending_trees,
-    ))
+/// The `RooWorkspace` in a key's object bytes (`RootFile::read_object`), with the file's streamer infos.
+pub fn parse_workspace(infos: &[StreamerInfo], object: &[u8], origin: u64) -> Result<Workspace> {
+    let table = StreamerTable::new(infos);
+    let (workspace, _) = read(&table, "RooWorkspace", object, origin, workspace)?;
+    Ok(workspace)
 }
 
 // ===========================================================================
 // RootFile accessors
 // ===========================================================================
 
+/// The path of `name` in the directory at `dir`, the file's own when empty.
+fn beside(dir: &str, name: &str) -> String {
+    if dir.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{dir}/{name}")
+    }
+}
+
+/// `path` without outer slashes, and the directory it is in.
+fn directory_of(path: &str) -> (&str, &str) {
+    let path = path.trim_matches('/');
+    (path, path.rsplit_once('/').map_or("", |(dir, _)| dir))
+}
+
 impl<S: ByteSource> RootFile<S> {
-    /// The object behind `key`, of one of `classes`, read by `parse`; an error names the key.
+    /// What `make` makes of the object behind `key`, of one of `classes`; an error names the key.
     fn roofit<T>(
         &self,
         key: &Key,
         classes: &[&str],
-        parse: impl FnOnce(&Infos, &[u8], u64) -> Result<T>,
+        make: impl FnOnce(View) -> Result<T>,
     ) -> Result<T> {
         if !classes.contains(&key.class_name.as_str()) {
             return Err(Error::KeyNotFound(format!(
@@ -4288,21 +2685,17 @@ impl<S: ByteSource> RootFile<S> {
         }
         let table = self.streamer_table()?;
         let (object, origin) = self.read_object(key)?;
-        parse(&table, &object, origin).map_err(|e| match e {
-            Error::Format { offset, message } => Error::format(
-                offset,
-                format!("{} {}: {message}", key.class_name, key.name),
-            ),
-            Error::Unsupported(message) => {
-                Error::Unsupported(format!("{} {}: {message}", key.class_name, key.name))
-            }
+        let named = |message| format!("{} {}: {message}", key.class_name, key.name);
+        read(&table, &key.class_name, &object, origin, make).map_err(|e| match e {
+            Error::Format { offset, message } => Error::format(offset, named(message)),
+            Error::Unsupported(message) => unsupported(named(message)),
             other => other,
         })
     }
 
     /// The `RooFitResult` behind `key`. Reuses the file's cached `StreamerTable` across calls.
     pub fn fit_result(&self, key: &Key) -> Result<FitResult> {
-        self.roofit(key, &["RooFitResult"], parse_fit_result_with_table)
+        self.roofit(key, &["RooFitResult"], fit_result)
     }
 
     /// The `RooFitResult` at `path` (`fit_s`, `dir/fit_b`), found as `key_at` finds it.
@@ -4313,12 +2706,7 @@ impl<S: ByteSource> RootFile<S> {
     /// The `RooRealVar`s of the `RooArgSet` or `RooArgList` behind `key`, in its order; a set holding anything else
     /// is refused.
     pub fn variables(&self, key: &Key) -> Result<Vec<Variable>> {
-        let class = key.class_name.clone();
-        self.roofit(
-            key,
-            &["RooArgSet", "RooArgList"],
-            |table, object, origin| parse_variables_with_table(table, &class, object, origin),
-        )
+        self.roofit(key, &["RooArgSet", "RooArgList"], variables)
     }
 
     /// The variables of the `RooArgSet` or `RooArgList` at `path` (`nuisances_prefit`, `norm_fit_s`), found as
@@ -4329,7 +2717,7 @@ impl<S: ByteSource> RootFile<S> {
 
     /// The `RooDataHist` behind `key`.
     pub fn data_hist(&self, key: &Key) -> Result<DataHist> {
-        self.roofit(key, &["RooDataHist"], parse_data_hist_with_table)
+        self.roofit(key, &["RooDataHist"], data_hist)
     }
 
     /// The `RooDataHist` at `path`, found as `key_at` finds it.
@@ -4345,30 +2733,36 @@ impl<S: ByteSource> RootFile<S> {
 
     /// The `RooDataSet` at `path`, found as `key_at` finds it.
     pub fn data_set_at(&self, path: &str) -> Result<DataSetData> {
-        let path = path.trim_matches('/');
-        self.data_set_in(
-            &self.key_at(path)?,
-            path.rsplit_once('/').map_or("", |(dir, _)| dir),
-        )
+        let (path, dir) = directory_of(path);
+        self.data_set_in(&self.key_at(path)?, dir)
     }
 
     fn data_set_in(&self, key: &Key, dir: &str) -> Result<DataSetData> {
-        let (mut ds, ext) = self.roofit(key, &["RooDataSet"], parse_data_set_with_ext_table)?;
-        if let Some(ext) = ext {
-            let tree_path = if dir.is_empty() {
-                ext.tree_key.clone()
-            } else {
-                format!("{dir}/{}", ext.tree_key)
-            };
-            let tree = self.tree_at(&tree_path)?;
-            hydrate_tree_dataset(self, &tree, &mut ds, &ext)?;
+        let (mut data, tree) = self.roofit(key, &["RooDataSet"], data_set)?;
+        if let Some(tree) = tree {
+            self.fill_from_tree(&mut data, &self.tree_at(&beside(dir, &tree))?)?;
         }
-        Ok(ds)
+        Ok(data)
+    }
+
+    /// Fills a dataset from the tree with a key of its own that holds its entries.
+    fn fill_from_tree(&self, data: &mut DataSetData, tree: &Tree) -> Result<()> {
+        let entries = u64::try_from(tree.entries)
+            .map_err(|_| unsupported(format!("tree {} of {} entries", tree.name, tree.entries)))?;
+        let what = format!("RooTreeDataStore tree {}", tree.name);
+        // Reading a branch has its own bounds.
+        let unlimited = Budget::new(usize::MAX);
+        data.fill(entries, &what, &unlimited, |name| {
+            let branch = tree.branch(name);
+            branch
+                .map(|b| Ok(self.read_range(b, 0, tree.entries)?.to_f64_lossy()))
+                .transpose()
+        })
     }
 
     /// The `RooHistPdf` behind `key`.
     pub fn hist_pdf(&self, key: &Key) -> Result<HistPdf> {
-        self.roofit(key, &["RooHistPdf"], parse_hist_pdf_with_table)
+        self.roofit(key, &["RooHistPdf"], hist_pdf)
     }
 
     /// The `RooHistPdf` at `path`, found as `key_at` finds it.
@@ -4378,7 +2772,7 @@ impl<S: ByteSource> RootFile<S> {
 
     /// The `RooFormulaVar` behind `key`.
     pub fn formula_var(&self, key: &Key) -> Result<FormulaVar> {
-        self.roofit(key, &["RooFormulaVar"], parse_formula_var_with_table)
+        self.roofit(key, &["RooFormulaVar"], formula_var)
     }
 
     /// The `RooFormulaVar` at `path`, found as `key_at` finds it.
@@ -4388,11 +2782,7 @@ impl<S: ByteSource> RootFile<S> {
 
     /// The `RooStats::ModelConfig` behind `key`.
     pub fn model_config(&self, key: &Key) -> Result<ModelConfig> {
-        self.roofit(
-            key,
-            &["RooStats::ModelConfig"],
-            parse_model_config_with_table,
-        )
+        self.roofit(key, &["RooStats::ModelConfig"], |o| model_config(o, &[]))
     }
 
     /// The `RooStats::ModelConfig` at `path`, found as `key_at` finds it.
@@ -4402,11 +2792,7 @@ impl<S: ByteSource> RootFile<S> {
 
     /// The `RooStats::HypoTestResult` behind `key`.
     pub fn hypo_test_result(&self, key: &Key) -> Result<HypoTestResult> {
-        self.roofit(
-            key,
-            &["RooStats::HypoTestResult"],
-            parse_hypo_test_result_with_table,
-        )
+        self.roofit(key, &["RooStats::HypoTestResult"], hypo_test_result)
     }
 
     /// The `RooStats::HypoTestResult` at `path`, found as `key_at` finds it.
@@ -4419,7 +2805,7 @@ impl<S: ByteSource> RootFile<S> {
         self.roofit(
             key,
             &["RooStats::HypoTestInverterResult"],
-            parse_hypo_test_inverter_result_with_table,
+            hypo_test_inverter_result,
         )
     }
 
@@ -4435,60 +2821,49 @@ impl<S: ByteSource> RootFile<S> {
         if self.keys().iter().any(|k| k.seek_key == key.seek_key) {
             self.workspace_in(key, "")
         } else {
-            self.roofit(key, &["RooWorkspace"], |table, object, origin| {
-                read_workspace_with_ext(table, object, origin).map(|(w, _)| w)
-            })
+            Ok(self.roofit(key, &["RooWorkspace"], workspace)?.0)
         }
     }
 
     /// The `RooWorkspace` at `path` (`w`, `dir/w`), found as `key_at` finds it.
     pub fn workspace_at(&self, path: &str) -> Result<Workspace> {
-        let path = path.trim_matches('/');
-        self.workspace_in(
-            &self.key_at(path)?,
-            path.rsplit_once('/').map_or("", |(dir, _)| dir),
-        )
+        let (path, dir) = directory_of(path);
+        self.workspace_in(&self.key_at(path)?, dir)
     }
 
-    /// The workspace behind `key`, with the entries and columns of its datasets' trees in the directory at `dir`.
+    /// The workspace behind `key`, with the entries and columns of its datasets' trees in the directory at `dir`,
+    /// as far as they are there.
     fn workspace_in(&self, key: &Key, dir: &str) -> Result<Workspace> {
-        let (mut w, pending_trees) =
-            self.roofit(key, &["RooWorkspace"], read_workspace_with_ext)?;
-        for d in w.datasets.iter_mut().chain(w.embedded_datasets.iter_mut()) {
+        let (mut w, trees) = self.roofit(key, &["RooWorkspace"], workspace)?;
+        for d in w.datasets.iter_mut().chain(&mut w.embedded_datasets) {
             let Some(tree) = d.tree.as_ref().filter(|_| d.entries.is_none()) else {
                 continue;
             };
-            let path = if dir.is_empty() {
-                tree.clone()
-            } else {
-                format!("{dir}/{tree}")
-            };
-            match self.tree_entries(&path) {
-                Ok(n) => {
-                    let n = u64::try_from(n)
-                        .map_err(|_| Error::Unsupported(format!("tree {path} of {n} entries")))?;
-                    d.entries = Some(n);
-                    // A tree store without a weight variable (see `Dataset::sum_entries`).
-                    if d.class_name == "RooDataSet" && d.weight_variable.is_none() {
-                        d.sum_entries = Some(n as f64);
-                    }
+            let path = beside(dir, tree);
+            if let Some(n) = if_there(self.tree_entries(&path))? {
+                let n = u64::try_from(n)
+                    .map_err(|_| unsupported(format!("tree {path} of {n} entries")))?;
+                d.entries = Some(n);
+                // A tree store without a weight variable (see `Dataset::sum_entries`).
+                if d.class_name == "RooDataSet" && d.weight_variable.is_none() {
+                    d.sum_entries = Some(n as f64);
                 }
-                Err(Error::KeyNotFound(_)) => {}
-                Err(e) => return Err(e),
             }
         }
-        for (idx, ext) in pending_trees {
-            let path = if dir.is_empty() {
-                ext.tree_key.clone()
-            } else {
-                format!("{dir}/{}", ext.tree_key)
-            };
-            match self.tree_at(&path) {
-                Ok(tree) => hydrate_tree_dataset(self, &tree, &mut w.data_sets[idx], &ext)?,
-                Err(Error::KeyNotFound(_)) => {}
-                Err(e) => return Err(e),
+        for (i, tree) in trees {
+            if let Some(tree) = if_there(self.tree_at(&beside(dir, &tree)))? {
+                self.fill_from_tree(&mut w.data_sets[i], &tree)?;
             }
         }
         Ok(w)
+    }
+}
+
+/// `None` when there is no such key.
+fn if_there<T>(found: Result<T>) -> Result<Option<T>> {
+    match found {
+        Ok(found) => Ok(Some(found)),
+        Err(Error::KeyNotFound(_)) => Ok(None),
+        Err(e) => Err(e),
     }
 }
