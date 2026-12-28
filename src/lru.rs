@@ -1,12 +1,11 @@
-//! A bounded map that forgets the values used longest ago: the baskets and directories kept of a file, and the blocks
-//! kept of a remote one.
+//! Bounded least-recently-used (LRU) cache shared by directory listings, tree baskets, and remote file blocks.
 
 use std::collections::{HashMap, VecDeque};
 
-/// Values by key, each of some size (bytes, or whatever the caller bounds).
+/// Keyed LRU cache bounded by both entry count and caller-defined item size (typically bytes).
 pub(crate) struct Lru<V> {
     entries: HashMap<u64, Entry<V>>,
-    /// The key and tick of every use, oldest first. Only the latest use of a key still counts.
+    /// Chronological access log `(key, tick)` (oldest first); stale entries are skipped on eviction.
     uses: VecDeque<(u64, u64)>,
     tick: u64,
     size: usize,
@@ -15,7 +14,7 @@ pub(crate) struct Lru<V> {
 struct Entry<V> {
     value: V,
     size: usize,
-    /// The tick of its latest use.
+    /// Tick of the most recent access.
     used: u64,
 }
 
@@ -35,12 +34,12 @@ impl<V: Clone> Lru<V> {
         self.entries.len()
     }
 
-    /// The sizes of all values together.
+    /// Sum of sizes of all resident entries.
     pub(crate) fn size(&self) -> usize {
         self.size
     }
 
-    /// Whether there is a value for `key`, without using it.
+    /// Return whether `key` is resident without updating its recency.
     pub(crate) fn contains(&self, key: u64) -> bool {
         self.entries.contains_key(&key)
     }
@@ -55,8 +54,8 @@ impl<V: Clone> Lru<V> {
         Some(value)
     }
 
-    /// Keep `value` for `key`, then drop the values used longest ago until at most `most` are left, of at most
-    /// `most_size` together. A value larger than `most_size` is not kept.
+    /// Insert `value` under `key`, evicting least-recently-used entries until count `<= most` and
+    /// total size `<= most_size`. Entries with `size > most_size` are not cached.
     pub(crate) fn insert(
         &mut self,
         key: u64,
@@ -87,7 +86,7 @@ impl<V: Clone> Lru<V> {
         self.forget_old_uses();
     }
 
-    /// Drop the uses that no longer count once they are most of them.
+    /// Compact stale access-log entries once the log exceeds 4x the live entry count.
     fn forget_old_uses(&mut self) {
         if self.uses.len() > self.entries.len().saturating_mul(4).max(64) {
             let entries = &self.entries;

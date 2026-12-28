@@ -540,8 +540,7 @@ impl Branch {
         }
     }
 
-    /// Where basket `index` starts in the file and its size there, as the branch's tables say; `None`
-    /// when they do not reach that far.
+    /// Return `(seek, nbytes)` for basket `index` from the branch tables, or `None` if out of bounds.
     fn basket_record(&self, index: usize) -> Option<(i64, i32)> {
         Some((
             *self.basket_seek.get(index)?,
@@ -549,7 +548,7 @@ impl Branch {
         ))
     }
 
-    /// Where basket `index` starts in the file, and its size there.
+    /// Return `(seek, nbytes)` for basket `index`, returning an error if out of bounds or missing on disk.
     pub(crate) fn basket_span(&self, index: usize) -> Result<(u64, u64)> {
         match self.basket_record(index) {
             Some((seek, nbytes)) if seek > 0 && nbytes > 0 => Ok((seek as u64, nbytes as u64)),
@@ -560,7 +559,7 @@ impl Branch {
         }
     }
 
-    /// The error for an entry (-1: a basket) that no basket of the branch holds.
+    /// Build [`Error::NoBasket`] for an entry (or `-1` for a basket) missing from this branch.
     fn no_basket(&self, entry: i64) -> Error {
         Error::NoBasket {
             branch: self.name.clone(),
@@ -601,12 +600,12 @@ impl std::fmt::Debug for Basket {
 }
 
 impl Basket {
-    /// The first entry after the basket's.
+    /// Exclusive upper entry index of this basket (`first_entry + nev_buf`).
     pub(crate) fn end_entry(&self) -> i64 {
         self.first_entry.saturating_add(i64::from(self.nev_buf))
     }
 
-    /// Where the entries end in `data`; their offset table, if any, follows.
+    /// Byte offset in `data` where entry payloads end (and where any entry-offset table begins).
     pub(crate) fn border(&self) -> Result<usize> {
         let at = self.key.seek_key;
         let border = usize::try_from(self.last)
@@ -826,7 +825,7 @@ impl<S: ByteSource> RootFile<S> {
             .collect())
     }
 
-    /// `read_baskets` for baskets that lie in the file, none of them kept in its branch's record.
+    /// Read and inflate on-disk baskets (excluding baskets embedded inside the branch record).
     pub(crate) fn read_stored_baskets(&self, wanted: &[(&Branch, usize)]) -> Result<Vec<Basket>> {
         if wanted.is_empty() {
             return Ok(Vec::new());
@@ -936,7 +935,7 @@ pub struct BasketCache {
 /// Inflated bytes the basket cache of one file may hold.
 pub const MAX_BASKET_CACHE_BYTES: usize = 64 << 20;
 
-/// The baskets by position, with their inflated bytes for size.
+/// Resident baskets keyed by file offset, sized by inflated byte length.
 #[derive(Default)]
 struct BasketCacheInner {
     baskets: Lru<Arc<Basket>>,
@@ -1014,20 +1013,20 @@ impl BasketCache {
 struct Refs {
     classes: HashMap<u64, String>,
     leaves: HashMap<u64, Leaf>,
-    /// Filled when asked for.
+    /// Populated only when requested (used by raw-basket tree merging).
     extras: Option<TreeExtras>,
 }
 
-/// What a tree's record says beyond a [`Tree`]: what merging trees by their raw baskets needs.
+/// Additional `TTree` metadata beyond [`Tree`] required for raw-basket tree merging.
 #[derive(Default)]
 pub(crate) struct TreeExtras {
     pub saved_bytes: i64,
     pub flushed_bytes: i64,
-    /// Whether a branch keeps its baskets in another file (`TBranch::fFileName`).
+    /// True if any branch references external basket files (`TBranch::fFileName`).
     pub has_external_file: bool,
-    /// One for each branch of the tree, at any depth, a parent before its sub-branches.
+    /// Per-branch extra metadata in depth-first pre-order (parent before sub-branches).
     pub branches: Vec<BranchExtras>,
-    /// The stored ranges of the integer leaves by name, those of counters written inside other leaves included.
+    /// Stored integer leaf ranges keyed by leaf name (including counter leaves embedded inside counted leaves).
     pub leaf_ranges_by_name: HashMap<String, LeafRange>,
 }
 
@@ -1035,11 +1034,11 @@ pub(crate) struct TreeExtras {
 pub(crate) struct BranchExtras {
     /// `TBranchElement::fMaximum`.
     pub element_max: Option<i32>,
-    /// The stored ranges of the branch's integer leaves, by their place in `fLeaves`.
+    /// Stored integer leaf ranges indexed by leaf slot in `fLeaves`.
     pub leaf_ranges: HashMap<usize, LeafRange>,
 }
 
-/// `fMinimum` and `fMaximum` of an integer leaf.
+/// Stored `fMinimum` and `fMaximum` range of an integer leaf.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) struct LeafRange {
     pub unsigned: bool,
@@ -1048,7 +1047,7 @@ pub(crate) struct LeafRange {
 }
 
 impl LeafRange {
-    /// The bytes of one value of an integer leaf class, `None` for the classes without a range of integers.
+    /// Byte width of an integer leaf class, or `None` for leaf classes without an integer range.
     pub fn width(class: &str) -> Option<usize> {
         match class {
             "TLeafB" => Some(1),
@@ -1059,7 +1058,7 @@ impl LeafRange {
         }
     }
 
-    /// Read the range that follows the `TLeaf` base of a leaf of this class; `None` (and nothing read) if it has none.
+    /// Read the trailing `(fMinimum, fMaximum)` range for an integer leaf class; returns `Ok(None)` without advancing for other classes.
     pub fn read(c: &mut Cursor, class: &str, unsigned: bool) -> Result<Option<Self>> {
         let Some(width) = Self::width(class) else {
             return Ok(None);
@@ -1081,7 +1080,7 @@ impl LeafRange {
         }))
     }
 
-    /// The range holding both; `None` for a signed and an unsigned one.
+    /// Compute the union of two ranges, returning `None` if their signedness differs.
     pub fn union(self, other: Self) -> Option<Self> {
         (self.unsigned == other.unsigned).then_some(LeafRange {
             unsigned: self.unsigned,
@@ -1091,7 +1090,7 @@ impl LeafRange {
     }
 }
 
-/// Widen the ranges in `into` by those in `from`.
+/// Merge all ranges from `from` into `into`, widening existing entries.
 pub(crate) fn merge_leaf_ranges<K: Eq + std::hash::Hash>(
     into: &mut HashMap<K, LeafRange>,
     from: impl IntoIterator<Item = (K, LeafRange)>,
@@ -1191,8 +1190,7 @@ fn peek_unread_branch_name(c: &Cursor, end: usize) -> String {
     String::new()
 }
 
-/// Read a `TObjArray`, `read` called with each slot at the cursor; `version` is the only one accepted
-/// when given.
+/// Parse a `TObjArray`, invoking `read` for each element; if `version` is `Some`, require that exact version.
 fn object_array(
     c: &mut Cursor,
     version: Option<u16>,
@@ -1218,7 +1216,7 @@ fn object_array(
     Ok(())
 }
 
-/// An array written after a byte that is 0 when there is none.
+/// Read a ROOT `// [n]` pointer-flagged array (prefixed by a 0 byte when null).
 fn optional_array<T>(
     c: &mut Cursor,
     read: impl FnOnce(&mut Cursor) -> Result<Vec<T>>,
@@ -1287,7 +1285,7 @@ fn parse_branch(
             branch_version.version
         )));
     }
-    // Sub-branches come after it: this is the branch's place in depth-first order.
+    // Record this branch's depth-first pre-order index before parsing its sub-branches.
     let extras_at = refs.extras.as_mut().map_or(0, |extras| {
         extras.branches.push(BranchExtras::default());
         extras.branches.len() - 1
@@ -1427,8 +1425,8 @@ fn parse_leaf_array(c: &mut Cursor, refs: &mut Refs, branch: usize) -> Result<Ve
 }
 
 /// One leaf object (or a reference to one already read) at the cursor; `None`
-/// for a null, an unknown reference or an object that is not a `TLeaf*`. `place` is the branch and the slot of its
-/// `fLeaves` being read, `None` for the counter written inside another leaf.
+/// for a null pointer, unknown reference, or non-`TLeaf*` object. `place` identifies `(branch_idx, leaf_slot)`
+/// inside `fLeaves`, or `None` for a counter leaf streamed inside another leaf.
 fn read_leaf(
     c: &mut Cursor,
     refs: &mut Refs,
@@ -1614,7 +1612,7 @@ pub fn parse_tree(object: &[u8], origin: u64) -> Result<Tree> {
     parse_tree_record(object, origin, &mut Refs::default())
 }
 
-/// A tree, with what else its record says of it.
+/// Parse a `TTree` record along with its [`TreeExtras`] metadata.
 pub(crate) fn parse_tree_with_extras(object: &[u8], origin: u64) -> Result<(Tree, TreeExtras)> {
     let mut refs = Refs {
         extras: Some(TreeExtras::default()),

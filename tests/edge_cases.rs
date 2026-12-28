@@ -1,5 +1,5 @@
-//! Inputs at the edges of what files hold: weights that are not finite, trees and RNTuples without entries, directories
-//! as deep as they are merged and deeper, a directory inside itself, ranges of entries outside a tree.
+//! Edge-case integration tests: non-finite weights, zero-entry trees and RNTuples,
+//! maximum and over-limit directory nesting, cyclic directories, and out-of-range entry slices.
 
 use std::io::Cursor;
 
@@ -22,7 +22,7 @@ fn options() -> Options {
     options
 }
 
-/// A file with what `fill` writes into it.
+/// Create a ROOT file in memory populated by `fill`.
 fn file(fill: impl FnOnce(&mut FileWriter<Cursor<Vec<u8>>>)) -> File {
     let mut writer = FileWriter::new(Cursor::new(Vec::new()), "f.root", &options()).unwrap();
     fill(&mut writer);
@@ -45,7 +45,7 @@ fn axis(bins: usize) -> Axis {
     }
 }
 
-/// Bit patterns, with one for all NaNs: which NaN comes out of a sum is up to the processor.
+/// Map floats to bit patterns with a canonical NaN sentinel (exact NaN payload after summation is platform-dependent).
 fn bits(values: &[f64]) -> Vec<u64> {
     let bits = |value: &f64| if value.is_nan() { f64::NAN } else { *value }.to_bits();
     values.iter().map(bits).collect()
@@ -83,7 +83,7 @@ fn weights_that_are_not_finite_are_kept_and_add_up_as_floats_do() {
 
     let (merged, _) = merge(&files, true).unwrap();
     let sum = merged.histogram(merged.key("h").unwrap()).unwrap();
-    // The sums start from 0, which two -0 leave as it is (hadd starts from the first file, and writes -0).
+    // Accumulation starts at +0.0, so adding two -0.0 values yields +0.0 (whereas hadd starts from file 0 and keeps -0.0).
     let contents = [NAN, NAN, INF, NAN, 0.0, 1e-323];
     assert_eq!(bits(&sum.contents), bits(&contents));
     assert_eq!(bits(&sum.sumw2), bits(&[2.0, NAN, INF, 5.0, 0.0, INF]));
@@ -93,7 +93,7 @@ fn weights_that_are_not_finite_are_kept_and_add_up_as_floats_do() {
 #[test]
 fn projections_of_weights_that_are_not_finite_spoil_only_their_own_bins() {
     let mut h = Histogram::new_2d(HistogramClass::TH2D, "h", "", axis(3), axis(2));
-    // Cell (x, y) is x + 5 y: the flow bins are 0 and 4 along x, 0 and 3 along y.
+    // Global cell index for (x, y) is `x + 5 * y`; flow bins sit at x in {0, 4} and y in {0, 3}.
     h.contents = (0..20).map(f64::from).collect();
     h.contents[5 + 1] = NAN;
     h.contents[5 + 2] = INF;
@@ -266,7 +266,7 @@ fn entries_outside_a_tree_are_errors() {
     }
 }
 
-/// A file with an empty histogram `depth` directories down.
+/// Build a ROOT file containing an empty histogram nested `depth` directories deep.
 fn nested(depth: usize) -> (File, String) {
     let path = vec!["d"; depth].join("/");
     let h = Histogram::new(HistogramClass::TH1D, "h", "", axis(1));
@@ -292,7 +292,7 @@ fn a_directory_inside_itself_is_listed_without_end_nowhere() {
     let (f, _) = nested(2);
     let outer = f.key("d").unwrap().clone();
     let inner = f.key_at("d/d").unwrap();
-    // The inner directory's key now leads to the outer directory.
+    // Rewrite the inner directory key to point back to the outer directory.
     let list = f.read(0, f.header().end as usize).unwrap();
     let mut bytes = list.clone();
     let position = |key: &hep_root::file::Key| key.seek_key.to_be_bytes()[4..].to_vec();
@@ -346,7 +346,7 @@ fn every_codec_keeps_values_that_do_not_compress_and_empty_ones() {
         Compression::Lz4(4),
         Compression::Zstd(5),
     ];
-    // Values without a pattern, from a multiplicative generator.
+    // Deterministic pseudo-random test values from a multiplicative LCG.
     let mut state = 1u64;
     let noise: Vec<u64> = std::iter::repeat_with(|| {
         state = state.wrapping_mul(0x9e37_79b9_7f4a_7c15).rotate_left(31) ^ 0x5bd1;

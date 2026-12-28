@@ -2,8 +2,8 @@
 //! an error, quickly, with memory bounded by a small multiple of the buffer (the bound is in `src/members.rs`). The
 //! file sets both the infos and the bytes, so the infos here are made by hand.
 //!
-//! Then objects that refer to one another so often that following every reference would never end, real objects cut
-//! short, overwritten or read with damaged streamer infos, and weights, edges and scans that are not finite.
+//! Also covers reference-amplification / cyclic graphs, truncated or corrupted records,
+//! damaged streamer infos, and non-finite weights, bin edges, and scan points.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use hep_root::streamer_info::{stl, types, ElementKind, StreamerElement, StreamerInfo};
 use hep_root::{roofit, DataHistAxis, Error, LocalFile, RootFile};
 
-/// Keeps the size of the largest allocation of each thread.
+/// Tracks the largest single allocation made by each thread.
 struct Watched;
 
 thread_local!(static LARGEST: Cell<usize> = const { Cell::new(0) });
@@ -589,7 +589,7 @@ fn workspace_model_config_named_set_backref_amplification_is_bounded() {
     }
 }
 
-/// Runs `read` on a thread of its own and requires it to end within a minute (an unoptimised build), so that one that never ends fails here.
+/// Run `read` on a dedicated thread and fail if it does not finish within 60 s (catching infinite loops/blowups).
 fn ends<T: Send + 'static>(what: &str, read: impl FnOnce() -> T + Send + 'static) -> T {
     let (done, result) = mpsc::channel();
     std::thread::spawn(move || done.send(read()));
@@ -630,8 +630,8 @@ fn integer(name: &str) -> StreamerElement {
     element(ElementKind::BasicType, name, types::INT, "int")
 }
 
-/// `n` object pointers from displacement `at` on: one to the new object of `class` whose record `object` makes for
-/// the displacement it starts at, the others back to it.
+/// Emit `n` object pointers starting at buffer displacement `at`: the first writes a new object of `class`
+/// via `object`, and the remaining `n - 1` emit back-references to it.
 fn repeated(at: usize, n: u32, class: &str, object: impl FnOnce(usize) -> Vec<u8>) -> Vec<u8> {
     // The byte count, the tag of a new class and the class name.
     let mut out = wrap_ptr_new(class, &object(at + 4 + 4 + class.len() + 1));
@@ -641,8 +641,8 @@ fn repeated(at: usize, n: u32, class: &str, object: impl FnOnce(usize) -> Vec<u8
     out
 }
 
-/// A workspace without nodes whose `RooLinkedList` member `list` holds `n` times one dataset of `class`, whose
-/// record `dataset` makes for the displacement it starts at; and the infos of the workspace.
+/// Build a node-free `RooWorkspace` whose `RooLinkedList` member `list` contains `n` back-references to
+/// a single dataset of `class`, paired with the required `StreamerInfo` definitions.
 fn workspace_listing(
     list: &str,
     n: u32,
@@ -681,7 +681,7 @@ fn assert_over_budget<T: std::fmt::Debug>(result: hep_root::Result<T>, budget: &
 
 #[test]
 fn base_classes_shared_over_and_over_are_looked_into_once() {
-    // Each of 40 classes has the next one as a base class twice: 2^40 ways down from the first to the last.
+    // Chain of 40 classes where each inherits from the next twice (2^40 diamond paths).
     let mut infos = vec![set_of("vector<K0>")];
     for i in 0..40 {
         let next = format!("K{}", i + 1);
@@ -699,8 +699,8 @@ fn base_classes_shared_over_and_over_are_looked_into_once() {
     assert_over_budget(read, "bytes of memory per byte");
 }
 
-/// A `RooCompositeDataStore` record at displacement `at` with one component `n` times: another composite of the
-/// kind when there are any `below`, else a store of 3 entries.
+/// Build a `RooCompositeDataStore` record at displacement `at` referencing a single child component `n` times
+/// (recursing `below` levels deep down to a 3-entry leaf store).
 fn composite_store(at: usize, n: u32, below: u32) -> Vec<u8> {
     // The headers of the store and its map, the number of pairs and the first key.
     let first = at + 6 + 6 + 4 + 4;
@@ -745,7 +745,7 @@ fn composite_stores_sharing_their_components_are_not_followed_without_end() {
     let (infos, object) = workspace(5, 1);
     let w = roofit::parse_workspace(&infos, &object, 0).unwrap();
     assert_eq!(w.datasets[0].entries, Some(3 * 5 * 5));
-    // 200^7 ways to the store with the entries.
+    // 200^7 distinct paths to the leaf data store.
     let (infos, object) = workspace(200, 6);
     let read = ends("shared components", move || {
         roofit::parse_workspace(&infos, &object, 0)
@@ -755,9 +755,9 @@ fn composite_stores_sharing_their_components_are_not_followed_without_end() {
 
 #[test]
 fn categories_shared_by_many_datasets_are_not_counted_without_end() {
-    // `n` references to a histogram with `n` references to a category with `n` references to a state.
+    // `n` references to a histogram -> `n` references to a category -> `n` references to a state.
     let workspace = |n: u32| {
-        // The record of a container of `n` references to one object, which starts at `at`.
+        // Encode a container holding `n` back-references to one object starting at `at`.
         let container_of = |at: usize, class: &str, object: &dyn Fn(usize) -> Vec<u8>| {
             let mut body = n.to_be_bytes().to_vec();
             body.extend(repeated(at + 6 + 4, n, class, object));
@@ -810,7 +810,7 @@ fn categories_shared_by_many_datasets_are_not_counted_without_end() {
 
 #[test]
 fn objects_that_refer_to_themselves_are_refused_by_class() {
-    // A set in a set, holding itself: its position is the first pointer's, after two headers and a count.
+    // Self-referential RooArgSet pointing back to its own offset after two headers and a count.
     let reference = 6 + 6 + 4 + 2u32;
     let mut inner = 1u32.to_be_bytes().to_vec();
     inner.extend(reference.to_be_bytes());
@@ -854,7 +854,7 @@ fn objects_that_refer_to_themselves_are_refused_by_class() {
     }
 }
 
-/// An object of a test vector, with the streamer infos that reading it takes.
+/// Sample RooFit object loaded from a test vector together with its file's streamer infos.
 struct Sample {
     name: String,
     class: String,
@@ -891,7 +891,7 @@ impl Sample {
         }
     }
 
-    /// Reads a damaged object and requires every allocation to stay within what a buffer of its size may take.
+    /// Parse a corrupted object and assert that every single allocation stays within the buffer's memory budget.
     fn read_damaged(&self, infos: &[StreamerInfo], object: &[u8], damage: &str) {
         LARGEST.set(0);
         let _ = self.read_with(infos, object);
@@ -906,7 +906,7 @@ impl Sample {
     }
 }
 
-/// The RooFit objects of two test vectors of up to `longest` bytes.
+/// Collect all RooFit objects from the test vectors up to `longest` bytes.
 fn samples(longest: usize) -> Vec<Sample> {
     let mut samples = Vec::new();
     for file in ["roofit-6.34", "roofit_v06"] {
@@ -938,7 +938,7 @@ fn samples(longest: usize) -> Vec<Sample> {
     samples
 }
 
-/// Runs `check` on every sample, each on a thread of its own.
+/// Run `check` against every sample on a dedicated thread with a timeout.
 fn check_samples(longest: usize, check: impl Fn(&Sample) + Sync) {
     let samples = samples(longest);
     assert!(samples.len() >= 10, "{} samples", samples.len());
@@ -1091,7 +1091,7 @@ fn a_fit_result_without_one_of_its_members_names_it() {
         null("_GC", "TVectorT<double>"),
         (history, record(9, &0u32.to_be_bytes())),
     ];
-    // The fit result with only the members `kept`, in a record of version `version`.
+    // Build a synthetic fit result record at `version` containing only the members in `kept`.
     let read = |version: i32, kept: &dyn Fn(&str) -> bool| {
         let mut elements = vec![base("TNamed", types::TNAMED)];
         let mut body = tnamed_bytes("fit", "a fit");
@@ -1132,7 +1132,7 @@ fn a_fit_result_without_one_of_its_members_names_it() {
     }
 }
 
-/// Where the big-endian doubles `values` follow one another in `object`.
+/// Find the byte offset of consecutive big-endian `f64` `values` inside `object`.
 fn find(object: &[u8], values: &[f64]) -> usize {
     let bytes: Vec<u8> = values.iter().flat_map(|x| x.to_be_bytes()).collect();
     let mut places = object.windows(bytes.len());

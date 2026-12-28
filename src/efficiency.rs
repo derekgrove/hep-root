@@ -43,7 +43,7 @@ use crate::streamed::{
     Pointer,
 };
 
-/// `TEfficiency::EStatOption`, in its order: how ROOT computes the confidence interval.
+/// `TEfficiency::EStatOption` variants in ROOT's enum order, controlling confidence-interval calculation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EfficiencyStatistic {
     /// `kFCP`: Clopper-Pearson (ROOT's default).
@@ -229,7 +229,7 @@ pub fn clopper_pearson(total: f64, passed: f64, level: f64) -> (f64, f64) {
     (low, up)
 }
 
-/// `centre` minus and plus `delta`, clipped to [0, 1].
+/// Return `[center - delta, center + delta]` clamped to `[0, 1]`.
 fn clipped(centre: f64, delta: f64) -> (f64, f64) {
     let (low, up) = (centre - delta, centre + delta);
     (
@@ -321,8 +321,8 @@ fn acceptance(rho: f64, n: i32, alpha: f64) -> (i32, i32) {
     (low, high)
 }
 
-/// Halves [0, 1] until it is narrower than 1e-9, going on in the upper half where `edge_is_above` the middle; the edge
-/// is the last middle.
+/// Bisect `[0, 1]` until width `< 1e-9`, stepping into the upper half whenever `edge_is_above(mid)` is true;
+/// returns the final midpoint.
 fn halve(mut edge_is_above: impl FnMut(f64) -> bool) -> f64 {
     let (mut low, mut high, mut middle) = (0.0, 1.0, 0.0);
     while f64::abs(high - low) > 1e-9 {

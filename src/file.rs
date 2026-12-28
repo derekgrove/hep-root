@@ -74,7 +74,7 @@ impl Key {
         (self.nbytes as u64) < self.key_len as u64 + self.obj_len as u64
     }
 
-    /// The error of reading this key's object, naming the key.
+    /// Attach `key`'s class and name to an object-reading error.
     pub(crate) fn error(&self, error: Error) -> Error {
         error.within(format_args!("{} {}", self.class_name, self.name))
     }
@@ -146,7 +146,7 @@ impl Deref for SpanBytes {
     }
 }
 
-/// How far apart two spans are read as one: one more read costs about what 8 kB more of one does, from the page cache.
+/// Maximum gap between adjacent spans coalesced into a single read (tuned so one extra read costs roughly 8 KiB).
 pub(crate) const READ_GAP: u64 = 8 * 1024;
 
 /// Read byte spans `(offset, length)` from `source`, joining spans at most `gap` bytes apart into ranges of at most
@@ -212,8 +212,7 @@ const MAX_CACHED_DIR_KEYS: usize = 200_000;
 /// Maximum number of subdirectories kept in the per-file directory cache (bounds empty directories).
 const MAX_CACHED_DIRS: usize = 4_096;
 
-/// The name and cycle of a key as `"name"` (the highest cycle, given as `None`) or `"name;cycle"` (a positive `u16`
-/// in digits alone).
+/// Parse a key selector as `"name"` (latest cycle, `None`) or `"name;cycle"` (positive `u16` digits).
 fn parse_key_query(spec: &str) -> Result<(&str, Option<u16>)> {
     let Some((name, cycle)) = spec.rsplit_once(';') else {
         return Ok((spec, None));
@@ -225,11 +224,11 @@ fn parse_key_query(spec: &str) -> Result<(&str, Option<u16>)> {
     }
 }
 
-/// The keys of one name in a directory.
+/// All cycles of a single key name inside a directory.
 struct SameName {
-    /// Where its highest cycle is in [`DirIndex::latest_order`].
+    /// Index of the highest cycle in [`DirIndex::latest_order`].
     order_pos: usize,
-    /// The key of each cycle, when there is more than one.
+    /// Map from cycle number to key index when more than one cycle exists.
     cycles: Option<HashMap<u16, usize>>,
 }
 
@@ -356,7 +355,7 @@ pub fn is_tree(class: &str) -> bool {
     matches!(class, "TTree" | "TNtuple" | "TNtupleD")
 }
 
-/// The names in a path, without the empty ones that leading, trailing and repeated `/` make.
+/// Split a ROOT directory path into non-empty path segments, ignoring leading, trailing, and repeated `/`.
 fn path_parts(path: &str) -> Vec<&str> {
     path.split('/').filter(|part| !part.is_empty()).collect()
 }
@@ -365,7 +364,7 @@ fn is_directory(key: &Key) -> bool {
     key.class_name.starts_with("TDirectory")
 }
 
-/// Refuses a key that is not a tree's; `path` is what it was asked for as.
+/// Verify that `key` is a `TTree` (or `TNtuple`/`TNtupleD`), naming `path` in errors.
 fn check_tree(key: &Key, path: &str) -> Result<()> {
     if is_tree(&key.class_name) {
         return Ok(());
@@ -376,7 +375,7 @@ fn check_tree(key: &Key, path: &str) -> Result<()> {
     )))
 }
 
-/// The value in `cell`, made the first time (by whichever thread is first, when several are).
+/// Lazily initialize `cell` on first access (if multiple threads race, one result is kept).
 fn cached<T>(cell: &OnceLock<Arc<T>>, make: impl FnOnce() -> Result<T>) -> Result<Arc<T>> {
     if let Some(value) = cell.get() {
         return Ok(Arc::clone(value));
@@ -392,13 +391,13 @@ fn tree_from_object(key: &Key, object: &[u8], origin: u64) -> Result<Tree> {
     parse_tree(record, origin)
 }
 
-/// The tree behind `key` from the key's on-disk bytes.
+/// Parse a `Tree` from its raw on-disk object bytes.
 fn tree_from_raw(key: &Key, raw: &[u8]) -> Result<Tree> {
     let (object, origin) = object_from_raw(key, raw)?;
     tree_from_object(key, &object, origin)
 }
 
-/// The TTree record in the object bytes of a tree of this class, and its origin.
+/// Extract the `TTree` sub-record and its byte origin from a `TTree`, `TNtuple`, or `TNtupleD` object.
 pub(crate) fn tree_record<'a>(
     class: &str,
     object: &'a [u8],
@@ -436,8 +435,8 @@ pub fn latest_cycles(keys: &[Key]) -> Vec<&Key> {
     out
 }
 
-/// The object read for a listing, which skips the ones whose contents are bad (`None`) but stops on errors of the
-/// source itself.
+/// Unwrap an object read for directory listings, skipping corrupt/unsupported payloads (`Ok(None)`)
+/// while propagating I/O and source errors.
 fn readable<T>(object: Result<T>) -> Result<Option<T>> {
     match object {
         Ok(object) => Ok(Some(object)),
@@ -755,7 +754,7 @@ impl<S: ByteSource> RootFile<S> {
         Ok(self.keep_directory(key.seek_key, keys))
     }
 
-    /// The listing of the directory behind the key at `seek_key`, kept for the next time.
+    /// Load and cache the [`DirListing`] for the subdirectory whose key starts at `seek_key`.
     fn keep_directory(&self, seek_key: u64, keys: Vec<Key>) -> Arc<DirListing> {
         let size = keys.len();
         let listing = Arc::new(DirListing::new(keys));
@@ -769,8 +768,8 @@ impl<S: ByteSource> RootFile<S> {
         listing
     }
 
-    /// The directory that the names `dirs` lead to from `current` (`None` for the top directory), as part of the path
-    /// `shown`.
+    /// Walk subdirectory segments `dirs` starting from `current` (`None` for the top directory),
+    /// using `shown` in error messages.
     fn walk(
         &self,
         mut current: Option<Arc<DirListing>>,
@@ -1043,7 +1042,7 @@ impl<'a, S: ByteSource> DirHandle<'a, S> {
         key.ok_or_else(|| Error::KeyNotFound(self.path_of(name)))
     }
 
-    /// The path from the top directory of `name` in this one.
+    /// Full path from the root directory to child `name` inside this directory.
     fn path_of(&self, name: &str) -> String {
         if self.path.is_empty() {
             name.to_string()

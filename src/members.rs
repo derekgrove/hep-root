@@ -206,8 +206,7 @@ impl std::fmt::Display for Name {
     }
 }
 
-/// The parts of a value or object still to be dropped. They are moved here and dropped one level at a time, so
-/// tearing down a deeply nested object graph never overflows a small caller stack.
+/// Iterative drop worklist for deeply nested [`Value`] and [`Object`] trees, avoiding stack overflow on teardown.
 #[derive(Default)]
 struct Teardown {
     values: Vec<Value>,
@@ -215,7 +214,7 @@ struct Teardown {
 }
 
 impl Teardown {
-    /// Keeps the values that hold others; the rest are dropped here.
+    /// Push nested container/object values onto the worklist and drop leaf values immediately.
     fn values(&mut self, values: impl Iterator<Item = Value>) {
         self.values.extend(values.filter(|value| match value {
             Value::Array(items) => !items.is_empty(),
@@ -248,7 +247,7 @@ impl Teardown {
 
 impl Drop for Value {
     fn drop(&mut self) {
-        // An object inside empties itself when it is dropped next.
+        // Embedded objects drain themselves onto the worklist when dropped.
         if let Value::Array(items) = self {
             if !items.is_empty() {
                 let mut parts = Teardown::default();
@@ -325,7 +324,7 @@ impl StreamedObject {
     }
 }
 
-/// Reads one top-level object of `class` (normalised for `read`) out of `bytes`.
+/// Parse one top-level object of `class` (normalizing the class name for `read`) from `bytes`.
 pub(crate) fn parse_with(
     table: &StreamerTable,
     class: &str,
@@ -349,7 +348,7 @@ pub(crate) fn parse_with(
     })
 }
 
-/// Refuses bytes left over after an entry's `what`.
+/// Return `Error::Format` if trailing bytes remain after reading an entry's `what`.
 fn no_trailing_bytes(c: &Cursor, class: &str, what: &str) -> Result<()> {
     if c.at_end() {
         return Ok(());
@@ -465,13 +464,13 @@ impl Object {
         }
     }
 
-    /// The object with one more base class.
+    /// Append a base class object and return `self`.
     pub(crate) fn with_base(mut self, base: Object) -> Object {
         self.bases.push(base);
         self
     }
 
-    /// The object with one more member.
+    /// Append a named member and return `self`.
     pub(crate) fn with(mut self, name: &str, value: Value) -> Object {
         self.members.push((name.into(), value));
         self
@@ -632,12 +631,12 @@ pub struct StreamerTable {
     classes: HashMap<Name, Layouts>,
 }
 
-/// The streamer infos of one class: their places in `StreamerTable::list`.
+/// Indices into [`StreamerTable::list`] for all `TStreamerInfo` records of one class.
 #[derive(Default)]
 struct Layouts {
     by_version: HashMap<i32, usize>,
     by_checksum: HashMap<u32, usize>,
-    /// Whether one of them has a version other than 0, as the infos of a class with a `ClassDef` do.
+    /// Whether any recorded `StreamerInfo` for this class has a non-zero version (indicating `ClassDef`).
     versioned: bool,
 }
 
@@ -746,8 +745,7 @@ impl StreamerTable {
         order.into_iter().map(|i| &self.list[i]).collect()
     }
 
-    /// The element at the end of the member path `path` from `info`, looked for in its base classes too and, with
-    /// `embedded`, inside its embedded objects.
+    /// Resolve dotted member `path` starting from `info`, traversing base classes and (when `embedded` is true) embedded structs.
     fn find_member<'a>(
         &'a self,
         info: &'a Info,
@@ -846,7 +844,7 @@ impl StreamerTable {
         Some(&self.list[i])
     }
 
-    /// The info of `class` with `checksum` or, without one, of `version`.
+    /// Look up `class`'s `StreamerInfo` by `checksum` if given, otherwise by `version`.
     fn find(&self, class: &str, version: i32, checksum: Option<u32>) -> Option<&Info> {
         match checksum {
             Some(checksum) => self.at_checksum(class, checksum),
@@ -855,7 +853,7 @@ impl StreamerTable {
     }
 }
 
-/// The classes on the current path of a member lookup, and how many were looked into in all.
+/// Cycle-detection path and step counter for [`StreamerTable::find_member`].
 #[derive(Default)]
 struct Search<'a> {
     visited: Vec<(&'a str, i32)>,
@@ -882,7 +880,7 @@ pub(crate) fn normalise(name: &str) -> String {
     out
 }
 
-/// The basic type codes with the C++ names of each; the first is the one ROOT uses in the names it makes.
+/// Basic ROOT type codes paired with their C++ aliases (canonical ROOT name listed first).
 const BASIC_NAMES: &[(i32, &[&str])] = &[
     (types::BOOL, &["bool", "Bool_t"]),
     (types::CHAR, &["char", "Char_t"]),
@@ -907,7 +905,7 @@ fn basic_code(name: &str) -> Option<i32> {
     Some(names.find(|(_, names)| names.contains(&name))?.0)
 }
 
-/// The containers this reader reads.
+/// Supported STL container categories.
 const CONTAINERS: &[(i32, &str)] = &[
     (stl::VECTOR, "vector"),
     (stl::LIST, "list"),
@@ -922,7 +920,7 @@ const CONTAINERS: &[(i32, &str)] = &[
     (stl::UNORDERED_MULTIMAP, "unordered_multimap"),
 ];
 
-/// The container kind of a template name, for the containers this reader reads.
+/// Map an STL template name to its [`Container`] category, if supported.
 fn stl_kind(name: &str) -> Option<i32> {
     let outer = &name[..name.find('<')?];
     Some(CONTAINERS.iter().find(|(_, name)| *name == outer)?.0)
@@ -975,7 +973,7 @@ impl std::fmt::Display for Type {
 }
 
 impl Type {
-    /// The normalised value class of a container (see `value_class`).
+    /// Normalized value class name of this container (see [`value_class`]).
     fn item_class(&self) -> Option<String> {
         match self {
             Type::Stl { kind, args } => Some(normalise(&value_class(*kind, args)?)),
@@ -984,7 +982,7 @@ impl Type {
     }
 }
 
-/// The name of a container's value class: the element class of a sequence, `pair<K,V>` of a map.
+/// Value class name of a container (element class for sequences, `pair<K,V>` for maps).
 fn value_class(kind: i32, args: &[Type]) -> Option<String> {
     match args {
         [key, value] if is_map(kind) => Some(format!("pair<{key},{value}>")),
@@ -1136,11 +1134,11 @@ pub(crate) struct Reader<'i> {
     budget: usize,
 }
 
-/// How a class with a `Streamer` written by hand is read, its version header included.
+/// Function pointer signature for hand-written class `Streamer` readers (including version header).
 pub(crate) type Streamer = fn(&mut Reader, &mut Cursor, &str) -> Result<Object>;
 
-/// An object being read from its streamer info, and the counter members read so far in it and its bases, for
-/// the arrays counted by them.
+/// In-progress object being deserialized from its `StreamerInfo`, tracking integer counter members
+/// in itself and its bases for counted-array sizing.
 struct Partial {
     object: Object,
     counters: Vec<(Name, i64)>,
@@ -1159,7 +1157,7 @@ impl Partial {
         self.object.bases.push(base);
     }
 
-    /// The counters a base class read.
+    /// Merge counter members read from a base class into this builder.
     fn count(&mut self, base: &Object) {
         for b in &base.bases {
             self.count(b);
@@ -1172,7 +1170,7 @@ impl Partial {
     }
 
     fn member(&mut self, el: &Element, value: Value) {
-        // `UInt_t` bits (`kBits`) are the one integer type ROOT never counts by.
+        // `UInt_t` bitfields (`kBits`) are the only integer type ROOT never uses as an array counter.
         if el.e.type_code != types::BITS {
             if let Some(n) = counter_value(&value) {
                 self.counters.push((el.name.clone(), n));
@@ -1181,7 +1179,7 @@ impl Partial {
         self.object.members.push((el.name.clone(), value));
     }
 
-    /// The count of the counted array `el`.
+    /// Look up the element count for counted array `el` from previously read integer counters.
     fn counter(&self, c: &Cursor, el: &Element) -> Result<usize> {
         let what = &el.what;
         let name = el.e.counter.as_ref().map_or("", |k| k.name.as_str());
@@ -1201,7 +1199,7 @@ impl Partial {
 const BUDGET_PER_BYTE: usize = 64;
 const BUDGET_FLOOR: usize = 1 << 20;
 
-/// The memory that may be made from `len` bytes of a file.
+/// Compute the allocation budget (in bytes) permitted for a buffer of length `len`.
 pub(crate) fn memory_budget(len: usize) -> usize {
     len.saturating_mul(BUDGET_PER_BYTE)
         .saturating_add(BUDGET_FLOOR)
@@ -1214,7 +1212,7 @@ const OBJECT: usize = std::mem::size_of::<Object>();
 const MEMBER: usize = std::mem::size_of::<(Name, Value)>();
 const VALUE: usize = std::mem::size_of::<Value>();
 
-/// Refuses `n` things, named `what`, of at least `size` bytes each when fewer bytes are left.
+/// Reject a declared count of `n` items (each at least `size` bytes on disk) when fewer bytes remain in `c`.
 pub(crate) fn fits(c: &Cursor, n: usize, size: usize, what: impl std::fmt::Display) -> Result<()> {
     let left = c.remaining();
     if n > left / size {
@@ -1223,7 +1221,7 @@ pub(crate) fn fits(c: &Cursor, n: usize, size: usize, what: impl std::fmt::Displ
     Ok(())
 }
 
-/// Refuses a version of `class` older than the first whose layout is its streamer info's.
+/// Reject a `class` version older than the earliest version whose wire layout matches its `StreamerInfo`.
 fn check_layout(class: &str, version: i32) -> Result<()> {
     match CLASS_BUFFER_FROM.iter().find(|(name, _)| *name == class) {
         Some((_, from)) if version < *from => Err(Error::Unsupported(format!(
@@ -1277,7 +1275,7 @@ impl<'i> Reader<'i> {
         self.charge(c, n.saturating_mul(size))
     }
 
-    /// Makes room for an object references name by the buffer position `position`; returns its index in `objects`.
+    /// Reserve an object-table slot for buffer offset `position` so back-references resolve to it; returns the slot index.
     fn register(&mut self, position: u64) -> usize {
         let index = self.objects.len();
         self.objects.push(None);
@@ -1447,12 +1445,12 @@ impl<'i> Reader<'i> {
         Ok(Value::Pointer(index))
     }
 
-    /// An object of `class` streamed in place by its class's `Streamer`, version header included.
+    /// Read an embedded object of `class` in place via its `Streamer` (including version header).
     pub fn class(&mut self, c: &mut Cursor, class: &str) -> Result<Object> {
         self.object(c, class, true)
     }
 
-    /// The same as a member's value.
+    /// Read an embedded object of `class` and wrap it in [`Value::Object`].
     pub fn class_value(&mut self, c: &mut Cursor, class: &str) -> Result<Value> {
         Ok(Value::Object(Box::new(self.class(c, class)?)))
     }
@@ -1472,15 +1470,15 @@ impl<'i> Reader<'i> {
         self.members(c, class, version, checksum, end)
     }
 
-    /// A version header with its byte count, and the checksum that may follow the version.
+    /// Read a ROOT version header with its byte count and optional checksum.
     pub fn version(&mut self, c: &mut Cursor, class: &str) -> Result<(i32, Option<u32>, usize)> {
         let (version, end) = counted_version(c, class)?;
         let version = version as i16 as i32;
         Ok((version, self.checksum(c, class, version)?, end))
     }
 
-    /// The checksum after a version of 0 for a class without a `ClassDef` (one whose streamer infos have a version
-    /// other than 0, as `TBufferFile::ReadVersion` decides).
+    /// Read the 4-byte checksum emitted after version `0` for classes without `ClassDef`
+    /// (matching `TBufferFile::ReadVersion`, which checks whether any `StreamerInfo` has version != 0).
     fn checksum(&self, c: &mut Cursor, class: &str, version: i32) -> Result<Option<u32>> {
         if version > 0 {
             return Ok(None);
@@ -1512,7 +1510,7 @@ impl<'i> Reader<'i> {
         Ok(object)
     }
 
-    /// The bases and members `info` lists.
+    /// Read all base classes and member elements described by `info`.
     fn elements(&mut self, c: &mut Cursor, info: &Info) -> Result<Object> {
         let mut read = Partial::new(info);
         for el in &info.elements {
@@ -1536,8 +1534,8 @@ impl<'i> Reader<'i> {
         }
     }
 
-    /// One member of the object `of`, of type `t` (the element's own, or the type of one item of an array of
-    /// objects), as `TStreamerInfo::ReadBuffer` reads it.
+    /// Read one member element of `of` with type code `t` (the element's own or the element type of an array),
+    /// matching `TStreamerInfo::ReadBuffer`.
     fn member(&mut self, c: &mut Cursor, el: &Element, t: i32, of: &Partial) -> Result<Value> {
         use types::*;
         let e = &el.e;
@@ -1660,7 +1658,7 @@ impl<'i> Reader<'i> {
     fn stl_member(&mut self, c: &mut Cursor, el: &Element) -> Result<Value> {
         let what = &el.what;
         match &el.ty {
-            // Parsing the type name again gives the reason it has no type.
+            // Re-parse the type name to produce the specific unsupported-type error.
             None => Err(parse_type(el.e.type_name.trim_end_matches('*'))
                 .err()
                 .unwrap_or_else(|| container_type(what, el))),
@@ -1690,7 +1688,7 @@ impl<'i> Reader<'i> {
         })
     }
 
-    /// The elements of a container streamed member-wise, whose record ends at `end`.
+    /// Read elements of a member-wise streamed container up to byte offset `end`.
     fn member_wise(
         &mut self,
         c: &mut Cursor,
@@ -1703,9 +1701,8 @@ impl<'i> Reader<'i> {
             Error::Unsupported(format!("{what}: member-wise container of {args:?}"))
         })?;
         let class = normalise(&class);
-        // As `TBufferFile::ReadVersionForMemberWise` reads it: an optional 4-byte byte count flagged by
-        // `kByteCountVMask`, then the signed 16-bit version. A negative version is refused rather than misread as
-        // one with a checksum after it.
+        // Match `TBufferFile::ReadVersionForMemberWise`: optional `kByteCountVMask` byte count, then signed
+        // 16-bit version. Reject negative versions rather than misinterpreting them as checksum-flagged.
         const BYTE_COUNT_VMASK: u16 = 0x4000;
         let mut version = c.u16()?;
         if version & 0xC000 == BYTE_COUNT_VMASK {
@@ -1726,7 +1723,7 @@ impl<'i> Reader<'i> {
         let checksum = self.checksum(c, &class, version)?;
         let n = count(c, what)?;
         if n == 0 {
-            // ROOT needs no streamer info of the value class for an empty container, and may not have written one.
+            // ROOT omits the value class's StreamerInfo for empty containers.
             return Ok(Value::Array(Vec::new()));
         }
         let made;
@@ -1745,7 +1742,7 @@ impl<'i> Reader<'i> {
         };
         let plan = self.member_wise_plan(c, info, what, 0, &mut HashMap::new())?;
         if !plan.reads_bytes {
-            // ROOT would make `n` objects without reading a byte.
+            // Refuse zero-byte element layouts that would instantiate `n` objects without reading any input bytes.
             return Err(Error::Unsupported(format!(
                 "{what}: member-wise container of {class}, which has no members"
             )));
@@ -1760,7 +1757,7 @@ impl<'i> Reader<'i> {
         Ok(Value::Array(objects.map(Value::Object).collect()))
     }
 
-    /// The info of the base class `el`, for the bases read with the members of an element of a member-wise container.
+    /// Resolve the `StreamerInfo` for base class `el` when flattening a member-wise container element.
     fn base_info(&self, el: &Element) -> Result<&'i Info> {
         let class = el.class.as_str();
         let version = el.e.base_version.unwrap_or(0);
@@ -1781,9 +1778,9 @@ impl<'i> Reader<'i> {
         .ok_or_else(|| no_info(class, version))
     }
 
-    /// Checks the layout of a member-wise container's value class, its base classes included, before anything is
-    /// made for its elements, and works out what each of them takes. `depth` is how many classes `info` is a base
-    /// of on the way here, and `plans` has the classes met so far, `None` for those still being looked into.
+    /// Validate a member-wise container element's class hierarchy (detecting cycles and excessive base depth)
+    /// and precompute its per-element memory cost before allocating elements. `plans` memoizes visited
+    /// `(class, version)` keys (`None` while actively on the recursion stack).
     fn member_wise_plan<'a>(
         &'a self,
         c: &Cursor,
@@ -1981,8 +1978,7 @@ impl<'i> Reader<'i> {
         Ok(Value::Array(out))
     }
 
-    /// A record of `class` whose `Streamer` is written by hand: its version header with one of `versions`, then
-    /// what `read` adds to the object, up to the byte count.
+    /// Read a hand-written `class` record: validate its version against `versions`, invoke `read`, and verify the byte count.
     pub fn record(
         &mut self,
         c: &mut Cursor,
@@ -2026,7 +2022,7 @@ impl<'i> Reader<'i> {
         })
     }
 
-    /// The start of a `TCollection`: its `TObject` (from version 3) and `fName` (from 2), then the size.
+    /// Read a `TCollection` header (`TObject` for v3+, `fName` for v2+, and element count `fSize`).
     fn collection(&mut self, c: &mut Cursor, mut object: Object) -> Result<(Object, usize)> {
         if object.version > 2 {
             object = object.with_base(self.tobject(c)?);
@@ -2234,7 +2230,7 @@ impl<'i> Reader<'i> {
     }
 }
 
-/// How a class whose `Streamer` ROOT always writes by hand is read.
+/// Look up the custom reader for a core ROOT class that always uses a hand-written `Streamer`.
 fn handwritten(class: &str) -> Option<Streamer> {
     Some(match class {
         "TObject" => |r, c, _| r.tobject(c),
@@ -2260,19 +2256,19 @@ fn handwritten(class: &str) -> Option<Streamer> {
     })
 }
 
-/// What each element of a member-wise container of one class takes, its base classes included.
+/// Precomputed layout cost for one element of a member-wise container (including flattened bases).
 #[derive(Clone, Copy, PartialEq)]
 struct ItemPlan {
-    /// How deep its base classes are nested, itself included.
+    /// Total base-class nesting depth, including this class.
     levels: usize,
-    /// The bytes of its objects and members in memory.
+    /// Estimated heap memory in bytes for objects and members of one element.
     memory: usize,
-    /// Whether it has anything that is read from the buffer.
+    /// Whether deserializing one element consumes at least one byte from the buffer.
     reads_bytes: bool,
 }
 
 impl ItemPlan {
-    /// A part read as a whole into `objects` objects and `members` members.
+    /// Create a leaf plan representing a part read directly into `objects` objects and `members` members.
     fn read(objects: usize, members: usize) -> ItemPlan {
         ItemPlan {
             levels: 0,
@@ -2286,7 +2282,7 @@ fn container_type(what: &str, el: &Element) -> Error {
     Error::Unsupported(format!("{what}: container of type {}", el.e.type_name))
 }
 
-/// How ROOT stores a floating-point member of type `code` other than a `double`: `title` may give a range.
+/// Determine on-disk floating-point encoding for non-`double` type `code` (`title` may encode `[min, max, nbits]`).
 fn float_pack(code: i32, title: &str) -> Result<FloatPack> {
     match code {
         types::DOUBLE32 | types::FLOAT16 => FloatPack::from_title(title, code == types::FLOAT16),
@@ -2294,7 +2290,7 @@ fn float_pack(code: i32, title: &str) -> Result<FloatPack> {
     }
 }
 
-/// A floating-point value of type `code` stored as `pack`; a `Float16_t` is a `float` in memory.
+/// Decode one floating-point value of type `code` using `pack` (`Float16_t` decodes to `f32`, `Double32_t` to `f64`).
 fn packed(c: &mut Cursor, pack: FloatPack, code: i32) -> Result<f64> {
     let value = pack.decode_f64(c.bytes(pack.wire_size())?)?;
     Ok(if code == types::FLOAT16 {
@@ -2355,12 +2351,12 @@ fn pair_info(args: &[Type]) -> Option<Info> {
     }))
 }
 
-/// Whether a type code is a fixed-length array of a basic type (`kOffsetL` plus the type).
+/// Return whether type code `t` represents a fixed-length array of a basic type (`kOffsetL + basic_code`).
 fn is_fixed_array(t: i32) -> bool {
     types::OFFSET_L < t && t < types::OFFSET_P
 }
 
-/// The count an integer member gives the arrays counted by it.
+/// Extract a non-negative array element count from an integer member [`Value`].
 fn counter_value(value: &Value) -> Option<i64> {
     match value {
         Value::Int(n) => Some(*n),

@@ -1541,7 +1541,7 @@ fn cli_merge_and_to_rntuple_threshold_filters_skip_and_inherit_compression() {
 // Unusual directories, arguments and nested values
 // ---------------------------------------------------------------------------
 
-/// Replace the one occurrence of `old` in `data`.
+/// Replace the single occurrence of `old` in `data` with `new`.
 fn replace_bytes(data: &mut [u8], old: &[u8], new: &[u8]) {
     assert_eq!(old.len(), new.len());
     let found: Vec<usize> = (0..=data.len() - old.len())
@@ -1577,12 +1577,11 @@ fn a_directory_that_contains_itself_is_listed_once() {
     writer.mkdir("outer/inner/last").unwrap();
     writer.finish().unwrap();
 
-    // Make the key list of `outer/inner` that of `outer`, which holds `inner` itself.
+    // Point `outer/inner`'s key list to `outer`'s key list, creating a directory cycle.
     let root = RootFile::open(LocalFile::open(&file).unwrap()).unwrap();
     let key_list = |path: &str| {
-        // A directory record holds a version (2 bytes), two dates (4 each), the size of the key
-        // list, the size of the name, the positions of the directory and of its parent, and the
-        // position of the key list (4 each).
+        // Directory record layout: version (2B), ctime/mtime (4B each), nbytes_keys (4B),
+        // nbytes_name (4B), seek_dir (4B), seek_parent (4B), seek_keys (4B).
         let key = root.key_at(path).unwrap();
         let record = key.seek_key as usize + key.key_len as usize;
         (record + 10..record + 14, record + 26..record + 30)
@@ -1650,8 +1649,8 @@ fn diff_compares_nested_vector_and_string_vector_values() {
         values.iter().flat_map(|v| v.to_be_bytes()).collect()
     }
 
-    // Bytes of the uncompressed baskets, what to make of them, the difference that is reported, and
-    // the exit code with a tolerance, which applies to nested floating-point values only.
+    // Uncompressed basket bytes, branch descriptor, expected diff description, and exit code
+    // under `--tol` (tolerance applies to floating-point values only).
     let cases = [
         (
             floats(&[1.5, -2.25]),

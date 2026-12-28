@@ -77,7 +77,7 @@ pub struct Parameter {
     pub bits: u32,
 }
 
-/// The type of the value of a `TParameter<T>` of a basic type.
+/// Map a primitive `TParameter<T>` class name to its value type.
 fn parameter_kind(class: &str) -> Option<Kind> {
     let class = normalise(class);
     basic(class.strip_prefix("TParameter<")?.strip_suffix('>')?.trim())
@@ -172,7 +172,7 @@ pub struct Vector {
     pub values: Vec<f64>,
 }
 
-/// The element type of a vector class.
+/// Return the scalar element kind of a `TVectorT<T>` class name.
 fn vector_kind(class: &str) -> Option<Kind> {
     match normalise(class).as_str() {
         "TVectorT<double>" | "TVectorD" => Some(Kind::F64),
@@ -186,7 +186,7 @@ pub fn is_vector(class: &str) -> bool {
     vector_kind(class).is_some()
 }
 
-/// `fElements` of a vector or matrix of `class`: a byte that is 0 when there are none, then `n` elements.
+/// Read `fElements` of a ROOT vector or matrix: a presence flag byte (0 if empty), followed by `n` elements.
 fn elements(c: &mut Cursor, class: &str, kind: Kind, n: usize) -> Result<Vec<f64>> {
     let what = format!("{class}::fElements");
     if c.u8()? != 0 {
@@ -245,7 +245,7 @@ impl Matrix {
     }
 }
 
-/// The element type of a matrix class, and whether the matrix is symmetric.
+/// Return `(element_kind, is_symmetric)` for a `TMatrixT` / `TMatrixTSym` class name.
 fn matrix_kind(class: &str) -> Option<(Kind, bool)> {
     match normalise(class).as_str() {
         "TMatrixT<double>" | "TMatrixD" => Some((Kind::F64, false)),
@@ -261,7 +261,7 @@ pub fn is_matrix(class: &str) -> bool {
     matrix_kind(class).is_some()
 }
 
-/// The `TMatrixTBase` record of a matrix of `class`: the matrix without its values.
+/// Parse the `TMatrixTBase` header (dimensions and layout) without reading element values.
 fn matrix_base(c: &mut Cursor, class: &str, kind: Kind, symmetric: bool) -> Result<Matrix> {
     let base = format!("TMatrixTBase<{}>", kind.name());
     let (matrix, stored) = record(c, &base, 3..=5, |c, _| {
@@ -311,7 +311,7 @@ pub fn parse_matrix(class: &str, object: &[u8], origin: u64) -> Result<Matrix> {
         });
     }
 
-    // A symmetric matrix has no record of its own: its base, then the upper triangle row by row.
+    // Symmetric matrices have no separate record header: base class followed by upper-triangle values row by row.
     let mut matrix = matrix_base(&mut c, class, kind, symmetric)?;
     let Matrix { rows, cols, .. } = matrix;
     if rows != cols {
@@ -348,7 +348,7 @@ pub fn parse_matrix(class: &str, object: &[u8], origin: u64) -> Result<Matrix> {
 // ---------------------------------------------------------------------------
 // TList / THashList / TObjArray & TMap
 
-/// The object `index` points to in `store`, `None` for a null pointer.
+/// Resolve an object pointer index in `store`, returning `None` for null pointers.
 fn pointee(store: &StreamedObject, index: Option<usize>) -> Option<&Object> {
     store.objects().get(index?)?.as_ref()
 }
@@ -595,7 +595,7 @@ pub fn is_sparse_histogram(class: &str) -> bool {
     )
 }
 
-/// The type of the contents of a `THn` class.
+/// Return the scalar content kind of a `THnT<TArray*>` class name.
 fn nd_element_kind(class: &str) -> Option<Kind> {
     Some(match normalise(class).as_str() {
         "THnT<double>" | "THnT<Double_t>" | "THnD" => Kind::F64,
@@ -658,7 +658,7 @@ fn read_thn_base(c: &mut Cursor) -> Result<ThnBase> {
     })
 }
 
-/// One `TAxis*` of `THnBase::fAxes`.
+/// Parse one `TAxis*` element from `THnBase::fAxes`.
 fn thn_axis(c: &mut Cursor) -> Result<Axis> {
     let Pointer::Object { class, end } = pointer(c)? else {
         return Err(c.error("THnBase::fAxes contains a null or reference axis"));
@@ -719,8 +719,7 @@ fn unpack_sparse_coords(bytes: &[u8], axis_bits: &[usize]) -> Vec<i32> {
     coords
 }
 
-/// The `TArray*` a member of a `THnSparseArrayChunk` points to, whose body `read` reads given its class; `None` when
-/// the pointer is null.
+/// Parse a `TArray*` pointer inside `THnSparseArrayChunk`, dispatching its body to `read`, or `None` if null.
 fn chunk_array(
     c: &mut Cursor,
     member: &str,
@@ -737,7 +736,7 @@ fn chunk_array(
     }
 }
 
-/// The filled bins of the `THnSparseArrayChunk` up to `end`, each at coordinates packed in `axis_bits` bits per axis.
+/// Parse all filled bins in a `THnSparseArrayChunk` up to `end`, unpacking coordinates of `axis_bits` bits per axis.
 fn sparse_chunk(c: &mut Cursor, end: usize, axis_bits: &[usize]) -> Result<Vec<SparseBin>> {
     const CLASS: &str = "THnSparseArrayChunk";
     let (bin_size, coordinates, content, sumw2) = record(c, CLASS, 1..=1, |c, _| {
@@ -876,7 +875,7 @@ pub fn parse_sparse_histogram(class: &str, object: &[u8], origin: u64) -> Result
     })
 }
 
-/// A `std::vector` of numbers written object-wise: a version header and a count, then the items `read` reads.
+/// Read an object-wise `std::vector` of numbers: version header, element count, and items parsed via `read`.
 fn stl_vector<T>(
     c: &mut Cursor,
     what: &str,

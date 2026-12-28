@@ -107,12 +107,12 @@ pub struct Axis {
 }
 
 impl Axis {
-    /// Whether `bin` is one of the bins between underflow and overflow.
+    /// Return whether `bin` is an in-range bin (between underflow and overflow).
     fn in_range(&self, bin: usize) -> bool {
         (1..=self.bins).contains(&bin)
     }
 
-    /// The width of each bin of a fixed-width axis.
+    /// Bin width of a uniform (fixed-width) axis.
     fn uniform_width(&self) -> f64 {
         (self.max - self.min) / self.bins as f64
     }
@@ -197,7 +197,7 @@ impl Axis {
         Some(self.min + (bin as f64 - 0.5) * self.uniform_width())
     }
 
-    /// This axis as axis `name` of a projection; a variable-width axis ranges over its edges.
+    /// Clone this axis as projection axis `name`, adjusting min/max to the outer edges for variable-width axes.
     fn projected(&self, name: &str) -> Axis {
         let mut axis = self.clone();
         axis.name = name.to_string();
@@ -207,7 +207,7 @@ impl Axis {
         axis
     }
 
-    /// An axis no bins are counted along, as ROOT constructs it.
+    /// Construct ROOT's default 1-bin placeholder axis for unused dimensions.
     fn unused(name: &str) -> Axis {
         Axis {
             name: name.to_string(),
@@ -269,8 +269,7 @@ fn clamp_bin_range(bins: RangeInclusive<usize>, n_cells: usize) -> Option<RangeI
     (start <= end).then_some(start..=end)
 }
 
-/// The squared error of a cell with the `Normal` bin error option: its sum of squared weights, or the absolute
-/// content where the histogram has none.
+/// Return the squared bin error under `BinErrorOption::Normal`: `sumw2[cell]` if stored, else `|contents[cell]|`.
 fn squared_error(contents: &[f64], sumw2: &[f64], cell: usize) -> f64 {
     match sumw2.get(cell) {
         Some(&w2) => w2,
@@ -278,8 +277,8 @@ fn squared_error(contents: &[f64], sumw2: &[f64], cell: usize) -> f64 {
     }
 }
 
-/// The sums `GetStats` returns for a histogram of one or two dimensions (`[w, w2, wx, wx2, wy, wy2, wxy]`), computed
-/// from the contents and centers of the bins inside the axes as ROOT does when no sums were kept.
+/// Compute ROOT `GetStats` sums `[w, w2, wx, wx2, wy, wy2, wxy]` from in-range bin contents and centers
+/// when stored statistics are absent or invalidated.
 fn stats_from_bins(
     x_axis: &Axis,
     y_axis: Option<&Axis>,
@@ -313,34 +312,34 @@ fn stats_from_bins(
     s
 }
 
-/// The cell of bins `(ix, iy, iz)` of a histogram with `nx` by `ny` cells in each z layer.
+/// Linear global bin index for `(ix, iy, iz)` in a grid with `nx` by `ny` cells per z-slice.
 fn global_bin(nx: usize, ny: usize, [ix, iy, iz]: [usize; 3]) -> Option<usize> {
     nx.checked_mul(ny.checked_mul(iz)?.checked_add(iy)?)?
         .checked_add(ix)
 }
 
-/// The cells of a histogram of two or three dimensions, for the sums over some of them that both compute alike.
+/// Unified 2D/3D cell grid view shared by `integral_and_error` and projections.
 struct Cells<'a> {
     dimension: usize,
     name: &'a str,
     title: &'a str,
-    /// The x, y and z axes; the ones past `dimension` are not used.
+    /// Axes `[x, y, z]`; axes at indices `>= dimension` are unused.
     axes: [&'a Axis; 3],
     contents: &'a [f64],
     sumw2: &'a [f64],
-    /// In the order of `GetStats`: w, w2, wx, wx2, wy, wy2, wxy, wz, wz2, wxz, wyz (0 past the ones of `dimension`).
+    /// Stored `GetStats` moments `[w, w2, wx, wx2, wy, wy2, wxy, wz, wz2, wxz, wyz]` (unused slots are 0).
     stats: [f64; 11],
     bin_error_option: BinErrorOption,
 }
 
 impl Cells<'_> {
-    /// Underflow, the bins and overflow of each axis; one cell along a z axis that is not used.
+    /// Cell counts `[nx, ny, nz]` including underflow/overflow (with `nz = 1` for 2D histograms).
     fn shape(&self) -> [usize; 3] {
         let [x, y, z] = self.axes.map(|axis| axis.bins.saturating_add(2));
         [x, y, if self.dimension == 3 { z } else { 1 }]
     }
 
-    /// Call `visit` with the y and z bins and the cells of each row along x within `ranges`, in global-bin order.
+    /// Invoke `visit([iy, iz], cell_range)` for every x-row within `ranges` in global-bin order.
     fn rows(
         &self,
         [x_range, y_range, z_range]: &[RangeInclusive<usize>; 3],
@@ -358,7 +357,7 @@ impl Cells<'_> {
         }
     }
 
-    /// The sum of the contents within `bins` (one range per axis, each clamped to its cells) and its error.
+    /// Integrate bin contents and propagate errors over clamped inclusive `bins` ranges.
     fn integral_and_error<const N: usize>(&self, bins: [RangeInclusive<usize>; N]) -> (f64, f64) {
         let shape = self.shape();
         let mut ranges = [0..=0, 0..=0, 0..=0];
@@ -378,8 +377,8 @@ impl Cells<'_> {
         (sum, integral_error(err2))
     }
 
-    /// The sums over the bins `summed` of the other axes (clamped to their cells), by bin of the axes `kept` (one or
-    /// two, 0 for x to 2 for z).
+    /// Project onto the sorted axes in `kept` (0 = x, 1 = y, 2 = z) by summing over the clamped
+    /// bin ranges in `summed` along the remaining axes.
     fn project<const N: usize>(
         &self,
         kept: &[usize],
@@ -388,7 +387,7 @@ impl Cells<'_> {
     ) -> Projection {
         let shape = self.shape();
         let mut ranges = shape.map(|cells| Some(0..=cells - 1));
-        // Only the sums over all bins inside the axes are the ones the stored statistics are of.
+        // Stored statistics remain valid only when summing over the exact in-range bins of every integrated axis.
         let mut all_in_range = self.stats[0] != 0.0;
         for (axis, bins) in summed {
             ranges[axis] = clamp_bin_range(bins, shape[axis]);
@@ -396,7 +395,7 @@ impl Cells<'_> {
             all_in_range &= !in_range.is_empty() && ranges[axis].as_ref() == Some(&in_range);
         }
 
-        // Where a bin of each axis goes: the first axis kept varies fastest, those summed over do not count.
+        // Output strides per input axis: kept[0] has stride 1 (varies fastest), summed axes have stride 0.
         let mut strides = [0; 3];
         let mut cells = Some(1usize);
         for &axis in kept {
@@ -404,6 +403,7 @@ impl Cells<'_> {
             let along = self.axes[axis].bins.checked_add(2);
             cells = cells.zip(along).and_then(|(n, along)| n.checked_mul(along));
         }
+        debug_assert!(strides[0] <= 1);
         let cells = cells.unwrap_or(0);
         let project = |from: &[f64]| {
             let mut to = vec![0.0; cells];
@@ -434,7 +434,7 @@ impl Cells<'_> {
         let y_axis = kept.get(1).map(|&axis| self.axes[axis].projected("yaxis"));
         let stats = if all_in_range {
             let sum = |i: usize| self.stats[i];
-            // Where `stats` has the sum of weight times x, y and z; the next one is that of the squares.
+            // Starting index in `self.stats` for the first moment (and +1 for second moment) of axes x, y, z.
             const FIRST_MOMENTS: [usize; 3] = [2, 4, 7];
             let x = FIRST_MOMENTS[kept[0]];
             let mut stats = [sum(0), sum(1), sum(x), sum(x + 1), 0.0, 0.0, 0.0];
@@ -473,7 +473,7 @@ impl Cells<'_> {
     }
 }
 
-/// The error of an integral whose squared errors add up to `err2`.
+/// Convert a sum of squared bin errors `err2` to the integral uncertainty (`sqrt(err2)` when positive).
 fn integral_error(err2: f64) -> f64 {
     if err2 < 0.0 {
         0.0
@@ -482,7 +482,7 @@ fn integral_error(err2: f64) -> f64 {
     }
 }
 
-/// What `Cells::project` gives.
+/// Intermediate result produced by [`Cells::project`].
 struct Projection {
     name: String,
     title: String,
@@ -491,7 +491,7 @@ struct Projection {
     entries: f64,
     contents: Vec<f64>,
     sumw2: Vec<f64>,
-    /// As `stats_from_bins` returns them.
+    /// Projected moments in [`stats_from_bins`] order.
     stats: [f64; 7],
     bin_error_option: BinErrorOption,
 }
@@ -768,8 +768,8 @@ fn poisson_bin_error(y: f64, level: f64) -> (f64, f64) {
     (low_err, up_err)
 }
 
-/// `TH1::fBinStatErrOpt`, in the order of its values: how ROOT computes the error of an unweighted bin (`Normal` for `TH1` version 6, which has
-/// no such member).
+/// `TH1::fBinStatErrOpt` variants in ROOT's enum order, controlling unweighted bin error calculation
+/// (`Normal` for `TH1` version 6, which predates this member).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BinErrorOption {
     /// `kNormal`: the square root of the content.
@@ -1346,7 +1346,7 @@ pub enum AnyHistogram {
     Three(Histogram3D),
 }
 
-/// The value of an expression of the histogram `h` inside an `AnyHistogram`, whatever its dimension.
+/// Evaluate an expression against the inner histogram `h` of an [`AnyHistogram`] regardless of dimension.
 macro_rules! of_any {
     ($any:expr, $h:ident => $value:expr) => {
         match $any {
@@ -1451,8 +1451,8 @@ impl Layout {
     }
 }
 
-/// The record of a histogram class, whose members `read` (given the version) reads: in the ROOT layout one of the
-/// versions `root`, up to exactly its byte count; in the Geant4 layout the version `geant4`, without a byte count.
+/// Parse a histogram class record via `read`: checks `root` versions and exact byte count in standard
+/// ROOT layout, or `geant4` version (without byte count) in Geant4 layout.
 pub(crate) fn histogram_record<T>(
     c: &mut Cursor,
     class: &str,
@@ -1479,7 +1479,7 @@ pub(crate) fn histogram_record<T>(
     read(c, header.version)
 }
 
-/// `TAttAxis` version 4; bytes left after its last member are an error when `exactly`, otherwise skipped.
+/// Parse `TAttAxis` version 4; trailing bytes are an error when `exactly` is true and skipped otherwise.
 fn axis_attributes(c: &mut Cursor, exactly: bool) -> Result<AxisAttributes> {
     let (version, end) = counted_version(c, "TAttAxis")?;
     if version != 4 {
@@ -1650,9 +1650,8 @@ fn th1(c: &mut Cursor, layout: Layout) -> Result<Th1> {
     })
 }
 
-/// The outer record of a `THnX` class, whose bases `read` reads: versions 1 to 3 for one-dimensional `C`, `S`, `I`,
-/// `F`, `D` kinds, 3 to 4 for two and three dimensions (the same two bases in each), 0 for the `L` kinds; in the
-/// Geant4 layout 1 for `TH1F` and `TH1D`, 3 for `TH2F`, `TH2D`, `TH3F` and `TH3D`.
+/// Parse the outer `THnX` wrapper record via `read`: versions 1..=3 for 1D `C`/`S`/`I`/`F`/`D`, 3..=4 for
+/// 2D/3D, 0 for `L` classes; in Geant4 layout, version 1 for `TH1F`/`TH1D` and 3 for 2D/3D `F`/`D`.
 pub(crate) fn outer<T>(
     c: &mut Cursor,
     class: &str,
@@ -1674,8 +1673,7 @@ pub(crate) fn outer<T>(
     histogram_record(c, class, layout, root, geant4, |c, _| read(c))
 }
 
-/// The `TArrayX` base after the histogram record, of the kind `content_class` ends in: `fN`, then the contents, after
-/// checking that `th1` describes a histogram of `dimension` with as many cells.
+/// Parse the trailing `TArrayX` base matching `content_class`, verifying `th1` matches `dimension` and cell count.
 fn contents(c: &mut Cursor, th1: &Th1, dimension: usize, content_class: &str) -> Result<Vec<f64>> {
     let (used, unused) = th1.axes.split_at(dimension);
     for axis in unused {
@@ -1871,7 +1869,7 @@ pub fn parse_histogram(class: &str, object: &[u8], origin: u64) -> Result<AnyHis
     Ok(h)
 }
 
-/// The error of reading an object of `class` as a histogram of `dimension` (`word` in words).
+/// Build `Error::KeyNotFound` when `class` is not a histogram of `dimension` (`word` is e.g. `"one-dimensional"`).
 fn other_dimension(class: &str, origin: u64, dimension: usize, word: &str) -> Error {
     let kinds = ["C", "S", "I", "L", "F"].map(|kind| format!("TH{dimension}{kind}"));
     Error::format(

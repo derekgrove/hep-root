@@ -52,7 +52,7 @@ impl FloatPack {
             None => (after_comma, None),
         };
 
-        // The number of bits as sscanf("%d") reads it; 32 without one, or for one outside 2..=32 (as GetRange).
+        // Parse bit count matching C `sscanf("%d")`; default to 32 if absent or outside 2..=32 (matching ROOT's GetRange).
         let nbits = s_nbits
             .and_then(scan_c_int)
             .filter(|bits| (2..=32).contains(bits))
@@ -215,7 +215,7 @@ impl FloatPack {
     }
 }
 
-/// Append what `decode` makes of each `WIDTH` bytes of `raw`.
+/// Decode each `WIDTH`-byte chunk of `raw` with `decode` and append the result as little-endian bytes.
 fn decode_each<const WIDTH: usize, const SIZE: usize>(
     raw: &[u8],
     out: &mut Vec<u8>,
@@ -240,17 +240,17 @@ fn decode_truncated([exponent, high, low]: [u8; 3], bits: u32) -> f32 {
     }
 }
 
-/// What C's `isspace` calls a space.
+/// Return whether `b` is ASCII whitespace matching C `isspace`.
 fn is_c_space(c: char) -> bool {
     matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
 }
 
-/// `s` without a sign, if it starts with one.
+/// Strip a single leading `'+'` or `'-'` sign from `s`, if present.
 fn unsigned(s: &str) -> &str {
     s.strip_prefix(['+', '-']).unwrap_or(s)
 }
 
-/// How many decimal digits `s` starts with.
+/// Count leading ASCII decimal digits in `s`.
 fn digits(s: &str) -> usize {
     s.bytes().take_while(u8::is_ascii_digit).count()
 }

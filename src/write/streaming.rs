@@ -1,5 +1,5 @@
-//! Streaming ROOT file writer (`FileWriter<W: Write + Seek>`) with automatic 64-bit large-file upgrade, and the
-//! streaming tree and RNTuple writers of a [`FileWriter`] or [`FileUpdater`].
+//! Streaming ROOT file writer (`FileWriter<W: Write + Seek>`) with automatic 64-bit large-file upgrade,
+//! plus streaming `TTree` and `ROOT::RNTuple` writers shared by [`FileWriter`] and [`FileUpdater`].
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -46,7 +46,7 @@ pub(crate) fn split_dir_path(path: &str) -> Result<Vec<&str>, WriteError> {
 
 struct DirNode {
     entry: DirEntry,
-    /// The key headers of its items.
+    /// Serialized key headers of keys placed in this directory.
     keys: Vec<Vec<u8>>,
     names: HashSet<String>,
     children: HashMap<String, usize>,
@@ -71,7 +71,7 @@ pub struct FileWriter<W> {
     writer: W,
     layout: Layout,
     hard_limit: Option<u64>,
-    /// Whether a flat tree whose columns fit a basket each has its baskets in the order of its columns.
+    /// Emit baskets in branch order for single-basket flat trees (matching baseline ROOT layout).
     single_basket_flat_trees: bool,
     needs_ext_streamer: bool,
     extra_streamers: Option<RawStreamerList>,
@@ -115,7 +115,7 @@ impl<W: Write + Seek> FileWriter<W> {
         Ok(file)
     }
 
-    /// Start a file that holds just an RNTuple.
+    /// Create a minimal file writer dedicated to a single standalone RNTuple.
     pub(crate) fn for_rntuple(
         writer: W,
         file_name: &str,
@@ -138,7 +138,7 @@ impl<W: Write + Seek> FileWriter<W> {
         } = layout;
         let is_large = layout.rntuple_only;
 
-        // The top directory: its key, its name and title, and its record, which `finish` fills in like the header.
+        // Reserve space for the top directory key, name/title, and 60-byte TDirectory record (patched in `finish`).
         let mut names = Buf::default();
         names.string(file_name).string("");
         let obj_len = names.len() + DIR_RECORD;
@@ -184,7 +184,7 @@ impl<W: Write + Seek> FileWriter<W> {
         Ok(fw)
     }
 
-    /// Append `parts` to the file as one record.
+    /// Append `parts` contiguously as one record.
     fn append(&mut self, parts: &[&[u8]]) -> Result<(), WriteError> {
         let nbytes = parts.iter().map(|part| part.len()).sum();
         let bytes = self.layout.pos.saturating_add(nbytes as u64);
@@ -468,7 +468,7 @@ impl<W: Write + Seek> RecordWriter for FileWriter<W> {
     }
 }
 
-/// The file that a [`TreeWriter`] or [`RNTupleStream`] writes to.
+/// Target file writer (`FileWriter` or `FileUpdater`) backing a [`TreeWriter`] or [`RNTupleStream`].
 pub(crate) enum Target<'a, W> {
     Writer(&'a mut FileWriter<W>),
     Updater(&'a mut FileUpdater<W>),
@@ -485,7 +485,7 @@ impl<W: Write + Seek> Target<'_, W> {
 
 impl<W: Write + Seek> RBlobSink for FileWriter<W> {
     fn write_rblob(&mut self, payload: &[u8], uncompressed_len: usize) -> Result<u64, WriteError> {
-        // The length of a page follows from its number of elements; the key of a longer one says the most it can.
+        // Page lengths are determined by element counts; clamp `obj_len` in the key header to u32::MAX if larger.
         self.write_blob(payload, uncompressed_len.min(MAX_OBJECT_SIZE))
     }
 }
@@ -496,7 +496,7 @@ impl<W: Write + Seek> RBlobSink for Target<'_, W> {
     }
 }
 
-/// The `ROOT::RNTuple` object of a directory, which says where the envelopes of an RNTuple are.
+/// Directory-level `ROOT::RNTuple` anchor record pointing to the RNTuple header and footer envelopes.
 pub(crate) struct RNTupleAnchor<'a> {
     name: &'a str,
     title: &'a str,
@@ -621,22 +621,22 @@ const MAX_PARALLEL_BASKETS_PER_WAVE: usize = 64;
 /// Maximum total uncompressed payload bytes buffered in one parallel compression wave.
 const MAX_PARALLEL_BASKET_WAVE_BYTES: usize = 16 * 1024 * 1024;
 
-/// What has been written of one branch, and the basket being filled.
+/// Per-branch streaming state: written basket metadata plus the currently open basket buffer.
 #[derive(Default)]
 struct BranchState {
     max_count: i32,
-    /// The target basket size, when not that of the tree.
+    /// Per-branch target basket size override (falls back to the tree default when `None`).
     basket_size: Option<usize>,
     buf: Buf,
-    /// Where the entries start in `buf`, for entries of variable size.
+    /// Entry start offsets within `buf` for variable-size branches.
     entry_offsets: Vec<usize>,
-    /// The number of entries in `buf`.
+    /// Number of entries currently buffered in `buf`.
     buffered: usize,
     first_entry: u64,
     baskets: Vec<PlacedBasket>,
 }
 
-/// A full basket, to be compressed and written with the next wave.
+/// Closed uncompressed basket queued for parallel compression and sequential writing.
 struct PendingBasket {
     branch_idx: usize,
     meta: BasketMeta,
@@ -667,7 +667,7 @@ pub struct TreeWriter<'a, W> {
     entries: u64,
     entries_in_cluster: u64,
     pub(crate) basket_size: usize,
-    /// Close the basket of a branch as soon as a batch has been added to it, before the next branch.
+    /// Flush each branch's basket immediately after filling a batch (preserving column-major basket order).
     in_column_order: bool,
     poisoned: bool,
 }
@@ -764,12 +764,12 @@ impl<'a, W: Write + Seek> TreeWriter<'a, W> {
     }
 
     fn append_rows(&mut self, columns: &[&Column], n: usize) -> Result<(), WriteError> {
-        // Without clusters, each branch closes its baskets as they fill up.
+        // Without cluster auto-flush, flush each branch independently as its basket fills.
         let cluster_len = match self.target.records().layout().auto_flush {
             0 => u64::MAX,
             entries => entries as u64,
         };
-        // Where the values of the next row of each column start.
+        // Running value offset into each variable-size column for the next row.
         let mut values_at = vec![0; columns.len()];
         let mut row = 0;
         while row < n {
@@ -810,7 +810,7 @@ impl<'a, W: Write + Seek> TreeWriter<'a, W> {
             if state.buffered == 0 {
                 state.first_entry = self.entries + (row - rows.start) as u64;
             }
-            // The basket is over a capacity lowered since its last entry.
+            // Flush first if the basket already exceeds a target size lowered since the previous entry.
             let take = (rows.end - row).min(capacity.saturating_sub(state.buffered));
             column.append_fixed_range(row, row + take, &mut state.buf.0);
             state.buffered += take;
@@ -830,7 +830,7 @@ impl<'a, W: Write + Seek> TreeWriter<'a, W> {
         values_at: &mut usize,
     ) -> Result<(), WriteError> {
         let basket_size = self.branch_basket_size(idx);
-        // The table of entry offsets behind the entries has two more slots than there are entries.
+        // Variable-size basket offset table adds `entries + 2` 4-byte slots (count + entries + sentinel).
         let table_len = |entries: usize| 4 * (entries + 2);
         for row in rows.clone() {
             let state = &self.states[idx];
@@ -852,7 +852,7 @@ impl<'a, W: Write + Seek> TreeWriter<'a, W> {
         Ok(())
     }
 
-    /// Close the basket being filled of branch `idx`, if it holds entries.
+    /// Close the open basket of branch `idx` and queue it for compression, if non-empty.
     fn close_basket(&mut self, idx: usize) -> Result<(), WriteError> {
         let buffer_size = self.branch_basket_size(idx);
         let BranchSpec { name, kind } = &self.specs[idx];
@@ -888,7 +888,7 @@ impl<'a, W: Write + Seek> TreeWriter<'a, W> {
         Ok(())
     }
 
-    /// Close and write the baskets of all branches.
+    /// Close and flush open baskets across all branches.
     fn close_all_baskets(&mut self) -> Result<(), WriteError> {
         for idx in 0..self.specs.len() {
             self.close_basket(idx)?;
@@ -896,7 +896,7 @@ impl<'a, W: Write + Seek> TreeWriter<'a, W> {
         self.write_pending()
     }
 
-    /// Compress the closed baskets, in parallel, and write them in the order they were closed.
+    /// Compress queued baskets in parallel and write them in deterministic close order.
     fn write_pending(&mut self) -> Result<(), WriteError> {
         let mut baskets = std::mem::take(&mut self.pending);
         let total_bytes = std::mem::take(&mut self.pending_bytes);
@@ -934,7 +934,7 @@ impl<'a, W: Write + Seek> TreeWriter<'a, W> {
     }
 
     /// Append a pre-encoded (already compressed or raw) basket directly to branch `branch_idx` without decompressing
-    /// or recompressing `payload`. The branch must have no rows waiting in a basket of its own.
+    /// or recompressing `payload`. Requires the branch to have no buffered rows waiting in memory.
     pub(crate) fn append_raw_basket(
         &mut self,
         branch_idx: usize,

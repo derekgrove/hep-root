@@ -1,5 +1,5 @@
-//! Column types and the packing of one page's elements: little-endian, split (byte planes), zigzag, delta, bit
-//! packed, half precision, truncated and quantized reals, as `RColumnElement.hxx` of ROOT 6.38 packs them.
+//! RNTuple column types and per-page codecs: little-endian, byte-plane split, zigzag, delta,
+//! bit-packed, IEEE-754 half-precision, truncated, and quantized reals (matching ROOT 6.38 `RColumnElement.hxx`).
 
 #[cfg(test)]
 mod reference;
@@ -46,7 +46,7 @@ pub enum ColumnType {
     Unknown(u16),
 }
 
-/// The column types this format version defines, by their code on disk.
+/// Known column types defined by Format 1.0, indexed by on-disk type code.
 const BY_CODE: [ColumnType; 30] = {
     use ColumnType::*;
     [
@@ -147,8 +147,8 @@ pub(crate) fn is_writable(column: ColumnType) -> bool {
     )
 }
 
-/// Whether a field of `kind` is read from a column of `column`: the combinations of the specification's table of
-/// fundamental types (written, `W`, or read only, `R`). `std::byte` reads only `Byte` columns (`byte` is true).
+/// Return whether a field of `kind` can be read from `column` per the RNTuple specification's
+/// fundamental type compatibility table. `std::byte` fields (`byte == true`) match only `Byte` columns.
 pub(crate) fn compatible(kind: Kind, byte: bool, column: ColumnType) -> bool {
     let is_real = |kind| matches!(kind, Kind::F32 | Kind::F64);
     match native_kind(column) {
@@ -178,7 +178,7 @@ pub(crate) fn native_kind(column: ColumnType) -> Option<Kind> {
     })
 }
 
-/// The least and the greatest value of an integer or boolean `kind`; `None` for `float` and `double`.
+/// Inclusive `[min, max]` representable range of an integer or boolean `kind`, or `None` for floats.
 pub(crate) fn integer_range(kind: Kind) -> Option<(i128, i128)> {
     Some(match kind {
         Kind::Bool => (0, 1),
@@ -194,7 +194,7 @@ pub(crate) fn integer_range(kind: Kind) -> Option<(i128, i128)> {
     })
 }
 
-/// Pass each of `bytes`' little-endian values of an integer or boolean `kind` to `visit`, up to the first error.
+/// Decode each little-endian integer or boolean element of `bytes` and pass it to `visit`, stopping on the first error.
 pub(crate) fn try_each_integer<E>(
     kind: Kind,
     bytes: &[u8],
@@ -221,7 +221,7 @@ pub(crate) fn try_each_integer<E>(
     }
 }
 
-/// Bytes `n` elements of `bits` take on disk.
+/// Byte length on disk for `n` elements of `bits` bits each, or `None` on overflow.
 pub(crate) fn packed_len(n: u64, bits: u16) -> Option<u64> {
     n.checked_mul(bits as u64)?.checked_add(7).map(|b| b / 8)
 }
@@ -239,7 +239,7 @@ pub(crate) fn half(h: u16) -> f32 {
     }
 }
 
-/// Half precision numbers as single precision ones.
+/// Convert little-endian IEEE-754 half-precision floats to little-endian `f32` bytes.
 fn halves(data: &[u8]) -> Vec<u8> {
     let mut out = vec![0; data.len() * 2];
     for (float, bits) in out.chunks_exact_mut(4).zip(data.chunks_exact(2)) {
@@ -332,22 +332,27 @@ fn pack_bits(native: &[u8]) -> Vec<u8> {
     out
 }
 
-/// The elements of `WIDTH` bytes of a split page, which holds all their first bytes, then all their second bytes, and
-/// so on.
-fn unsplit<const WIDTH: usize>(data: &[u8]) -> Vec<u8> {
+/// Reassemble `WIDTH`-byte elements from byte-plane split layout (all byte 0s, then all byte 1s, ...),
+/// applying `transform` to each element in a single pass.
+fn unsplit_map<const WIDTH: usize>(
+    data: &[u8],
+    mut transform: impl FnMut([u8; WIDTH]) -> [u8; WIDTH],
+) -> Vec<u8> {
     let n = data.len() / WIDTH;
     let planes: [&[u8]; WIDTH] = std::array::from_fn(|byte| &data[byte * n..][..n]);
     let mut out = vec![0; n * WIDTH];
     for (i, element) in out.chunks_exact_mut(WIDTH).enumerate() {
-        for (byte, plane) in element.iter_mut().zip(planes) {
-            *byte = plane[i];
-        }
+        let reassembled = std::array::from_fn(|byte| planes[byte][i]);
+        element.copy_from_slice(&transform(reassembled));
     }
     out
 }
 
-/// Split elements of `WIDTH` bytes into byte planes (inverse of [`unsplit`]).
-fn split<const WIDTH: usize>(native: &[u8]) -> Vec<u8> {
+/// Transform each `WIDTH`-byte little-endian element and split it into byte planes (inverse of [`unsplit_map`]).
+fn split_map<const WIDTH: usize>(
+    native: &[u8],
+    mut transform: impl FnMut([u8; WIDTH]) -> [u8; WIDTH],
+) -> Vec<u8> {
     let n = native.len() / WIDTH;
     let mut out = vec![0; n * WIDTH];
     let mut rest = &mut out[..];
@@ -357,32 +362,30 @@ fn split<const WIDTH: usize>(native: &[u8]) -> Vec<u8> {
         plane
     });
     for (i, element) in native.chunks_exact(WIDTH).enumerate() {
-        for (plane, byte) in planes.iter_mut().zip(element) {
-            plane[i] = *byte;
+        let transformed = transform(element.try_into().expect("a whole element"));
+        for (plane, byte) in planes.iter_mut().zip(transformed) {
+            plane[i] = byte;
         }
     }
     out
 }
 
-/// Replace each element of `WIDTH` bytes by what `convert` makes of it.
-fn convert<const WIDTH: usize>(
-    mut elements: Vec<u8>,
-    mut convert: impl FnMut([u8; WIDTH]) -> [u8; WIDTH],
-) -> Vec<u8> {
-    for element in elements.chunks_exact_mut(WIDTH) {
-        let converted = convert((&*element).try_into().expect("a whole element"));
-        element.copy_from_slice(&converted);
-    }
-    elements
+#[inline]
+fn unzigzag16(b: [u8; 2]) -> [u8; 2] {
+    let w = u16::from_le_bytes(b);
+    ((w >> 1) ^ (w & 1).wrapping_neg()).to_le_bytes()
 }
 
-/// Undo the zigzag encoding of a signed integer of `WIDTH` bytes.
-fn unzigzag<const WIDTH: usize>(element: [u8; WIDTH]) -> [u8; WIDTH] {
-    let mut word = [0; 8];
-    word[..WIDTH].copy_from_slice(&element);
-    let word = u64::from_le_bytes(word);
-    let value = (word >> 1) ^ (word & 1).wrapping_neg();
-    std::array::from_fn(|byte| value.to_le_bytes()[byte])
+#[inline]
+fn unzigzag32(b: [u8; 4]) -> [u8; 4] {
+    let w = u32::from_le_bytes(b);
+    ((w >> 1) ^ (w & 1).wrapping_neg()).to_le_bytes()
+}
+
+#[inline]
+fn unzigzag64(b: [u8; 8]) -> [u8; 8] {
+    let w = u64::from_le_bytes(b);
+    ((w >> 1) ^ (w & 1).wrapping_neg()).to_le_bytes()
 }
 
 fn offsets32(data: &[u8]) -> Vec<u64> {
@@ -399,7 +402,7 @@ fn offsets64(data: &[u8]) -> Vec<u64> {
         .collect()
 }
 
-/// Undo the delta encoding of offsets: each is stored as its difference to the one before, wrapping at `max`.
+/// Undo delta encoding on offsets by accumulating prefix sums masked to `max`.
 fn undelta(mut offsets: Vec<u64>, max: u64) -> Vec<u64> {
     let mut last = 0u64;
     for offset in &mut offsets {
@@ -409,9 +412,8 @@ fn undelta(mut offsets: Vec<u64>, max: u64) -> Vec<u64> {
     offsets
 }
 
-/// The `n` elements of one page of a column of type `column` and `bits` per element (`range` for `Real32Quant`) from
-/// its uncompressed bytes, which hold exactly `packed_len(n, bits)` bytes, at their native width. Split, zigzag and
-/// delta encodings are undone within the page, as they were applied; the bytes of a plain column are used as they are.
+/// Decode `n` elements of one uncompressed page (`packed_len(n, bits)` bytes) into native width.
+/// Reverses split, zigzag, and delta encodings within the page; plain columns reuse `data` directly.
 pub(crate) fn decode_page(
     column: ColumnType,
     bits: u16,
@@ -425,16 +427,16 @@ pub(crate) fn decode_page(
         Byte | UInt8 | Char | Int8 | Int16 | UInt16 | Int32 | UInt32 | Int64 | UInt64 | Real32
         | Real64 => data,
         Bit => unpack_bits(&data, n),
-        SplitUInt16 => unsplit::<2>(&data),
-        SplitUInt32 | SplitReal32 => unsplit::<4>(&data),
-        SplitUInt64 | SplitReal64 => unsplit::<8>(&data),
-        SplitInt16 => convert(unsplit::<2>(&data), unzigzag::<2>),
-        SplitInt32 => convert(unsplit::<4>(&data), unzigzag::<4>),
-        SplitInt64 => convert(unsplit::<8>(&data), unzigzag::<8>),
+        SplitUInt16 => unsplit_map::<2>(&data, |e| e),
+        SplitUInt32 | SplitReal32 => unsplit_map::<4>(&data, |e| e),
+        SplitUInt64 | SplitReal64 => unsplit_map::<8>(&data, |e| e),
+        SplitInt16 => unsplit_map::<2>(&data, unzigzag16),
+        SplitInt32 => unsplit_map::<4>(&data, unzigzag32),
+        SplitInt64 => unsplit_map::<8>(&data, unzigzag64),
         Real16 => halves(&data),
-        SplitReal16 => halves(&unsplit::<2>(&data)),
+        SplitReal16 => halves(&unsplit_map::<2>(&data, |e| e)),
         Real32Trunc => {
-            // The top `bits` bits of each float (sign, exponent, leading mantissa bits), bit packed.
+            // Bit-packed top `bits` bits of each IEEE-754 float (sign, exponent, leading mantissa bits).
             let shift = 32 - bits as u32;
             let mut bytes = Vec::with_capacity(n * 4);
             for i in 0..n {
@@ -444,9 +446,8 @@ pub(crate) fn decode_page(
             bytes
         }
         Real32Quant => {
-            // Integers of `bits` bits mapping 0 ..= 2^bits - 1 linearly onto min ..= max (ROOT's `UnquantizeReals`),
-            // multiplied then added as the source writes it. A ROOT built to fuse the two (as clang does for arm64)
-            // differs in the last bits (-2.8e-17 where this gives 0).
+            // Linearly map `bits`-bit integers in `0..=2^bits - 1` onto `[min, max]` (ROOT's `UnquantizeReals`).
+            // Keep multiply and add separate; fused multiply-add (e.g. clang on arm64) differs in the ULP.
             let (min, max) = range.ok_or("a Real32Quant column without a value range")?;
             let scale = (max - min) / ((1u64 << bits) - 1) as f64;
             let mut bytes = Vec::with_capacity(n * 8);
@@ -459,11 +460,11 @@ pub(crate) fn decode_page(
         Index32 => return Ok(DecodedPage::Index(offsets32(&data))),
         Index64 => return Ok(DecodedPage::Index(offsets64(&data))),
         SplitIndex32 => {
-            let deltas = offsets32(&unsplit::<4>(&data));
+            let deltas = offsets32(&unsplit_map::<4>(&data, |e| e));
             return Ok(DecodedPage::Index(undelta(deltas, u32::MAX.into())));
         }
         SplitIndex64 => {
-            let deltas = offsets64(&unsplit::<8>(&data));
+            let deltas = offsets64(&unsplit_map::<8>(&data, |e| e));
             return Ok(DecodedPage::Index(undelta(deltas, u64::MAX)));
         }
         Switch => {
@@ -482,10 +483,10 @@ pub(crate) fn decode_page(
     Ok(DecodedPage::Native { kind, bytes })
 }
 
-/// Append elements `from..to` of a [`DecodedPage`] as little-endian values of `kind`: copied when the page holds
-/// `kind`, else converted. Integers are range checked (ROOT's `EnsureValidRange`), and a double is narrowed to a float
-/// only when its class (normal, subnormal, zero, infinite, NaN) is kept (ROOT's `EnsureValidConversion`; a quantized
-/// value, already in range, is narrowed as it is).
+/// Append elements `from..to` of `page` as little-endian values of `kind`, copying directly when widths match
+/// or converting with range checks (ROOT's `EnsureValidRange` / `EnsureValidConversion`).
+/// Narrowing `f64 -> f32` requires preserving floating-point classification (except for `Real32Quant`, which is
+/// already bounded by construction).
 pub(crate) fn append_decoded_slice(
     page: &DecodedPage,
     column: ColumnType,
@@ -556,8 +557,8 @@ pub(crate) fn append_decoded_slice(
     }
 }
 
-/// Encode `n` native little-endian elements of `column` into one uncompressed page (inverse of [`decode_page`]). The
-/// bytes of a plain column are borrowed.
+/// Encode `n` native little-endian elements of `column` into one uncompressed page (inverse of [`decode_page`]),
+/// borrowing `native` directly for plain column types.
 pub(crate) fn encode_native(
     column: ColumnType,
     native: &[u8],
@@ -570,38 +571,38 @@ pub(crate) fn encode_native(
         Byte | Char | Int8 | UInt8 | Int16 | UInt16 | Int32 | UInt32 | Int64 | UInt64 | Real32
         | Real64 | Index32 | Index64 => return Ok(Cow::Borrowed(native)),
         Bit => pack_bits(native),
-        SplitUInt16 => split::<2>(native),
-        SplitUInt32 | SplitReal32 => split::<4>(native),
-        SplitUInt64 | SplitReal64 => split::<8>(native),
-        SplitInt16 => split::<2>(&convert(native.to_vec(), |element| {
+        SplitUInt16 => split_map::<2>(native, |e| e),
+        SplitUInt32 | SplitReal32 => split_map::<4>(native, |e| e),
+        SplitUInt64 | SplitReal64 => split_map::<8>(native, |e| e),
+        SplitInt16 => split_map::<2>(native, |element| {
             let value = i16::from_le_bytes(element);
             ((value << 1) ^ (value >> 15)).to_le_bytes()
-        })),
-        SplitInt32 => split::<4>(&convert(native.to_vec(), |element| {
+        }),
+        SplitInt32 => split_map::<4>(native, |element| {
             let value = i32::from_le_bytes(element);
             ((value << 1) ^ (value >> 31)).to_le_bytes()
-        })),
-        SplitInt64 => split::<8>(&convert(native.to_vec(), |element| {
+        }),
+        SplitInt64 => split_map::<8>(native, |element| {
             let value = i64::from_le_bytes(element);
             ((value << 1) ^ (value >> 63)).to_le_bytes()
-        })),
+        }),
         SplitIndex32 => {
             let mut last = 0u32;
-            split::<4>(&convert(native.to_vec(), |element| {
+            split_map::<4>(native, |element| {
                 let offset = u32::from_le_bytes(element);
                 let delta = offset.wrapping_sub(last);
                 last = offset;
                 delta.to_le_bytes()
-            }))
+            })
         }
         SplitIndex64 => {
             let mut last = 0u64;
-            split::<8>(&convert(native.to_vec(), |element| {
+            split_map::<8>(native, |element| {
                 let offset = u64::from_le_bytes(element);
                 let delta = offset.wrapping_sub(last);
                 last = offset;
                 delta.to_le_bytes()
-            }))
+            })
         }
         other => {
             return Err(format!(

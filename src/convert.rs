@@ -186,10 +186,10 @@ pub struct ConvertReport {
 // Which branches become which fields
 // ---------------------------------------------------------------------------
 
-/// How the entries of a branch are read.
+/// Read strategy for a converted TTree branch.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Column {
-    /// Numbers: one per entry or, when `jagged`, a list of them; with `array`, that many wherever there would be one.
+    /// Numeric scalar, fixed-size array (`array: Some(n)`), jagged vector (`jagged: true`), or jagged array.
     Numbers {
         array: Option<usize>,
         jagged: bool,
@@ -199,7 +199,7 @@ enum Column {
     StringVector,
 }
 
-/// A field to write and the branch it is made from.
+/// Planned output RNTuple field paired with its source tree branch.
 #[derive(Debug, Clone)]
 struct PlannedField {
     source_path: String,
@@ -237,7 +237,7 @@ fn validate_options(options: &ConvertOptions) -> Result<()> {
     Ok(())
 }
 
-/// The RNTuple field name for a branch path: ROOT forbids `.`, `/`, `\`, NUL and whitespace in it, so each becomes `_`.
+/// Sanitize a branch path into a valid RNTuple field name by replacing forbidden characters (`.`, `/`, `\`, NUL, whitespace) with `_`.
 fn sanitize_field_name(path: &str) -> Result<String> {
     if path.is_empty() {
         return Err(unsupported("cannot convert branch with an empty name"));
@@ -262,7 +262,7 @@ fn number(kind: Kind) -> FieldSpec {
     }
 }
 
-/// How `branch` is read and the type of the field made from it; `Error::Unsupported` when it cannot be converted.
+/// Determine the read strategy and RNTuple [`FieldSpec`] for `branch`, or `Error::Unsupported` if inconvertible.
 fn column<S: ByteSource>(
     file: &RootFile<S>,
     branch: &Branch,
@@ -332,7 +332,7 @@ fn parent_has_own_data(tree: &Tree, branch: &Branch) -> bool {
             && (branch.write_basket > 0 || !branch.embedded_baskets.is_empty())
 }
 
-/// The fields made from a tree, and its branches that are not converted, each with the reason.
+/// Planned output fields derived from a `TTree`, together with skipped branches and skip reasons.
 #[derive(Default)]
 struct Plan {
     fields: Vec<PlannedField>,
@@ -340,7 +340,7 @@ struct Plan {
 }
 
 impl Plan {
-    /// The branches `options` names or else those the tree goes by (`Tree::aliases`) or else all of them.
+    /// Build a conversion plan from `options.branches` if specified, otherwise from `tree.aliases` or all branches.
     fn new<S: ByteSource>(
         file: &RootFile<S>,
         tree: &Tree,
@@ -370,7 +370,7 @@ impl Plan {
                 Err(Error::Unsupported(reason)) => reason,
                 Err(e) => return Err(e),
             };
-            // A branch that only holds others is converted as those.
+            // Container-only parent branches are expanded into their sub-branches.
             if holds > 0 && !by_name {
                 return Ok(());
             }
@@ -406,7 +406,7 @@ impl Plan {
         Ok(plan)
     }
 
-    /// Adds the field made from the branch at `path`; `paths` are those of the fields before it, by field name.
+    /// Plan and register the field for the branch at `path`, tracking existing field names in `paths` for collision checks.
     fn add(
         &mut self,
         paths: &mut HashMap<String, String>,
@@ -443,7 +443,7 @@ impl Plan {
 // Reading batches and writing them
 // ---------------------------------------------------------------------------
 
-/// Numbers read from a branch as the writer takes them (`Column::Numbers`).
+/// Convert decoded numeric [`Values`] into RNTuple [`FieldData`] matching `Column::Numbers`.
 fn numbers(
     values: Values,
     array: Option<usize>,
@@ -500,7 +500,7 @@ fn nested_vectors(values: NestedValues) -> FieldData {
     })
 }
 
-/// Strings one after the other.
+/// Flat buffer of concatenated strings with cumulative byte offsets.
 struct Strings {
     offsets: Vec<u64>,
     bytes: Vec<u8>,
@@ -527,7 +527,7 @@ impl Strings {
     }
 }
 
-/// Entries `range` of a branch of strings (`Column::String`).
+/// Read `range` from a string branch (`Column::String`).
 fn strings<S: ByteSource>(
     file: &RootFile<S>,
     branch: &Branch,
@@ -541,7 +541,7 @@ fn strings<S: ByteSource>(
     Ok(read.into_data())
 }
 
-/// Entries `range` of a branch of vectors of strings (`Column::StringVector`).
+/// Read `range` from a string-vector branch (`Column::StringVector`).
 fn string_vectors<S: ByteSource>(
     file: &RootFile<S>,
     branch: &Branch,
@@ -562,7 +562,7 @@ fn string_vectors<S: ByteSource>(
     })
 }
 
-/// A tree to convert and the fields made from it.
+/// One source `TTree` paired with its resolved branch handles for conversion.
 struct Input<'a, S: ByteSource> {
     file: &'a RootFile<S>,
     tree: &'a Tree,
@@ -570,7 +570,7 @@ struct Input<'a, S: ByteSource> {
 }
 
 impl<S: ByteSource> Input<'_, S> {
-    /// Writes the tree's entries in batches of about `batch_entries`.
+    /// Stream all entries from this tree into `writer` in batches of roughly `batch_entries`.
     fn stream<W: Write + Seek>(
         &self,
         batch_entries: usize,
@@ -619,7 +619,7 @@ impl<S: ByteSource> Input<'_, S> {
     }
 }
 
-/// An RNTuple to write: the entries of `inputs`, one after the other.
+/// Conversion plan spanning one or more input trees written sequentially into a single RNTuple.
 struct Conversion<'a, S: ByteSource> {
     inputs: Vec<Input<'a, S>>,
     schema: RNTupleSchema,
@@ -629,7 +629,7 @@ struct Conversion<'a, S: ByteSource> {
 }
 
 impl<'a, S: ByteSource> Conversion<'a, S> {
-    /// Of the tree at `tree_path`, to an RNTuple `name` or else of the tree's name.
+    /// Build a conversion job for a single tree at `tree_path` (defaulting the RNTuple name to the tree's name).
     fn new(
         file: &'a RootFile<S>,
         tree: &'a Tree,
@@ -653,7 +653,7 @@ impl<'a, S: ByteSource> Conversion<'a, S> {
         })
     }
 
-    /// Of every tree of `chain`, each of which must give the fields of the first.
+    /// Build a conversion job for a tree chain, verifying that every file matches file 0's planned fields.
     fn of_chain(
         chain: &'a TreeChain<S>,
         name: Option<&'a str>,
@@ -710,7 +710,7 @@ impl<'a, S: ByteSource> Conversion<'a, S> {
         Ok(all)
     }
 
-    /// Writes the RNTuple into directory `dir` of `writer`.
+    /// Write the planned RNTuple into directory `dir` of `writer`.
     fn write<W: Write + Seek>(
         self,
         writer: &mut FileWriter<W>,
@@ -744,7 +744,7 @@ impl<'a, S: ByteSource> Conversion<'a, S> {
         })
     }
 
-    /// Writes a file with only the RNTuple at `output`, in place of any file there but one of `local_inputs`.
+    /// Write a standalone RNTuple file atomically to `output`, rejecting outputs that alias any file in `local_inputs`.
     fn write_file(self, output: &Path, local_inputs: &[PathBuf]) -> Result<ConvertReport> {
         let local_inputs: Vec<&Path> = local_inputs.iter().map(PathBuf::as_path).collect();
         let same =
@@ -803,7 +803,7 @@ pub fn tree_to_rntuple<S: ByteSource, W: Write + Seek>(
     Conversion::new(file, &tree, tree_path, ntuple_name, options)?.write(writer, dir)
 }
 
-/// The path a local input names, itself or as a `file://` URL.
+/// Resolve a local filesystem path from either a plain path or a `file://` URL.
 fn local_path(input: &Path) -> PathBuf {
     let from_url = input.to_str().and_then(strip_file_url);
     from_url.map_or_else(|| input.to_path_buf(), PathBuf::from)

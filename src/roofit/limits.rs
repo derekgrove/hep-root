@@ -1,22 +1,21 @@
-//! The observed and expected limits of a hypothesis-test scan, computed as `RooStats::HypoTestInverterResult` does in
-//! ROOT 6.38, for asymptotic and toy calculators.
+//! Observed and expected limits for hypothesis-test scans, matching ROOT 6.38
+//! `RooStats::HypoTestInverterResult` for both asymptotic and toy calculators.
 
 use super::{HypoTestInverterPoint, HypoTestResult, SamplingDistribution};
 use crate::special::normal_quantile_c;
 
-/// Upper bound on the limits made from toys for the expected bands.
+/// Upper bound on toy-based limit distribution samples for expected bands.
 const MAX_LIMIT_DIST_SAMPLES: usize = 100_000;
 
-/// The points of a scan by increasing parameter value, and how its limits are read off them.
+/// Sorted scan points and limit-crossing settings for a `HypoTestInverterResult`.
 pub(super) struct Scan<'a> {
     points: Vec<&'a HypoTestInverterPoint>,
     use_cls: bool,
     is_two_sided: bool,
     use_spline: bool,
-    /// The p-value at the limit. ROOT crosses at `1 - CL` for one-sided and two-sided scans (two-sided p-values are
-    /// already two-sided).
+    /// Target p-value (`1 - CL`) for both one-sided and two-sided scans (two-sided p-values are already two-sided).
     target: f64,
-    /// The range of the parameter; without one the scan's own is used.
+    /// Parameter-of-interest range; falls back to the scan's `[x_min, x_max]` when `None`.
     poi_bounds: Option<(f64, f64)>,
 }
 
@@ -65,7 +64,7 @@ impl<'a> Scan<'a> {
             let (_, background) = distributions(&p.result);
             background.is_none_or(|d| d.values.is_empty())
         });
-        // The expected p-values of each point that has any.
+        // Collect expected p-values for each point that provides them.
         let mut expected = Vec::with_capacity(self.points.len());
         for point in &self.points {
             let mut p_values = self.expected_p_values(point);
@@ -81,7 +80,7 @@ impl<'a> Scan<'a> {
             return [f64::NAN; 5];
         }
 
-        // The limit for each quantile of the p-values.
+        // Compute the limit crossing for each p-value quantile.
         let total: usize = expected.iter().map(|(_, p_values)| p_values.len()).sum();
         let n = (total / expected.len()).clamp(10, MAX_LIMIT_DIST_SAMPLES);
         let same_length = expected.iter().all(|(_, p_values)| p_values.len() == n);
@@ -89,7 +88,7 @@ impl<'a> Scan<'a> {
             if same_length {
                 return p_values[i];
             }
-            // As ROOT's `GetLimitDistribution`: `TMath::Quantiles` of type 1 at p = (i + 1) / n.
+            // Match ROOT's `GetLimitDistribution`: `TMath::Quantiles` type 1 at p = (i + 1) / n.
             let at = p_values.len() as f64 * ((i + 1) as f64 / n as f64).min(1.0);
             let eps = 4.0 * f64::EPSILON;
             let floor = (at + eps).floor();
@@ -114,15 +113,15 @@ impl<'a> Scan<'a> {
             limits.sort_by(f64::total_cmp);
             return sigmas.map(|sigma| quantile(&limits, normal_cdf(sigma)));
         }
-        // The limits are those from -5 to 5 sigma (`fgAsymptoticMaxSigma`).
+        // Asymptotic scan grid spans -5 to +5 sigma (`fgAsymptoticMaxSigma`).
         sigmas.map(|sigma: f64| match n {
             11 => limits[(sigma + 5.0) as usize],
             _ => limits[(((sigma + 5.0) / 10.0 * n as f64).floor() as usize).min(n - 1)],
         })
     }
 
-    /// The p-values of a point expected under the background hypothesis: those stored with it, else from its toys,
-    /// else the asymptotic ones from -5 to 5 sigma (`AsymptoticCalculator`).
+    /// Compute expected background-only p-values for `point`: uses stored `expected_pvalues` if present,
+    /// otherwise evaluates toy sampling distributions, or falls back to asymptotic values over -5..=5 sigma.
     fn expected_p_values(&self, point: &HypoTestInverterPoint) -> Vec<f64> {
         if let Some(stored) = &point.expected_pvalues {
             return stored.values.clone();
@@ -183,7 +182,7 @@ impl<'a> Scan<'a> {
         if !sq.is_finite() {
             return -1.0;
         }
-        // Falls with `x` and rises with `b`.
+        // Monotonically decreasing in `x` and increasing in `b`.
         let tails = |x: f64, b: f64| normal_cdf_c(x - b) + normal_cdf_c(x + b);
         let b = if p_alt == p_null {
             Some(0.0)
@@ -202,15 +201,14 @@ impl<'a> Scan<'a> {
         x.map_or(-1.0, |x| (2.0 * normal_cdf_c(x)).clamp(0.0, 1.0))
     }
 
-    /// Where the p-values `points` gives by increasing parameter value cross the target, matching
-    /// `HypoTestInverterResult::GetGraphX` and `FindInterpolatedLimit` in ROOT 6.38: for the `lower` limit where they
-    /// rise to it, for the upper one where they fall to it.
+    /// Find where `points` (ordered by increasing parameter value) cross `self.target`, matching ROOT 6.38's
+    /// `HypoTestInverterResult::GetGraphX` / `FindInterpolatedLimit`: rising crossing for `lower`, falling for upper.
     fn crossing(&self, points: impl Iterator<Item = (f64, f64)>, lower: bool) -> f64 {
         let target = self.target;
         if !target.is_finite() {
             return f64::NAN;
         }
-        // Without invalid points (negative p-values such as CLs == -1 when CLb == 0, or non-finite values).
+        // Drop invalid points (non-finite or negative p-values such as CLs = -1 when CLb = 0).
         let (xs, ys): (Vec<f64>, Vec<f64>) = points
             .filter(|(x, y)| x.is_finite() && y.is_finite() && *y >= 0.0)
             .unzip();
@@ -226,8 +224,7 @@ impl<'a> Scan<'a> {
             return without_crossing;
         }
         if ys[peak] < target {
-            // All p-values are below the target: the same bound for both limits, as ROOT has it, so that the
-            // interval is never inverted.
+            // All p-values lie below target: return the same endpoint for both limits to avoid an inverted interval (matching ROOT).
             return if peak < n / 2 { min } else { max };
         }
         let segment = if lower {
@@ -260,7 +257,7 @@ impl<'a> Scan<'a> {
     }
 }
 
-/// The signal and background distributions of a result.
+/// Extract `(signal_distribution, background_distribution)` from a `HypoTestResult`.
 fn distributions(
     result: &HypoTestResult,
 ) -> (Option<&SamplingDistribution>, Option<&SamplingDistribution>) {
@@ -273,11 +270,10 @@ fn distributions(
     }
 }
 
-/// The share of a sampling distribution's weight at a value or beyond it (`SamplingDistribution::Integral`, closed at
-/// the value).
+/// Weighted tail-integral evaluator for a [`SamplingDistribution`] (inclusive endpoint, matching
+/// `SamplingDistribution::Integral`).
 struct Tail {
-    /// Each value and its weight, or, `cumulated`, by the values from the far end of the tail, with the weight of all
-    /// up to it.
+    /// Raw `(value, weight)` pairs, or sorted cumulative `(value, cumulative_weight)` entries when `cumulated` is true.
     samples: Vec<(f64, f64)>,
     cumulated: bool,
     total: f64,
@@ -285,8 +281,8 @@ struct Tail {
 }
 
 impl Tail {
-    /// `cumulate` makes a lookup take `O(log n)` steps. It adds the weights in another order, so that the last bits
-    /// of a share can differ from those of a plain sum.
+    /// Build a tail evaluator; setting `cumulate = true` sorts and accumulates weights for `O(log n)`
+    /// queries (summation order differs slightly from a linear pass, so ULPs may differ).
     fn new(distribution: &SamplingDistribution, right: bool, cumulate: bool) -> Tail {
         let SamplingDistribution {
             values, weights, ..
@@ -346,8 +342,8 @@ fn quantile(sorted: &[f64], probability: f64) -> f64 {
     }
 }
 
-/// The root of `f`, which rises, in `[0, high]`, with `high` doubled up to 200 and beyond where `f` is still negative
-/// there; `None` when it stays so.
+/// Bisect the root of a monotonically increasing function `f` on `[0, high]`, doubling `high` up to
+/// `>= 200` if `f(high) < 0`. Returns `None` if `f` remains negative.
 fn root(f: impl Fn(f64) -> f64, mut high: f64) -> Option<f64> {
     while f(high) < 0.0 && high < 200.0 {
         high *= 2.0;
@@ -430,7 +426,7 @@ fn erfc(x: f64) -> f64 {
         6.05183413124413191e-2,
         2.33520497626869185e-3,
     ];
-    // Cody's numerator, whose leading coefficient is its last, and denominator, whose leading coefficient is 1.
+    // Evaluate Cody's rational approximation: numerator stores its leading term last, denominator is monic.
     fn polynomials(y: f64, numerator: &[f64], denominator: &[f64]) -> (f64, f64) {
         let last = denominator.len() - 1;
         let (mut above, mut below) = (numerator[last + 1] * y, y);
@@ -457,7 +453,7 @@ fn erfc(x: f64) -> f64 {
             let (above, below) = polynomials(y, &P, &Q);
             (0.5 * std::f64::consts::FRAC_2_SQRT_PI - y * above / below) / size
         };
-        // `exp(-size * size)` in two factors, the first of an exact square.
+        // Split `exp(-size^2)` into an exact-square factor and a residual factor for full f64 accuracy.
         let rounded = (size * 16.0).floor() / 16.0;
         let rest = (size - rounded) * (size + rounded);
         (-rounded * rounded).exp() * (-rest).exp() * scaled
@@ -480,7 +476,7 @@ struct Spline<'a> {
 }
 
 impl<'a> Spline<'a> {
-    /// The spline through three points or more, `None` when it has no finite coefficients.
+    /// Construct a not-a-knot cubic spline through `>= 3` knots, or `None` if any coefficient is non-finite.
     fn new(xs: &'a [f64], ys: &'a [f64]) -> Option<Spline<'a>> {
         let n = xs.len();
         let h: Vec<f64> = xs.windows(2).map(|x| x[1] - x[0]).collect();
@@ -488,14 +484,13 @@ impl<'a> Spline<'a> {
             return None;
         }
         let slopes: Vec<f64> = (0..n - 1).map(|i| (ys[i + 1] - ys[i]) / h[i]).collect();
-        // `c` of the inner points, by the equations of continuous first and second derivatives there.
+        // Right-hand side for interior second derivatives `c[1..n-1]` enforcing C1/C2 continuity.
         let mut inner: Vec<f64> = slopes.windows(2).map(|s| 3.0 * (s[1] - s[0])).collect();
         let mut c = vec![0.0; n];
         if n == 3 {
             c.fill(inner[0] / (3.0 * (h[0] + h[1])));
         } else {
-            // The not-a-knot conditions (`d` is the same in the first two intervals, and in the last two) take the
-            // outer two unknowns out of the tridiagonal system.
+            // Eliminate boundary unknowns c[0], c[n-1] via not-a-knot conditions (equal third derivatives on end pairs).
             let m = n - 2;
             let mut below = h[..m].to_vec();
             let mut diagonal: Vec<f64> = (0..m).map(|k| 2.0 * (h[k] + h[k + 1])).collect();
@@ -537,8 +532,7 @@ impl<'a> Spline<'a> {
         self.ys[i] + self.b[i] * dx + self.c[i] * dx * dx + self.d[i] * dx * dx * dx
     }
 
-    /// Where the spline has the value `target` between `x0` and `x1`; `None` when it does not cross it there or is
-    /// not finite.
+    /// Bisect the crossing `spline(x) == target` in `[x0, x1]`, returning `None` if unbracketed or non-finite.
     fn crossing(&self, target: f64, mut x0: f64, mut x1: f64) -> Option<f64> {
         let distance = |x| Some(self.value(x) - target).filter(|d| d.is_finite());
         let starts_above = distance(x0)? > 0.0;

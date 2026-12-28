@@ -35,7 +35,7 @@ class _TemporaryDirectoryTest(unittest.TestCase):
         self.dir = Path(directory.name)
 
     def tree_of(self, **columns: Any) -> dict[str, Any]:
-        """What a tree with these columns reads back as."""
+        """Write a TTree with ``columns`` and return its arrays read back."""
         path = self.dir / "tree.root"
         with hep_root.FileWriter(path) as writer:
             writer.write_tree("", "t", columns)
@@ -43,7 +43,7 @@ class _TemporaryDirectoryTest(unittest.TestCase):
             return file.tree("t").arrays(list(columns))
 
     def rntuple_of(self, schema: Any = None, **columns: Any) -> tuple[dict[str, str], dict[str, Any]]:
-        """The C++ types and the values, as Python objects, that an RNTuple with these columns reads back as."""
+        """Write an RNTuple with ``columns`` and return ``(cpp_types_by_path, values_by_name)``."""
         path = self.dir / "ntuple.root"
         hep_root.write_rntuple(path, "n", columns, schema=schema)
         with hep_root.open(path) as file:
@@ -53,7 +53,7 @@ class _TemporaryDirectoryTest(unittest.TestCase):
 
 
 def _layouts(values: np.ndarray) -> dict[str, np.ndarray]:
-    """The same values in every memory layout that NumPy hands out."""
+    """Return views/copies of ``values`` across all common NumPy memory layouts."""
     doubled = np.repeat(values, 2, axis=0)
     readonly = values.copy()
     readonly.flags.writeable = False
@@ -145,7 +145,7 @@ class TestArrowColumns(_TemporaryDirectoryTest):
     @unittest.skipUnless(hasattr(pa, "ListViewArray"), "this pyarrow has no list views")
     def test_list_views(self) -> None:
         values = pa.array([1, 2, 3], type=pa.int32())
-        # Out of order and overlapping, which only a view can be.
+        # Out-of-order and overlapping slices (valid for Arrow list views, invalid for standard list arrays).
         views = pa.ListViewArray.from_arrays(pa.array([2, 0, 1, 0], pa.int32()), pa.array([1, 2, 2, 0], pa.int32()), values)
         expected = [[3], [1, 2], [2, 3], []]
         self.assertEqual(self.rntuple_of(x=views)[1]["x"], expected)

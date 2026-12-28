@@ -133,7 +133,7 @@ fn extend_values(dst: &mut Values, src: Values, branch: &str) -> Result<()> {
     match (&mut dst.counts, src.counts) {
         (Some(a), Some(b)) => a.extend(b),
         (None, None) => {}
-        // One value for each entry of the file whose branch has no counts.
+        // Synthesize unit counts (`1` per entry) when combining a scalar chunk with a jagged chunk.
         (Some(a), None) => a.extend(std::iter::repeat_n(1, src.bytes.len() / src.kind.size())),
         (None, Some(b)) => {
             let mut counts = vec![1; dst.bytes.len() / dst.kind.size()];
@@ -185,7 +185,7 @@ fn open_files<S: ByteSource>(sources: Vec<S>) -> Result<Vec<RootFile<S>>> {
     sources.into_iter().map(RootFile::open).collect()
 }
 
-/// The entry count `n` of the tree `what` names, refused when negative.
+/// Validate that tree `what`'s entry count `n` is non-negative.
 fn not_negative(n: i64, what: impl FnOnce() -> String) -> Result<i64> {
     if n < 0 {
         let what = what();
@@ -197,11 +197,11 @@ fn not_negative(n: i64, what: impl FnOnce() -> String) -> Result<i64> {
     Ok(n)
 }
 
-/// Where the entries of each file of a chain begin: file `i` holds `starts[i]..starts[i + 1]`.
+/// Cumulative entry offsets for a chain: file `i` covers `starts[i]..starts[i + 1]`.
 struct Starts<N>(Vec<N>);
 
 impl<N: Copy + Ord + Default + Sub<Output = N>> Starts<N> {
-    /// `add` gives `None` where the total is too large, which `what` names in the error.
+    /// Build cumulative offsets from `counts`, returning `Error::Format` naming `what` if `add` overflows.
     fn new(counts: &[N], add: impl Fn(N, N) -> Option<N>, what: &str) -> Result<Self> {
         let mut total = N::default();
         let mut starts = Vec::with_capacity(counts.len() + 1);
@@ -219,14 +219,14 @@ impl<N: Copy + Ord + Default + Sub<Output = N>> Starts<N> {
         self.0[self.0.len() - 1]
     }
 
-    /// The file holding `entry`, and its number there.
+    /// Map global `entry` to `(file_index, local_entry)`.
     fn file_for(&self, entry: N) -> Option<(usize, N)> {
         let file = self.0.partition_point(|&start| start <= entry);
         let file = file.checked_sub(1).filter(|_| entry < self.entries())?;
         Some((file, entry - self.0[file]))
     }
 
-    /// Each file holding any of `first..last`, and the range of them there.
+    /// Return `(file_index, local_first, local_last)` for every file overlapping `first..last`.
     fn slices(&self, first: N, last: N) -> Vec<(usize, N, N)> {
         let from = self.0.partition_point(|&start| start <= first);
         let to = self.0.partition_point(|&start| start < last);
@@ -238,8 +238,8 @@ impl<N: Copy + Ord + Default + Sub<Output = N>> Starts<N> {
     }
 }
 
-/// What `read` gives of each of `slices`, made one by `join`. Without a slice, no entries of the first
-/// file, which tell the type; `missing` is the error when there is no file either.
+/// Read each slice in `slices` via `read` and combine them with `join`. For an empty slice list,
+/// reads an empty range `0..0` from file 0 to preserve type metadata (or calls `missing` if the chain has no files).
 fn read_joined<N: Default, T>(
     files: usize,
     slices: Vec<(usize, N, N)>,
@@ -272,21 +272,21 @@ fn find_branches<'t>(tree: &'t Tree, paths: &[impl AsRef<str>]) -> Result<Vec<&'
         .collect()
 }
 
-/// The numeric reads that [`TreeChain`] and [`LazyTreeChain`] share.
+/// Shared numeric branch-reading operations implemented by both [`TreeChain`] and [`LazyTreeChain`].
 trait ChainReads<S: ByteSource> {
     fn file_count(&self) -> usize;
 
-    /// Each file holding any of entries `first..last`, and the range of them there.
+    /// Return `(file_index, local_first, local_last)` for each file overlapping `first..last`.
     fn slices(&self, first: i64, last: i64) -> Result<Vec<(usize, i64, i64)>>;
 
-    /// Call `read` with file `index` and its tree.
+    /// Invoke `read` with file `index` and its opened `Tree`.
     fn with_tree<T>(
         &self,
         index: usize,
         read: impl FnOnce(&RootFile<S>, &Tree) -> Result<T>,
     ) -> Result<T>;
 
-    /// What `read` gives of a branch in each file, joined.
+    /// Read a branch across `first..last` by calling `read` on each overlapping file and joining with `join`.
     fn join_branch<T>(
         &self,
         path: &str,
@@ -510,7 +510,7 @@ impl<S: ByteSource> TreeChain<S> {
         self.join_branch(branch_path, first, last, read, extend_nested)
     }
 
-    /// The entries `first..last` that `read` gives of a branch, one item each.
+    /// Read entries `first..last` of a branch across files and concatenate the resulting per-entry items.
     fn read_items<T>(
         &self,
         branch_path: &str,
@@ -692,8 +692,8 @@ impl<S: ByteSource> Iterator for TreeBatchIter<'_, S> {
 /// Opener closure creating one [`ByteSource`] on demand.
 type SourceOpener<S> = Box<dyn Fn() -> Result<S> + Send + Sync>;
 
-/// The type name and shape of every branch of file 0, by path, that subsequent files must have too.
-/// Why a branch cannot be read does not matter.
+/// Map branch path to `(type_name, shape)` from file 0 for cross-file schema validation
+/// (ignoring unreadability reasons).
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct TreeSchema {
     branches: BTreeMap<String, (String, Shape)>,
@@ -740,9 +740,9 @@ type OpenHandle<S> = Arc<(RootFile<S>, Tree)>;
 
 /// Bounded LRU cache of open `(RootFile<S>, Tree)` handles.
 struct OpenCache<S: ByteSource> {
-    /// Each file's handle and when it was last asked for.
+    /// Open file handles keyed by file index along with their last-access tick.
     map: HashMap<usize, (OpenHandle<S>, u64)>,
-    /// The files by when they were last asked for.
+    /// Chronological access index `(tick -> file_index)` for LRU eviction.
     order: BTreeMap<u64, usize>,
     tick: u64,
     retired_stats: ReadStats,
@@ -771,7 +771,7 @@ impl<S: ByteSource> OpenCache<S> {
         evicted
     }
 
-    /// Keep a handle of a file that has none.
+    /// Insert a newly opened handle for `index`, assuming it is not already cached.
     fn insert(&mut self, idx: usize, handle: OpenHandle<S>) {
         self.tick += 1;
         self.order.insert(self.tick, idx);
@@ -957,8 +957,8 @@ impl<S: ByteSource> LazyTreeChain<S> {
         Ok(())
     }
 
-    /// `use_file` with file `index` newly opened, its reads counted even when that fails. A handle is
-    /// evicted and dropped BEFORE the opener is called, so that live handles never exceed `max_open`.
+    /// Open file `index` and run `use_file`, accounting for its read stats even on error.
+    /// Evicts and drops an LRU handle BEFORE opening the new file so open handles never exceed `max_open`.
     fn open_source<T>(
         &self,
         index: usize,
@@ -976,14 +976,14 @@ impl<S: ByteSource> LazyTreeChain<S> {
         }
     }
 
-    /// Close a file that is not in the cache, and keep count of what it read.
+    /// Record read statistics from an evicted or temporary handle before dropping it.
     fn retire(&self, file: RootFile<S>) {
         let stats = file.stats();
         drop(file);
         add_stats(&mut self.cache().retired_stats, stats);
     }
 
-    /// The entry count of file `index`, as its tree says.
+    /// Read and validate the entry count of file `index` directly from its tree metadata.
     fn checked_entries(&self, index: usize, entries: i64) -> Result<i64> {
         not_negative(entries, || {
             format!("tree {} in file {index}", self.tree_path)
@@ -1072,8 +1072,7 @@ impl<S: ByteSource> LazyTreeChain<S> {
     /// first open.
     fn open_file(&self, index: usize) -> Result<OpenHandle<S>> {
         self.check_index(index)?;
-        // The schema of file 0 is read BEFORE `index` is opened, and file 0 let go, so that even
-        // `max_open == 1` never holds both.
+        // Validate against file 0's schema BEFORE opening `index`, releasing file 0 so `max_open == 1` never holds both.
         let schema = match self.ref_schema.get() {
             Some(schema) => schema,
             None => {
@@ -1340,7 +1339,7 @@ impl<S: ByteSource> RNTupleChain<S> {
         })
     }
 
-    /// The error of asking a chain without files for a field.
+    /// Error returned when requesting `field` from a chain with zero files.
     fn no_field(field_path: &str) -> Error {
         Error::KeyNotFound(format!("empty RNTupleChain has no field {field_path}"))
     }

@@ -227,8 +227,8 @@ pub fn parse_parts(
                 bytes.len()
             ));
         }
-        // The line break before the next boundary does not belong to the part. Without it the part is
-        // not as long as declared, and `bytes` ends in what was meant to separate the two.
+        // RFC 9110 / RFC 2046 require CRLF before the next boundary; if absent, the declared
+        // Content-Range overflowed into the boundary delimiter rather than matching the payload length.
         let mut line_break = Vec::new();
         reader
             .by_ref()
@@ -391,7 +391,7 @@ mod tests {
         let complete = wire.len() - "\r\n".len();
         for end in 0..complete {
             let err = parse_parts(&wire[..end], "BOUND", 64).unwrap_err();
-            // A boundary cut short looks like another one; everything else reads as cut off.
+            // Truncating mid-boundary produces an unrecognized marker; all other truncations report truncation or missing Content-Range.
             let known = ["truncated", "not valid", "missing a valid Content-Range"];
             assert!(known.iter().any(|k| err.contains(k)), "{end}: {err}");
         }
@@ -410,7 +410,7 @@ mod tests {
         };
         assert_eq!(part("0-2/3", 63).unwrap()[0].bytes, b"abc");
         assert!(part("0-2/3", 64).unwrap_err().contains("too many header"));
-        // A part declared shorter or longer than it is must not be taken for the bytes of the file.
+        // Reject parts whose declared Content-Range length disagrees with the actual payload bytes.
         assert!(part("0-1/3", 0).unwrap_err().contains("not valid"));
         assert!(part("0-3/4", 0).unwrap_err().contains("not valid"));
         assert!(part("0-4/5", 0).unwrap_err().contains("not valid"));

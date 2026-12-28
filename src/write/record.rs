@@ -1,6 +1,6 @@
-//! What the two file writers share: the key in front of every record, the directory, header and free-list records, and
-//! objects, baskets and blobs written behind such keys. [`super::FileWriter`] appends its records;
-//! [`super::FileUpdater`] fills the free gaps of the file first.
+//! Shared ROOT on-disk record layer used by [`super::FileWriter`] (append-only) and
+//! [`super::FileUpdater`] (gap-reusing): `TKey`, `TDirectory`, `TFile` header, `TFree`,
+//! key lists, `TBasket`, and `RBlob` serialization.
 
 use super::buf::{string_len, Buf};
 use super::compress::{self, Compression};
@@ -11,10 +11,10 @@ use super::{
 };
 use crate::cursor::Cursor;
 
-/// The key header length of an `RBlob`: 64-bit, with an empty name and title.
+/// Serialized key header length of an `RBlob` (64-bit key with empty name and title).
 const RBLOB_KEY_LEN: usize = 42;
 
-/// The class, name and title of a key.
+/// Identifying `(class, name, title)` triple stored in a `TKey` header.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct Label<'a> {
     pub class: &'a str,
@@ -22,7 +22,7 @@ pub(crate) struct Label<'a> {
     pub title: &'a str,
 }
 
-/// The key of the file's `StreamerInfo` list.
+/// `TKey` label for the file's `StreamerInfo` list record.
 pub(crate) const STREAMER_INFO_LABEL: Label<'static> = Label {
     class: "TList",
     name: "StreamerInfo",
@@ -42,7 +42,7 @@ fn checked_i16(value: usize, what: &str) -> Result<i16, WriteError> {
     i16::try_from(value).map_err(|_| invalid(format!("{what} ({value}) exceeds {}", i16::MAX)))
 }
 
-/// Append file offsets, in 64 or 32 bits.
+/// Append file offsets as big-endian 64-bit (`is_large`) or 32-bit values.
 fn put_offsets(b: &mut Buf, is_large: bool, offsets: &[u64]) -> Result<(), WriteError> {
     let limit = if is_large {
         i64::MAX as u64
@@ -153,7 +153,7 @@ pub(crate) fn file_header_bytes(
     Ok(out)
 }
 
-/// An inclusive range `(first, last)` of bytes of the file.
+/// Inclusive byte span `(first, last)` within a ROOT file.
 pub(crate) type Span = (u64, u64);
 
 /// Serialize a list of inclusive `(first, last)` `TFree` segments.
@@ -167,7 +167,7 @@ pub(crate) fn tfree_payload(segments: &[Span], force_large: bool) -> Result<Vec<
     Ok(b.0)
 }
 
-/// The length of the `TFree` list of `gaps` and the space after the end of the file.
+/// Serialized byte length of the `TFree` list covering `gaps` plus the trailing open-ended segment.
 pub(crate) fn free_list_len(gaps: &[Span], is_large: bool) -> usize {
     let segment = |last: u64| {
         if is_large || last > MAX_FILE_SIZE {
@@ -179,13 +179,13 @@ pub(crate) fn free_list_len(gaps: &[Span], is_large: bool) -> usize {
     gaps.iter().map(|gap| segment(gap.1)).sum::<usize>() + segment(0)
 }
 
-/// The `TFree` list of `gaps` and the space after `end`, where the file ends.
+/// Serialize the `TFree` list covering `gaps` plus the trailing open-ended segment starting at `end`.
 pub(crate) fn free_list(gaps: &[Span], end: u64, is_large: bool) -> Result<Vec<u8>, WriteError> {
     let last = MAX_FILE_SIZE + if is_large { end } else { 0 };
     tfree_payload(&[gaps, &[(end, last)]].concat(), is_large)
 }
 
-/// The key list of a directory: the number of keys, then each key's header.
+/// Serialize a directory's key list (key count followed by each serialized `TKey` header).
 pub(crate) fn key_list<'a>(
     label: Label<'_>,
     keys: impl ExactSizeIterator<Item = &'a [u8]> + Clone,
@@ -207,13 +207,13 @@ pub(crate) fn key_list<'a>(
     Ok(b.0)
 }
 
-/// A directory of an output file: the label of its key list, and what its record on disk holds.
+/// On-disk metadata for a directory in an output file (`TFile` for root, `TDirectory` for subdirectories).
 pub(crate) struct DirEntry {
-    /// `TFile` for the top directory, `TDirectory` for the others.
+    /// Class name: `"TFile"` for the top directory, `"TDirectory"` for subdirectories.
     pub class: &'static str,
     pub name: String,
     pub title: String,
-    /// Where its `TDirectory` record is.
+    /// File offset of the 60-byte `TDirectory` record.
     pub record_at: u64,
     pub ctime: u32,
     pub nbytes_keys: u32,
@@ -233,7 +233,7 @@ impl DirEntry {
         }
     }
 
-    /// The `TDirectory` record, in 64 bits when the file or one of its offsets needs them.
+    /// Serialize this 60-byte `TDirectory` record (upgrading to v1005 64-bit offsets when required).
     pub fn record(&self, layout: &Layout) -> Result<Vec<u8>, WriteError> {
         let seeks = [self.seek_dir, self.seek_parent, self.seek_keys];
         dir_record_for(
@@ -249,7 +249,7 @@ impl DirEntry {
         )
     }
 
-    /// The directory whose record of version 5 or 1005 is `bytes`, at `record_at` in the file.
+    /// Parse a version 5 or 1005 `TDirectory` record stored at file offset `record_at`.
     pub fn parse(
         bytes: &[u8],
         record_at: u64,
@@ -294,39 +294,38 @@ impl DirEntry {
     }
 }
 
-/// How an output file lays out its next record.
+/// File-level layout and serialization state tracking offsets, 64-bit upgrade threshold, timestamps, and compression.
 pub(crate) struct Layout {
-    /// The offset of the top directory's key (`fBEGIN`).
+    /// Byte offset of the top directory key (`fBEGIN`).
     pub begin: u64,
-    /// Where the next record appended goes.
+    /// Current append cursor (`fEND`).
     pub pos: u64,
-    /// Whether the file has switched to 64-bit positions.
+    /// True once the file uses 64-bit large-file layout.
     pub is_large: bool,
     pub large_file_threshold: u64,
-    /// The `TDatime` of every key and directory written.
+    /// `TDatime` timestamp written into newly created keys and directories.
     pub dt: u32,
-    /// The UUID of the file, which new directories record too.
+    /// File UUID shared with newly created directories.
     pub uuid: [u8; 16],
     pub compression: Compression,
-    /// `fCompress`.
+    /// ROOT `fCompress` integer code.
     pub setting: i32,
     pub basket_size: usize,
     pub compression_threads: usize,
     pub auto_flush: i64,
-    /// Whether the file is laid out as ROOT does it for one that holds just an RNTuple: every key has 64-bit
-    /// positions, and the `StreamerInfo` describes `ROOT::RNTuple` alone.
+    /// When true, emit a minimal RNTuple-only file layout (64-bit keys and `ROOT::RNTuple`-only `StreamerInfo`).
     pub rntuple_only: bool,
 }
 
 impl Layout {
-    /// The layout of an empty file, with the options validated.
+    /// Initialize layout state for a brand-new ROOT file after validating `options`.
     pub fn of_new_file(file_name: &str, options: &Options) -> Result<Self, WriteError> {
         let dt = validate_file_options(file_name, options)?;
         let uuid = options.uuid.unwrap_or_else(random_uuid);
         Self::new(options, dt, uuid, BEGIN as u64, 0)
     }
 
-    /// The layout of a file whose first record is at `begin` and that ends at `pos`.
+    /// Initialize layout state for a file starting at `begin` with current append offset `pos`.
     pub fn new(
         options: &Options,
         dt: u32,
@@ -353,7 +352,7 @@ impl Layout {
         })
     }
 
-    /// Whether a key at `seek` in the directory at `pdir` holds 64-bit positions.
+    /// Return whether a key at `seek` in parent directory `pdir` requires a 64-bit (v1004) header.
     pub fn large_key(&self, seek: u64, pdir: u64) -> bool {
         self.is_large
             || self.rntuple_only
@@ -361,13 +360,13 @@ impl Layout {
             || pdir >= self.large_file_threshold
     }
 
-    /// Account for `nbytes` appended to the file.
+    /// Advance the append cursor by `nbytes`, upgrading to 64-bit layout if `large_file_threshold` is crossed.
     pub fn advance(&mut self, nbytes: usize) {
         self.pos += nbytes as u64;
         self.is_large |= self.pos >= self.large_file_threshold;
     }
 
-    /// The length of the header of the next key labelled `label` in the directory at `pdir`.
+    /// Serialized header length for the next key with `label` in parent directory `pdir`.
     pub fn key_len(&self, label: Label<'_>, pdir: u64) -> Result<usize, WriteError> {
         let Label { class, name, title } = label;
         let len = key_len_for(self.large_key(self.pos, pdir), class, name, title);
@@ -377,8 +376,7 @@ impl Layout {
         Ok(len)
     }
 
-    /// The length of a `TFree` record listing `gaps` when it is appended next, under the file's own label. The file
-    /// switches to 64-bit positions when that record takes it past the threshold.
+    /// Compute the byte length of a `TFree` record appended at `self.pos`, upgrading to 64-bit layout if needed.
     pub fn appended_free_len(&mut self, file: Label<'_>, gaps: &[Span]) -> usize {
         let len = |layout: &Layout| {
             let is_large = layout.large_key(layout.pos, layout.begin);
@@ -394,49 +392,48 @@ impl Layout {
     }
 }
 
-/// An object that is written as one record under a key.
+/// Trait for high-level ROOT objects serialized as a single keyed record.
 pub(crate) trait StoredObject {
-    /// What errors call it.
+    /// Human-readable kind name used in validation errors.
     fn what(&self) -> &'static str;
     fn label(&self) -> Label<'_>;
     fn check(&self) -> Result<(), WriteError>;
-    /// Its record; `key_len` is the length of its key, from whose start class tags count.
+    /// Serialize the object record, computing class back-reference tags relative to `key_len`.
     fn record(&self, key_len: usize) -> Vec<u8>;
-    /// The classes, with their versions, that readers look up in the file's `StreamerInfo`.
+    /// `(class, version)` pairs required in the file's `StreamerInfo` list.
     fn classes(&self) -> Vec<(&'static str, i32)>;
-    /// Whether one of them is missing from [`super::STREAMER_INFO`].
+    /// Whether any required class requires the extended `StreamerInfo` list beyond [`super::STREAMER_INFO`].
     fn needs_extended_streamer_info(&self) -> bool {
         false
     }
 }
 
-/// What a basket's header says of its entries.
+/// Metadata written into a `TBasket` header.
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct BasketMeta {
     pub buffer_size: usize,
     pub nev_buf_size: i32,
-    /// The number of entries (`fNevBuf`).
+    /// Number of entries in this basket (`fNevBuf`).
     pub entries: usize,
     pub first_entry: u64,
-    /// The uncompressed length of the payload.
+    /// Uncompressed payload length in bytes.
     pub obj_len: usize,
-    /// Where the entries end, counted from the start of the key (`fLast`).
+    /// Byte offset where entry data ends, measured from the start of the `TKey` (`fLast`).
     pub last: usize,
 }
 
-/// A record just written: where, its length, and its key header.
+/// Result of placing a record in the output file: file offset, total byte length, and serialized key header.
 pub(crate) struct Placed {
     pub seek: u64,
     pub nbytes: usize,
     pub header: Vec<u8>,
 }
 
-/// A file being written, as the objects, trees and RNTuples added to it see it.
+/// Backend trait abstracting record placement across [`super::FileWriter`] and [`super::FileUpdater`].
 pub(crate) trait RecordWriter {
     fn layout(&self) -> &Layout;
 
-    /// Write a record made of a header of `header_len` bytes, which `header` builds for the offset the record goes
-    /// to, and `payload`.
+    /// Allocate space for `header_len + payload.len()`, build the header for the chosen offset, and write the record.
     fn place(
         &mut self,
         header_len: usize,
@@ -444,19 +441,19 @@ pub(crate) trait RecordWriter {
         payload: &[u8],
     ) -> Result<Placed, WriteError>;
 
-    /// The offset of directory `dir_id`, which the keys in it record.
+    /// File offset of directory `dir_id` (`fSeekPdir` for keys placed inside it).
     fn dir_offset(&self, dir_id: usize) -> u64;
 
-    /// The cycle of a new `what` named `name` in directory `dir_id`, or an error when the name is taken.
+    /// Allocate the next cycle number for `name` in `dir_id`, or return an error on name collision.
     fn new_cycle(&self, dir_id: usize, what: &str, name: &str) -> Result<u16, WriteError>;
 
-    /// List a key just written, given its header, in directory `dir_id`.
+    /// Register a newly written key header in directory `dir_id`.
     fn list_key(&mut self, dir_id: usize, name: &str, header: Vec<u8>);
 
-    /// Have the file's `StreamerInfo` describe the classes of `object`.
+    /// Ensure the file's `StreamerInfo` list covers all classes referenced by `object`.
     fn describe(&mut self, object: &dyn StoredObject);
 
-    /// Write `payload`, `obj_len` bytes when uncompressed, under a key in the directory at `pdir`.
+    /// Write a pre-compressed `payload` (`obj_len` uncompressed bytes) under a `TKey` in parent directory `pdir`.
     fn write_record(
         &mut self,
         label: Label<'_>,
@@ -478,7 +475,7 @@ pub(crate) trait RecordWriter {
         self.place(header_len, &header, payload)
     }
 
-    /// Write `data`, compressed as the file is, under a key in the directory at `pdir`.
+    /// Compress `data` using the file's compression setting and write it under a `TKey` in `pdir`.
     fn write_object(
         &mut self,
         label: Label<'_>,
@@ -496,7 +493,7 @@ pub(crate) trait RecordWriter {
         self.write_record(label, pdir, cycle, data.len(), &packed)
     }
 
-    /// Write the record, still empty, of a new subdirectory `name` of directory `parent`, and list its key.
+    /// Write a new empty `TDirectory` record for subdirectory `name` inside `parent` and register its key.
     fn create_dir(&mut self, parent: usize, name: &str) -> Result<DirEntry, WriteError> {
         let class = "TDirectory";
         let label = Label {
@@ -526,7 +523,7 @@ pub(crate) trait RecordWriter {
         })
     }
 
-    /// Write the record of `object` for directory `dir_id` and return its key header, which is not listed yet.
+    /// Write `object`'s record for `dir_id` and return its serialized key header (without listing it yet).
     fn write_stored(
         &mut self,
         dir_id: usize,
@@ -540,7 +537,7 @@ pub(crate) trait RecordWriter {
         Ok(placed.header)
     }
 
-    /// Add `object`, already checked, to directory `dir_id`.
+    /// Write a pre-validated `object` and register its key in directory `dir_id`.
     fn add_object(&mut self, dir_id: usize, object: &dyn StoredObject) -> Result<(), WriteError> {
         let name = object.label().name;
         let cycle = self.new_cycle(dir_id, object.what(), name)?;
@@ -549,7 +546,7 @@ pub(crate) trait RecordWriter {
         Ok(())
     }
 
-    /// Write an `RBlob` of `uncompressed_len` bytes, packed as `payload`, and return the offset of its payload.
+    /// Write an `RBlob` record (`uncompressed_len` logical bytes, `payload` on-disk bytes) and return the payload offset.
     fn write_blob(&mut self, payload: &[u8], uncompressed_len: usize) -> Result<u64, WriteError> {
         let size = payload.len();
         require(size.max(uncompressed_len) <= MAX_OBJECT_SIZE, || {

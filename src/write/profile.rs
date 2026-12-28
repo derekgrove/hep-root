@@ -46,7 +46,8 @@ pub struct Profile {
 }
 
 impl Profile {
-    /// A profile read, from its base, its bins, the stored sums of the profiled value, and that value's range.
+    /// Convert a read-side profile into a writable [`Profile`] from its base histogram, bin counts,
+    /// profiled-variable sums, and profiled-variable range.
     pub(crate) fn from_parts(
         mut histogram: Histogram,
         bins: &crate::profile::ProfileBins,

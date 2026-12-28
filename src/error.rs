@@ -39,7 +39,7 @@ impl Error {
         }
     }
 
-    /// The same error, saying that it was met in `place` when it is about what the file holds.
+    /// Prefix `Format` and `Unsupported` errors with `place`, leaving other variants unchanged.
     pub(crate) fn within(self, place: impl fmt::Display) -> Self {
         match self {
             Error::Format { offset, message } => {

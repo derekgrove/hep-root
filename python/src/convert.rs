@@ -35,7 +35,7 @@ use pyo3::types::{IntoPyDict, PyBytes, PyDict, PyList, PyTuple};
 use pyo3::IntoPyObjectExt;
 use std::collections::HashMap;
 
-/// The Python name of a kind: that of the variant, and the dimension where there is one.
+/// Format an [`ObjectKind`] as its Python label (e.g. `"Histogram1D"`, `"Profile2D"`).
 pub fn object_kind_label(kind: ObjectKind) -> String {
     match kind {
         ObjectKind::Histogram { dimension } => format!("Histogram{dimension}D"),
@@ -44,8 +44,8 @@ pub fn object_kind_label(kind: ObjectKind) -> String {
     }
 }
 
-/// How a value of this library looks in Python: numbers and strings as they are, vectors of numbers as NumPy arrays
-/// (which take over the memory), other vectors as lists, and records as the dataclass of the same name.
+/// Convert a `hep-root` Rust value into its Python representation: scalars/strings directly,
+/// numeric vectors as zero-copy NumPy arrays, other vectors as lists, and structs as dataclasses.
 pub trait ToPython: Sized {
     fn to_python(self, py: Python<'_>) -> PyResult<Py<PyAny>>;
 
@@ -106,7 +106,7 @@ macro_rules! array_elements {
 
 array_elements!(f64, i32, i64);
 
-/// A Python dict with these keys, in this order.
+/// Construct a `PyDict` with the listed keys in order.
 macro_rules! dict {
     ($py:expr, { $($key:ident: $value:expr),* $(,)? }) => {{
         let dict = pyo3::types::PyDict::new($py);
@@ -118,7 +118,7 @@ macro_rules! dict {
     }};
 }
 
-/// An object of the dataclass `hep_root.<class>`, made from its fields.
+/// Instantiate the Python dataclass `hep_root.<class>` with the given keyword fields.
 macro_rules! record {
     ($py:expr, $class:ident { $($field:tt)* }) => {{
         static CLASS: pyo3::sync::PyOnceLock<Py<pyo3::types::PyType>> = pyo3::sync::PyOnceLock::new();
@@ -129,7 +129,7 @@ macro_rules! record {
 
 pub(crate) use {dict, record};
 
-/// Records whose dataclass takes these fields as they are.
+/// Implement [`ToPython`] for Rust structs whose fields map 1-to-1 to a `hep_root` dataclass.
 macro_rules! records {
     ($($record:ident { $($field:ident),* $(,)? })*) => { $(
         impl ToPython for $record {
@@ -199,7 +199,7 @@ records! {
 // ---------------------------------------------------------------------------
 // Tree and RNTuple columns
 
-/// A column that was decoded with the GIL released: what is left to do is to hand it to Python.
+/// Closure that materializes a GIL-free decoded Rust column into a Python object under the GIL.
 pub type Decoded = Box<dyn FnOnce(Python<'_>) -> PyResult<Py<PyAny>> + Send>;
 
 fn decode_flat(values: Values) -> hep_root::Result<Decoded> {
@@ -231,7 +231,7 @@ where
         .map_err(|_| Error::format(0, format!("{what} offset overflow")))
 }
 
-/// `("flat", values)`, or `("jagged", (offsets, values))` when entries have several values.
+/// Pack flat values as `("flat", values)` or jagged values as `("jagged", (offsets, values))`.
 pub fn decode_values(mut values: Values) -> hep_root::Result<Decoded> {
     let counts = values.counts.take();
     let values = decode_flat(values)?;
@@ -270,7 +270,7 @@ pub fn decode_nested(nested: NestedValues) -> hep_root::Result<Decoded> {
     }))
 }
 
-/// Strings end to end, with the offset of each one and of the end.
+/// Concatenate UTF-8 strings into one contiguous byte buffer plus cumulative offsets.
 fn join_strings<'s>(strings: impl Iterator<Item = &'s String>) -> (Vec<i64>, Vec<u8>) {
     let mut offsets = vec![0];
     let mut bytes = Vec::new();
@@ -321,7 +321,7 @@ pub fn decode_objects(tag: &'static str, objects: Vec<StreamedObject>) -> Decode
     Box::new(move |py| (tag, objects.to_python(py)?).into_py_any(py))
 }
 
-/// The data of an RNTuple field as nested `(tag, content)` tuples.
+/// Encode an RNTuple [`FieldData`] tree as nested `(tag, payload)` Python tuples.
 pub fn decode_field(data: FieldData) -> hep_root::Result<Decoded> {
     Ok(match data {
         FieldData::Values(values) => {
@@ -383,16 +383,15 @@ pub fn decode_field(data: FieldData) -> hep_root::Result<Decoded> {
 // ---------------------------------------------------------------------------
 // Streamed objects
 
-/// Turns the objects of one streamed record into dicts.
+/// Converts streamed ROOT objects into Python dicts while preserving pointer identity.
 ///
-/// Every object read through a pointer becomes one dict that all pointers to it share, also when objects point back
-/// at each other (a workspace's functions and variables do): copying the target at each pointer instead would grow
-/// exponentially with the size of the file.
+/// Each object referenced by pointer maps to a single shared `PyDict` (including cyclic graphs
+/// such as RooFit workspaces), avoiding exponential duplication during serialization.
 struct ObjectDicts<'py, 'o> {
     py: Python<'py>,
     objects: &'o [Option<Object>],
     dicts: Vec<Option<Bound<'py, PyDict>>>,
-    /// Objects that have a dict which is still empty.
+    /// Object indices whose `PyDict` has been allocated but not yet populated.
     unfilled: Vec<usize>,
 }
 
@@ -406,7 +405,7 @@ impl<'py, 'o> ObjectDicts<'py, 'o> {
         }
     }
 
-    /// The dict of object `index`, filled in by the next [`Self::fill_all`]; `None` for a null pointer.
+    /// Return the shared `PyDict` for `index` (populated by [`Self::fill_all`]), or `None` for a null pointer.
     fn pointee(&mut self, index: Option<usize>) -> Option<Bound<'py, PyDict>> {
         let index = index.filter(|&i| matches!(self.objects.get(i), Some(Some(_))))?;
         let dict = self.dicts[index].get_or_insert_with(|| {
@@ -441,7 +440,7 @@ impl<'py, 'o> ObjectDicts<'py, 'o> {
         Ok(())
     }
 
-    /// An object held by value; the reader bounds how deep these nest.
+    /// Convert a by-value embedded object into a new `PyDict` (nesting depth is bounded by the Rust reader).
     fn embedded(&mut self, object: &Object) -> PyResult<Bound<'py, PyDict>> {
         let dict = PyDict::new(self.py);
         self.fill(&dict, object)?;
@@ -508,7 +507,7 @@ impl ToPython for ObjectMap {
     }
 }
 
-/// Whether a value made of dicts and lists contains itself.
+/// Return `true` if a nested Python structure of dicts and lists contains a reference cycle.
 #[pyfunction]
 pub fn contains_itself(value: Bound<'_, PyAny>) -> bool {
     enum State {
@@ -607,7 +606,7 @@ impl ToPython for AnyHistogram {
     }
 }
 
-/// Reads an attribute of a Python object.
+/// Extract a typed attribute from a Python object.
 fn attribute<'py, T: FromPyObjectOwned<'py>>(
     object: &Bound<'py, PyAny>,
     name: &str,
@@ -631,7 +630,7 @@ fn axis_from_py(object: &Bound<'_, PyAny>) -> PyResult<Axis> {
     Ok(axis)
 }
 
-/// Any object with the attributes of the dataclass `hep_root.Histogram`.
+/// Reconstruct a Rust [`AnyHistogram`] from a Python `hep_root.Histogram` dataclass instance.
 pub fn histogram_from_py(object: &Bound<'_, PyAny>) -> PyResult<AnyHistogram> {
     let class_name = attribute(object, "class_name")?;
     let name = attribute(object, "name")?;
@@ -876,7 +875,7 @@ impl ToPython for Graph2D {
     }
 }
 
-/// Values as an array of this shape, or as a flat one when their number does not fit it.
+/// Convert `values` into a reshaped NumPy array if `values.len()` matches `shape`, otherwise return 1D.
 fn shaped(py: Python<'_>, values: Vec<f64>, shape: &[usize]) -> PyResult<Py<PyAny>> {
     let fits = !values.is_empty() && values.len() == shape.iter().product::<usize>();
     let array = values.into_pyarray(py);
@@ -1127,7 +1126,7 @@ pub fn parse_compression(
     }
 }
 
-/// The kind a type name stands for (NumPy's names and ROOT's), in lower case.
+/// Parse a lowercase NumPy or ROOT scalar type name into a [`Kind`].
 fn kind_from_name(name: &str) -> Option<Kind> {
     Some(match name {
         "bool" => Kind::Bool,
@@ -1195,12 +1194,12 @@ pub fn parse_branch_spec(name: String, spec: &Bound<'_, PyAny>) -> PyResult<Bran
     Ok(BranchSpec::new(name, kind))
 }
 
-/// `T` of `name<T>`.
+/// Extract the inner type argument `T` from `"name<T>"`.
 fn template_argument<'s>(s: &'s str, name: &str) -> Option<&'s str> {
     s.strip_prefix(name)?.strip_prefix('<')?.strip_suffix('>')
 }
 
-/// The kind of a NumPy array and the array itself, contiguous and in little-endian byte order.
+/// Validate a NumPy array's scalar [`Kind`] and return a contiguous little-endian copy/view.
 fn standard_array<'py>(array: &Bound<'py, PyAny>) -> PyResult<(Kind, Bound<'py, PyAny>)> {
     let dtype = array
         .cast::<PyUntypedArray>()
@@ -1224,13 +1223,13 @@ fn numpy_vec<T: Element + Copy>(array: &Bound<'_, PyAny>) -> PyResult<Vec<T>> {
     Ok(array.as_array().to_vec())
 }
 
-/// The kind and the little-endian bytes of a NumPy array.
+/// Extract `(Kind, little_endian_bytes)` from a NumPy array.
 fn numpy_bytes(array: &Bound<'_, PyAny>) -> PyResult<(Kind, Vec<u8>)> {
     let (kind, array) = standard_array(array)?;
     Ok((kind, numpy_vec(&array.call_method1("view", ("u1",))?)?))
 }
 
-/// A NumPy array of 64-bit counts or offsets, none of them negative.
+/// Extract a 1D NumPy array of non-negative 64-bit counts or offsets as `Vec<usize>`.
 fn numpy_unsigned<T: TryFrom<i64>>(array: &Bound<'_, PyAny>, what: &str) -> PyResult<Vec<T>> {
     let array: PyReadonlyArray1<'_, i64> = array.extract()?;
     let convert =
@@ -1238,7 +1237,7 @@ fn numpy_unsigned<T: TryFrom<i64>>(array: &Bound<'_, PyAny>, what: &str) -> PyRe
     array.as_array().iter().map(convert).collect()
 }
 
-/// Splits a tuple the Python wrapper made into its tag and a function that gives the other items.
+/// Unpack a tagged Python tuple `(tag, arg0, ...)` into its tag string and an element-extraction closure.
 fn tagged<'a, 'py>(
     object: &'a Bound<'py, PyAny>,
     expected: &'static str,
@@ -1321,7 +1320,7 @@ fn parse_write_axes(axes: &[Bound<'_, PyAny>]) -> PyResult<Vec<write::Axis>> {
     axes.iter().map(axis).collect()
 }
 
-/// (class name, name, title, axes, contents, sumw2, entries) of a histogram with its flow bins.
+/// Extract `(class_name, name, title, axes, contents, sumw2, entries)` for a histogram including flow bins.
 pub type HistogramTuple<'py> = (
     String,
     String,
@@ -1374,7 +1373,7 @@ pub fn parse_write_histogram(
     Ok(h)
 }
 
-/// (bin, label) pairs of the x, y and z axes.
+/// Extract optional `(bin, label)` lists for the x, y, and z axes.
 pub type AxisLabels = [Vec<(usize, String)>; 3];
 
 pub fn label_axes(
@@ -1465,7 +1464,7 @@ pub fn parse_jagged_container(s: &str) -> PyResult<JaggedContainer> {
     }
 }
 
-/// Picks one of the policies of a merge or a conversion.
+/// Parse a policy enum name for merge or conversion options.
 pub fn parse_unsupported_policy<P>(s: &str, error: P, skip: P) -> PyResult<P> {
     match s.to_ascii_lowercase().as_str() {
         "error" => Ok(error),
@@ -1514,7 +1513,7 @@ fn parse_field_spec(object: &Bound<'_, PyAny>) -> PyResult<FieldSpec> {
     }
 }
 
-/// The (name, value) tuples of a record, each value passed through `convert`.
+/// Extract `(name, value)` pairs for a record, applying `convert` to each value.
 fn named_items<T>(
     items: &Bound<'_, PyAny>,
     convert: fn(&Bound<'_, PyAny>) -> PyResult<T>,

@@ -280,17 +280,17 @@ OPTIONS:
 
 enum Arg<'a> {
     Help,
-    /// An option's name, without the `=value` a long one may carry.
+    /// Extract the option name from a token, stripping any inline `=value` suffix on long options.
     Option(&'a str),
     Positional(&'a str),
 }
 
-/// Splits a subcommand's arguments into options (up to `--`) and positionals.
+/// Stateful subcommand argument parser splitting flags/options (up to `--`) and positionals.
 struct ArgParser<'a> {
     command: &'static str,
     args: slice::Iter<'a, String>,
     options_ended: bool,
-    /// The current option as typed, its name, and the `=value` not yet taken from it.
+    /// Current option token as typed, its normalized name, and any unconsumed inline `=value`.
     typed: &'a str,
     name: &'a str,
     inline_value: Option<&'a str>,
@@ -310,7 +310,7 @@ impl<'a> ArgParser<'a> {
 
     fn next_arg(&mut self) -> CliResult<Option<Arg<'a>>> {
         if self.inline_value.is_some() {
-            // `--flag=value` for a flag that takes no value.
+            // Reject `--flag=value` passed to a boolean flag that accepts no value.
             return Err(self.unknown_option(self.name));
         }
         let Some(arg) = self.args.next() else {
@@ -336,7 +336,7 @@ impl<'a> ArgParser<'a> {
         }
     }
 
-    /// The current option's value: its `=value`, or the next argument.
+    /// Consume the current option's value (inline `=value` or the next argument token).
     fn value(&mut self) -> CliResult<&'a str> {
         self.inline_value
             .take()
@@ -389,7 +389,7 @@ impl<'a> ArgParser<'a> {
         Ok(())
     }
 
-    /// The input file and the optional object key of `fit` and `eff`.
+    /// Parse `<file.root> [key]` arguments shared by `fit` and `eff`.
     fn file_and_key(
         &self,
         positionals: &[&'a str],
@@ -521,7 +521,7 @@ fn format_root_version(version: u32) -> String {
     format!("{major}.{minor:02}.{patch:02}")
 }
 
-/// `x`, with `-0.0` as `0.0`.
+/// Normalize `-0.0` to `0.0` for display.
 fn clean_zero(x: f64) -> f64 {
     x + 0.0
 }
@@ -549,7 +549,7 @@ fn format_signed_num(x: f64) -> String {
     format!("{sign}{}", format_num(x))
 }
 
-/// A parameter bound: RooFit writes an open one as `±1e30`.
+/// Format a RooFit parameter bound (rendering sentinel `±1e30` bounds as unbounded).
 fn format_bound(x: f64) -> String {
     if x <= -1e29 {
         "-inf".into()
@@ -580,7 +580,7 @@ fn plural(count: usize) -> &'static str {
     }
 }
 
-/// `text`, or its first characters and `...` if it has more than `max_chars` (at least 3).
+/// Truncate `text` to at most `max_chars` (`>= 3`) characters, appending `"..."` if truncated.
 fn truncate_str(text: &str, max_chars: usize) -> String {
     if text.chars().count() <= max_chars {
         return text.to_string();
@@ -596,8 +596,7 @@ enum Align {
 }
 use Align::{Left, Right};
 
-/// Print `rows` under `columns`, each as wide as its widest cell (a left-aligned last column is not
-/// padded).
+/// Render an aligned ASCII table (`rows` under `columns`, omitting trailing padding on a left-aligned last column).
 fn print_table(
     out: &mut impl Write,
     columns: &[(&str, Align)],
@@ -651,7 +650,7 @@ fn is_directory(key: &Key) -> bool {
     classify(&key.class_name) == ObjectKind::Directory
 }
 
-/// Why the keys of a directory were not listed.
+/// Reason a directory's keys were not descended into.
 enum SkippedDir {
     TooDeep,
     LimitReached,
@@ -659,7 +658,7 @@ enum SkippedDir {
     Unreadable(crate::Error),
 }
 
-/// Opens the directories of a file, each at most once and within bounds on depth and number.
+/// Cycle-safe directory walker enforcing depth and total-directory limits.
 struct DirWalker<'f> {
     file: &'f RootFile<CliSource>,
     max_depth: usize,
@@ -693,8 +692,7 @@ impl<'f> DirWalker<'f> {
             .map_err(SkippedDir::Unreadable)
     }
 
-    /// Visit the latest cycle of each of `keys` depth first, telling `visit` of a directory that is
-    /// not descended into.
+    /// Walk the latest cycle of each key in `keys` depth-first, reporting skipped directories to `visit`.
     fn walk(
         &mut self,
         prefix: &str,
@@ -720,7 +718,7 @@ impl<'f> DirWalker<'f> {
     }
 }
 
-/// The object at `key_path`, or without one every object of class `class_name`, each with its path.
+/// Read the single object at `key_path`, or every object matching `class_name`'s kind if `key_path` is `None`.
 fn read_objects<T>(
     file_path: &str,
     key_path: Option<&str>,
@@ -754,7 +752,7 @@ fn read_objects<T>(
         .collect()
 }
 
-/// Print the first lines about an object: its name, its key if that differs, and its title.
+/// Print an object header line (name, key path if different, and optional title).
 fn print_identity(
     out: &mut impl Write,
     what: &str,
@@ -849,7 +847,7 @@ fn cmd_ls(args: &[String], out: &mut impl Write) -> CliResult<u8> {
     Ok(0)
 }
 
-/// The rows of `ls`.
+/// Accumulator for `ls` table rows.
 struct Listing<'f> {
     walker: DirWalker<'f>,
     all_cycles: bool,
@@ -858,8 +856,7 @@ struct Listing<'f> {
 }
 
 impl Listing<'_> {
-    /// The keys to list out of a directory's `keys`, and whether each is the latest cycle of its
-    /// name.
+    /// Select keys to display from a directory along with whether each is the latest cycle of its name.
     fn shown(&self, keys: &[Key]) -> vec::IntoIter<(Key, bool)> {
         let latest = latest_cycles(keys);
         let shown: Vec<(Key, bool)> = if self.all_cycles {
@@ -874,11 +871,10 @@ impl Listing<'_> {
         shown.into_iter()
     }
 
-    /// Add a row for each of `keys`, that of a directory followed by those of its own keys.
+    /// Append rows for `keys` iteratively, placing each subdirectory's rows immediately after its entry.
     fn add_keys(&mut self, prefix: &str, keys: &[Key]) {
         let file = self.walker.file;
-        // The directories being listed, outermost first (not by recursion: a file can nest
-        // thousands).
+        // Explicit traversal stack (outermost first) to avoid stack overflow on deeply nested directories.
         let mut open_dirs = vec![(prefix.to_string(), self.shown(keys))];
         while let Some((prefix, keys)) = open_dirs.last_mut() {
             let Some((key, is_latest)) = keys.next() else {
@@ -945,7 +941,7 @@ impl Listing<'_> {
     }
 }
 
-/// The entries of the tree behind `key`, which may be an older cycle.
+/// Read the entry count of the tree behind `key` (supports older cycles directly).
 fn tree_entries_for_key(file: &RootFile<CliSource>, key: &Key) -> crate::Result<i64> {
     let (object, origin) = file.read_object(key)?;
     let mut tree_start = 0;
@@ -1017,8 +1013,7 @@ fn format_var_error(variable: &Variable) -> String {
     }
 }
 
-/// The shift of a fitted parameter from its initial value, over its initial error (or else its
-/// final one).
+/// Compute a fitted parameter's pull `(final - initial) / initial_error` (falling back to final error).
 struct Pull<'a> {
     parameter: &'a Variable,
     initial: f64,
@@ -1438,8 +1433,7 @@ fn cmd_diff(args: &[String], out: &mut impl Write, diff_exit_mode: &mut bool) ->
         }
     }
 
-    // Directories left out by the bounds of the walk, with the first file's reason where both have
-    // one.
+    // Track directories omitted by walk limits, preferring file 1's skip reason if both skipped.
     let mut unlisted = unlisted_b;
     unlisted.extend(unlisted_a);
     for (path, reason) in &unlisted {
@@ -1470,7 +1464,7 @@ fn cmd_diff(args: &[String], out: &mut impl Write, diff_exit_mode: &mut bool) ->
     Ok(if *diff_exit_mode { code } else { 0 })
 }
 
-/// The latest cycle of every key by path, and why some directories were not descended into.
+/// Collect the latest cycle of every key by full path along with any skipped directory paths.
 type CollectedKeys = (BTreeMap<String, Key>, BTreeMap<String, String>);
 
 fn collect_latest_keys(file: &RootFile<CliSource>) -> CliResult<CollectedKeys> {
@@ -1494,7 +1488,7 @@ fn collect_latest_keys(file: &RootFile<CliSource>) -> CliResult<CollectedKeys> {
     Ok((keys, unlisted))
 }
 
-/// Whether `a` and `b` are equal (NaN is equal to NaN) or at most `tol` apart.
+/// Return whether `a` and `b` match within `tol` (treating `NaN == NaN`).
 fn near(a: f64, b: f64, tol: f64) -> bool {
     a == b || (a - b).abs() <= tol || (a.is_nan() && b.is_nan())
 }
@@ -1503,7 +1497,7 @@ fn all_near(a: &[f64], b: &[f64], tol: f64) -> bool {
     a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| near(x, y, tol))
 }
 
-/// The larger value, or NaN if either is.
+/// Return the larger of `a` and `b`, propagating `NaN`.
 fn max_or_nan(a: f64, b: f64) -> f64 {
     if a.is_nan() || b.is_nan() {
         f64::NAN
@@ -1512,7 +1506,7 @@ fn max_or_nan(a: f64, b: f64) -> f64 {
     }
 }
 
-/// How many of the compared values differ, and by how much if they are floating-point.
+/// Difference summary over compared values: count of mismatches and maximum floating-point delta.
 #[derive(Default)]
 struct Changes {
     count: usize,
@@ -1549,25 +1543,24 @@ impl Changes {
             .unwrap_or_default()
     }
 
-    /// `3/10 bins differ, max |diff| = 2` for the unit ` bins`, or `None` without changes.
+    /// Format as `"3/10 bins differ, max |diff| = 2"` (using `unit`), or `None` if identical.
     fn out_of(&self, total: usize, unit: &str) -> Option<String> {
         let count = self.count;
         (count > 0).then(|| format!("{count}/{total}{unit} differ{}", self.max_note()))
     }
 
-    /// `3 values differ, max |diff| = 2` for the unit `value`, or `None` without changes.
+    /// Format as `"3 values differ, max |diff| = 2"` (using `unit`), or `None` if identical.
     fn counted(&self, unit: &str) -> Option<String> {
         let (count, s) = (self.count, plural(self.count));
         (count > 0).then(|| format!("{count} {unit}{s} differ{}", self.max_note()))
     }
 }
 
-/// The differences between two objects of the same class, treating floating-point values up to
-/// `tol` apart as equal.
+/// Collects human-readable differences between two same-class objects within floating-point tolerance `tol`.
 struct Comparison {
     tol: f64,
     diffs: Vec<String>,
-    /// What could not be compared, and why.
+    /// Record an item that could not be compared along with the reason.
     not_compared: Vec<String>,
 }
 
@@ -1712,8 +1705,7 @@ impl Comparison {
             .extend(message.map(|message| format!("{label}: {message}")));
     }
 
-    /// The changes between two slices of the same length; slices of different lengths are up to the
-    /// caller.
+    /// Compare two equal-length `f64` slices (length mismatches are handled by the caller).
     fn slice_changes(&self, old: &[f64], new: &[f64]) -> Changes {
         if old.len() != new.len() {
             return Changes::default();
@@ -1726,7 +1718,7 @@ impl Comparison {
         self.labelled(label, changes.out_of(old.len(), unit));
     }
 
-    /// As `slices`, also giving the sum of the differences.
+    /// Like [`Self::slices`], also returning the sum of signed differences.
     fn summed_slices(&mut self, label: &str, old: &[f64], new: &[f64]) {
         let changes = self.slice_changes(old, new);
         let sum = format_signed_num(changes.sum);
@@ -1899,8 +1891,7 @@ impl Comparison {
         }
     }
 
-    /// Record the outcome of comparing the values of `item`, a branch or a field: a difference if
-    /// there is one.
+    /// Record the diff result for `item` (branch or field), adding a difference if present.
     fn values(&mut self, item: &str, outcome: crate::Result<Option<String>>) {
         match outcome {
             Ok(None) => {}
@@ -1949,8 +1940,7 @@ impl Comparison {
                 continue;
             };
             let item = format!("branch {path}");
-            // The baskets of a container are those of its sub-branches, which are compared
-            // themselves.
+            // Container-only parent branches have no independent baskets; their sub-branches are compared directly.
             let container = is_container(&tree_a, branch_a);
             if container != is_container(&tree_b, branch_b) {
                 self.diffs
@@ -1990,8 +1980,7 @@ impl Comparison {
             tol: self.tol,
         };
         let (items, pairs): (Vec<String>, Vec<BranchPair>) = numeric.into_iter().unzip();
-        // Reading all numeric branches together fetches and inflates each basket once. If one of
-        // them cannot be planned or read, comparing them one by one tells which.
+        // Read all numeric branches in one coalesced pass; fall back per-branch on error to report the offending branch.
         let outcomes: Vec<_> = match trees.compare_numeric(&pairs) {
             Ok(outcomes) => outcomes.into_iter().map(Ok).collect(),
             Err(_) => pairs
@@ -2026,8 +2015,7 @@ impl Comparison {
 
         let fields_a: BTreeMap<String, &Field> = ntuple_a.walk().into_iter().collect();
         let fields_b: BTreeMap<String, &Field> = ntuple_b.walk().into_iter().collect();
-        // The top-level fields whose schema changed somewhere below, so that their values are not
-        // compared.
+        // Top-level fields with a schema mismatch anywhere in their subtree skip value comparison.
         let mut changed_roots: HashSet<&str> = HashSet::new();
         for (path, a) in &fields_a {
             let type_a = &a.type_name;
@@ -2116,7 +2104,7 @@ fn format_param_value(value: &ParameterValue) -> String {
     }
 }
 
-/// `label old -> new`, if `label` is what changed between the two.
+/// Format `"<label> <old> -> <new>"` when a scalar property differs.
 fn part<T>(
     changed: bool,
     label: &str,
@@ -2261,14 +2249,14 @@ fn format_workspace_diff(diff: &WorkspaceDiff, out: &mut Vec<String>) {
 // Value-level comparison helpers for TTrees, RNTuples, and StreamedObjects
 // ---------------------------------------------------------------------------
 
-/// `0..entries` in batches of `size`, as (first, last) with `last` exclusive.
+/// Split `0..entries` into contiguous `(first, last)` chunks of at most `size` entries (`last` exclusive).
 fn batches(entries: u64, size: u64) -> impl Iterator<Item = (u64, u64)> {
     (0..entries)
         .step_by(size as usize)
         .map(move |first| (first, first.saturating_add(size).min(entries)))
 }
 
-/// Compare little-endian values of `kind`, or `None` if there are not equally many.
+/// Compare little-endian values of `kind`, returning `None` if slice lengths differ.
 fn compare_bytes(kind: Kind, a: &[u8], b: &[u8], tol: f64) -> Option<Changes> {
     let width = kind.size();
     if a.len() != b.len() || !a.len().is_multiple_of(width) {
@@ -2324,7 +2312,7 @@ struct StreamedComparer<'a> {
     a: &'a StreamedObject,
     b: &'a StreamedObject,
     tol: f64,
-    /// The pointer pairs already followed: objects may point back to each other.
+    /// Pointer pairs already visited (prevents infinite recursion on cyclic object graphs).
     seen_pointers: HashSet<(usize, usize)>,
 }
 
@@ -2493,7 +2481,7 @@ fn count_unequal<T>(a: &[T], b: &[T], equal: impl Fn(&T, &T) -> bool) -> usize {
     a.iter().zip(b).filter(|(a, b)| !equal(a, b)).count()
 }
 
-/// Whether a branch only groups its sub-branches, without baskets of its own.
+/// Return whether `branch` is a container-only branch with sub-branches and no baskets of its own.
 fn is_container(tree: &Tree, branch: &Branch) -> bool {
     let has_baskets = branch.write_basket > 0 || !branch.embedded_baskets.is_empty();
     !branch.branches.is_empty()
@@ -2501,7 +2489,7 @@ fn is_container(tree: &Tree, branch: &Branch) -> bool {
         && (branch.entries < tree.entries || !has_baskets)
 }
 
-/// The name and class of each branch of a class that is not read.
+/// Collect `(name, class_name)` pairs for unreadable branches skipped during tree parsing.
 fn unread_branches(tree: &Tree) -> BTreeSet<(&str, &str)> {
     let unread = tree.unread_branches.iter();
     unread
@@ -2509,8 +2497,7 @@ fn unread_branches(tree: &Tree) -> BTreeSet<(&str, &str)> {
         .collect()
 }
 
-/// Every branch by its full path, so that equally named sub-branches of different branches stay
-/// apart.
+/// Map every branch in `tree` by its full slash-separated path so identically named sub-branches stay distinct.
 fn branches_by_path(tree: &Tree) -> BTreeMap<String, (&Branch, columns::BranchInfo)> {
     let mut names: Vec<&str> = Vec::new();
     let branches = tree.walk().into_iter().zip(columns::inventory(tree));
@@ -2523,11 +2510,11 @@ fn branches_by_path(tree: &Tree) -> BTreeMap<String, (&Branch, columns::BranchIn
         .collect()
 }
 
-/// The same branch in the two trees.
+/// Paired branches at the same path from the two trees being compared.
 type BranchPair<'t> = (&'t Branch, &'t Branch);
 
-/// Two trees with equally many entries. Comparing the values of a branch gives `None` if they are
-/// equal, or else a description of the difference.
+/// Lockstep value comparator for two trees with equal entry counts; returns `Ok(None)` when identical
+/// or `Ok(Some(description))` on difference.
 struct TreePair<'t, A: ByteSource, B: ByteSource> {
     files: (&'t RootFile<A>, &'t RootFile<B>),
     trees: (&'t Tree, &'t Tree),
@@ -2839,7 +2826,7 @@ fn cmd_to_rntuple(args: &[String], out: &mut impl Write) -> CliResult<u8> {
     Ok(0)
 }
 
-/// The first `max_shown` of `items`, and how many more there are.
+/// Format at most `max_shown` items from `items`, summarizing any remaining count.
 fn summarize_list(items: &[String], max_shown: usize) -> String {
     if items.is_empty() {
         return "none".into();

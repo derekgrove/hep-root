@@ -34,7 +34,7 @@ const KNOWN_REMOTE_OPTION_KEYS: &[&str] = &[
     "join_gap",
 ];
 
-/// The value of an option, unless it is missing or `None`.
+/// Extract an optional typed entry from a Python options dict, returning `Ok(None)` if absent or `None`.
 fn option<'py, T: FromPyObjectOwned<'py>>(
     options: &Bound<'py, PyDict>,
     key: &str,
@@ -119,7 +119,7 @@ pub fn parse_remote_options(options: Option<&Bound<'_, PyDict>>) -> PyResult<Rem
             out = out.with_retry_delays(delays.collect::<PyResult<Vec<_>>>()?);
         }
     } else if let Some(retries) = option::<usize>(options, "retries")? {
-        // The delays are kept in a list, and a million of them already last a year.
+        // Bound retry count to avoid unbounded list allocation (1M retries already exceeds practical timeouts).
         let delays = (0..retries.min(1_000_000)).map(|i| Duration::from_secs(1 << i.min(5)));
         out = out.with_retry_delays(delays.collect::<Vec<_>>());
     }
@@ -158,7 +158,7 @@ pub fn extract_bytes_like(obj: &Bound<'_, PyAny>) -> PyResult<Vec<u8>> {
     )))
 }
 
-/// Bytes in memory, under a name given by the caller.
+/// In-memory byte buffer paired with a caller-supplied display name.
 pub struct NamedMemorySource {
     bytes: MemorySource,
     name: String,
@@ -187,16 +187,16 @@ impl ByteSource for NamedMemorySource {
     }
 }
 
-/// How a Python object serves several ranges at once.
+/// Multi-range dispatch strategy supported by a Python file-like object.
 #[derive(Clone, Copy, PartialEq)]
 enum RangeMode {
-    /// `read_ranges(ranges: list[tuple[int, int]]) -> Sequence[bytes]`.
+    /// Custom `read_ranges(ranges: list[tuple[int, int]]) -> Sequence[bytes]`.
     ReadRanges,
-    /// `cat_ranges(starts: list[int], ends: list[int]) -> Sequence[bytes]`.
+    /// Custom `cat_ranges(starts: list[int], ends: list[int]) -> Sequence[bytes]`.
     CatRanges,
-    /// An `fsspec` file, with `.fs.cat_ranges(paths, starts, ends)` and `.path`.
+    /// `fsspec` file exposing `.fs.cat_ranges(paths, starts, ends)` and `.path`.
     FsspecCatRanges,
-    /// Not at all: `seek(offset)` and `read(len)` one by one, as any binary file.
+    /// Fallback to individual `seek(offset)` + `read(len)` calls.
     SeekRead,
 }
 
@@ -300,7 +300,7 @@ impl PyFileLikeSource {
         Ok(out)
     }
 
-    /// What the object's own method for several ranges returns.
+    /// Invoke the Python object's multi-range method and return the raw sequence of byte buffers.
     fn call_for_ranges<'py>(
         &self,
         py: Python<'py>,
@@ -417,6 +417,6 @@ impl ByteSource for PyFileLikeSource {
     }
 }
 
-/// What a `_RootFile` reads from: a [`LocalFile`](hep_root::LocalFile) or [`RemoteFile`](hep_root::RemoteFile), which
-/// never need the GIL, or one of the two above.
+/// Dynamic [`ByteSource`] backing `_RootFile`: GIL-free [`LocalFile`](hep_root::LocalFile) or
+/// [`RemoteFile`](hep_root::RemoteFile), or an in-memory/Python file-like adapter.
 pub type PySource = Box<dyn ByteSource + Send + Sync>;

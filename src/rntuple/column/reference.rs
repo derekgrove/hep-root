@@ -1,4 +1,5 @@
-//! An element at a time codec of every column type, which the tests hold the one of [`super`] against.
+//! Element-by-element reference codec for every RNTuple column type, used by unit tests to
+//! cross-check the vectorized byte-plane codec in [`super`].
 
 use super::*;
 
@@ -39,8 +40,7 @@ impl Elements {
     }
 }
 
-/// Element `i` of `n` of `width` bytes, after undoing the split encoding (all first bytes, then all second bytes, ...),
-/// as a little-endian integer.
+/// Read element `i` (of `n` elements of `width` bytes) from a byte-plane split page as a little-endian `u64`.
 fn split(data: &[u8], n: usize, width: usize, i: usize) -> u64 {
     (0..width).fold(0u64, |v, b| v | (data[b * n + i] as u64) << (8 * b))
 }
@@ -59,9 +59,8 @@ fn zigzag(v: u64) -> i64 {
     (v >> 1) as i64 ^ -((v & 1) as i64)
 }
 
-/// The `n` elements of one page of a column of type `column` and `bits` per element (`range` for `Real32Quant`)
-/// from its uncompressed bytes, which hold exactly `packed_len(n, bits)` bytes. Split, zigzag and delta encodings are
-/// undone within the page, as they were applied.
+/// Decode `n` elements of one uncompressed page (`packed_len(n, bits)` bytes), reversing split,
+/// zigzag, and delta encodings within the page.
 pub(crate) fn decode(
     column: ColumnType,
     bits: u16,
@@ -89,8 +88,7 @@ pub(crate) fn decode(
             Elements::Signed((0..n).map(|i| zigzag(unsplit(i))).collect())
         }
         SplitIndex32 | SplitIndex64 => {
-            // Delta encoded: the first element as it is, each other the difference to the one before, in the column's
-            // width (wrapping as ROOT's unsigned arithmetic does).
+            // Delta encoded: element 0 is literal; each subsequent element is the wrapping unsigned difference from the prior one.
             let mask = if width == 8 {
                 u64::MAX
             } else {
@@ -136,9 +134,8 @@ pub(crate) fn decode(
             )
         }
         Real32Quant => {
-            // Integers of `bits` bits mapping 0 ..= 2^bits - 1 linearly onto min ..= max (ROOT's `UnquantizeReals`),
-            // multiplied then added as the source writes it. A ROOT built to fuse the two (as clang does for arm64)
-            // differs in the last bits (-2.8e-17 where this gives 0).
+            // Linearly map `bits`-bit integers in `0..=2^bits - 1` onto `[min, max]` (ROOT's `UnquantizeReals`).
+            // Keep multiply and add separate; fused multiply-add (e.g. clang on arm64) differs in the ULP.
             let (min, max) = range.ok_or("a Real32Quant column without a value range")?;
             let scale = (max - min) / ((1u64 << bits) - 1) as f64;
             Elements::F64(
@@ -365,9 +362,9 @@ pub(crate) fn encode(
     }
 }
 
-/// Append elements as little-endian values of `kind`: integers and booleans range checked (ROOT's
-/// `EnsureValidRange`), a double narrowed to a float only when its class (normal, subnormal, zero, infinite, NaN) is
-/// kept (ROOT's `EnsureValidConversion`; a quantized value, already in range, is narrowed as it is).
+/// Append decoded elements as little-endian values of `kind`, checking integer ranges (ROOT's
+/// `EnsureValidRange`) and preserving floating-point classification on `f64 -> f32` narrowing
+/// (ROOT's `EnsureValidConversion`; `Real32Quant` values are already in range).
 pub(crate) fn append(
     elements: &Elements,
     column: ColumnType,

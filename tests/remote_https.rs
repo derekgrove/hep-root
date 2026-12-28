@@ -3664,8 +3664,8 @@ fn f6_bounded_block_cache_coalescing_lru_eviction_and_invalidation() {
     assert!(rf_root.source().inner().block_cache_hits() > 0);
 }
 
-/// A plain HTTP server on loopback that sends whatever bytes `answer` gives for a request (its method,
-/// path, and `Range` value) and then closes the connection.
+/// Loopback plain-HTTP server that replies with raw bytes returned by `answer(method, path, range)`
+/// and immediately closes the connection.
 struct ScriptedServer {
     addr: SocketAddr,
     stop: Arc<AtomicBool>,
@@ -3730,7 +3730,7 @@ fn raw_answer(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
     [head.as_bytes(), body].concat()
 }
 
-/// An `HTTP 206` with `body`, declaring its true length.
+/// Build an `HTTP 206` response with `body` and matching `Content-Length`.
 fn partial_answer(content_range: &str, body: &[u8]) -> Vec<u8> {
     let headers = format!(
         "Content-Range: {content_range}\r\nContent-Length: {}\r\n",
@@ -3747,7 +3747,7 @@ fn hostile_test_client(retries: usize) -> RemoteClient {
     RemoteClient::new(options).unwrap()
 }
 
-/// The error of `result` if it is of the expected kind (`changed` for [`Error::SourceChanged`]).
+/// Assert that `result` failed with the expected error variant (`changed == true` for [`Error::SourceChanged`]).
 fn expect_failure<T>(name: &str, result: Result<T, Error>, changed: bool, message: &str) {
     let err = result.err().unwrap_or_else(|| panic!("{name}: succeeded"));
     let is_expected_kind = match err {
@@ -3763,7 +3763,7 @@ fn expect_failure<T>(name: &str, result: Result<T, Error>, changed: bool, messag
 fn hostile_answers_to_a_single_range_are_never_taken_for_file_bytes() {
     let file: Vec<u8> = (0..100).collect();
     let part = &file[10..20];
-    // Each answers `Range: bytes=10-19` of a file of 100 bytes.
+    // Each case answers `Range: bytes=10-19` on a 100-byte file.
     let cases: [(&str, Vec<u8>, bool, &str); 19] = [
         (
             "short range",
@@ -3898,7 +3898,7 @@ fn hostile_answers_to_a_single_range_are_never_taken_for_file_bytes() {
         assert!(source.last_failure().is_some(), "{name}");
     }
 
-    // What follows the bytes asked for is ignored, and an unknown total is accepted.
+    // Trailing bytes past the requested span are ignored, and unknown `*` totals are accepted.
     for range in ["bytes 10-19/100", "bytes 10-19/*", "BYTES  10 - 19 / 100"] {
         let answer = partial_answer(range, &file[10..60]);
         let server = ScriptedServer::start(move |_, _, _| answer.clone());
@@ -3970,7 +3970,7 @@ fn whole_file_http_200_must_have_the_length_of_the_opened_file() {
 
 #[test]
 fn hostile_multipart_answers_fall_back_or_fail_but_never_return_wrong_bytes() {
-    /// The number of requests of a correct read, or the arguments for [`expect_failure`].
+    /// Expected outcome for a multi-range test case: either `Ok(expected_request_count)` or arguments for [`expect_failure`].
     type Expected = Result<usize, (bool, &'static str)>;
     const BOUNDARY: &str = "Content-Type: multipart/byteranges; boundary=B\r\n";
     let file: Vec<u8> = (0..100).collect();
@@ -3987,8 +3987,8 @@ fn hostile_multipart_answers_fall_back_or_fail_but_never_return_wrong_bytes() {
         |pieces: &[&Vec<u8>]| -> Vec<u8> { pieces.iter().copied().flatten().copied().collect() };
     let multipart = |body: Vec<u8>| raw_answer("206 Partial Content", BOUNDARY, &body);
 
-    // Each answers `Range: bytes=10-19,50-54` of a file of 100 bytes. With `Ok`, the ranges are read
-    // correctly with that many requests, one by one after the hostile answer if there is more than one.
+    // Each case answers `Range: bytes=10-19,50-54` on a 100-byte file. `Ok(n)` verifies the ranges
+    // are read accurately in `n` total requests (falling back to single-range GETs when `n > 1`).
     let cases: Vec<(&str, Vec<u8>, Expected)> = vec![
         ("as asked", multipart(body(&[&first, &second, &end])), Ok(1)),
         (
@@ -4178,7 +4178,7 @@ fn hostile_multipart_answers_fall_back_or_fail_but_never_return_wrong_bytes() {
 
 #[test]
 fn redirect_loops_end_after_four_hops_and_a_cut_body_is_retried() {
-    // A door that redirects to itself, one that leads ever further, and two that point at each other.
+    // Test self-redirect, unbounded redirect chain, and 2-node redirect cycle.
     let to_itself = ScriptedServer::start(|_, path, _| {
         raw_answer("302 Found", &format!("Location: {path}\r\n"), b"")
     });
@@ -4223,7 +4223,7 @@ fn redirect_loops_end_after_four_hops_and_a_cut_body_is_retried() {
         assert_eq!(ping.requests() + pong.requests() - before, expected);
     }
 
-    // A connection that breaks within the body is tried again as often as the client allows.
+    // Verify mid-body connection resets are retried up to the configured retry limit.
     let tries = AtomicUsize::new(0);
     let flaky = ScriptedServer::start(move |_, _, _| {
         let body: &[u8] = if tries.fetch_add(1, Ordering::SeqCst) % 3 < 2 {

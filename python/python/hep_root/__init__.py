@@ -136,7 +136,7 @@ def resolve_url(url: str, *, door: str | None = None) -> dict[str, Any]:
     return _ext.resolve_url(url, door)
 
 
-# Both list types below are offsets of one or more levels, the outermost first, and flat values.
+# Both jagged array types store one or more offset arrays (outermost first) plus flat leaf values.
 
 
 def _list_position(index: Any, length: int, class_name: str) -> int:
@@ -151,7 +151,7 @@ def _list_position(index: Any, length: int, class_name: str) -> int:
 def _slice_lists(
     offsets: Sequence[_np.ndarray], values: _np.ndarray, start: int, stop: int
 ) -> tuple[list[_np.ndarray], _np.ndarray]:
-    """The lists ``start..stop`` of the outermost level, with offsets that start at zero again."""
+    """Slice outermost rows ``start..stop``, rebasing offsets at every level to start at zero."""
     if start >= stop:
         return [_np.zeros(1, dtype=_np.int64) for _ in offsets], values[:0]
     sliced = []
@@ -713,7 +713,7 @@ def _diff_snapshot(old: NamedSet, new: NamedSet) -> SnapshotDiff | None:
 
 
 def _diff_by_name(old: list[Any], new: list[Any], compare: Callable[[Any, Any], Any]) -> tuple[list[Any], ...]:
-    """What ``new`` adds, what it lacks, and the differences ``compare`` finds between items of the same name."""
+    """Return ``(added, removed, changed)`` by name, calling ``compare`` on matched pairs."""
     old_names = {item.name for item in old}
     new_items = {item.name: item for item in new}
     added = [item for item in new if item.name not in old_names]
@@ -833,7 +833,7 @@ def _reshape_cells(flat: _np.ndarray, axes: list[Axis], dim: int, flow: bool) ->
         return flat
     if dim == 1:
         return flat if flow else flat[1 : axes[0].bins + 1]
-    # The bin of the x axis varies fastest.
+    # Bin index along x varies fastest (transpose from ROOT's x-major flat layout).
     grid = flat.reshape([axis.bins + 2 for axis in reversed(axes[:dim])]).T
     return grid if flow else grid[(slice(1, -1),) * dim]
 
@@ -879,7 +879,7 @@ class Histogram:
         return _ext.hist_find_bin(self, float(x), None if y is None else float(y), None if z is None else float(z))
 
     def _bins(self, axis: int, bins: Any, flow: bool) -> tuple[int, int] | None:
-        """The range of bins given for an axis, or else all of them; ``None`` for an axis the histogram lacks."""
+        """Resolve an inclusive bin range for ``axis``, defaulting to all bins, or ``None`` if out of dimension."""
         if axis >= self.dimension:
             return None
         if bins is None:
@@ -1174,7 +1174,7 @@ _LIBRARY_ALIASES: dict[str, str] = {
     "python": "py",
 }
 
-# Libraries that take strings as Arrow does: end to end in one buffer, with offsets.
+# Libraries that accept Arrow-style contiguous UTF-8 string buffers plus offsets.
 _ARROW_BASED = ("arrow", "ak", "polars")
 
 
@@ -1207,14 +1207,14 @@ def _batch_ranges(start: int, stop: int, step_size: int) -> Iterator[tuple[int, 
 
 
 def _refuse_cycles(rows: list[Any]) -> list[Any]:
-    """Awkward, Arrow and Polars follow references for ever (and crash) when an object contains itself."""
+    """Reject cyclic Python dicts/lists before passing them to Awkward, Arrow, or Polars (which recurse infinitely)."""
     if _ext.contains_itself(rows):
         raise ValueError("these objects refer back to themselves; read them with library='py', 'np' or 'pd'")
     return rows
 
 
 def _from_values(values: Any, lib: str) -> Any:
-    """A column of ``lib`` from a NumPy array or a list."""
+    """Convert a NumPy array or Python list into the target ``lib`` column type."""
     if lib == "np":
         return values
     if lib == "py":
@@ -1311,18 +1311,18 @@ def _rntuple_to_py(tagged: tuple[str, Any]) -> list[Any]:
 
 
 def _spread(held: Any, valid: _np.ndarray) -> Any:
-    """The values of an Arrow array at the places that are valid, with nulls at the others."""
+    """Scatter non-null ``values`` into an Arrow array according to boolean validity mask ``valid``."""
     import pyarrow as pa
 
     if pa.types.is_nested(held.type):
-        # ``take`` would put nulls into the children as well, which can be declared to have none.
+        # `take` would propagate nulls into child struct fields even when those fields are non-nullable.
         rows = iter(held.to_pylist())
         return pa.array([next(rows) if ok else None for ok in valid], type=held.type)
     return held.take(pa.array(_np.cumsum(valid, dtype=_np.int64) - 1, mask=~valid))
 
 
 def _rntuple_to_arrow(tagged: tuple[str, Any], pa_type: Any = None) -> Any:
-    """An Arrow array, of type ``pa_type`` if there is one (from :func:`_arrow_field_from_tagged`)."""
+    """Convert a tagged Rust payload into an Arrow array, using ``pa_type`` if provided by :func:`_arrow_field_from_tagged`."""
     import pyarrow as pa
 
     tag, payload = tagged
@@ -1347,7 +1347,7 @@ def _rntuple_to_arrow(tagged: tuple[str, Any], pa_type: Any = None) -> Any:
         arrays = [_rntuple_to_arrow(column, f.type) for f, (_, column) in zip(fields, payload[1])]
         return pa.StructArray.from_arrays(arrays, fields=fields)
     if tag == "variant" and pa_type is not None and _is_variant_struct(pa_type, len(payload[1])):
-        # Column "tag" says which of the others, one per alternative, holds the value.
+        # Field "tag" selects which alternative column holds the active value for each row.
         choices, alternatives = payload
         fields = [pa_type.field(i) for i in range(pa_type.num_fields)]
         arrays = [pa.array(choices, type=pa.int32())]
@@ -1542,7 +1542,7 @@ def _file_like_description(obj: Any) -> str:
 
 
 class _FileView:
-    """A part of a file, which it closes when :func:`open` opened the file only for it."""
+    """Base view for file sub-objects that closes the parent :class:`RootFile` if :func:`open` created it exclusively."""
 
     _owned_file: RootFile | None = None
 
@@ -1589,7 +1589,7 @@ class _Source:
 
 
 class _BranchReader:
-    """What a tree and the chains of trees have in common."""
+    """Shared numeric/columnar reading interface for :class:`Tree` and tree chains."""
 
     _inner: Any
     entries: Any
@@ -1624,7 +1624,7 @@ class _BranchReader:
 
 
 class _FieldReader:
-    """What an RNTuple and a chain of them have in common."""
+    """Shared field-reading interface for :class:`RNTuple` and :class:`RNTupleChain`."""
 
     _inner: Any
     entries: Any
@@ -1658,6 +1658,7 @@ class Tree(_BranchReader, _FileView):
 
     def __init__(self, inner: _ext._Tree) -> None:
         self._inner = inner
+        self._branches_cache: tuple[BranchInfo, ...] | None = None
 
     @property
     def name(self) -> str:
@@ -1671,16 +1672,21 @@ class Tree(_BranchReader, _FileView):
     def entries(self) -> int:
         return self._inner.entries
 
+    def _cached_branches(self) -> tuple[BranchInfo, ...]:
+        if self._branches_cache is None:
+            self._branches_cache = tuple(self._inner.branches())
+        return self._branches_cache
+
     @property
     def branches(self) -> list[BranchInfo]:
-        return self._inner.branches()
+        return list(self._cached_branches())
 
     def branch_names(self) -> list[str]:
-        return [branch.path for branch in self.branches]
+        return [branch.path for branch in self._cached_branches()]
 
     def _select(self, names: Sequence[str] | None) -> tuple[list[str], bool]:
-        """The branches to read, by default all that hold data, and whether all of them are numeric."""
-        branches = self.branches
+        """Resolve branch names (defaulting to all data-holding branches) and check if all are numeric."""
+        branches = self._cached_branches()
         names = _data_branches(branches) if names is None else list(names)
         numeric = {
             branch.path
@@ -1707,7 +1713,7 @@ class Tree(_BranchReader, _FileView):
         """
         lib = _normalize_library(library)
         first, last = _resolve_entry_slice(self.entries, start, stop, entry_start, entry_stop)
-        names = _data_branches(self.branches) if branches is None else list(branches)
+        names = _data_branches(self._cached_branches()) if branches is None else list(branches)
         return self._read(names, first, last, lib)
 
     def iterate(
@@ -1870,7 +1876,7 @@ class RootFile(_Source):
     """
 
     _inner: _ext._RootFile
-    # What was opened for this file alone, and is closed with it.
+    # Owned backing handle (e.g. an fsspec file) to close alongside this RootFile.
     _owned_handle: Any = None
 
     def __init__(
@@ -1900,8 +1906,8 @@ class RootFile(_Source):
             self._open_owned(_HttpRangeFile(url, options), url, threads)
             return
         if scheme == "root":
-            # Whether this URL can be read natively is settled before the options are checked, so that options
-            # for `fsspec` (such as `anon` or `client_kwargs`) reach it when the redirector is not in CRIC.
+            # Check native remote eligibility before validating options so fsspec-specific options
+            # (e.g. `anon` or `client_kwargs`) pass through cleanly when falling back to fsspec.
             door = options.get("door_override")
             door = options.get("door") if door is None else door
             try:
@@ -2281,7 +2287,7 @@ def _parse_files_spec(files: Any) -> list[tuple[str, str]]:
 
 
 def _concat_lists(parts: list[Any]) -> tuple[list[_np.ndarray], _np.ndarray]:
-    """The offsets of each level and the values of several jagged or nested arrays, one after the other."""
+    """Concatenate multi-level offsets and flat values across multiple jagged or nested arrays."""
     offsets = []
     for level in zip(*([part.offsets] if isinstance(part, JaggedArray) else part.offsets for part in parts)):
         starts = _np.cumsum([0, *(int(part[-1]) for part in level)])
@@ -2325,7 +2331,7 @@ def _select_branches(
     branches: Sequence[str] | None,
     options: dict[str, Any],
 ) -> tuple[list[str], bool]:
-    """The branches to read, going by the first file, and whether a :class:`LazyTreeChain` can read them."""
+    """Resolve branch names from the first file and check whether :class:`LazyTreeChain` can read them."""
     path, tree = files[0]
     with RootFile(path, **options) as file:
         names, all_numeric = file.tree(tree)._select(branches)
@@ -2473,7 +2479,7 @@ def tree_to_rntuple(
 
 @_contextmanager
 def _atomic_output(path: str) -> Iterator[str]:
-    """The path of a new file next to ``path``, which replaces it once the block has succeeded."""
+    """Yield a sibling temporary path that atomically replaces ``path`` upon normal exit."""
     directory, name = _os.path.split(_os.path.abspath(path))
     temporary = _os.path.join(directory, f".{name}.{_token_hex(4)}.tmp")
     try:
@@ -2486,7 +2492,7 @@ def _atomic_output(path: str) -> Iterator[str]:
 
 
 def _arrow_field_from_tagged(name: str, tagged: tuple[str, Any]) -> Any:
-    """The Arrow field for the data of an RNTuple field, as nullable as its type says."""
+    """Infer an Arrow field for a tagged RNTuple payload, marking optional and variant fields nullable."""
     import pyarrow as pa
 
     tag, payload = tagged
@@ -2574,19 +2580,19 @@ _ARROW_SCALAR_SPECS = {
 
 
 def _arrow_is(pa_type: Any, *kinds: str) -> bool:
-    """Whether a type is of one of these kinds, not all of which every version of pyarrow knows."""
+    """Return whether ``pa_type`` matches any of the named Arrow type predicates available in this pyarrow version."""
     import pyarrow as pa
 
     return any(getattr(pa.types, f"is_{kind}", lambda _: False)(pa_type) for kind in kinds)
 
 
 def _value_type(pa_type: Any) -> Any:
-    """The type of the values themselves, whether they are in a dictionary or not."""
+    """Unwrap dictionary encoding to return the underlying Arrow value type."""
     return pa_type.value_type if _arrow_is(pa_type, "dictionary") else pa_type
 
 
 def _plain_arrow(column: Any) -> Any:
-    """The column in one piece and without a dictionary."""
+    """Combine chunks and decode dictionary encoding into a single contiguous Arrow array."""
     import pyarrow as pa
 
     if isinstance(column, pa.ChunkedArray):
@@ -2595,7 +2601,7 @@ def _plain_arrow(column: Any) -> Any:
 
 
 def _arrow_list_parts(column: Any) -> tuple[_np.ndarray, Any]:
-    """The offsets of an Arrow list array, starting at zero, and the items they cover."""
+    """Extract zero-based ``int64`` offsets and sliced child values from an Arrow list or list-view array."""
     import pyarrow.compute as pc
 
     if _arrow_is(column.type, "list_view", "large_list_view"):
@@ -2608,13 +2614,13 @@ def _arrow_list_parts(column: Any) -> tuple[_np.ndarray, Any]:
 
 
 def _arrow_array_items(column: Any) -> Any:
-    """The items of an Arrow fixed-size-list array."""
+    """Extract the sliced child value array of an Arrow fixed-size-list array."""
     size = column.type.list_size
     return column.values.slice(column.offset * size, len(column) * size)
 
 
 def _find_nulls(column: Any, path: tuple[str, ...], null_paths: set[tuple[str, ...]]) -> None:
-    """Adds the path of every level of an Arrow column that has nulls."""
+    """Record the path of every nesting level in an Arrow column that contains at least one null."""
     import pyarrow.compute as pc
 
     column = _plain_arrow(column)
@@ -2631,7 +2637,7 @@ def _find_nulls(column: Any, path: tuple[str, ...], null_paths: set[tuple[str, .
 
 
 def _find_nullable(pa_field: Any, path: tuple[str, ...], null_paths: set[tuple[str, ...]]) -> None:
-    """Adds the path of every level that a schema allows nulls in."""
+    """Record the path of every nesting level declared nullable in an Arrow field schema."""
     if pa_field.nullable:
         null_paths.add(path)
     pa_type = _value_type(pa_field.type)
@@ -2643,7 +2649,7 @@ def _find_nullable(pa_field: Any, path: tuple[str, ...], null_paths: set[tuple[s
 
 
 def _parquet_null_count(row_group: Any, name: str) -> int | None:
-    """How many nulls the statistics count in the leaves of a column, or ``None`` where they are missing."""
+    """Sum leaf null counts from Parquet row-group statistics, returning ``None`` if any leaf lacks statistics."""
     leaves = [row_group.column(i) for i in range(row_group.num_columns)]
     leaves = [leaf for leaf in leaves if leaf.path_in_schema == name or leaf.path_in_schema.startswith(f"{name}.")]
     statistics = [leaf.statistics for leaf in leaves]
@@ -2653,7 +2659,7 @@ def _parquet_null_count(row_group: Any, name: str) -> int | None:
 
 
 def _parquet_null_paths(file: Any) -> set[tuple[str, ...]]:
-    """Every level of a Parquet file's columns that has nulls, or may have if there are no rows to tell."""
+    """Identify every nesting level in a Parquet file containing nulls (or nullable schema paths when empty)."""
     null_paths: set[tuple[str, ...]] = set()
     for f in file.schema_arrow:
         path = (f.name,)
@@ -2668,7 +2674,7 @@ def _parquet_null_paths(file: Any) -> set[tuple[str, ...]]:
         if any(counts) and not nested:
             null_paths.add(path)
         elif any(count != 0 for count in counts):
-            # The statistics are missing, or add up the nulls of all levels: look at the data itself.
+            # Statistics are absent or aggregate across nesting levels; inspect actual column data.
             for group in groups:
                 _find_nulls(file.read_row_group(group, columns=[f.name]).column(0), path, null_paths)
     return null_paths
@@ -2680,7 +2686,7 @@ def _arrow_type_to_rntuple_spec(
     null_paths: set[tuple[str, ...]],
     need_cpp_type: bool = False,
 ) -> Any:
-    """The RNTuple field type for an Arrow type, optional at the levels in ``null_paths``."""
+    """Convert an Arrow type into an RNTuple field spec, wrapping paths in ``null_paths`` as ``optional``."""
     pa_type = _value_type(pa_type)
     optional = path in null_paths
     need_cpp_type = need_cpp_type or optional
@@ -2809,7 +2815,7 @@ def parquet_to_rntuple(
                     writer.fill_batch([_pack_arrow_for_spec(table.column(name), spec) for name, spec in specs])
             writer.finish()
         finally:
-            del writer  # closes the file, which Windows cannot replace or remove before
+            del writer  # Close file handle before os.replace/unlink (required on Windows).
     return file.metadata.num_rows
 
 
@@ -2851,7 +2857,7 @@ def tstring(data: Sequence[str]) -> _TStringCol:
 
 
 def _unpack_jagged(data: Any, dtype: Any = None) -> tuple[_np.ndarray, _np.ndarray]:
-    """The length of each list, and the items of all of them."""
+    """Flatten a sequence of lists into `(per_row_lengths, flattened_items)`."""
     module = type(data).__module__
     counts: Any
     if isinstance(data, JaggedArray):
@@ -2994,7 +3000,7 @@ def _canonical_field_spec(spec: Any) -> Any:
 
 
 def _coerce_scalar_ndarray(arr: _np.ndarray, spec: str, dtype: _np.dtype[Any]) -> _np.ndarray:
-    """The array as the type of an RNTuple field, if that keeps its values."""
+    """Coerce a NumPy array to ``dtype`` for RNTuple field ``spec``, rejecting lossy conversions."""
     if arr.ndim != 1:
         raise ValueError(f"expected 1D array for scalar RNTuple field {spec!r}, got {arr.ndim}D")
     kind = arr.dtype.kind
@@ -3044,12 +3050,12 @@ def _pack_scalar_sequence(items: list[Any], spec: str, dtype: _np.dtype[Any]) ->
 
 
 def _split_optional(items: list[Any]) -> tuple[_np.ndarray, list[Any]]:
-    """Which items are not ``None``, and those."""
+    """Split ``items`` into a boolean validity mask and the list of non-``None`` values."""
     return _np.array([item is not None for item in items], dtype=bool), [item for item in items if item is not None]
 
 
 def _flatten_rows(rows: list[Any], kind: str, expected: str, spec: Any) -> tuple[_np.ndarray, list[Any]]:
-    """The offsets and the items of a list of lists."""
+    """Convert a sequence of lists into `(int64_offsets, flattened_items)`."""
     items: list[Any] = []
     offsets = [0]
     for row in rows:
@@ -3158,7 +3164,7 @@ def _pack_rntuple_for_spec(col: Any, spec: Any) -> tuple[Any, ...]:
 
 
 def _record_columns(columns: Mapping[str, Any], fields: list[tuple[str, Any]]) -> tuple[list[Any], int]:
-    """The columns of these fields, and their common length."""
+    """Extract aligned per-field columns from a mapping and return `(columns, row_count)`."""
     length = None
     for name, _ in fields:
         if name not in columns:
@@ -3170,7 +3176,7 @@ def _record_columns(columns: Mapping[str, Any], fields: list[tuple[str, Any]]) -
 
 
 def _record_columns_of_rows(rows: Sequence[Any], fields: list[tuple[str, Any]]) -> list[list[Any]]:
-    """The columns of rows that are mappings by field name, or sequences in the order of the fields."""
+    """Transpose row-oriented dicts or tuples into per-field column lists."""
     columns: list[list[Any]] = [[] for _ in fields]
     for row in rows:
         if isinstance(row, Mapping):
@@ -3189,7 +3195,7 @@ def _record_columns_of_rows(rows: Sequence[Any], fields: list[tuple[str, Any]]) 
 
 
 def _as_arrow(col: Any) -> Any:
-    """An Arrow, Polars or Awkward column as Arrow, or ``None`` for anything else."""
+    """Convert an Arrow, Polars, or Awkward column to an Arrow array, or return ``None`` for other types."""
     module = type(col).__module__
     if module.startswith("awkward"):
         import awkward as ak
@@ -3270,7 +3276,7 @@ def _columns_by_name(data: Any) -> dict[str, Any]:
 def _pack_columns(
     data: Any, schema: Mapping[str, Any] | Sequence[tuple[str, Any]] | None
 ) -> tuple[list[tuple[str, Any]], list[tuple[Any, ...]]]:
-    """The RNTuple fields for some columns, with their types from ``schema`` or else inferred, and the packed columns."""
+    """Build `(field_specs, packed_columns)` using explicit ``schema`` entries where given and inferring the rest."""
     columns = _columns_by_name(data)
     known = dict(schema or {})
     unknown_columns = [name for name in known if name not in columns]
@@ -3308,12 +3314,12 @@ def _normalize_profile_axes(axes: Any) -> list[Any]:
 
 def _flatten_grid_values(data: Any, dim: int) -> list[float]:
     grid = _np.asarray(data, dtype=_np.float64)
-    # The bin of the x axis varies fastest.
+    # Bin index along x varies fastest (transpose from ROOT's x-major flat layout).
     return (grid.T if grid.ndim == dim else grid).reshape(-1).tolist()
 
 
 def _normalize_labels(labels: Sequence[Sequence[tuple[int, str]]] | None) -> list[list[tuple[int, str]]] | None:
-    """The labels of all three axes."""
+    """Normalize optional axis bin labels into a 3-element list covering `(x, y, z)`."""
     if labels is None:
         return None
     given = [[(int(number), str(label)) for number, label in axis] for axis in labels[:3]]

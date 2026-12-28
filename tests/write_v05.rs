@@ -3365,7 +3365,7 @@ fn f7_file_updater_crash_injection_across_delete_replace_and_truncation() {
     }
 }
 
-/// A file of `h1` and `h2` where the key list puts the record of `h1` at `seek`.
+/// Build a file containing `h1` and `h2`, then corrupt `h1`'s key-list entry to point at `seek`.
 fn file_listing_h1_at(seek: impl Fn(&RootFile<MemorySource>) -> u32) -> Vec<u8> {
     let mut dir = Directory::new();
     for (name, value) in [("h1", 1.0), ("h2", 2.0)] {
@@ -3392,8 +3392,8 @@ fn file_listing_h1_at(seek: impl Fn(&RootFile<MemorySource>) -> u32) -> Vec<u8> 
     bytes
 }
 
-/// A key list that puts a key where it is not must not get what is there marked as a gap: not the file header, not
-/// another record, and not a place past the end, which would make the file grow to reach it.
+/// Deleting or replacing a key whose directory entry points to the wrong offset must not mark the
+/// file header, another live record, or a span past EOF as a GAP.
 #[test]
 fn updater_does_not_free_records_that_are_not_where_the_key_list_says() {
     type Place = fn(&RootFile<MemorySource>) -> u32;
@@ -3436,13 +3436,14 @@ fn updater_does_not_free_records_that_are_not_where_the_key_list_says() {
     }
 }
 
-/// A header that gives the `StreamerInfo` record more bytes than its key says must not get the record behind it freed.
+/// When the file header over-reports `fNbytesInfo`, replacing `StreamerInfo` must free only the
+/// span agreed upon with the `StreamerInfo` key header, leaving the adjacent record intact.
 #[test]
 fn updater_frees_only_the_streamer_info_record_when_it_replaces_it() {
     let mut dir = Directory::new();
     dir.add_named(Named::new("n", "title")).unwrap();
-    // The TFree record behind the StreamerInfo takes 44 bytes and the file name, as much as the records added below:
-    // 26 and 7 bytes, the key name, and 1; then 17 and the name again, and 1.
+    // Choose a file name whose initial TFree record (44 bytes + name length) is sized so that
+    // subsequent updates place a live key directly behind StreamerInfo.
     let mut bytes = dir.to_bytes("info-record1.root", &fixed_opts()).unwrap();
     for name in ["r1", "r2", "r3", "r4"] {
         let mut updater = FileUpdater::from_vec(bytes, &fixed_opts()).unwrap();
@@ -3462,15 +3463,69 @@ fn updater_frees_only_the_streamer_info_record_when_it_replaces_it() {
     );
     bytes[41..45].copy_from_slice(&too_many.to_be_bytes());
 
-    // The list lacks the classes of a parameter, so it is replaced.
+    // Adding a TParameter requires rewriting StreamerInfo.
     let mut updater = FileUpdater::from_vec(bytes, &fixed_opts()).unwrap();
     updater.add_parameter("", &Parameter::i32("p", 1)).unwrap();
     let bytes = updater.finish().unwrap().into_inner();
     let file = open_mem(bytes.clone());
     assert_eq!(file.named_at(&name).unwrap().name, name);
-    // It would refuse a file whose free list has a record in use.
+    // Re-opening for UPDATE validates that the TFree list does not overlap any live record.
     let mut updater = FileUpdater::from_vec(bytes, &fixed_opts()).unwrap();
     updater.add_named("", &Named::new("more", "")).unwrap();
     let file = open_mem(updater.finish().unwrap().into_inner());
     assert_eq!(file.named_at(&name).unwrap().name, name);
+}
+
+/// Deleting one cycle of a multi-cycle key (`Exact` or `Latest`) must keep the directory's
+/// latest-cycle index accurate for subsequent `add_*` and `replace_*` calls in the same session.
+#[test]
+fn updater_delete_single_cycle_preserves_latest_cycle_index() {
+    let mut dir = Directory::new();
+    dir.add_parameter(Parameter::i32("p", 10)).unwrap();
+    let bytes = dir.to_bytes("cycles.root", &fixed_opts()).unwrap();
+
+    // Create p;2 and p;3, then delete p;1 (Exact) and add a new p -> must become p;4, newest first.
+    let mut updater = FileUpdater::from_vec(bytes, &fixed_opts()).unwrap();
+    updater.add_parameter("", &Parameter::i32("p", 20)).unwrap();
+    updater.add_parameter("", &Parameter::i32("p", 30)).unwrap();
+    assert_eq!(updater.delete("", "p", CycleSpec::Exact(1)).unwrap(), 1);
+    updater.add_parameter("", &Parameter::i32("p", 40)).unwrap();
+    // Delete p;4 (Latest) -> p;3 remains; adding another p must assign p;4 (not p;1!).
+    assert_eq!(updater.delete("", "p", CycleSpec::Latest).unwrap(), 1);
+    updater.add_parameter("", &Parameter::i32("p", 41)).unwrap();
+    let bytes = updater.finish().unwrap().into_inner();
+
+    let file = open_mem(bytes.clone());
+    let cycles: Vec<u16> = file
+        .keys()
+        .iter()
+        .filter(|k| k.name == "p")
+        .map(|k| k.cycle)
+        .collect();
+    assert_eq!(cycles, vec![4, 3, 2]);
+    assert_eq!(
+        file.parameter_at("p;4").unwrap().value,
+        hep_root::analysis::ParameterValue::Int(41)
+    );
+
+    // Deleting p;2 (Exact) and then calling replace_parameter must keep max cycle (4), not reset to 1.
+    let mut updater = FileUpdater::from_vec(bytes, &fixed_opts()).unwrap();
+    assert_eq!(updater.delete("", "p", CycleSpec::Exact(2)).unwrap(), 1);
+    updater
+        .replace_parameter("", &Parameter::i32("p", 99))
+        .unwrap();
+    let bytes = updater.finish().unwrap().into_inner();
+
+    let file = open_mem(bytes);
+    let cycles: Vec<u16> = file
+        .keys()
+        .iter()
+        .filter(|k| k.name == "p")
+        .map(|k| k.cycle)
+        .collect();
+    assert_eq!(cycles, vec![4]);
+    assert_eq!(
+        file.parameter_at("p;4").unwrap().value,
+        hep_root::analysis::ParameterValue::Int(99)
+    );
 }

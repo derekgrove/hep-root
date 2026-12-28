@@ -26,7 +26,7 @@ use crate::error::{Error, Result};
 use crate::members::{fits, Object, Reader, Streamer, Value};
 use crate::streamed::{count, counted_version, exact};
 
-/// How a class whose `Streamer` RooFit always writes by hand is read.
+/// Look up the custom reader for a RooFit class that always uses a hand-written `Streamer`.
 pub(crate) fn handwritten(class: &str) -> Option<Streamer> {
     Some(match class {
         "RooRealVar" => real_var,
@@ -54,7 +54,7 @@ pub(crate) fn handwritten(class: &str) -> Option<Streamer> {
     })
 }
 
-/// The classes RooFit writes by hand in some versions only, and every other class by its streamer info.
+/// Dispatch RooFit classes with version-dependent hand-written streamers, falling back to streamer-info reading.
 pub(crate) fn read(r: &mut Reader, c: &mut Cursor, class: &str) -> Result<Object> {
     match class {
         "RooCategory" => {
@@ -247,7 +247,7 @@ fn basket(r: &mut Reader, c: &mut Cursor) -> Result<Object> {
     Ok(object)
 }
 
-/// The bytes a counted array of 4-byte offsets takes.
+/// Compute the byte size of a counted array of 4-byte offsets.
 fn offsets_len(c: &mut Cursor, what: &str) -> Result<usize> {
     count(c, what)?.checked_mul(4).ok_or_else(|| c.error(what))
 }

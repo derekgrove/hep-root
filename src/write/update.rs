@@ -31,7 +31,7 @@ use crate::rntuple::{RNTupleSchema, RNTupleWriteOptions};
 /// Threshold below which key header + payload are coalesced into a single `write_all` syscall.
 const COALESCE_WRITE_LIMIT: usize = 256 * 1024;
 
-/// The bytes a record of `nbytes` bytes at `seek` takes, if there are any.
+/// Return the inclusive byte span `[seek, seek + nbytes - 1]` of a non-empty record, or `None` if empty or overflowing.
 fn record_span(seek: u64, nbytes: u32) -> Option<Span> {
     let last = seek.checked_add(u64::from(nbytes).checked_sub(1)?)?;
     Some((seek, last))
@@ -41,8 +41,8 @@ fn spans_overlap(a: Span, b: Span) -> bool {
     a.0 <= b.1 && b.0 <= a.1
 }
 
-/// The span of a record that the file points to, which must lie inside `file`; `None` when there is no such record,
-/// its offset and length both being zero.
+/// Validate and return the inclusive byte span of a record pointer `(seek, nbytes)` within `file`.
+/// Returns `Ok(None)` when both `seek` and `nbytes` are zero (absent record).
 fn pointed_span(
     what: &str,
     seek: u64,
@@ -76,10 +76,10 @@ fn read_span<W: Read + Seek>(io: &mut W, (first, last): Span) -> Result<Vec<u8>,
     read_exact_at(io, first, (last - first + 1) as usize)
 }
 
-/// A key of a directory's key list.
+/// An entry in a directory's on-disk key list.
 struct ListedKey {
     key: Key,
-    /// Its header, as the list holds it.
+    /// Exact serialized `TKey` header bytes as stored in the key list.
     raw: Vec<u8>,
 }
 
@@ -89,7 +89,7 @@ impl ListedKey {
     }
 }
 
-/// Parse the key list of a directory, a record at `seek`.
+/// Parse a directory's on-disk key-list record located at byte offset `seek`.
 fn parse_key_list(bytes: &[u8], seek: u64) -> Result<Vec<ListedKey>, WriteError> {
     const MIN_KEY_BYTES: usize = 29;
     let bad = |e: crate::Error| invalid(format!("malformed key list at byte {seek}: {e}"));
@@ -118,7 +118,7 @@ fn parse_key_list(bytes: &[u8], seek: u64) -> Result<Vec<ListedKey>, WriteError>
     Ok(keys)
 }
 
-/// The free segments inside the file, from its `TFree` record.
+/// Parse all interior free-space spans (`[first, last]` below `fEND`) from the `TFree` record.
 fn parse_free_gaps(raw: &[u8], header: &FileHeader) -> Result<Vec<Span>, WriteError> {
     fn segment(c: &mut Cursor) -> crate::Result<(i64, i64)> {
         if c.i16()? > 1000 {
@@ -166,7 +166,7 @@ fn parse_free_gaps(raw: &[u8], header: &FileHeader) -> Result<Vec<Span>, WriteEr
     Ok(gaps)
 }
 
-/// Check the file header against the length of the file, and return the span of its `StreamerInfo` record, if any.
+/// Validate the file header against `file_len` and return the `StreamerInfo` record span, if present.
 fn check_header(header: &FileHeader, file_len: u64) -> Result<Option<Span>, WriteError> {
     let version = header.version as i32;
     if version <= 0 || header.version >= 2_000_000 || header.root_version() == 0 {
@@ -206,7 +206,7 @@ fn check_header(header: &FileHeader, file_len: u64) -> Result<Option<Span>, Writ
     )
 }
 
-/// Check that no gap about to be reused overlaps one of the records `live`, which are those of `owner`.
+/// Reject any reusable free gap that overlaps a live record belonging to `owner`.
 fn check_gaps(gaps: &[Span], live: &[Span], owner: &str) -> Result<(), WriteError> {
     let in_use = |gap: &&Span| live.iter().any(|&span| spans_overlap(**gap, span));
     match gaps.iter().find(in_use) {
@@ -219,13 +219,13 @@ fn check_gaps(gaps: &[Span], live: &[Span], owner: &str) -> Result<(), WriteErro
 
 struct DirNode {
     entry: DirEntry,
-    /// The key list it has in the file, which is freed when a new one is written.
+    /// Existing on-disk key-list span, freed when a replacement key list is written.
     old_keys: Option<Span>,
     keys: Vec<ListedKey>,
-    /// The highest cycle of each name, and whether it is that of a directory.
+    /// Highest cycle per key name and whether that cycle is a `TDirectory`.
     latest: HashMap<String, (u16, bool)>,
     children: HashMap<String, usize>,
-    /// Whether its key list is to be written.
+    /// Whether this directory's key list has pending changes to write.
     dirty: bool,
 }
 
@@ -246,7 +246,7 @@ impl DirNode {
         node
     }
 
-    /// The directory of `entry` with the keys it has in the file, whose records are in `file`.
+    /// Load a directory node and parse its existing key list within `file`.
     fn read<W: Read + Seek>(
         io: &mut W,
         entry: DirEntry,
@@ -261,7 +261,7 @@ impl DirNode {
         Ok(Self::new(entry, old_keys, keys))
     }
 
-    /// The spans of its key list and of the records listed.
+    /// Return all live on-disk spans belonging to this directory (its key list and every listed key record).
     fn live_spans(&self) -> Vec<Span> {
         let listed = self.keys.iter();
         let records = listed.filter_map(|l| record_span(l.key.seek_key, l.key.nbytes));
@@ -281,7 +281,7 @@ impl DirNode {
         }
     }
 
-    /// The positions of the keys named `name`, newest first as ROOT lists them.
+    /// Indices of keys named `name` in key-list order (newest first, matching ROOT).
     fn positions(&self, name: &str) -> Vec<usize> {
         let keys = self.keys.iter().enumerate();
         keys.filter(|(_, listed)| listed.key.name == name)
@@ -289,7 +289,7 @@ impl DirNode {
             .collect()
     }
 
-    /// List a key at position `at`, given its header.
+    /// Insert a serialized key header at index `at` and mark this directory dirty.
     fn insert_key(&mut self, at: usize, header: Vec<u8>) {
         let key = parse_key(&mut Cursor::new(&header, 0)).expect("a header this crate built");
         let listed = ListedKey { key, raw: header };
@@ -310,20 +310,20 @@ pub enum CycleSpec {
     Exact(u16),
 }
 
-/// The records that the file header points to, and where the file ends.
+/// File-header pointers and `fEND` for a header commit.
 struct Commit {
     end: u64,
     seek_free: u64,
     nbytes_free: usize,
-    /// The number of `TFree` segments.
+    /// Number of `TFree` segments (interior gaps plus trailing open segment).
     segments: usize,
     seek_info: u64,
     nbytes_info: u32,
 }
 
-/// A key list or the `StreamerInfo`, written by [`FileUpdater::finish`], which may still move it.
+/// Newly written key-list or `StreamerInfo` metadata record eligible for tail compaction in [`FileUpdater::finish`].
 struct Movable {
-    /// The directory of the key list.
+    /// Directory index for a key list, or `None` for `StreamerInfo`.
     dir_id: Option<usize>,
     placed: Placed,
     obj_len: usize,
@@ -344,10 +344,10 @@ pub struct FileUpdater<W> {
     io: W,
     sync_fn: Option<fn(&mut W) -> std::io::Result<()>>,
     truncate_fn: Option<fn(&mut W, u64) -> std::io::Result<()>>,
-    /// Where `io` stands, when that is known.
+    /// Cached stream offset of `io`, or `None` when invalidated.
     stream_pos: Option<u64>,
     write_buf: Vec<u8>,
-    /// The header the file was opened with.
+    /// Original file header parsed at open.
     header: FileHeader,
     layout: Layout,
     /// Pre-existing free gaps (already free when the file was opened); safe to reuse before header commit.
@@ -355,7 +355,7 @@ pub struct FileUpdater<W> {
     /// Spans freed by `delete` / `replace_*` in this session; NEVER reused or stamped as GAPs before header commit.
     freed: Vec<Span>,
     existing_streamer: Option<RawStreamerList>,
-    /// Where `existing_streamer` is in the file.
+    /// On-disk span of `existing_streamer`.
     old_info: Option<Span>,
     rewrite_streamer_info: bool,
     any_mutated: bool,
@@ -394,7 +394,7 @@ impl FileUpdater<std::io::Cursor<Vec<u8>>> {
     ) -> Result<Self, WriteError> {
         let mut updater = Self::new(cursor, options)?;
         updater.truncate_fn = Some(|cursor, len| {
-            // `len` is less than the length of the buffer.
+            // `len` is strictly less than the current buffer length.
             cursor.get_mut().truncate(len as usize);
             cursor.set_position(cursor.position().min(len));
             Ok(())
@@ -428,7 +428,7 @@ impl<W: Read + Write + Seek> FileUpdater<W> {
         let info = check_header(&header, file_len)?;
         let file = header.begin..header.end;
 
-        // The top directory: its key, name and title, then its record.
+        // Read the top directory key, name/title, and 60-byte TDirectory record.
         let nbytes_name = header.nbytes_name as usize;
         let record_at = header.begin + nbytes_name as u64;
         let records_from = record_at + DIR_RECORD as u64;
@@ -470,7 +470,7 @@ impl<W: Read + Write + Seek> FileUpdater<W> {
             let (list, origin) = object_from_raw(&key, &raw)
                 .map_err(|e| invalid(format!("corrupted StreamerInfo record: {e}")))?;
             existing_streamer = Some(RawStreamerList::parse(&list, origin as usize)?);
-            // Only what the key and the header agree on is freed when the list is replaced.
+            // Free only the byte span agreed upon by both the key header and the file header.
             old_info = record_span(span.0, key.nbytes.min(header.nbytes_info));
         }
 
@@ -506,7 +506,7 @@ impl<W: Read + Write + Seek> FileUpdater<W> {
         read_exact_at(&mut self.io, offset, len)
     }
 
-    /// Read the directory `name` that `key` is the key of.
+    /// Load and validate subdirectory `name` referenced by `key`.
     fn load_dir(&mut self, name: &str, key: &Key) -> Result<usize, WriteError> {
         let what = format!("directory {name:?}");
         if !key.class_name.starts_with("TDirectory") {
@@ -525,7 +525,7 @@ impl<W: Read + Write + Seek> FileUpdater<W> {
         let raw = self.read_at(key.seek_key, key.nbytes as usize)?;
         let (record, origin) = object_from_raw(key, &raw)
             .map_err(|e| invalid(format!("{what}: corrupted TDirectory record: {e}")))?;
-        // It is updated in place.
+        // TDirectory records are patched in place at commit time, so compressed or short records cannot be updated.
         if key.compressed() || record.len() < DIR_RECORD {
             return Err(invalid(format!(
                 "{what}: its record is not {DIR_RECORD} plain bytes, so it cannot be updated"
@@ -539,7 +539,7 @@ impl<W: Read + Write + Seek> FileUpdater<W> {
         Ok(self.dirs.len() - 1)
     }
 
-    /// The subdirectory `name` of directory `parent`, read from the file the first time; `None` when there is none.
+    /// Resolve subdirectory `name` inside `parent`, loading it on first access, or return `Ok(None)` if absent.
     fn child_dir(&mut self, parent: usize, name: &str) -> Result<Option<usize>, WriteError> {
         let node = &self.dirs[parent];
         if let Some(&child) = node.children.get(name) {
@@ -629,8 +629,8 @@ impl<W: Read + Write + Seek> FileUpdater<W> {
     /// Performs key-level deletion matching ROOT's `TDirectory::Delete`:
     /// - Removes matching key entries from the directory's key list and marks their on-disk `TKey` spans
     ///   `[seek_key, seek_key + nbytes - 1]` as session-freed gaps (never reused or overwritten with GAP
-    ///   markers until after the header commit in [`Self::finish`], preserving C8 crash safety). The span of a key
-    ///   that is not where the key list says is left alone.
+    ///   markers until after the header commit in [`Self::finish`], preserving C8 crash safety). If a key's
+    ///   on-disk header does not match its directory entry, its span is left untouched rather than freed.
     /// - Refuses deleting non-empty subdirectories with [`WriteError::Invalid`]. Deleting an empty
     ///   subdirectory frees both its `TDirectory` record and its key-list record.
     /// - For `TTree` / `ROOT::RNTuple` keys, deletes the top-level key record itself (out-of-band `TBasket`
@@ -651,7 +651,7 @@ impl<W: Read + Write + Seek> FileUpdater<W> {
         match cycle {
             CycleSpec::All => {}
             CycleSpec::Exact(cycle) => doomed.retain(|&at| cycle_at(at) == cycle),
-            // The first of them, should several keys have the highest cycle.
+            // Break ties by selecting the first matching entry when duplicate highest cycles exist.
             CycleSpec::Latest => {
                 let latest = doomed.iter().rev().copied().max_by_key(|&at| cycle_at(at));
                 doomed = latest.into_iter().collect();
@@ -661,7 +661,7 @@ impl<W: Read + Write + Seek> FileUpdater<W> {
             return Ok(0);
         }
 
-        // Every directory among them must be empty: check that before changing anything.
+        // Verify that every matched subdirectory is empty before mutating any state.
         let mut subdirs = Vec::new();
         for &at in &doomed {
             let node = &self.dirs[dir_id];
@@ -695,8 +695,8 @@ impl<W: Read + Write + Seek> FileUpdater<W> {
         Ok(doomed.len())
     }
 
-    /// Take the keys at `positions`, all those of one name or some of them, off directory `dir_id`, and free their
-    /// records.
+    /// Remove the keys at `positions` (all sharing one key name) from directory `dir_id`,
+    /// queue their verified on-disk spans to be freed after commit, and refresh the directory's latest-cycle index.
     fn remove_keys(&mut self, dir_id: usize, positions: &[usize]) -> Result<(), WriteError> {
         let mut spans = Vec::with_capacity(positions.len());
         for &at in positions {
@@ -709,18 +709,35 @@ impl<W: Read + Write + Seek> FileUpdater<W> {
         let Some(&first) = positions.first() else {
             return Ok(());
         };
-        node.latest.remove(&node.keys[first].key.name);
+        let name = node.keys[first].key.name.clone();
+        node.latest.remove(&name);
         let keys = std::mem::take(&mut node.keys).into_iter().enumerate();
         node.keys = keys
             .filter(|(at, _)| positions.binary_search(at).is_err())
             .map(|(_, listed)| listed)
             .collect();
+        // Rebuild the latest-cycle entry for `name` if older or newer cycles remain.
+        if let Some(latest) = node
+            .keys
+            .iter()
+            .filter(|listed| listed.key.name == name)
+            .fold(None, |best: Option<(u16, bool)>, listed| {
+                let cand = (listed.key.cycle, listed.is_dir());
+                match best {
+                    Some(cur) if cur.0 > cand.0 => Some(cur),
+                    _ => Some(cand),
+                }
+            })
+        {
+            node.latest.insert(name, latest);
+        }
         node.dirty = true;
         Ok(())
     }
 
-    /// The span of the record of a listed key, if the key is there: were it freed on the word of a corrupted key list,
-    /// it would be other records, or the header of the file, that are marked as a gap.
+    /// Verify that `key`'s record lies within the object region and matches its on-disk `TKey` header
+    /// before queuing its span to be freed, preventing a corrupted key list from overwriting the file header
+    /// or unrelated live records.
     fn record_to_free(&mut self, key: &Key) -> Result<Option<Span>, WriteError> {
         let records_from = self.dirs[0].entry.record_at + DIR_RECORD as u64;
         let span = record_span(key.seek_key, key.nbytes)
@@ -736,13 +753,13 @@ impl<W: Read + Write + Seek> FileUpdater<W> {
         Ok(there.then_some(span))
     }
 
-    /// Write `object` to `dir` in place of every key of its name.
+    /// Write `object` into `dir`, replacing all existing cycles of the same name (`kOverwrite` semantics).
     fn replace(&mut self, dir: &str, object: &dyn StoredObject) -> Result<(), WriteError> {
         object.check()?;
         let dir_id = self.ensure_dir(dir)?;
         let name = object.label().name;
         let cycle = self.latest_cycle(dir_id, name)?.max(1);
-        // The new record goes first (into pre-existing free space or past fEND), so that a crash before the commit
+        // Write the new record first (into pre-existing free space or past fEND) so a pre-commit crash
         // leaves all prior cycles intact on disk.
         let header = self.write_stored(dir_id, cycle, object)?;
         let old = self.dirs[dir_id].positions(name);
@@ -915,7 +932,7 @@ impl<W: Read + Write + Seek> FileUpdater<W> {
         let changed = dirs.iter().rev().filter(|node| node.dirty);
         self.commit(changed.map(|node| &node.entry), &commit)?;
 
-        // The freed segments, which nothing refers to any more, can now be overwritten.
+        // Now that the committed header no longer references freed spans, stamp them as negative-Nbytes GAPs.
         self.stamp_gaps(&gaps)?;
         self.flush_and_sync()?;
 
@@ -929,10 +946,10 @@ impl<W: Read + Write + Seek> FileUpdater<W> {
     /// Crash-safely compact trailing free space and truncate the underlying stream after the main header
     /// commit has synced.
     ///
-    /// Walks backwards from the end of the file across free gaps and the metadata that `finish` has just written
-    /// (`TFree`, key lists, `StreamerInfo`), to the first gap that only those follow. The metadata moves there if it
-    /// ends before the first record it moves from (zero overlap with what is committed); then the directory records and
-    /// the header are committed again, with a lower `fEND`, and the file is truncated.
+    /// Walks backwards from `fEND` across free gaps and metadata just written by `finish` (`TFree`, key lists,
+    /// `StreamerInfo`) to find the earliest trailing gap followed solely by free/metadata spans. If the relocated
+    /// metadata fits strictly before the first live metadata record (zero overlap with the committed state), writes
+    /// the relocated copies, commits the updated directory records and lowered `fEND`, and truncates the file.
     fn compact_tail(
         &mut self,
         truncate: fn(&mut W, u64) -> std::io::Result<()>,
@@ -942,10 +959,10 @@ impl<W: Read + Write + Seek> FileUpdater<W> {
         written: &[Movable],
     ) -> Result<(), WriteError> {
         let free_end = commit.seek_free + commit.nbytes_free as u64;
-        // Where the walk has come to, the gaps before it, and the records after it.
+        // Walk state: current offset, remaining earlier gaps, and trailing metadata passed so far.
         let (mut at, mut before) = (commit.end, gaps);
         let (mut passed, mut passed_free, mut first_live) = (Vec::new(), false, commit.end);
-        // The same, at the last gap passed.
+        // Snapshot of the walk state at the earliest trailing gap encountered.
         let mut tail = None;
         loop {
             let ends_here =
@@ -966,7 +983,7 @@ impl<W: Read + Write + Seek> FileUpdater<W> {
             return Ok(());
         };
 
-        // The key lists in the order they are in, then the StreamerInfo, then the TFree record.
+        // Pack key lists in their existing offset order, followed by StreamerInfo, then TFree.
         let mut moving = passed[..moving].to_vec();
         moving.sort_unstable_by_key(|m| (m.dir_id.is_none(), m.placed.seek));
         let file = dirs[0].entry.label();
@@ -1015,7 +1032,7 @@ impl<W: Read + Write + Seek> FileUpdater<W> {
         }
         self.commit(moved_dirs.iter().map(|&(id, ..)| &dirs[id].entry), commit)?;
 
-        // A TFree record left behind between live records becomes a gap like the others.
+        // If the previous TFree record sat between live records, stamp it as a GAP now that the new header is synced.
         if !free_moves {
             self.stamp_gaps(&gaps)?;
         }
@@ -1025,15 +1042,15 @@ impl<W: Read + Write + Seek> FileUpdater<W> {
         self.flush_and_sync()
     }
 
-    /// Decide where the new `TFree` record goes: first-fit in a pre-existing gap (exact fit or >= 4 byte remainder,
-    /// verified to fixed point against the resulting coalesced segment list), else appended at the end
-    /// (upgrading to 64-bit if appending `TFree` crosses `large_file_threshold`).
+    /// Choose where to place the new `TFree` record: first-fit inside a pre-existing gap (exact fit or >= 4-byte
+    /// remainder, verified to fixed point against the coalesced segment list), or appended at `fEND` (upgrading
+    /// to 64-bit layout if appending crosses `large_file_threshold`).
     ///
-    /// Returns its offset, the end of the file, and the gaps it lists: `freed` and what is left of the others.
+    /// Returns `(seek_free, new_end, coalesced_gaps)`.
     fn place_free_list(&mut self, file: Label<'_>, freed: &[Span]) -> (u64, u64, Vec<Span>) {
         for (i, &(first, last)) in self.available_gaps.iter().enumerate() {
             let room = last - first + 1;
-            // The gaps when the record takes `used` bytes of this one, and the length of a record listing them.
+            // Compute the coalesced gap list and required TFree record length if `used` bytes are taken from gap `i`.
             let listing = |used: u64| {
                 let mut gaps = self.available_gaps.clone();
                 if used == room {
@@ -1050,7 +1067,7 @@ impl<W: Read + Write + Seek> FileUpdater<W> {
             if need == room {
                 return (first, self.layout.pos, gaps);
             }
-            // The number of gaps, and with it the length needed, settles within two rounds.
+            // The gap count (and therefore the TFree record length) converges within two iterations.
             let mut used = 0;
             for _ in 0..3 {
                 let (gaps, need) = listing(used);
@@ -1069,7 +1086,7 @@ impl<W: Read + Write + Seek> FileUpdater<W> {
         (self.layout.pos, self.layout.pos + nbytes as u64, gaps)
     }
 
-    /// The length of a `TFree` record at `seek` that lists `gaps`.
+    /// Serialized byte length of a `TFree` record at `seek` listing `gaps`.
     fn free_record_len(&self, file: Label<'_>, seek: u64, gaps: &[Span]) -> usize {
         let is_large = self.layout.large_key(seek, self.layout.begin);
         key_len_for(is_large, file.class, file.name, file.title)
@@ -1087,7 +1104,7 @@ impl<W: Read + Write + Seek> FileUpdater<W> {
         self.write_record_to(seek, file, self.layout.begin, list.len(), &list)
     }
 
-    /// Write a record at `seek`, a place chosen for it, and return its length.
+    /// Write a key header and payload at offset `seek`, returning total bytes written (`nbytes`).
     fn write_record_to(
         &mut self,
         seek: u64,
@@ -1106,8 +1123,8 @@ impl<W: Read + Write + Seek> FileUpdater<W> {
         Ok(nbytes)
     }
 
-    /// Have the file point to the records written: once they are durable, patch the records of the directories
-    /// `changed`, then the file header, which is the commit point.
+    /// Commit written records crash-safely: sync pending data, patch modified `TDirectory` records,
+    /// then overwrite the `TFile` header at offset 0 and sync again.
     fn commit<'a>(
         &mut self,
         changed: impl Iterator<Item = &'a DirEntry>,
@@ -1139,10 +1156,10 @@ impl<W: Read + Write + Seek> FileUpdater<W> {
         self.flush_and_sync()
     }
 
-    /// Mark each gap with its length, negated, where the length of a record would be.
+    /// Stamp each free span (`>= 4` bytes) with its negated byte length as a ROOT GAP record header.
     fn stamp_gaps(&mut self, gaps: &[Span]) -> Result<(), WriteError> {
         for &(first, last) in gaps {
-            // `coalesce_gaps` keeps them within 32 bits.
+            // `coalesce_gaps` splits spans to fit within signed 32 bits (`i32::MAX`).
             let size = last - first + 1;
             if size >= 4 {
                 self.write_at(first, &(-(size as i32)).to_be_bytes())?;
@@ -1195,7 +1212,7 @@ impl<W: Write + Seek> FileUpdater<W> {
         Ok(())
     }
 
-    /// The highest cycle of the keys named `name` in directory `dir_id`, 0 if there are none.
+    /// Return the highest existing cycle for `name` in `dir_id` (`0` if absent), or an error if `name` is a directory.
     fn latest_cycle(&self, dir_id: usize, name: &str) -> Result<u16, WriteError> {
         match self.dirs[dir_id].latest.get(name) {
             None => Ok(0),
@@ -1212,8 +1229,8 @@ impl<W: Write + Seek> RecordWriter for FileUpdater<W> {
         &self.layout
     }
 
-    /// First fit in the pre-existing gaps (exact fit or >= 4 byte remainder, for the marker of the gap that is left),
-    /// else at the end.
+    /// Allocate space first-fit in a pre-existing gap (exact fit or >= 4-byte remainder for a GAP marker),
+    /// otherwise append at `fEND`.
     fn place(
         &mut self,
         header_len: usize,
@@ -1257,7 +1274,8 @@ impl<W: Write + Seek> RecordWriter for FileUpdater<W> {
         Ok(cycle)
     }
 
-    /// List it as ROOT's `TDirectoryFile::AppendKey` does: before the older cycles of its name, else at the end.
+    /// Insert a key into `dir_id` matching ROOT's `TDirectoryFile::AppendKey` ordering
+    /// (newest-first ahead of older cycles of the same name, otherwise appended at the end).
     fn list_key(&mut self, dir_id: usize, name: &str, header: Vec<u8>) {
         let node = &mut self.dirs[dir_id];
         let mut at = None;

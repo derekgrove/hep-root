@@ -82,7 +82,7 @@ impl HistogramClass {
         self.name().as_bytes()[3]
     }
 
-    /// How many sums `TH1::GetStats` returns.
+    /// Number of moment sums returned by `TH1::GetStats` (4 for 1D, 7 for 2D, 11 for 3D).
     pub(super) fn sums(self) -> usize {
         [4, 7, 11][self.dimension() - 1]
     }
@@ -361,15 +361,15 @@ impl Histogram {
         })
     }
 
-    /// The rows of bins along x between the flow cells of y and z, in global-bin order: the cell each row starts at (its
-    /// x underflow), and its bins of y and z (0 on an axis the histogram does not bin).
+    /// Iterate over x-rows of in-range bins in global-bin order, yielding `(x_underflow_cell, iy, iz)`
+    /// (`iy`/`iz` are `0` for unused dimensions).
     fn rows(&self) -> impl Iterator<Item = (usize, usize, usize)> {
         let [nx, ny, nz] = self.shape();
         let inner = |n: usize| if n == 1 { 0..1 } else { 1..n - 1 };
         inner(nz).flat_map(move |iz| inner(ny).map(move |iy| (nx * (iy + ny * iz), iy, iz)))
     }
 
-    /// The sum of `values`, one per cell, over the bins between underflow and overflow.
+    /// Sum `values` (indexed by global cell) across all in-range bins (excluding underflow/overflow).
     pub(super) fn sum_of_bins(&self, values: &[f64]) -> f64 {
         let bins = self.axis(0).bins();
         self.rows().fold(0.0, |sum, (row, ..)| {
@@ -385,7 +385,7 @@ impl Histogram {
             return [&[0.0], values, &[0.0]].concat();
         }
         let bins = self.shape().map(|n| if n == 1 { 1 } else { n - 2 });
-        // more cells than a TH1 holds are refused too: none are made
+        // Skip allocation when cell count overflows TH1's i32 limit so `check()` rejects it cleanly.
         let cells = match self.cells() {
             Some(cells) if values.len() == bins.iter().product::<usize>() => cells,
             _ => return values.to_vec(),
@@ -446,7 +446,7 @@ impl Histogram {
             if dimension == 2 {
                 return (w[cell], variance); // TH1::GetBinErrorSqUnchecked
             }
-            // TH1::GetBinError squared again by TH1::GetStats and TH3::GetStats, so the sum is rounded as ROOT's is
+            // Match TH1::GetStats / TH3::GetStats rounding by squaring `sqrt(sumw2)` as ROOT does.
             let error = if weighted { variance } else { variance.abs() }.sqrt();
             (w[cell], error * error)
         });
@@ -456,8 +456,8 @@ impl Histogram {
         s
     }
 
-    /// The sums `TH1::GetStats` returns (4, 7 or 11) of the bins with the weights, and their variances, that `weight`
-    /// gives for their cells. On an axis that is alphanumeric and extendable the bin centres count as 0.
+    /// Compute ROOT `TH1::GetStats` moments (4, 7, or 11 sums) from per-cell `(weight, variance)` returned by
+    /// `weight`. Alphanumeric extendable axes use `0.0` for bin centers, matching ROOT.
     pub(super) fn moments(&self, weight: impl Fn(usize) -> (f64, f64)) -> Vec<f64> {
         let center = |i: usize, bin: usize| {
             if bin == 0 || self.extendable(i) {
@@ -582,7 +582,7 @@ impl Histogram {
             }
             _ => return Ok(()),
         };
-        // i64::MAX as f64 is 2^63, the first double past it, also after adding 1
+        // `i64::MAX as f64` rounds up to `2^63`, which stays >= 2^63 even after adding 1.
         let misfit = |c: &f64| !(c.fract() == 0.0 && *c >= min as f64 && *c < max as f64 + 1.0);
         match self.contents.iter().position(misfit) {
             None => Ok(()),
@@ -652,7 +652,7 @@ impl Histogram {
     }
 }
 
-/// `TAxis` version 10 of axis `i` of `h` with ROOT's default `TAttAxis` (version 4), its labels and `fBits2`.
+/// Write `TAxis` version 10 for axis `i` of `h` with default `TAttAxis` (v4), bin labels, and `fBits2`.
 fn taxis(
     b: &mut Buf,
     classes: &mut Classes,
@@ -711,8 +711,8 @@ fn taxis(
     });
 }
 
-/// `fEntries` as `TH1::ResetStats` sets it from the sums `s`: the effective number of entries when the sums are of
-/// weights, else their absolute sum.
+/// Compute `fEntries` from moment sums `s` matching `TH1::ResetStats`: effective entries (`sum_w^2 / sum_w2`)
+/// when weights are present, otherwise total absolute weight.
 pub(super) fn effective_entries(s: &[f64], weighted: bool) -> f64 {
     match *s {
         [w, w2, ..] if weighted && w > 0.0 && w2 > 0.0 => w * w / w2,
@@ -721,7 +721,7 @@ pub(super) fn effective_entries(s: &[f64], weighted: bool) -> f64 {
     }
 }
 
-/// The histogram to write of one that was read.
+/// Convert a read-side histogram into a writable [`Histogram`].
 macro_rules! from_read {
     ($($(#[$doc:meta])* $read:ident as $default:ident;)*) => {
         $(

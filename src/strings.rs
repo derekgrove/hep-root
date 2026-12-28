@@ -64,7 +64,7 @@ pub fn is_string_vector_with_infos(branch: &Branch, infos: &[StreamerInfo]) -> b
     is_string_vector(branch) || split_stl_string_vector(branch, infos).is_some()
 }
 
-/// `bytes`, which begin at `at`, as text.
+/// Decode `bytes` (located at file offset `at`) as UTF-8 text.
 fn utf8(bytes: &[u8], at: u64) -> Result<String> {
     std::str::from_utf8(bytes)
         .map(str::to_owned)
@@ -81,7 +81,7 @@ fn read_length_prefixed_utf8(cursor: &mut Cursor) -> Result<String> {
     utf8(cursor.bytes(length)?, at)
 }
 
-/// Decode an entry of `branch`, its name in every error.
+/// Decode one entry of `branch`, tagging any error with the branch name.
 fn decoded<T>(branch: &Branch, decode: impl FnOnce() -> Result<T>) -> Result<T> {
     decode().map_err(|e| e.within(format_args!("branch {}", branch.name)))
 }

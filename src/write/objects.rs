@@ -369,7 +369,7 @@ impl ObjString {
     }
 }
 
-/// An object stored under a key named `name`, which need not be its own name.
+/// Wrapper pairing a `StoredObject` with an explicit key `name` independent of the object's internal `fName`.
 pub(crate) struct Keyed<'a, T> {
     pub name: &'a str,
     pub object: &'a T,
@@ -452,7 +452,7 @@ impl Named {
         }
     }
 
-    /// The object under a key of its own name.
+    /// Wrap this `TNamed` as a [`Keyed`] object stored under its own `name`.
     pub(crate) fn keyed(&self) -> Keyed<'_, Named> {
         Keyed {
             name: &self.name,

@@ -303,7 +303,7 @@ fn shape(nt: &RNTuple, f: &Field) -> Result<Shape> {
     }
     // The type of the `i`-th column of every representation.
     let types = |i: usize| reps.values().map(move |r| nt.columns[r[i]].column_type);
-    // Whether the columns are an index, and `held` for the bytes it divides.
+    // Check whether the field has an index column plus a payload column matching `held`.
     let indexed = |held: Option<ColumnType>| {
         width == 1 + usize::from(held.is_some())
             && types(0).all(ColumnType::is_index)
@@ -435,8 +435,8 @@ struct CachedState {
     pages: HashMap<ClusterPageKey, Arc<DecodedPage>>,
     /// Cached field shapes (`field_id -> Shape`).
     shapes: HashMap<usize, Shape>,
-    /// The table of the RNTuple's own streamer infos, that of the file's, and that of both together: each built once
-    /// an object needs it.
+    /// Lazily constructed [`StreamerTable`] caches for the RNTuple's own streamer infos, the enclosing
+    /// file's streamer infos, and their union (built on demand only when a streamed object needs them).
     own_table: Option<StreamerTable>,
     file_table: Option<Arc<StreamerTable>>,
     merged_table: Option<StreamerTable>,
@@ -449,7 +449,7 @@ impl CachedState {
     }
 }
 
-/// Why a pass over a cluster has no values: it only looks for the pages that are missing, or it failed.
+/// Reason a cluster read pass did not yield values: either missing pages were queued for fetching, or an error occurred.
 enum Halt {
     Pending,
     Failed(Error),
@@ -463,7 +463,7 @@ impl From<Error> for Halt {
 
 type Step<T> = std::result::Result<T, Halt>;
 
-/// What a step read, or `None` when it is pending.
+/// Convert a pass step into `Ok(Some(v))`, `Ok(None)` when pages are pending, or `Err(e)` on error.
 fn if_read<T>(step: Step<T>) -> Result<Option<T>> {
     match step {
         Ok(read) => Ok(Some(read)),
@@ -472,41 +472,43 @@ fn if_read<T>(step: Step<T>) -> Result<Option<T>> {
     }
 }
 
-/// Some elements of a column in one cluster: zeros (a column added while writing), then parts of pages.
+/// Contiguous element slice of one column within a cluster: leading implicit zeros (for late-added columns)
+/// followed by decoded page slices.
 #[derive(Default)]
 struct Run {
     column: usize,
-    /// Where the column's first page is, for errors.
+    /// File offset of the column's first page, for error reporting.
     at: u64,
     zeros: usize,
     pages: Vec<(Arc<DecodedPage>, Range<usize>)>,
 }
 
-/// The items that a run of values holds, from the index column of a field.
+/// Collection or string element ranges resolved from a field's index column.
 struct Items {
-    /// Where the index column's first page is, for errors.
+    /// File offset of the index column's first page, for error reporting.
     at: u64,
-    /// The items of all the values, in the cluster.
+    /// Cluster-local element range covering all selected parent items.
     start: u64,
     end: u64,
-    /// Where each value's items start, then the end, counted from the first value's.
+    /// Cumulative item offsets relative to `start` (length `n + 1`).
     offsets: Vec<u64>,
 }
 
-/// Reads fields over a range of entries, one cluster after the other. Each cluster is walked once per nesting level
-/// to find the pages missing, which are then fetched together, and once more to build the values.
+/// Stateful range reader for RNTuple fields across one or more clusters.
+/// Each cluster runs discovery passes (one per nesting level) to collect missing pages, fetches and decodes
+/// them in one coalesced batch, and then materializes the final [`FieldData`] values.
 struct RangeReader<'a, B: ByteSource + ?Sized> {
     source: &'a B,
     nt: &'a RNTuple,
     file: Option<&'a dyn FileStreamers>,
     threads: usize,
     state: &'a mut CachedState,
-    /// The page spans `(offset, size)` that several clusters of this read share, and those pages once decoded.
+    /// Cross-cluster shared page spans `(offset, size)` and their decoded caches.
     repeated_spans: HashSet<(u64, u64)>,
     shared_pages: HashMap<DecodeKey, Arc<DecodedPage>>,
-    /// The cluster being read.
+    /// Index of the cluster currently being read.
     cluster: usize,
-    /// Pages found missing on the current discovery pass.
+    /// Pages discovered as missing during the current pass.
     wanted: BTreeSet<ClusterPageKey>,
     /// Whether this pass builds `FieldData` values or only discovers missing pages.
     building: bool,
@@ -537,8 +539,7 @@ impl<'a, B: ByteSource + ?Sized> RangeReader<'a, B> {
         }
     }
 
-    /// Entries `first..last` of the field at the end of each of `chains`. The pages of the last cluster stay in the
-    /// state.
+    /// Read entries `first..last` for each field chain in `chains`, retaining the last cluster's decoded pages.
     fn read(mut self, chains: &[Vec<usize>], first: u64, last: u64) -> Result<Vec<FieldData>> {
         let nt = self.nt;
         nt.check_entries(first, last)?;
@@ -597,7 +598,7 @@ impl<'a, B: ByteSource + ?Sized> RangeReader<'a, B> {
         Ok(shape)
     }
 
-    /// The columns of the representation of `field` that holds the cluster (exactly one does).
+    /// Return the columns of the unique active representation of `field` in the current cluster.
     fn columns(&self, field: usize) -> Result<Vec<usize>> {
         let (nt, cluster) = (self.nt, self.cluster);
         let malformed = |why: String| {
@@ -628,7 +629,7 @@ impl<'a, B: ByteSource + ?Sized> RangeReader<'a, B> {
         Ok(primary.remove(0))
     }
 
-    /// Halts a pass that only looks for missing pages, once it knows those of a field.
+    /// Abort a discovery-only pass with `Halt::Pending` once a field's missing pages have been recorded.
     fn check_building(&self) -> Step<()> {
         if self.building {
             Ok(())
@@ -637,7 +638,7 @@ impl<'a, B: ByteSource + ?Sized> RangeReader<'a, B> {
         }
     }
 
-    /// Elements `from..to` (cluster-local) of column `index` of `field`, pending when pages of them are missing.
+    /// Resolve cluster-local elements `from..to` of column `index` of `field`, or queue missing pages and return `Halt::Pending`.
     fn run(&mut self, field: usize, index: usize, from: u64, to: u64) -> Step<Run> {
         if from == to {
             return Ok(Run::default());
@@ -700,7 +701,7 @@ impl<'a, B: ByteSource + ?Sized> RangeReader<'a, B> {
         Ok(run)
     }
 
-    /// Numbers `from..to` of `field`, as `kind`.
+    /// Read cluster-local numeric elements `from..to` of `field` as little-endian bytes of `kind`.
     fn numbers(&mut self, field: usize, from: u64, to: u64, kind: Kind) -> Step<FieldData> {
         let run = self.run(field, 0, from, to)?;
         self.check_building()?;
@@ -712,7 +713,7 @@ impl<'a, B: ByteSource + ?Sized> RangeReader<'a, B> {
                 Error::Unsupported(format!("{}: byte size overflows", nt.describe(field)))
             })?;
         let mut bytes = Vec::with_capacity(len);
-        // Zero is all zero bytes in every kind.
+        // All numeric and boolean kinds represent zero as all-zero bytes.
         bytes.resize(run.zeros * kind.size(), 0);
         for (page, part) in run.pages {
             let column_type = nt.columns[run.column].column_type;
@@ -726,7 +727,7 @@ impl<'a, B: ByteSource + ?Sized> RangeReader<'a, B> {
         }))
     }
 
-    /// The bytes of `items`, which are characters or streamed objects, and where the column's first page is.
+    /// Read raw character or streamed-object bytes for `items` and return `(bytes, first_page_origin)`.
     fn item_bytes(&mut self, field: usize, items: &Items) -> Step<(Vec<u8>, u64)> {
         let run = self.run(field, 1, items.start, items.end)?;
         self.check_building()?;
@@ -740,9 +741,9 @@ impl<'a, B: ByteSource + ?Sized> RangeReader<'a, B> {
         Ok((bytes, run.at))
     }
 
-    /// The items of values `from..to` of `field`, by its index column.
+    /// Resolve child element bounds for parent entries `from..to` from `field`'s index column.
     fn items(&mut self, field: usize, from: u64, to: u64) -> Step<Items> {
-        // The items of the first value start where those of the value before it end.
+        // Entry `from`'s slice starts where entry `from - 1`'s slice ended.
         let before = from.saturating_sub(u64::from(from < to));
         let run = self.run(field, 0, before, to)?;
         let mut offsets = Vec::with_capacity((to - before) as usize + 1);
@@ -773,8 +774,7 @@ impl<'a, B: ByteSource + ?Sized> RangeReader<'a, B> {
         })
     }
 
-    /// The `(index, tag)` pairs of values `from..to` of the variant `field`, and where the switch column's first page
-    /// is.
+    /// Read variant `(index, tag)` switch entries for `from..to`, returning `(entries, first_page_origin)`.
     fn switches(&mut self, field: usize, from: u64, to: u64) -> Step<(Vec<(u64, u32)>, u64)> {
         let run = self.run(field, 0, from, to)?;
         let mut switches = Vec::with_capacity((to - from) as usize);
@@ -793,8 +793,7 @@ impl<'a, B: ByteSource + ?Sized> RangeReader<'a, B> {
         let (nt, cluster) = (self.nt, self.cluster);
         let page_of =
             |(column, page): ClusterPageKey| &nt.clusters[cluster].columns[column].pages[page];
-        // The distinct byte ranges to read, the distinct pages to decode from them (each with one of its keys and its
-        // range), and which of these pages each key gets.
+        // Deduplicate byte ranges to fetch and distinct `(span, decode_spec)` pages to decode, mapping each key back.
         let (mut spans, mut span_ids) = (Vec::new(), HashMap::new());
         let (mut pages, mut page_ids) = (Vec::new(), HashMap::new());
         let mut pending = Vec::with_capacity(self.wanted.len());
@@ -892,8 +891,7 @@ impl<'a, B: ByteSource + ?Sized> RangeReader<'a, B> {
         Ok(())
     }
 
-    /// Values `from..to` (cluster-local) of the field at the end of each of `chains`; nothing on a pass that only
-    /// finds pages.
+    /// Materialize cluster-local values `from..to` for each field chain (returns an empty vec during discovery passes).
     fn walk_all(&mut self, chains: &[Vec<usize>], from: u64, to: u64) -> Result<Vec<FieldData>> {
         let mut out = Vec::with_capacity(chains.len());
         for chain in chains {
@@ -902,8 +900,7 @@ impl<'a, B: ByteSource + ?Sized> RangeReader<'a, B> {
         Ok(out)
     }
 
-    /// Values `from..to` (cluster-local) of `field`, of `below` only when it is given (the IDs from one of the
-    /// field's subfields down to the one asked for).
+    /// Read cluster-local values `from..to` of `field`, descending into the subfield chain `below` when specified.
     fn walk(&mut self, field: usize, below: &[usize], from: u64, to: u64) -> Step<FieldData> {
         let nt = self.nt;
         let f = &nt.fields[field];
@@ -918,7 +915,7 @@ impl<'a, B: ByteSource + ?Sized> RangeReader<'a, B> {
                 .checked_mul(size as u64)
                 .ok_or_else(|| malformed(0, format!("{value} values of {size} overflow")))
         };
-        // The subfields to read, and the way on below them.
+        // Determine which subfields to read and the remaining descent chain below each.
         let (next, rest) = match below {
             [] => (&f.children[..], below),
             [_, rest @ ..] => (&below[..1], rest),
@@ -1017,7 +1014,7 @@ impl<'a, B: ByteSource + ?Sized> RangeReader<'a, B> {
             Shape::Variant => {
                 let (switches, at) = self.switches(field, from, to)?;
                 let count = f.children.len();
-                // Every alternative is read, or only the one asked for (`var._1`).
+                // Read every variant alternative, or only the single requested subfield (`var._1`).
                 let asked: Vec<bool> = f.children.iter().map(|id| next.contains(id)).collect();
                 let mut ranges = vec![(0, 0); count];
                 for &(index, tag) in &switches {
@@ -1070,9 +1067,9 @@ impl<'a, B: ByteSource + ?Sized> RangeReader<'a, B> {
         })
     }
 
-    /// Decode one streamed object of `field` from `bytes`, by the RNTuple's own streamer infos, or by the file's when a
-    /// class is missing there, or by both together when each describes a part. An error in reading the RNTuple's own
-    /// is surfaced only when no table holds the class.
+    /// Decode one streamed object from `bytes`, consulting the RNTuple's streamer infos first, falling back to
+    /// the enclosing file's streamer infos, and finally their union when classes span both. Errors from parsing
+    /// the RNTuple's own streamer infos are surfaced only if no table contains the target class.
     fn parse_streamed(&mut self, field: usize, bytes: &[u8], at: u64) -> Result<StreamedObject> {
         let nt = self.nt;
         let own = &nt.streamer_infos;
@@ -1121,9 +1118,8 @@ impl<'a, B: ByteSource + ?Sized> RangeReader<'a, B> {
     }
 }
 
-/// The page spans `(locator.offset, locator.size)` that two or more of `clusters` share, in the columns read for
-/// `chains`. Finding none takes no table when the clusters follow each other on disk, as they do unless a writer
-/// merged equal pages.
+/// Identify page spans `(offset, size)` shared across two or more clusters in `clusters` for the columns
+/// needed by `chains`. Skips hash-map allocation when cluster byte ranges are strictly non-overlapping on disk.
 fn repeated_spans(nt: &RNTuple, chains: &[Vec<usize>], clusters: &[usize]) -> HashSet<(u64, u64)> {
     let mut repeated = HashSet::new();
     if clusters.len() <= 1 {
@@ -1162,7 +1158,7 @@ fn repeated_spans(nt: &RNTuple, chains: &[Vec<usize>], clusters: &[usize]) -> Ha
     repeated
 }
 
-/// `read_fields_with_options` for one field, without a file around the RNTuple.
+/// Read a single field over `first..last` without an enclosing file's streamer infos.
 pub(crate) fn read_field<B: ByteSource + ?Sized>(
     source: &B,
     nt: &RNTuple,
@@ -1174,7 +1170,7 @@ pub(crate) fn read_field<B: ByteSource + ?Sized>(
     Ok(out.remove(0))
 }
 
-/// The fields at `paths` over entries `first..last`, with `file` for the classes of streamed objects.
+/// Read fields at `paths` over `first..last`, optionally using `file` for streamed-object class definitions.
 pub(crate) fn read_fields_with_options<B: ByteSource + ?Sized>(
     source: &B,
     nt: &RNTuple,

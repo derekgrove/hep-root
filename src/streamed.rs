@@ -9,7 +9,7 @@ use crate::columns::{self, Kind};
 use crate::cursor::{Cursor, BYTE_COUNT_MASK, CLASS_MASK, MAP_OFFSET, NEW_CLASS_TAG};
 use crate::error::{Error, Result};
 
-/// The bytes of `n` values of `width` bytes each.
+/// Read `n` elements of `width` bytes each from `c`.
 fn value_bytes<'a>(c: &mut Cursor<'a>, n: usize, width: usize, what: &str) -> Result<&'a [u8]> {
     match n.checked_mul(width) {
         Some(bytes) if bytes <= c.remaining() => c.bytes(bytes),
@@ -32,7 +32,7 @@ pub(crate) fn values<T>(
     (0..n).map(|_| read(&mut values)).collect()
 }
 
-/// `n` numbers of `kind`, widened to `f64` (a 64-bit integer above 2^53 is rounded to the nearest).
+/// Read `n` big-endian values of `kind` widened to `f64` (64-bit integers above 2^53 round to nearest).
 pub(crate) fn numbers(c: &mut Cursor, kind: Kind, n: usize, what: &str) -> Result<Vec<f64>> {
     columns::values(kind, value_bytes(c, n, kind.size(), what)?)
 }
@@ -110,8 +110,7 @@ pub(crate) fn exact(c: &mut Cursor, end: usize, class: &str, version: u16) -> Re
     finish(c, end, class)
 }
 
-/// The record of a `class` in one of the `accepted` class versions, whose members `read` (given the version) reads
-/// up to exactly its byte count.
+/// Read a versioned `class` record (accepting versions in `accepted`) via `read`, verifying it ends at its byte count.
 pub(crate) fn record<'a, T>(
     c: &mut Cursor<'a>,
     class: &str,
@@ -129,8 +128,7 @@ pub(crate) fn record<'a, T>(
     Ok(value)
 }
 
-/// A `TObjArray` in one of the `accepted` versions (1 to 3): `elements` is given its size (the member `what`) and
-/// reads its elements up to exactly its byte count.
+/// Read a `TObjArray` (versions in `accepted`, 1..=3): passes its declared size to `elements` and checks its byte count.
 pub(crate) fn object_array<T>(
     c: &mut Cursor,
     accepted: RangeInclusive<u16>,
@@ -154,7 +152,7 @@ pub(crate) fn object_array<T>(
     Ok(read)
 }
 
-/// Skip the `TAttLine`, `TAttFill` and `TAttMarker` bases of an object that is drawn.
+/// Skip the `TAttLine`, `TAttFill`, and `TAttMarker` drawing-attribute base records.
 pub(crate) fn skip_drawing_attributes(c: &mut Cursor) -> Result<()> {
     for base in ["TAttLine", "TAttFill", "TAttMarker"] {
         c.skip_versioned(base)?;

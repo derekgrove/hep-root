@@ -390,8 +390,8 @@ fn check_merge_request(input_count: usize, options: &MergeOptions) -> Result<()>
     Ok(())
 }
 
-/// The codec to write with for a file header's `fCompress`: LZMA and unknown codecs, which are not written, become
-/// `Zstd(3)` (their baskets are still copied verbatim).
+/// Map an input file's `fCompress` setting to a writable [`Compression`]; unsupported codecs (e.g. LZMA)
+/// fall back to `Zstd(3)` for re-encoded objects while raw baskets are still copied verbatim.
 fn compression_from_header(fcompress: u32) -> Compression {
     let setting = fcompress as i32;
     let level = (setting % 100) as u32;
@@ -480,7 +480,7 @@ pub fn merge_files_with_remote<S: AsRef<str>>(
     })
 }
 
-/// Replace `output` atomically with what `merge` writes, refusing an `output` that is one of `local_inputs`.
+/// Write merged output atomically to `output`, rejecting outputs that alias any file in `local_inputs`.
 fn merge_to_path(
     output: &Path,
     local_inputs: &[PathBuf],
@@ -606,7 +606,7 @@ enum EntryPlan {
     Object(ObjectPlan),
 }
 
-/// The union of one directory over all inputs, in order of first appearance.
+/// Union of directory keys and subdirectories across all input files, in order of first appearance.
 #[derive(Default)]
 struct DirPlan {
     entries: Vec<(String, EntryPlan)>,
@@ -629,17 +629,17 @@ struct ObjectPlan {
     sources: Vec<(usize, Key)>,
 }
 
-/// Builds the [`DirPlan`] of the output from the keys of every input.
+/// Build the merged [`DirPlan`] by scanning keys across all input files.
 struct Planner {
     policy: UnsupportedObjectPolicy,
     directories: usize,
-    /// Path and class of each object skipped, in order of first appearance.
+    /// `(path, class_name)` of each skipped object in order of first appearance.
     skipped: Vec<(String, String)>,
     skipped_classes: HashMap<String, String>,
 }
 
 impl Planner {
-    /// Add the keys of one input directory to `plan`; `open_dirs` holds the key offsets of the directories above it.
+    /// Merge keys from one input directory into `plan`; `open_dirs` tracks ancestor directory offsets for cycle detection.
     #[allow(clippy::too_many_arguments)]
     fn add_directory<S: ByteSource>(
         &mut self,
@@ -790,7 +790,7 @@ fn ensure_supported_kind(path: &str, class: &str, kind: ObjectKind) -> Result<()
 }
 
 fn should_merge_tree(full_path: &str, key_name: &str, options: &MergeOptions) -> bool {
-    // A pattern with a `/` names one path; a bare name matches that key in any directory.
+    // A pattern containing `/` matches a full path; a bare name matches keys of that name in any directory.
     let listed = |patterns: &[String]| {
         patterns
             .iter()
@@ -910,15 +910,15 @@ impl<I: InputSet + ?Sized, W: Write + Seek> Merger<'_, I, W> {
     }
 }
 
-/// One output object: the inputs that hold it, and where it goes.
+/// Planned output object: target directory/name and non-empty list of `(input_index, key)` sources.
 struct ObjectMerge<'a, I: ?Sized> {
     inputs: &'a I,
     options: &'a MergeOptions,
     dir: &'a str,
-    /// `dir` and `name` joined, as errors name the object.
+    /// Full `dir/name` path used in error messages.
     path: &'a str,
     name: &'a str,
-    /// The input file index and key of each input object; never empty.
+    /// `(input_file_index, key)` pairs contributing to this output object (never empty).
     sources: &'a [(usize, Key)],
 }
 
@@ -927,7 +927,7 @@ impl<I: InputSet + ?Sized> ObjectMerge<'_, I> {
         Error::Unsupported(format!("path {:?}: {what}", self.path))
     }
 
-    /// Read the object from each input in turn, one at a time.
+    /// Streamingly read this object from each contributing input file one at a time.
     fn read_all<'s, T>(
         &'s self,
         read: impl Fn(&RootFile<I::Source>, &Key) -> Result<T> + 's,
@@ -937,7 +937,7 @@ impl<I: InputSet + ?Sized> ObjectMerge<'_, I> {
             .map(move |(file_idx, key)| self.inputs.with_file(*file_idx, |file| read(file, key)))
     }
 
-    /// `None` for a tree or RNTuple that cannot be merged, when the policy is to skip it.
+    /// Returns `Ok(None)` when a tree or RNTuple cannot be merged and policy is `Skip`.
     fn or_skip<T>(&self, result: Result<T>) -> Result<Option<T>> {
         match result {
             Err(Error::Unsupported(_))
@@ -969,7 +969,7 @@ fn axes_equal(a: &ReadAxis, b: &ReadAxis) -> bool {
         && (a.labels == b.labels || sorted(&a.labels) == sorted(&b.labels))
 }
 
-/// Check that the binned axes of an input are those of the first input.
+/// Verify that an input histogram's binned axes match the first input's axes.
 fn check_axes_compat(path: &str, expected: &[ReadAxis], got: [&ReadAxis; 3]) -> Result<()> {
     for ((name, expected), got) in ["x", "y", "z"].iter().zip(expected).zip(got) {
         if !axes_equal(expected, got) {
@@ -993,8 +993,8 @@ fn binned_axes(h: &AnyHistogram) -> Vec<ReadAxis> {
 // Histograms (TH1 / TH2 / TH3) — streaming running fold
 // ---------------------------------------------------------------------------
 
-/// Running sums of squared weights per cell. An input may leave them out, and then counts with the sums ROOT implies
-/// for it; the output has them once any input does.
+/// Running per-cell sum of squared weights; promotes to explicit `sumw2` as soon as any input carries one,
+/// initializing earlier unweighted inputs with ROOT's implied `|content|` variances.
 struct SquaredWeights {
     sums: Vec<f64>,
     kept: bool,
@@ -1028,9 +1028,9 @@ impl SquaredWeights {
     }
 }
 
-/// The statistics an input adds: the stored sums, or those of its bins when it has entries but was never filled
-/// (`SetBinContent` leaves both `fTsumw` and `fTsumw2` at 0). Signed weights that cancel to `fTsumw == 0` keep
-/// `fTsumw2 > 0`, and so their stored sums.
+/// Return the moment sums contributed by an input histogram: stored stats if filled, otherwise recomputed from
+/// bins when `entries != 0` and both `fTsumw` and `fTsumw2` are 0 (e.g. `SetBinContent`). Signed weights that
+/// cancel to `fTsumw == 0` retain `fTsumw2 > 0` and keep their stored stats.
 fn stats_to_add(stored: Vec<f64>, entries: f64, from_bins: impl FnOnce() -> Vec<f64>) -> Vec<f64> {
     if stored[0] == 0.0 && stored[1] == 0.0 && entries > 0.0 {
         from_bins()
@@ -1039,7 +1039,7 @@ fn stats_to_add(stored: Vec<f64>, entries: f64, from_bins: impl FnOnce() -> Vec<
     }
 }
 
-/// Whether ROOT adds these histogram classes: one class, or the float and double classes of one dimension.
+/// Return whether ROOT permits adding these histogram classes (identical class, or float/double of the same dimension).
 fn addable_classes(first: &str, other: &str) -> bool {
     first == other
         || ["TH1", "TH2", "TH3"].iter().any(|family| {
@@ -1052,7 +1052,7 @@ fn addable_classes(first: &str, other: &str) -> bool {
 struct HistAccum {
     first_class: String,
     axes: Vec<ReadAxis>,
-    /// The first histogram, with the running sums of all as its contents.
+    /// Running histogram accumulator starting from the first input's schema and axes.
     out: WriteHistogram,
     sumw2: SquaredWeights,
     entries: f64,
@@ -1161,13 +1161,13 @@ impl<I: InputSet + ?Sized> ObjectMerge<'_, I> {
 // Profiles (TProfile / TProfile2D / TProfile3D) — streaming running fold
 // ---------------------------------------------------------------------------
 
-/// A profile of any dimension, taken apart.
+/// Decomposed fields of a `TProfile`, `TProfile2D`, or `TProfile3D`.
 struct AnyProfile {
     base: AnyHistogram,
     bins: ProfileBins,
-    /// `fTsumwy` and `fTsumwy2`, or those of z (`TProfile2D`) or t (`TProfile3D`).
+    /// Profiled-variable sums `(fTsumwy, fTsumwy2)` (or z/t equivalents for 2D/3D profiles).
     value_sums: [f64; 2],
-    /// The range of the profiled value.
+    /// Profiled-variable range `(min, max)`.
     range: (f64, f64),
 }
 
@@ -1222,7 +1222,7 @@ impl AnyProfile {
 
 struct ProfileAccum {
     axes: Vec<ReadAxis>,
-    /// The first profile, with the running sums of all in its cells.
+    /// Running profile accumulator starting from the first input's metadata and axes.
     out: WriteProfile,
     bin_sumw2: SquaredWeights,
     entries: f64,
@@ -1320,7 +1320,7 @@ impl<I: InputSet + ?Sized> ObjectMerge<'_, I> {
 // TEfficiency (1D / 2D / 3D) — streaming running fold
 // ---------------------------------------------------------------------------
 
-/// Whether two efficiencies differ at most in their histograms, name and title.
+/// Return whether two `TEfficiency` objects agree on all metadata fields outside their histograms, name, and title.
 fn same_efficiency_settings(a: &ReadEfficiency, b: &ReadEfficiency) -> bool {
     a.statistic == b.statistic
         && f64_eq(a.confidence_level, b.confidence_level)
@@ -1425,8 +1425,7 @@ fn same_parameter_value(a: WriteParameterValue, b: WriteParameterValue) -> bool 
         || matches!((a, b), (F64(x), F64(y)) if x.is_nan() && y.is_nan())
 }
 
-/// ROOT's `TParameter<T>::Merge` for a number: `mode` holds the parameter's `EStatusBits`, and the sum is the default.
-/// `None` if the product or sum asked for overflowed.
+/// Merge numeric `TParameter<T>` values per ROOT's `EStatusBits` merge mode (default: sum); returns `None` on overflow.
 fn merge_numbers<T: PartialOrd>(
     mode: u32,
     a: T,
@@ -1450,7 +1449,7 @@ fn merge_numbers<T: PartialOrd>(
     }
 }
 
-/// ROOT's `TParameter<Bool_t>::Merge`: the product and the minimum are "and", the sum and the maximum "or".
+/// Merge `TParameter<Bool_t>` per ROOT: multiply/min act as logical AND, sum/max act as logical OR.
 fn merge_flags(mode: u32, a: bool, b: bool) -> bool {
     let has = |bit| mode & bit != 0;
     if has(PARAM_K_MULTIPLY) || has(PARAM_K_MIN) {
@@ -1521,7 +1520,7 @@ impl<I: InputSet + ?Sized> ObjectMerge<'_, I> {
         Ok(WriteParameter::new(self.name, value).with_bits(bits))
     }
 
-    /// The first input's value of a metadata key; one that differs in a later input is an error if the policy says so.
+    /// Return the first input's metadata value, validating subsequent inputs against `policy`.
     fn merge_metadata<T: PartialEq>(
         &self,
         class: &str,
@@ -1579,7 +1578,7 @@ fn codec_family(setting: i32) -> CodecFamily {
     }
 }
 
-/// The one codec whose baskets may be copied, or `None` if any may.
+/// Return the required compression codec for raw basket copying, or `None` if any valid codec may be copied verbatim.
 fn required_codec(options: &MergeOptions) -> Result<Option<CodecFamily>> {
     match options.target_compression {
         TargetCompression::Inherit => Ok(None),
@@ -1590,8 +1589,8 @@ fn required_codec(options: &MergeOptions) -> Result<Option<CodecFamily>> {
     }
 }
 
-/// Whether the settings of a branch give the required codec. ROOT `TBranch::fCompress`: `< 0` (`-1`) inherits the
-/// enclosing file's `fCompress`, while `>= 0` is an explicit per-branch setting (`0` = explicitly uncompressed).
+/// Verify that a branch's compression setting matches the required codec (`fCompress < 0` inherits the file's
+/// `fCompress`; `>= 0` is an explicit per-branch setting, with `0` meaning uncompressed).
 fn branch_has_codec(required: Option<CodecFamily>, file_compress: u32, branch: &Branch) -> bool {
     let setting = if branch.compress >= 0 {
         branch.compress
@@ -1601,7 +1600,7 @@ fn branch_has_codec(required: Option<CodecFamily>, file_compress: u32, branch: &
     required.is_none_or(|codec| codec_family(setting) == codec)
 }
 
-/// A C++ type name without surrounding blanks and `std::`.
+/// Normalize a C++ type name by trimming whitespace and stripping `std::`.
 fn bare_type(name: &str) -> &str {
     let name = name.trim();
     name.strip_prefix("std::").unwrap_or(name)
@@ -1721,7 +1720,7 @@ fn tree_to_specs(full_path: &str, tree: &ReadTree) -> Result<Vec<BranchSpec>> {
         .collect()
 }
 
-/// The branches of input tree `idx` in the order of `specs`, the first input's schema, which they must match.
+/// Resolve input tree `idx`'s branches in the order of file 0's `specs`, verifying schema compatibility.
 fn align_branches<'a>(
     full_path: &str,
     specs: &[BranchSpec],
@@ -1759,7 +1758,7 @@ fn align_branches<'a>(
         .collect()
 }
 
-/// Check that every counted array comes after its integer counter, as a `TreeWriter` needs.
+/// Verify that every counted-array branch appears after its integer counter branch (as required by `TreeWriter`).
 fn check_counters_precede(full_path: &str, specs: &[BranchSpec]) -> Result<()> {
     let mut counters: HashSet<&str> = HashSet::new();
     for spec in specs {
@@ -1781,21 +1780,21 @@ fn check_counters_precede(full_path: &str, specs: &[BranchSpec]) -> Result<()> {
 
 // --- Copying baskets as they are ---
 
-/// A basket in an input file, as its branch lists it.
+/// On-disk basket metadata extracted from an input branch's basket tables.
 struct ListedBasket<'a> {
     file_idx: usize,
     branch_idx: usize,
     branch: &'a Branch,
-    /// The bytes of one entry, where the schema fixes them.
+    /// Fixed byte size per entry, when determined by the schema.
     entry_width: Option<usize>,
     seek: u64,
     nbytes: usize,
-    /// Its first entry in the merged tree.
+    /// Global first entry index in the merged tree.
     first_entry: u64,
     entries: i64,
 }
 
-/// A basket to write under a new key, its payload unchanged.
+/// Validated raw basket scheduled to be copied verbatim under a newly written `TBasket` key.
 struct PlannedBasket<'a> {
     branch_idx: usize,
     branch: &'a str,
@@ -1817,8 +1816,8 @@ struct FileBasket {
     key_len: usize,
 }
 
-/// The compressed and uncompressed length of the block whose 9-byte header starts `block`; `None` unless its codec is
-/// the required one, or any known one when none is required.
+/// Parse the 9-byte ROOT compression block header at the start of `block`, returning `(compressed_len, uncompressed_len)`
+/// if the codec matches `required` (or any known codec when `required` is `None`).
 fn block_lengths(block: &[u8], required: Option<CodecFamily>) -> Option<(usize, usize)> {
     let header: &[u8; 9] = block.first_chunk()?;
     let codec = match &header[..2] {
@@ -1854,8 +1853,8 @@ fn verify_compressed_blocks(
     total == expected_obj_len
 }
 
-/// List the baskets a branch has in its file, for a tree whose entries start at `offset` in the merged tree. Returns
-/// the entry after the last of them, or `None` if the branch's basket arrays do not make sense.
+/// Enumerate on-disk baskets of `branch` with global entry offsets starting at `offset`.
+/// Returns the next global entry index, or `None` if the branch's basket tables are inconsistent.
 fn list_baskets<'a>(
     listed: &mut Vec<ListedBasket<'a>>,
     file_idx: usize,
@@ -1892,8 +1891,8 @@ fn list_baskets<'a>(
     Some(entries[count])
 }
 
-/// Check the key and header of every listed basket, without loading whole payloads, and plan to copy them. `None` if
-/// one of them cannot be copied as it is. The new keys have `title`, or that of the old key.
+/// Preflight every listed basket's header without loading full payloads and build a raw-copy plan.
+/// Returns `Ok(None)` if any basket cannot be copied verbatim. New basket keys inherit `title` if given.
 fn plan_baskets<'a, I: InputSet + ?Sized>(
     inputs: &I,
     listed: &[ListedBasket<'a>],
@@ -1908,7 +1907,7 @@ fn plan_baskets<'a, I: InputSet + ?Sized>(
                     .iter()
                     .map(|b| (b.seek, b.nbytes.min(BASKET_HEADER_PROBE) as u64))
                     .collect();
-                // Not joined over a gap: the payloads between the headers are not to be read.
+                // Use gap = 0 so header probes do not pull intervening basket payloads into memory or over the network.
                 let probes = read_spans_from(file.source(), &spans, 0, "preflight read")?;
                 for (basket, probe) in chunk.iter().zip(probes) {
                     match plan_basket(file, basket, &probe, codec, title)? {
@@ -1926,7 +1925,7 @@ fn plan_baskets<'a, I: InputSet + ?Sized>(
     Ok(Some(plan))
 }
 
-/// Plan to copy one basket whose first bytes are `probe`, as [`plan_baskets`] says.
+/// Validate and plan verbatim copying for one basket from its initial `probe` bytes.
 fn plan_basket<'a, S: ByteSource>(
     file: &RootFile<S>,
     basket: &ListedBasket<'a>,
@@ -1981,7 +1980,7 @@ fn plan_basket<'a, S: ByteSource>(
     if obj_len > MAX_OBJECT_SIZE || payload_len > obj_len {
         return Ok(None);
     }
-    // The bytes of the entries, before the table of entry offsets that a variable-size branch ends with.
+    // Byte length of entry data preceding any variable-size entry-offset table.
     let data_len = match usize::try_from(last)
         .ok()
         .and_then(|l| l.checked_sub(key_len))
@@ -1990,8 +1989,7 @@ fn plan_basket<'a, S: ByteSource>(
         _ => return Ok(None),
     };
 
-    // Entry offsets count from the start of the key, so a payload with a table of them is only valid under a key of
-    // the same length; one without can go under any key.
+    // Entry offsets are measured from the start of the TKey, so a variable-size payload requires an identical key_len.
     let new_title = title.unwrap_or(&key.title);
     let new_key_len = basket_key_len(&key.name, new_title);
     let same_layout = if basket.branch.entry_offset_len > 0 {
@@ -2014,7 +2012,7 @@ fn plan_basket<'a, S: ByteSource>(
         };
         let blocks_fit = match (9 + compressed).cmp(&payload_len) {
             Ordering::Equal => uncompressed == obj_len,
-            // A basket of more than 16 MiB, in several blocks: follow them all.
+            // Multi-block basket (> 16 MiB): walk and validate every block header.
             Ordering::Less => {
                 let payload = file.read(seek + key_len as u64, payload_len)?;
                 verify_compressed_blocks(&payload, obj_len, codec)
@@ -2054,7 +2052,7 @@ fn positive_or(size: i32, default: usize) -> usize {
         .unwrap_or(default)
 }
 
-/// Hand each planned basket and its payload to `write`, in order, reading the payloads in bounded batches.
+/// Stream raw payloads for `plan` in bounded memory batches and pass each basket to `write` in order.
 fn copy_baskets<I: InputSet + ?Sized>(
     inputs: &I,
     plan: &[PlannedBasket],
@@ -2103,9 +2101,8 @@ fn copy_baskets<I: InputSet + ?Sized>(
     Ok(())
 }
 
-/// The `fMaximum` of integer counter branches (`TLeafB`/`TLeafS`/`TLeafI`/`TLeafL`/`TLeafG`) as a tree's record gives
-/// it, without reading baskets. A counter whose leaf does not have `fIsRange` set is left out (the caller then scans
-/// its column).
+/// Extract stored `fMaximum` values for integer counter leaves with `fIsRange` set directly from the tree record;
+/// counters without `fIsRange` are omitted so the caller scans their baskets instead.
 fn extract_counter_maxima_from_tree_record<S: ByteSource>(
     file: &RootFile<S>,
     key: &Key,
@@ -2127,7 +2124,7 @@ fn extract_counter_maxima_from_tree_record<S: ByteSource>(
         .collect())
 }
 
-/// The largest value of an integer counter branch, at most `i32::MAX`, from its baskets.
+/// Scan an integer counter branch's baskets to find its maximum value (capped at `i32::MAX`).
 fn scan_counter_branch_max<S: ByteSource>(
     file: &RootFile<S>,
     tree: &ReadTree,
@@ -2187,7 +2184,7 @@ impl<I: InputSet + ?Sized> ObjectMerge<'_, I> {
             return Ok(TreeMergeResult::FastCopied);
         }
 
-        // Every input tree's branches in the order of the first one's, matched by name.
+        // Map each input tree's branches into file 0's branch order by name.
         let Some(specs) = self.or_skip(tree_to_specs(full_path, &trees[0]))? else {
             return Ok(TreeMergeResult::Skipped);
         };
@@ -2198,7 +2195,7 @@ impl<I: InputSet + ?Sized> ObjectMerge<'_, I> {
             };
             aligned.push(align_branches(full_path, &specs, idx, tree, &tree_specs)?);
         }
-        // Before a TreeWriter is made: nothing may be written of a tree that is skipped.
+        // Validate before constructing `TreeWriter` so skipped trees leave no partial output.
         if self
             .or_skip(check_counters_precede(full_path, &specs))?
             .is_none()
@@ -2313,8 +2310,8 @@ impl<I: InputSet + ?Sized> ObjectMerge<'_, I> {
         plan_baskets(self.inputs, &listed, codec, Some(self.name))
     }
 
-    /// The largest value of each counter of a counted array over all inputs, by branch index: from
-    /// `TLeaf*::fMaximum` where the tree's record has it, else from the counter's baskets.
+    /// Compute the maximum value of each counted-array counter across all inputs (using `TLeaf::fMaximum`
+    /// when available in the tree record, falling back to scanning the counter branch).
     fn counter_maxima(
         &self,
         trees: &[ReadTree],
@@ -2355,7 +2352,7 @@ impl<I: InputSet + ?Sized> ObjectMerge<'_, I> {
         Ok(maxima)
     }
 
-    /// Decode one input tree in bounded batches and write its entries, reading its numeric branches together.
+    /// Decode one input tree in bounded entry batches (reading numeric branches in coalesced passes) and write to `tw`.
     fn reencode_tree<W: Write + Seek>(
         &self,
         file: &RootFile<I::Source>,
@@ -2465,8 +2462,7 @@ fn values_to_branch_column(branch: &Branch, spec: &BranchSpec, vals: Values) -> 
 // Format 1.0 ROOT::RNTuple merging
 // ---------------------------------------------------------------------------
 
-/// The writer's description of the field `id` of `nt` with its default column encodings, or an error naming the
-/// RNTuple at `path` when the writer has no such field.
+/// Convert RNTuple field `id` into a writable [`FieldSpec`] with default encodings, or return an error naming `path`.
 fn field_spec(nt: &RNTuple, id: usize, path: &str) -> Result<FieldSpec> {
     let field = &nt.fields[id];
     let refuse = |why: String| Err(Error::Unsupported(format!("RNTuple {path:?}: {why}")));
@@ -2555,7 +2551,7 @@ fn field_spec(nt: &RNTuple, id: usize, path: &str) -> Result<FieldSpec> {
     }
 }
 
-/// The top-level fields of `nt` in order, as the writer describes them.
+/// Convert all top-level fields of `nt` into writable `(name, FieldSpec)` pairs in schema order.
 fn top_field_specs(nt: &RNTuple, path: &str) -> Result<Vec<(String, FieldSpec)>> {
     let mut seen = HashSet::new();
     let mut specs = Vec::new();
@@ -2571,8 +2567,7 @@ fn top_field_specs(nt: &RNTuple, path: &str) -> Result<Vec<(String, FieldSpec)>>
     Ok(specs)
 }
 
-/// `spec` with the column type its field has in every input, where they agree on one the writer can produce.
-/// `fields` is that field in each input.
+/// Annotate `spec` with a shared writable column encoding whenever every input agrees on that physical column type.
 fn with_agreed_encoding(fields: &[(&RNTuple, usize)], spec: FieldSpec) -> FieldSpec {
     let child = |nth: usize, spec: FieldSpec| {
         let children: Vec<_> = fields
@@ -2621,7 +2616,7 @@ fn with_agreed_encoding(fields: &[(&RNTuple, usize)], spec: FieldSpec) -> FieldS
     }
 }
 
-/// Whether two fields have the same name, type and subfields.
+/// Return whether two RNTuple fields match recursively in name, type name, structural role, and subfields.
 fn same_field((a, a_id): (&RNTuple, usize), (b, b_id): (&RNTuple, usize)) -> bool {
     let (fa, fb) = (&a.fields[a_id], &b.fields[b_id]);
     fa.name == fb.name
@@ -2632,10 +2627,9 @@ fn same_field((a, a_id): (&RNTuple, usize), (b, b_id): (&RNTuple, usize)) -> boo
         && (fa.children.iter().zip(&fb.children)).all(|(&ca, &cb)| same_field((a, ca), (b, cb)))
 }
 
-/// The columns of `nt` in the order of the writer's `columns`, when both list the same top-level fields in the same
-/// order and every column is stored just as the writer stores it (one representation, not deferred, same type).
+/// Map `nt`'s physical columns into the writer's `columns` order when top-level fields and column representations match exactly.
 fn matching_columns(nt: &RNTuple, names: &[&str], columns: &[ColumnType]) -> Option<Vec<usize>> {
-    /// Append the columns of a field and its subfields, each with the index it must have in its field.
+    /// Collect physical column IDs for a field and its subfields, verifying each column's index matches.
     fn collect(nt: &RNTuple, id: usize, out: &mut Vec<(usize, u16)>) -> Option<()> {
         let field = &nt.fields[id];
         let own_columns = match field.structure {
@@ -2683,7 +2677,7 @@ fn matching_columns(nt: &RNTuple, names: &[&str], columns: &[ColumnType]) -> Opt
     same.then(|| found.into_iter().map(|(id, _)| id).collect())
 }
 
-/// Bytes of the checksum that follows a page on disk.
+/// Byte length of the trailing per-page XXH3 checksum (`8` when enabled, `0` otherwise).
 fn page_checksum_len(page: &Page) -> usize {
     if page.checksum {
         8
@@ -2692,7 +2686,7 @@ fn page_checksum_len(page: &Page) -> usize {
     }
 }
 
-/// Bytes a page takes uncompressed, without its checksum, or `None` when it cannot be copied as it is.
+/// Return uncompressed page byte length (excluding checksum), or `None` if the page cannot be copied verbatim.
 fn sealed_page_len(page: &Page, bits: u16, compression: u32) -> Option<usize> {
     let packed = (u64::from(page.elements) * u64::from(bits)).div_ceil(8);
     let size_fits = if compression == 0 {
@@ -2706,17 +2700,17 @@ fn sealed_page_len(page: &Page, bits: u16, compression: u32) -> Option<usize> {
     (size_fits && in_limits).then_some(packed)
 }
 
-/// How to copy the pages of every input as they are, without decompressing them.
+/// Plan for zero-decompression verbatim RNTuple page copying across all inputs.
 struct SealedCopy {
-    /// For each input, its columns in the writer's order.
+    /// Per-input mapping from writer column index to source physical column index.
     columns: Vec<Vec<usize>>,
-    /// The one codec the pages may have, or `None` if any may.
+    /// Required compression codec if recompression is forced, or `None` to copy any valid codec verbatim.
     codec: Option<CodecFamily>,
-    /// The compression setting to record for a column without pages, instead of the input's.
+    /// Fallback compression setting recorded for empty columns when forced compression is active.
     empty_compression: Option<u32>,
 }
 
-/// The plan to copy all pages of the inputs unchanged into a writer of the columns `columns`, if they can be.
+/// Verify whether all input RNTuple pages can be copied verbatim into a writer with `columns`.
 fn plan_sealed_copy(
     ntuples: &[RNTuple],
     names: &[&str],
@@ -2770,7 +2764,7 @@ fn plan_sealed_copy(
     })
 }
 
-/// Read the pages of one cluster, checking each one's checksum and block headers, for the writer to append.
+/// Read and validate all pages of one cluster (verifying checksums and compression block headers) for raw appending.
 fn read_sealed_cluster<S: ByteSource>(
     file: &RootFile<S>,
     nt: &RNTuple,
@@ -2920,7 +2914,7 @@ impl<I: InputSet + ?Sized> ObjectMerge<'_, I> {
                         continue;
                     }
                     if names.is_empty() {
-                        // No batches to read: a claimed entry count costs nothing to pass on.
+                        // Zero entries: no batches to read.
                         stream.fill_empty(cluster.entries).map_err(map_write_err)?;
                     } else {
                         let end = cluster.first_entry.checked_add(cluster.entries);
@@ -3058,8 +3052,8 @@ mod schema_agnostic_tree {
         Ok(())
     }
 
-    /// Every branch of a tree with its path (names joined by NUL), a parent before its sub-branches. `None` for a tree
-    /// this merger does not take: without branches or with unread ones, too large, or with two branches of one path.
+    /// Flatten all branches of `tree` in depth-first pre-order with NUL-joined paths. Returns `None` if the tree
+    /// is ineligible for raw-basket merging (empty, contains unread branches, exceeds limits, or has duplicate paths).
     pub(super) fn flatten_branches(tree: &ReadTree) -> Option<Vec<(String, &Branch)>> {
         fn visit<'a>(
             branches: &'a [Branch],
@@ -3118,8 +3112,8 @@ mod schema_agnostic_tree {
             })
     }
 
-    /// Plan to write a basket that ROOT kept in its branch's record, as a basket of the output file. `None` if its
-    /// bytes cannot go under a new key.
+    /// Plan to write a basket embedded inside an input branch record as an on-disk basket in the output file,
+    /// returning `None` if its payload cannot be safely relocated under the new key length.
     fn plan_embedded_basket<'a>(
         (branch_idx, branch): (usize, &'a Branch),
         basket: &crate::tree::Basket,
@@ -3146,7 +3140,7 @@ mod schema_agnostic_tree {
                 return None;
             }
         } else {
-            // After the entries: how many offsets there are, then the offsets, counted from the start of the key.
+            // Entry-offset table layout: entry count followed by offsets relative to the start of the TKey.
             nev_buf_size = branch.entry_offset_len;
             let (count, offsets) = table.split_first_chunk::<4>()?;
             let count = usize::try_from(i32::from_be_bytes(*count)).ok()?;
@@ -3154,7 +3148,7 @@ mod schema_agnostic_tree {
                 return None;
             }
             if new_key_len != key_len {
-                // Entries of a TBranchElement may hold positions counted from the start of the key themselves.
+                // TBranchElement entries may contain internal offsets relative to key_len.
                 if branch.kind != "TBranch" {
                     return None;
                 }
@@ -3206,7 +3200,7 @@ mod schema_agnostic_tree {
                 sizes.push(size);
                 last_covered = end;
             }
-            // The entries after the last range are in clusters of fAutoFlush entries, or in one.
+            // Entries past the last explicit cluster range are grouped in chunks of `fAutoFlush` (or one cluster).
             if last_covered < t.entries - 1 {
                 ends.push(offset.checked_add(t.entries - 1)?);
                 sizes.push(if t.auto_flush > 0 {
@@ -3248,7 +3242,7 @@ mod schema_agnostic_tree {
 
     #[derive(Debug)]
     enum PatchErr {
-        /// The record holds something the patcher does not rewrite, or does not parse.
+        /// Bailout marker indicating the tree record contains an unsupported construct requiring fallback.
         Bail,
         TooLarge(usize),
     }
@@ -3277,23 +3271,23 @@ mod schema_agnostic_tree {
         },
     }
 
-    /// Copies a tree's record member by member, replacing what merging changes. Class tags and object references hold
-    /// positions in the record, so both are written anew.
+    /// Streams a template `TTree` record member by member while patching merged entry counts, basket tables,
+    /// and leaf ranges; rewrites all class tags and object back-references to match the new output offsets.
     struct Patcher<'a> {
         c: Cursor<'a>,
         out: Buf,
-        /// The length of the output key, from whose start positions count.
+        /// Output key header length used as the origin for class tags and object references.
         origin: usize,
         src_classes: HashMap<u64, String>,
         dst_class_tags: HashMap<String, u32>,
-        /// The new place of each object, by its place in the source.
+        /// Mapping from source buffer offset to rewritten output buffer offset for back-references.
         moved: HashMap<u64, u32>,
         stats: &'a PatchedTreeStats,
         branches: std::slice::Iter<'a, PatchedBranchData>,
     }
 
     impl<'a> Patcher<'a> {
-        /// The number that stands for the current end of the output in class tags and object references.
+        /// Compute the ROOT buffer tag corresponding to the current output offset.
         fn place(&self) -> PatchResult<u32> {
             let place = self.origin + self.out.len() + MAP_OFFSET as usize;
             if place > MAX_OBJECT_SIZE {
@@ -3312,7 +3306,7 @@ mod schema_agnostic_tree {
             self.copy(left)
         }
 
-        /// Copy what `read` reads, and return it.
+        /// Read a value via `read`, copy the consumed source bytes verbatim to `self.out`, and return it.
         fn copy_read<T>(
             &mut self,
             read: impl FnOnce(&mut Cursor<'a>) -> Result<T>,
@@ -3330,8 +3324,7 @@ mod schema_agnostic_tree {
                 .map(drop)
         }
 
-        /// Copy a versioned record whose members `body` copies, given the version and the end. The members must end
-        /// where the source's byte count says.
+        /// Copy a versioned record via `body(patcher, version, end)`, verifying it consumes up to the byte count.
         fn versioned<T>(
             &mut self,
             body: impl FnOnce(&mut Self, u16, usize) -> PatchResult<T>,
@@ -3381,7 +3374,7 @@ mod schema_agnostic_tree {
             Ok(ObjectAny::Object { class, end, id })
         }
 
-        /// Copy a pointer to an object, whose record `body` copies up to its end, given its class and that end.
+        /// Copy a streamed object pointer, passing `(class_name, end)` to `body` for newly encountered objects.
         fn object(
             &mut self,
             body: impl FnOnce(&mut Self, &str, usize) -> PatchResult,
@@ -3415,7 +3408,7 @@ mod schema_agnostic_tree {
             Ok(())
         }
 
-        /// Copy the start of a `TObjArray` of this version, and read its size and lower bound.
+        /// Copy a `TObjArray` header at `version` and return `(size, lower_bound)`.
         fn array_start(&mut self, version: u16) -> PatchResult<(i32, i32)> {
             check(version == 3)?;
             self.copy(10)?; // TObject
@@ -3425,7 +3418,7 @@ mod schema_agnostic_tree {
             Ok((size, lower_bound))
         }
 
-        /// Copy a `TObjArray` whose items `item` copies, given their place in it.
+        /// Copy a `TObjArray`, invoking `item(patcher, index)` for each element.
         fn array(&mut self, mut item: impl FnMut(&mut Self, usize) -> PatchResult) -> PatchResult {
             self.versioned(|p, version, _| {
                 let (size, lower_bound) = p.array_start(version)?;
@@ -3434,7 +3427,7 @@ mod schema_agnostic_tree {
             })
         }
 
-        /// Copy the members of `TLeaf`; returns its name, and `fIsRange` and `fIsUnsigned`.
+        /// Copy `TLeaf` base members, returning `(name, is_range, is_unsigned)`.
         fn leaf_base(&mut self, depth: usize) -> PatchResult<(String, bool, bool)> {
             let (name, _) = self.copy_read(Cursor::tnamed)?;
             self.copy(12)?; // fLen, fLenType, fOffset
@@ -3443,7 +3436,7 @@ mod schema_agnostic_tree {
             Ok((name, has_range, unsigned))
         }
 
-        /// Copy a leaf, widening its range by `range`, or else by that of all leaves of its name.
+        /// Copy a `TLeaf*` object, widening its stored range using `range` (or the global range for its leaf name).
         fn leaf(&mut self, range: Option<LeafRange>, depth: usize) -> PatchResult {
             check(depth <= MAX_TREE_SCAN_DEPTH)?;
             self.object(|p, class, end| {
@@ -3522,7 +3515,7 @@ mod schema_agnostic_tree {
             Ok(())
         }
 
-        /// Copy the members of `TBranch`, with the entries and baskets of `patch`.
+        /// Copy `TBranch` members, substituting the merged entry counts and basket tables from `patch`.
         fn branch(&mut self, patch: &'a PatchedBranchData, depth: usize) -> PatchResult {
             self.versioned(|p, version, _| {
                 check((11..=13).contains(&version))?;
@@ -3549,7 +3542,7 @@ mod schema_agnostic_tree {
                 p.branch_array(depth + 1)?;
                 p.array(|p, at| p.leaf(patch.leaf_ranges.get(&at).copied(), 0))?;
 
-                // fBaskets: all in the file now, so only null pointers. The source's are read for their class tags.
+                // Clear fBaskets to null pointers since all baskets are now on disk; still parse source baskets to register class tags.
                 p.versioned(|p, version, _| {
                     let (size, lower_bound) = p.array_start(version)?;
                     for _ in 0..size {
@@ -3597,7 +3590,7 @@ mod schema_agnostic_tree {
             })
         }
 
-        /// Copy a pointer to a `TList` of plain metadata.
+        /// Copy a pointer to a `TList` of plain metadata objects.
         fn list(&mut self) -> PatchResult {
             self.object(|p, class, _| {
                 check(is_list(class))?;
@@ -3685,8 +3678,7 @@ mod schema_agnostic_tree {
             })
         }
 
-        /// Copy the tree's index (`fIndexValues`, `fIndex`, `fTreeIndex`), which only holds for a single input: the
-        /// merged tree of several has none.
+        /// Copy the tree index (`fIndexValues`, `fIndex`, `fTreeIndex`) for single-input merges; drop it when merging multiple files.
         fn index(&mut self) -> PatchResult {
             for width in [8, 4] {
                 let size = self.c.i32()?;
@@ -3740,7 +3732,7 @@ mod schema_agnostic_tree {
             || class.starts_with("TParameter<")
     }
 
-    /// Write `fMinimum` and `fMaximum` as a leaf of this class stores them, clamped to what it can.
+    /// Serialize `fMinimum` and `fMaximum` in the leaf class's native integer type, saturating to its representable range.
     fn write_leaf_range(out: &mut Buf, class: &str, range: LeafRange) {
         let width = LeafRange::width(class).expect("a leaf whose range was read");
         let bits = 8 * width as u32;
@@ -3802,10 +3794,10 @@ mod schema_agnostic_tree {
         Ok(Some(patcher.out.0))
     }
 
-    /// One input tree's branches in the order of the first input's, each with its place in its own tree.
+    /// One input tree's branches aligned to file 0's branch order, paired with each branch's local pre-order index.
     type AlignedBranches<'a> = Vec<(usize, &'a Branch)>;
 
-    /// `None` if the trees do not have the same branches, or one that this merger does not take.
+    /// Align all input trees' branches to file 0's path order, returning `None` if any tree is incompatible.
     fn align_by_path(trees: &[ReadTree]) -> Option<Vec<AlignedBranches<'_>>> {
         let base = flatten_branches(&trees[0])?;
         let mut aligned: Vec<AlignedBranches> =
@@ -3829,7 +3821,7 @@ mod schema_agnostic_tree {
         Some(aligned)
     }
 
-    /// The input trees of one merged tree.
+    /// State for merging a set of schema-compatible input trees via raw basket copying.
     struct RawMerge<'a, I: ?Sized> {
         inputs: &'a I,
         full_path: &'a str,
@@ -3840,7 +3832,7 @@ mod schema_agnostic_tree {
     }
 
     impl<'a, I: InputSet + ?Sized> RawMerge<'a, I> {
-        /// Add `more` to a count of the merged tree.
+        /// Checked-add `more` into merged tree counter `sum`.
         fn add(&self, sum: &mut i64, more: i64, what: &str) -> Result<()> {
             let path = self.full_path;
             *sum = sum.checked_add(more).ok_or_else(|| {
@@ -3849,7 +3841,8 @@ mod schema_agnostic_tree {
             Ok(())
         }
 
-        /// Sum up what the records of all inputs say, the first one's being the `template` read already.
+        /// Aggregate tree-level and branch-level statistics and leaf ranges across all inputs
+        /// (reusing the already-read `template` bytes for input 0).
         fn sum_records(
             &self,
             (template, template_origin): (&[u8], u64),
@@ -3910,8 +3903,8 @@ mod schema_agnostic_tree {
             Ok(Some((stats, patches)))
         }
 
-        /// Plan to copy the baskets of all inputs, those in the files and those kept in the branch records, and add up
-        /// the entries of the branches in `patches`.
+        /// Plan verbatim basket copying (both on-disk and embedded baskets) across all inputs and accumulate
+        /// per-branch entry counts into `patches`.
         fn plan(
             &self,
             codec: Option<CodecFamily>,
@@ -3920,7 +3913,7 @@ mod schema_agnostic_tree {
         ) -> Result<Option<Vec<PlannedBasket<'a>>>> {
             let mut has_baskets = vec![None; patches.len()];
             let mut listed = Vec::new();
-            // `None` stands for the next of `listed`.
+            // `None` pulls the next planned on-disk basket from `listed`.
             let mut plan: Vec<Option<PlannedBasket>> = Vec::new();
             let mut offset = 0u64;
             let trees = self.sources.iter().zip(self.trees).zip(&self.aligned);
@@ -3947,7 +3940,7 @@ mod schema_agnostic_tree {
                         }
                         continue;
                     }
-                    // The parent of split branches may have no baskets of its own, but then in every input.
+                    // Container parent branches may have zero baskets of their own, provided every input agrees.
                     if *has_baskets[branch_idx].get_or_insert(filled) != filled {
                         return Ok(None);
                     }
@@ -3988,8 +3981,8 @@ mod schema_agnostic_tree {
             ))
         }
 
-        /// Plan the baskets kept in the record of a branch, which go on from entry `next` of a tree whose entries
-        /// start at `offset`; returns the entry after the last. `None` if one cannot be copied.
+        /// Plan embedded baskets stored inside `branch`, starting at merged entry `next` for a tree beginning at `offset`.
+        /// Returns the next entry index, or `None` if any embedded basket cannot be relocated.
         fn plan_embedded(
             &self,
             (branch_idx, branch): (usize, &'a Branch),
@@ -4062,8 +4055,7 @@ mod schema_agnostic_tree {
             return Ok(None);
         };
 
-        // Try to patch the record before any basket is written: nothing may be left in the output of a tree whose
-        // record holds something the patcher does not take.
+        // Dry-run patching the template record before writing any baskets so unsupported trees leave no partial output.
         for basket in &plan {
             patches[basket.branch_idx].baskets.push(PlacedBasket {
                 seek: 100,

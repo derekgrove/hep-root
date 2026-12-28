@@ -192,7 +192,7 @@ impl Directory {
         self.items.is_empty()
     }
 
-    /// Check `object` and claim its name.
+    /// Validate `object` and reserve its key name in this directory.
     fn admit(&mut self, object: &dyn StoredObject) -> Result<(), WriteError> {
         object.check()?;
         self.claim(object.label().name, object.what())
@@ -407,7 +407,7 @@ pub(crate) fn validate_file_options(file_name: &str, options: &Options) -> Resul
     check_options(options)
 }
 
-/// Validate the options that do not depend on the name of the file, and return the `TDatime` to write.
+/// Validate options that do not depend on the file name and return the `TDatime` timestamp to write.
 fn check_options(options: &Options) -> Result<u32, WriteError> {
     let dt = datime(options.time.unwrap_or_else(|| {
         std::time::SystemTime::now()
@@ -569,7 +569,7 @@ fn already_held(what: &str, name: &str) -> String {
     format!("{what} {name:?}: the directory already holds an item of that name")
 }
 
-/// `WriteError::Invalid` with the message `why` gives, unless `ok`.
+/// Return `Err(WriteError::Invalid(why()))` if `ok` is false.
 pub(crate) fn require(ok: bool, why: impl FnOnce() -> String) -> Result<(), WriteError> {
     if ok {
         Ok(())
@@ -578,7 +578,7 @@ pub(crate) fn require(ok: bool, why: impl FnOnce() -> String) -> Result<(), Writ
     }
 }
 
-/// Refuses an object whose record would take about `size` bytes, when that is more than an object holds.
+/// Reject an object whose serialized record size `size` exceeds ROOT's per-object byte limit.
 fn check_size(what: &str, size: u64) -> Result<(), WriteError> {
     require(size <= MAX_OBJECT_SIZE as u64, || {
         format!("{what}: its record would take about {size} bytes; an object holds at most {MAX_OBJECT_SIZE}")

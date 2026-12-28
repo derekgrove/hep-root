@@ -44,7 +44,7 @@ pub const DEFAULT_CLUSTER_BYTES: usize = 64 * 1024 * 1024;
 /// Maximum number of independent pages compressed per parallel wave to bound transient memory.
 const MAX_PARALLEL_PAGES_PER_WAVE: usize = 64;
 
-/// The entry count of a cluster takes 56 bits in Format 1.0.
+/// Maximum cluster entry count representable in Format 1.0's 56-bit field.
 const MAX_CLUSTER_ENTRIES: u64 = (1 << 56) - 1;
 
 /// Column encoding policy for a field's primary physical column.
@@ -133,7 +133,7 @@ impl FieldSpec {
         }
     }
 
-    /// Annotate this field, keeping what it is annotated with unless `set` changes it.
+    /// Apply a metadata mutation to this field, preserving existing annotations unless overwritten by `set`.
     fn annotated(self, set: impl FnOnce(&mut String, &mut String)) -> FieldSpec {
         let (spec, mut description, mut type_alias) = match self {
             FieldSpec::Annotated {
@@ -466,7 +466,7 @@ impl<T: Into<EntryValue>> From<Option<T>> for EntryValue {
 }
 
 impl EntryValue {
-    /// An integer or boolean, and the kind of field it belongs to.
+    /// A scalar integer or boolean value paired with its field kind.
     fn integer(&self) -> Option<(Kind, i128)> {
         Some(match *self {
             EntryValue::Bool(v) => (Kind::Bool, v.into()),
@@ -487,8 +487,7 @@ impl EntryValue {
 // Internal compiled schema
 // ---------------------------------------------------------------------------
 
-/// What a field holds: the columns of its own values (`column`, or `index` for the ends of variable-length ones), and
-/// its subfields.
+/// Compiled field layout: its own physical column (`column` or `index` for variable-length structures) and subfields.
 #[derive(Debug)]
 enum Node {
     Leaf {
@@ -520,7 +519,7 @@ enum Node {
 
 #[derive(Debug)]
 struct CompiledField {
-    /// The field itself for a top-level field.
+    /// Field ID of this compiled field (the field itself for top-level fields).
     parent: u32,
     name: String,
     type_name: String,
@@ -544,8 +543,7 @@ struct CompiledSchema {
     top_fields: Vec<usize>,
 }
 
-/// For a field with one column of numbers: its kind, whether it is a `std::byte` or a `char`, and its split (default)
-/// and plain column types.
+/// Return `(kind, is_byte, is_char, split_col_type, plain_col_type)` for a single-column numeric/bool field.
 pub(crate) fn leaf_info(spec: &FieldSpec) -> Option<(Kind, bool, bool, ColumnType, ColumnType)> {
     use ColumnType::*;
     Some(match spec {
@@ -591,7 +589,7 @@ impl CompiledSchema {
         Ok(out)
     }
 
-    /// Compile the top-level fields or the members of a record, whose names must differ.
+    /// Compile a list of sibling fields (top-level fields or record members), rejecting duplicate names.
     fn compile_fields(
         &mut self,
         fields: &[(String, FieldSpec)],
@@ -653,7 +651,7 @@ impl CompiledSchema {
         }
         let id = self.fields.len();
         let field = u32::try_from(id).map_err(|_| invalid("too many RNTuple fields"))?;
-        // The subfields and columns, compiled next, are numbered after it.
+        // Reserve this field's ID before compiling its subfields and columns.
         self.fields.push(CompiledField {
             parent: parent.unwrap_or(field),
             name: name.to_string(),
@@ -783,7 +781,7 @@ impl CompiledSchema {
 // Envelopes and the anchor
 // ---------------------------------------------------------------------------
 
-/// A little-endian output buffer with the frames of the RNTuple format.
+/// Little-endian serializer supporting Format 1.0 RNTuple envelopes and frames.
 #[derive(Default)]
 struct LeBuf(Vec<u8>);
 
@@ -810,7 +808,7 @@ impl LeBuf {
     fn string(&mut self, s: &str) -> &mut Self {
         self.u32(s.len() as u32).bytes(s.as_bytes())
     }
-    /// A frame: its size, which `sign` makes negative for a list, then what `body` writes.
+    /// Write a framed block: byte-size header (negated when `sign` is negative for list frames) followed by `body`.
     fn frame(&mut self, sign: i64, body: impl FnOnce(&mut LeBuf)) -> &mut Self {
         let start = self.0.len();
         self.i64(0);
@@ -825,7 +823,7 @@ impl LeBuf {
     fn list<T>(&mut self, items: &[T], mut item: impl FnMut(&mut LeBuf, &T)) -> &mut Self {
         self.list_and(items, &mut item, |_| {})
     }
-    /// A list with something behind its items.
+    /// Write a list frame followed by trailing payload bytes.
     fn list_and<T>(
         &mut self,
         items: &[T],
@@ -988,18 +986,18 @@ struct PendingPage {
 
 struct ColumnBuffer {
     spec: CompiledColumn,
-    /// Bytes an element takes in `bytes`: a bit takes one.
+    /// Byte stride per element in `bytes` (`1` byte per element for `Bit` columns).
     elem_size: usize,
     page_cap: usize,
-    /// The elements not yet in a page.
+    /// Buffered native elements not yet flushed into a page.
     bytes: Vec<u8>,
-    /// For an index column, the end of the last value in the open cluster.
+    /// Cumulative element count for an index column within the open cluster.
     cluster_offset: u64,
     cluster_first_element: u64,
     cluster_flushed_bytes: u64,
-    /// Elements in the pages written.
+    /// Total elements already written to pages across clusters.
     total_elements: u64,
-    /// The pages written of the open cluster.
+    /// Pages written so far in the open cluster.
     pages: Vec<Page>,
 }
 
@@ -1026,7 +1024,7 @@ impl ColumnBuffer {
 
     #[inline]
     fn cluster_uncompressed_bytes(&self) -> u64 {
-        // Only bits take less room in a page than here.
+        // Bit columns pack 8 elements per byte on disk; all other column types match their native width.
         let buffered = match self.spec.bits {
             1 => self.bytes.len().div_ceil(8),
             _ => self.bytes.len(),
@@ -1062,7 +1060,7 @@ impl ColumnBuffer {
         }
     }
 
-    /// Move the elements that fill pages, or `all` of them, to `out`.
+    /// Drain full page chunks (or all remaining elements when `all` is true) into `out`.
     fn drain_pages(&mut self, column: usize, all: bool, out: &mut Vec<PendingPage>) {
         let page_bytes = self.page_cap * self.elem_size;
         if self.bytes.is_empty() || !all && self.bytes.len() < page_bytes {
@@ -1089,7 +1087,7 @@ impl ColumnBuffer {
         self.bytes = rest.to_vec();
     }
 
-    /// The pages of the open cluster, which ends here.
+    /// Finalize the open cluster for this column, returning its written pages and resetting buffers.
     fn take_cluster_column(&mut self, compression: u32) -> ColumnPages {
         let first_element = self.cluster_first_element;
         self.cluster_first_element = self.total_elements;
@@ -1107,7 +1105,7 @@ impl ColumnBuffer {
 // Generic RNTupleWriter<S: RBlobSink>
 // ---------------------------------------------------------------------------
 
-/// Validate the name, the options and the schema; returns the compiled schema and the compression setting.
+/// Validate the RNTuple name, options, and schema, returning the compiled schema and ROOT compression setting.
 fn validate_writer_inputs(
     name: &str,
     schema: &RNTupleSchema,
@@ -1122,7 +1120,7 @@ fn validate_writer_inputs(
     Ok((CompiledSchema::compile(schema)?, compression_setting))
 }
 
-/// Write an envelope, compressed, and return where it is.
+/// Compress and write an RNTuple envelope, returning its [`Locator`].
 fn write_envelope(
     sink: &mut impl RBlobSink,
     envelope: &[u8],
@@ -1135,7 +1133,7 @@ fn write_envelope(
     })
 }
 
-/// Bytes of the checksum that follows a page.
+/// Byte length of the per-page XXH3 checksum trailer (`8` when enabled, `0` otherwise).
 fn checksum_len(checksum: bool) -> usize {
     if checksum {
         8
@@ -1170,7 +1168,7 @@ pub(crate) struct RNTupleWriter<S: RBlobSink> {
     schema: Arc<CompiledSchema>,
     options: RNTupleWriteOptions,
     compression_setting: u32,
-    /// The anchor, without the footer.
+    /// Build the initial RNTuple anchor before the footer has been written.
     anchor: Anchor,
     header_checksum: u64,
     columns: Vec<ColumnBuffer>,
@@ -1232,7 +1230,7 @@ impl<S: RBlobSink> RNTupleWriter<S> {
         Ok(())
     }
 
-    /// Change the state of the writer with `write`; an error in the middle of that makes the writer unusable.
+    /// Execute `write` against the writer; any error poisons the writer so partial state cannot be committed.
     fn poisoning(
         &mut self,
         write: impl FnOnce(&mut Self) -> Result<(), WriteError>,
@@ -1246,7 +1244,7 @@ impl<S: RBlobSink> RNTupleWriter<S> {
         self.current_cluster_first_entry + self.cluster_entries_written
     }
 
-    /// The types of the physical columns, in column ID order.
+    /// Physical column types in column-ID order.
     pub(crate) fn column_types(&self) -> Vec<ColumnType> {
         self.columns.iter().map(|c| c.spec.column_type).collect()
     }
@@ -1256,7 +1254,7 @@ impl<S: RBlobSink> RNTupleWriter<S> {
         bytes.fold(0, u64::saturating_add)
     }
 
-    /// Count `entries` just added to the open cluster, and commit it once it is full.
+    /// Account for `entries` added to the open cluster and commit the cluster once thresholds are reached.
     fn advance(&mut self, entries: u64) -> Result<(), WriteError> {
         self.cluster_entries_written += entries;
         let RNTupleWriteOptions {
@@ -1272,8 +1270,8 @@ impl<S: RBlobSink> RNTupleWriter<S> {
         Ok(())
     }
 
-    /// Write the pages that are full, or `all` buffered elements, in an order that does not depend on the threads
-    /// that encode, compress and checksum them.
+    /// Encode, compress, and write all full pages (or all buffered elements when `all` is true)
+    /// in deterministic column order regardless of parallel worker scheduling.
     fn flush_pages(&mut self, all: bool) -> Result<(), WriteError> {
         let mut pending = Vec::new();
         for (column, buffer) in self.columns.iter_mut().enumerate() {
@@ -1316,7 +1314,7 @@ impl<S: RBlobSink> RNTupleWriter<S> {
         Ok(())
     }
 
-    /// Write a page of the open cluster.
+    /// Append one pre-encoded page directly to the open cluster.
     fn write_page(&mut self, column: usize, page: &SealedPage) -> Result<(), WriteError> {
         let tail = checksum_len(page.checksum);
         let obj_len = page.uncompressed_len.saturating_add(tail);
@@ -1399,8 +1397,7 @@ impl<S: RBlobSink> RNTupleWriter<S> {
         })
     }
 
-    /// How many entries of `batch`, from entry `from` of its `n` on, the open cluster takes: up to the one that brings
-    /// it to `cluster_entries` entries or `cluster_bytes` bytes.
+    /// Compute how many entries from `from..n` fit into the open cluster before hitting `cluster_entries` or `cluster_bytes`.
     fn entries_to_take(&self, batch: &[FieldBatch<'_>], from: usize, n: usize) -> usize {
         let mut most = n - from;
         if self.options.cluster_entries > 0 {
@@ -1541,7 +1538,7 @@ impl<S: RBlobSink> RNTupleWriter<S> {
         })
     }
 
-    /// End the open cluster of `entries`, whose pages are written, given each column's compression setting.
+    /// Finalize the open cluster of `entries` using per-column compression settings.
     fn close_cluster(
         &mut self,
         entries: u64,
@@ -1614,7 +1611,7 @@ fn check_integer(column: ColumnType, value: i128, field: &str) -> Result<(), Wri
     Err(invalid(format!("field {field:?}: {why}")))
 }
 
-/// Refuse a double that a column of floats would not hold as the same class of number.
+/// Reject an `f64` that changes floating-point classification when narrowed to `f32`.
 fn check_double(column: ColumnType, value: f64, field: &str) -> Result<(), WriteError> {
     let narrowed = native_kind(column) == Some(Kind::F32);
     require(
@@ -1651,7 +1648,7 @@ fn validate_entry(
             };
             match value.integer() {
                 Some((held, integer)) if held == *kind && accepted => {
-                    // Nothing to check for a column of the field's own kind.
+                    // No range check needed when the column stores the field's native kind directly.
                     if native_kind(column) == Some(held) {
                         return Ok(());
                     }
@@ -1703,7 +1700,7 @@ fn push_index_offset(col: &mut ColumnBuffer, count: u64, field: &str) -> Result<
     Ok(())
 }
 
-/// Append a value that [`validate_entry`] accepts.
+/// Append one validated entry value (previously accepted by [`validate_entry`]).
 fn append_entry(
     schema: &CompiledSchema,
     columns: &mut [ColumnBuffer],
@@ -1782,14 +1779,14 @@ fn validate_offsets(
     Ok(())
 }
 
-/// The index column of a field.
+/// Index column handle for a variable-length field.
 struct IndexColumn<'a> {
     column: usize,
     field: &'a str,
 }
 
 impl IndexColumn<'_> {
-    /// Append the ends of values that hold `counts` items.
+    /// Append cumulative end offsets derived from per-entry element counts.
     fn append(
         &self,
         columns: &mut [ColumnBuffer],
@@ -1800,7 +1797,7 @@ impl IndexColumn<'_> {
     }
 }
 
-/// The data of one field and its subfields, checked against the schema, and the columns it goes to.
+/// Validated batch payload for one field and its subfields, ready to slice into cluster buffers.
 enum FieldBatch<'a> {
     Values {
         column: usize,
@@ -1820,7 +1817,7 @@ enum FieldBatch<'a> {
     },
     Optional {
         index: IndexColumn<'a>,
-        /// How many of the values before each one, and before the end, are present.
+        /// Prefix sums of non-null counts (`valid_prefix[i]` = number of present values before index `i`).
         ranks: Vec<usize>,
         items: Box<FieldBatch<'a>>,
     },
@@ -1964,7 +1961,7 @@ impl<'a> FieldBatch<'a> {
         })
     }
 
-    /// The bytes that values `from..to` take in the pages of `columns`, uncompressed.
+    /// Estimate the uncompressed page bytes required by entries `from..to` across `columns`.
     fn size(&self, columns: &[ColumnBuffer], from: usize, to: usize) -> u64 {
         if from == to {
             return 0;
@@ -2002,7 +1999,7 @@ impl<'a> FieldBatch<'a> {
         own.saturating_add(items)
     }
 
-    /// Append values `from..to` to `columns`.
+    /// Append validated entries `from..to` into `columns`.
     fn append(
         &self,
         columns: &mut [ColumnBuffer],
@@ -2059,7 +2056,7 @@ impl<'a> FieldBatch<'a> {
     }
 }
 
-/// Refuse numbers of `kind` that `column` does not hold.
+/// Reject numeric values of `kind` that fall outside `column`'s representable range.
 fn check_numbers(
     column: ColumnType,
     kind: Kind,
@@ -2068,7 +2065,7 @@ fn check_numbers(
 ) -> Result<(), WriteError> {
     let held = native_kind(column);
     match (integer_range(kind), held.and_then(integer_range)) {
-        // A boolean is stored as 0 or 1 whatever its byte holds.
+        // Normalize any non-zero boolean byte to `1`.
         _ if kind == Kind::Bool || kind == Kind::F32 || held == Some(kind) => Ok(()),
         (None, _) => {
             let mut doubles = bytes.chunks_exact(8);
@@ -2082,10 +2079,10 @@ fn check_numbers(
     }
 }
 
-/// Append little-endian numbers of `kind`, which the column holds.
+/// Append validated little-endian values of `kind` into `column`, widening/narrowing as needed.
 fn append_numbers(column: &mut ColumnBuffer, kind: Kind, bytes: &[u8]) {
     if native_kind(column.spec.column_type) == Some(kind) {
-        // The column holds these very bytes.
+        // Column native width matches `kind`: append raw bytes directly.
         column.bytes.extend_from_slice(bytes);
         return;
     }

@@ -138,8 +138,7 @@ pub fn layout(branch: &Branch) -> Layout {
     Layout::Plain
 }
 
-/// One entry of an STL container, its cursor after the header: a byte count, which must fill the
-/// entry, and a version. `what` names the container in errors.
+/// Parse an STL container entry header (byte count covering the full entry plus version) and return its version.
 pub(crate) fn stl_entry<'a>(bytes: &'a [u8], what: &str) -> Result<Cursor<'a>> {
     let mut c = Cursor::new(bytes, 0);
     let count = c.u32()?;
@@ -162,7 +161,7 @@ pub(crate) fn stl_entry<'a>(bytes: &'a [u8], what: &str) -> Result<Cursor<'a>> {
     Ok(c)
 }
 
-/// Refuse bytes after the one `what` that an entry holds.
+/// Return `Error::Format` if trailing bytes remain after reading `what`.
 pub(crate) fn end_of_entry(c: &Cursor, what: &str) -> Result<()> {
     if c.at_end() {
         return Ok(());
@@ -175,7 +174,7 @@ fn refused(branch: &Branch, why: String) -> Error {
     Error::Unsupported(format!("branch {}: {why}", branch.name))
 }
 
-/// The leaf of a `TBranchElement` without sub-branches that holds one member or object per entry.
+/// Return the sole leaf of a leaf-level `TBranchElement` (no sub-branches) representing one member or object per entry.
 pub(crate) fn sole_element(branch: &Branch) -> Option<&Leaf> {
     match branch.leaves.as_slice() {
         [leaf]
@@ -191,7 +190,7 @@ pub(crate) fn sole_element(branch: &Branch) -> Option<&Leaf> {
     }
 }
 
-/// A member of a split `TClonesArray` (31) or STL collection (41): one value per element.
+/// Return whether `branch` is a split `TClonesArray` (type 31) or split STL collection (type 41) member branch.
 pub(crate) fn split_member(branch: &Branch) -> bool {
     branch.kind == "TBranchElement" && matches!(branch.element_type, 31 | 41)
 }
@@ -248,8 +247,7 @@ pub(crate) fn vector_element(class: &str) -> Option<&str> {
     (!element.is_empty()).then_some(element)
 }
 
-/// How many vectors deep the class of an unsplit `branch` is, counted no further than one past
-/// `MAX_VECTOR_DEPTH`, and what the innermost holds.
+/// Return the nesting depth (capped at `MAX_VECTOR_DEPTH + 1`) and innermost numeric [`Kind`] for an unsplit `std::vector<...>` branch.
 fn vector_depth(branch: &Branch) -> (usize, &str) {
     let mut depth = 0;
     let mut innermost = branch.class_name.trim();
@@ -298,7 +296,7 @@ pub(crate) fn basic(name: &str) -> Option<Kind> {
     })
 }
 
-/// The value type of a plain leaf class, stored as wide as [`Kind::size`].
+/// Return the scalar [`Kind`] for a plain `TLeaf*` class name whose wire width equals [`Kind::size`].
 pub(crate) fn plain_leaf_kind(class: &str, unsigned: bool) -> Option<Kind> {
     Some(match (class, unsigned) {
         ("TLeafO", _) => Kind::Bool,
@@ -316,7 +314,7 @@ pub(crate) fn plain_leaf_kind(class: &str, unsigned: bool) -> Option<Kind> {
     })
 }
 
-/// The `TStreamerInfo` code of a `TLeafElement`'s values: +20 marks a fixed-size array member.
+/// Normalize a `TLeafElement` streamer type code (stripping the `+20` fixed-size array offset).
 fn element_code(leaf: &Leaf) -> i32 {
     match leaf.element_type {
         code @ 21..=39 => code - 20,
@@ -324,8 +322,7 @@ fn element_code(leaf: &Leaf) -> i32 {
     }
 }
 
-/// A branch's value type and whether its entries are vectors ([`Layout::Vector`] or
-/// [`Layout::Plain`]), or why it cannot be read (naming the type).
+/// Determine a branch's numeric [`Kind`] and [`Layout`] (`Plain` or `Vector`), or return an error explaining why it is unsupported.
 fn column(branch: &Branch) -> std::result::Result<(Kind, Layout), String> {
     if branch.kind == "TBranchElement" {
         // The top branch of a split TClonesArray (3) or STL collection (4): an Int_t element count per entry.
@@ -489,7 +486,7 @@ pub fn fixed_leaf_layout(branch: &Branch, leaf: &Leaf) -> Result<LeafLayout> {
             .ok_or_else(|| malformed("leaf-list entry stride overflows".into()))?;
     }
 
-    // The very leaf, or one like it in every way, else the only one of its name.
+    // Match by pointer identity, exact field match, or unique name fallback.
     let same = |l: &Leaf| {
         std::ptr::eq(l, leaf)
             || (l.name == leaf.name
@@ -518,7 +515,7 @@ pub fn fixed_leaf_layout(branch: &Branch, leaf: &Leaf) -> Result<LeafLayout> {
     })
 }
 
-/// The values of `N` bytes each that `read` makes of `bytes`.
+/// Decode contiguous `N`-byte chunks of `bytes` using `read`.
 pub(crate) fn decode<const N: usize, T>(bytes: &[u8], read: impl Fn([u8; N]) -> T) -> Vec<T> {
     bytes
         .chunks_exact(N)
@@ -552,7 +549,7 @@ pub fn values(kind: Kind, bytes: &[u8]) -> Result<Vec<f64>> {
     })
 }
 
-/// The items of one entry of an unsplit `std::vector<T>` branch: `u32` byte count (`0x40000000 | n`), `u16` header
+/// Extract the raw element bytes of one unsplit `std::vector<T>` entry (`u32` byte count `0x40000000 | n`, `u16` header, `u32` count).
 /// version (9 from ROOT 6.14 to 6.3x, 10 from 6.38: not needed), `i32` length, then the items big-endian (a `bool` is
 /// one byte). The byte count must be exactly the header plus the items and fill the entry.
 pub(crate) fn vector_items(kind: Kind, entry: &[u8]) -> Result<&[u8]> {
@@ -586,10 +583,10 @@ pub(crate) fn vector_items(kind: Kind, entry: &[u8]) -> Result<&[u8]> {
     Ok(items)
 }
 
-/// Bytes before the items of a `std::vector` entry.
+/// Header size in bytes preceding elements in an unsplit `std::vector<T>` entry.
 pub(crate) const VECTOR_HEADER: usize = 10;
 
-/// The values of one entry of an unsplit `std::vector<T>` branch (`vector_items`).
+/// Decode the values of one unsplit `std::vector<T>` entry as `f64`.
 pub fn vector_values(kind: Kind, bytes: &[u8]) -> Result<Vec<f64>> {
     values(kind, vector_items(kind, bytes)?)
 }
@@ -719,17 +716,15 @@ fn lookup_streamer_info<'a>(
         .or_else(|| find(&|_| true))
 }
 
-/// The search of `find_member_element`.
+/// Cycle-tracking state for [`find_member_element`].
 struct MemberSearch<'a> {
     infos: &'a [StreamerInfo],
-    /// The classes searched already, each with the length of the end of the member's path it was
-    /// searched for: a class may be its own base, or the base of many.
+    /// Visited `(info_ptr, member_suffix_len)` pairs, preventing exponential blowup on cyclic or diamond base graphs.
     searched: HashSet<(*const StreamerInfo, usize)>,
 }
 
 impl<'a> MemberSearch<'a> {
-    /// `member` in a class: itself, in the embedded object its path begins with, or in a base class.
-    /// Classes are followed 32 levels deep.
+    /// Look up dotted `member` in `class` (direct members, embedded structs, and base classes up to depth 32).
     fn find(
         &mut self,
         class: &str,
@@ -771,9 +766,8 @@ impl<'a> MemberSearch<'a> {
     }
 }
 
-/// A member's `StreamerElement`, across base classes and embedded structs. When the whole of a dotted
-/// `member` is not found, what follows its leading parent-branch prefixes is searched for (`items.pt`,
-/// then `pt`).
+/// Look up `member`'s `StreamerElement` across base classes and embedded structs, retrying progressively
+/// shorter dotted suffixes (`items.pt` -> `pt`) when leading parent-branch prefixes are present.
 pub(crate) fn find_member_element<'a>(
     infos: &'a [StreamerInfo],
     class: &str,
@@ -806,8 +800,7 @@ pub(crate) fn is_split_stl_candidate(branch: &Branch) -> bool {
         && sole_element(branch).is_some_and(|leaf| leaf.element_type == types::STL)
 }
 
-/// Resolve the `StreamerElement` describing a split `TBranchElement` member, by the branch's name or
-/// else its leaf's.
+/// Resolve the `StreamerElement` for a split `TBranchElement` member using the branch name or leaf name.
 pub(crate) fn resolve_branch_element<'a>(
     infos: &'a [StreamerInfo],
     branch: &Branch,
@@ -1025,7 +1018,7 @@ pub fn inventory(tree: &Tree) -> Vec<BranchInfo> {
     inventory_with_streamers(tree, &[])
 }
 
-/// The type and shape of a branch that is not a column of numbers, `reason` saying why.
+/// Determine the type label and [`Shape`] for a non-numeric branch, recording `reason` why it is not plain numeric.
 fn other_shape(branch: &Branch, infos: &[StreamerInfo], reason: String) -> (String, Shape) {
     let class = branch.class_name.clone();
     if let Some((kind, depth)) = nested_vector_info(branch) {

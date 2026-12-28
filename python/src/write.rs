@@ -53,7 +53,7 @@ fn build_rntuple_options(
     Ok(opts)
 }
 
-/// The next item of a Python iterator over batches: its columns, each passed through `convert`.
+/// Pull the next batch from a Python iterator and convert each column using `convert`.
 fn next_batch<T>(
     batches: &Py<PyIterator>,
     convert: fn(&Bound<'_, PyAny>) -> PyResult<T>,
@@ -67,14 +67,14 @@ fn next_batch<T>(
     })
 }
 
-/// A writer that is there until it is finished.
+/// Owned writer slot cleared on `finish()` (or on panic so partial state cannot be committed).
 struct Unfinished<W> {
     class: &'static str,
     writer: Option<W>,
 }
 
 impl<W: Send> Unfinished<W> {
-    /// Runs `f` with the GIL released. The writer is lost if `f` panics: what it wrote so far is not to be trusted.
+    /// Run `f` against the writer with the GIL released; if `f` panics, the writer is dropped so partial state cannot be committed.
     fn stream<R: Send>(
         &mut self,
         py: Python<'_>,
@@ -99,7 +99,7 @@ impl<W: Send> Unfinished<W> {
         self.stream(py, |writer| f(writer).map_err(map_write_err))
     }
 
-    /// Runs `finish` once; later calls do nothing.
+    /// Finalize the writer once; subsequent calls are no-ops.
     fn finish<R: Send>(
         &mut self,
         py: Python<'_>,
@@ -112,13 +112,13 @@ impl<W: Send> Unfinished<W> {
     }
 }
 
-/// A new file, or an existing one that is added to.
+/// Underlying file target: either a new [`FileWriter`] or an in-place [`FileUpdater`].
 enum FileTarget {
     Writer(FileWriter<BufWriter<File>>),
     Updater(FileUpdater<File>),
 }
 
-/// Evaluates an expression with `$file` bound to either kind of target: both have the same methods.
+/// Dispatch `$body` uniformly across `FileTarget::Writer` and `FileTarget::Updater` (binding `$file`).
 macro_rules! on_target {
     ($target:expr, $file:ident => $body:expr) => {
         match $target {
@@ -531,7 +531,7 @@ pub fn merge_files(
     report.to_python(py)
 }
 
-/// Converts one tree, or with `chained` the chain of a tree in several files, to an RNTuple.
+/// Convert a single tree (or multi-file chain when `chained` is true) into a Format 1.0 `ROOT::RNTuple`.
 #[pyfunction]
 pub fn tree_to_rntuple_file(
     py: Python<'_>,

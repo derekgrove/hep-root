@@ -25,7 +25,7 @@ use crate::histogram::{
 };
 use crate::streamed::{array_f64, record};
 
-/// `TProfile::fErrorMode`, in the order of its values, set by the option of `TProfile::BuildOptions` / `SetErrorOption`.
+/// `TProfile::fErrorMode` variants in ROOT's enum order (`TProfile::BuildOptions` / `SetErrorOption`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProfileErrorMode {
     /// `kERRORMEAN` (option `""`): the error of the mean, the standard deviation of y over the square root of the
@@ -272,8 +272,8 @@ fn error_mode(c: &Cursor, mode: i32) -> Result<ProfileErrorMode> {
     })
 }
 
-/// The members after the base, whose contents and `fSumw2` are the sums per cell: the bins, then the low and high end of
-/// the range, the sum and the sum of squares of the profiled variable. `fBinSumw2` is not there in the Geant4 layout.
+/// Parse the `TProfile*` fields following the `TH*` base: bin counts, profiled-variable bounds,
+/// profiled sum and sum of squares, and optional `fBinSumw2` (absent in the Geant4 layout).
 fn profile_members(
     c: &mut Cursor,
     sum_wy: &[f64],

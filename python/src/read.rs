@@ -34,7 +34,7 @@ use crate::source::{
 };
 use crate::{map_err, map_err_with_path};
 
-/// An open file or chain, until Python closes it.
+/// Thread-safe handle to an open file or chain, cleared when closed from Python.
 struct Handle<T> {
     what: &'static str,
     slot: RwLock<Option<Arc<T>>>,
@@ -65,7 +65,7 @@ impl<T: Send + Sync> Handle<T> {
         py.detach(|| drop(value));
     }
 
-    /// What `work` gets from the file, with the GIL released.
+    /// Execute `work` against the open handle with the GIL released.
     fn run<R: Send>(
         &self,
         py: Python<'_>,
@@ -75,7 +75,7 @@ impl<T: Send + Sync> Handle<T> {
         py.detach(|| work(&value)).map_err(map_err)
     }
 
-    /// The same as a Python object.
+    /// Execute `work` with the GIL released and convert the result into a Python object.
     fn read<R: ToPython + Send>(
         &self,
         py: Python<'_>,
@@ -84,7 +84,7 @@ impl<T: Send + Sync> Handle<T> {
         self.run(py, work)?.to_python(py)
     }
 
-    /// The same for one column.
+    /// Read a single column with the GIL released and materialize it into a Python object.
     fn read_column(
         &self,
         py: Python<'_>,
@@ -93,7 +93,7 @@ impl<T: Send + Sync> Handle<T> {
         self.run(py, work)?(py)
     }
 
-    /// The same for several columns, as a dict by name.
+    /// Read multiple columns with the GIL released and return them as a `{name: column}` dict.
     fn read_columns<'py>(
         &self,
         py: Python<'py>,
@@ -147,7 +147,7 @@ pub struct PyRootFile {
 }
 
 impl PyRootFile {
-    /// `local_path` goes into the `OSError` when the file cannot be opened.
+    /// Open a `RootFile`, attaching `local_path` to any resulting `OSError`.
     fn open(
         py: Python<'_>,
         threads: usize,
@@ -437,7 +437,7 @@ fn holds_objects(branch: &Branch) -> bool {
     is_object_branch(branch) || is_object_vector_branch(branch)
 }
 
-/// What the entries of a branch are, which decides how it is read.
+/// Classified payload kind of a tree branch, determining its read path.
 #[derive(Clone, Copy, PartialEq)]
 enum Content {
     Strings,
@@ -468,7 +468,7 @@ fn find_branch<'t>(tree: &'t Tree, path: &str) -> hep_root::Result<&'t Branch> {
         .ok_or_else(|| Error::BranchNotFound(path.into()))
 }
 
-/// Which entries of a branch to read, and whether strings come as offsets and bytes.
+/// Entry slice and string-encoding mode for a branch read.
 #[derive(Clone, Copy)]
 struct Selection {
     first: i64,
@@ -476,7 +476,7 @@ struct Selection {
     compact_strings: bool,
 }
 
-/// A file, which reads by `&Branch`, or a chain, which reads by path.
+/// Abstraction over reading branches from a single file (`&Branch`) or a chain (`&str`).
 trait BranchReader<B: Copy> {
     fn read_numbers(&self, branches: &[B], selection: Selection) -> hep_root::Result<Vec<Values>>;
 
@@ -487,7 +487,7 @@ trait BranchReader<B: Copy> {
         selection: Selection,
     ) -> hep_root::Result<Decoded>;
 
-    /// Reads these branches, all numeric ones in one pass over the file.
+    /// Read all requested branches, coalescing numeric branches into one multi-branch pass.
     fn read_all(
         &self,
         branches: &[(B, Content)],
@@ -560,8 +560,8 @@ macro_rules! branch_reader {
 branch_reader!(RootFile<PySource>, &Branch);
 branch_reader!(TreeChain<AnySource>, &str);
 
-/// Reads batches of columns on a thread of its own, each batch only once it is asked for: a loop that stops early
-/// has read nothing ahead, and closing releases the files at once.
+/// Pull-driven background thread that reads one batch only when requested, so early loop exits
+/// avoid read-ahead waste and closing releases file handles immediately.
 struct BatchThread {
     requests: SyncSender<()>,
     batches: Receiver<hep_root::Result<Vec<Decoded>>>,
@@ -593,7 +593,7 @@ impl BatchThread {
     }
 }
 
-/// Answers each request with the next batch, up to the last one or the first error.
+/// Serve batches synchronously over `requests`/`replies` until exhausted or on the first error.
 fn serve_batches(
     batches: hep_root::Result<impl Iterator<Item = hep_root::Result<Vec<Values>>>>,
     requests: Receiver<()>,
@@ -621,9 +621,9 @@ fn serve_batches(
 #[pyclass(name = "_BranchBatchIter")]
 pub struct PyBranchBatchIter {
     names: Vec<String>,
-    /// `None` after the last batch.
+    /// Background reader thread (`None` after exhaustion or close).
     reader: Mutex<Option<BatchThread>>,
-    /// Fails once the file or chain has been closed.
+    /// Guard verifying the underlying file or chain is still open.
     check_open: Box<dyn Fn() -> PyResult<()> + Send + Sync>,
 }
 
@@ -778,7 +778,7 @@ impl PyTree {
         })
     }
 
-    /// Batches of exactly `step_size` entries for the whole tree, and of whole clusters for a part of it.
+    /// Iterate numeric branches in fixed `step_size` batches across the full tree, or cluster-aligned batches on slices.
     #[pyo3(signature = (branches, start=0, stop=None, step_size=100_000))]
     fn iter_numeric_batches(
         &self,
@@ -918,7 +918,7 @@ impl PyTreeChain {
     }
 }
 
-/// What a branch of a chain holds, going by the first file.
+/// Determine a branch's content kind across a chain from file 0's schema.
 fn chain_content(chain: &TreeChain<AnySource>, path: &str) -> hep_root::Result<Content> {
     if chain.files().is_empty() {
         return Err(Error::BranchNotFound(path.into()));
@@ -1003,7 +1003,7 @@ impl PyLazyTreeChain {
         Ok(stats_tuple(self.0.get()?.stats()))
     }
 
-    /// Reads numbers only, so that `compact_strings`, which the other readers take, makes no difference.
+    /// Numeric branches only (`compact_strings` is accepted for API symmetry and ignored).
     #[pyo3(signature = (branch, start=0, stop=None, compact_strings=false))]
     fn read_branch(
         &self,
@@ -1019,7 +1019,7 @@ impl PyLazyTreeChain {
         })
     }
 
-    /// Numbers only, as above.
+    /// Numeric branches only (`compact_strings` is accepted for API symmetry and ignored).
     #[pyo3(signature = (branches, start=0, stop=None, compact_strings=false))]
     fn read_branches<'py>(
         &self,
@@ -1267,7 +1267,7 @@ pub fn hist_integral_and_error(
     })
 }
 
-/// The histogram, or an error that these `methods` need a 1D one.
+/// Extract a 1D histogram from `hist`, returning an error naming `methods` for higher dimensions.
 fn histogram_1d(hist: &Bound<'_, PyAny>, methods: &str) -> PyResult<Histogram1D> {
     match histogram_from_py(hist)? {
         AnyHistogram::One(h) => Ok(h),
@@ -1299,7 +1299,7 @@ pub fn hist_errors_poisson(
     Ok((low.to_python(hist.py())?, high.to_python(hist.py())?))
 }
 
-/// The projection onto the axes `onto`, over a range of bins of each other axis.
+/// Project a 2D or 3D histogram onto axis `onto` over optional inclusive bin ranges for the remaining axes.
 #[pyfunction]
 #[pyo3(signature = (hist, onto, first, second=None))]
 pub fn hist_project(

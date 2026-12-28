@@ -1,5 +1,5 @@
-//! Trees whose records or baskets lie: a read is refused or gives what the baskets hold, without a
-//! panic, an endless search or memory out of proportion to the file.
+//! Hostile `TTree` tests: verifies that corrupted tree records, cyclic base hierarchies, and
+//! lying baskets return errors or bounded values without panicking, hanging, or over-allocating.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -13,7 +13,7 @@ use hep_root::write::{Column, Compression, Directory, Options, Tree as WriteTree
 use hep_root::{Branch, Error, RootFile, Tree, TreeChain};
 
 thread_local! {
-    /// The most bytes this thread asked for in one allocation.
+    /// Tracks the largest single allocation made by the current thread.
     static LARGEST: Cell<usize> = const { Cell::new(0) };
 }
 
@@ -40,7 +40,7 @@ static WATCHING: Watching = Watching;
 
 type File = RootFile<MemorySource>;
 
-/// A tree of `rows` entries: a counter, an array it counts, a scalar, a vector and a string.
+/// Build a test tree of `rows` entries with counter, counted-array, scalar, vector, and string branches.
 fn tree(rows: usize) -> (File, Tree) {
     let counts: Vec<i32> = (0..rows as i32).map(|row| row % 3).collect();
     let items: Vec<Vec<f32>> = counts.iter().map(|&n| vec![1.5; n as usize]).collect();
@@ -64,7 +64,7 @@ fn open(bytes: Vec<u8>) -> File {
     RootFile::open(MemorySource(bytes)).unwrap()
 }
 
-/// `branch` with `basket` in place of its own, kept in the branch's record.
+/// Clone `branch` replacing its baskets with a single embedded `basket`.
 fn with_basket(branch: &Branch, basket: Basket) -> Branch {
     let mut branch = branch.clone();
     branch.write_basket = 0;
@@ -72,7 +72,7 @@ fn with_basket(branch: &Branch, basket: Basket) -> Branch {
     branch
 }
 
-/// Read entries `first..last` as whatever the branch holds.
+/// Read entries `first..last` using the reader appropriate for `branch`'s type.
 fn read(file: &File, branch: &Branch, first: i64, last: i64) -> Result<usize, Error> {
     if branch.name == "s" {
         return file.read_strings(branch, first, last).map(|s| s.len());
@@ -100,7 +100,7 @@ fn element(kind: ElementKind, name: &str) -> StreamerElement {
     }
 }
 
-/// Every base doubles the ways through a class that is its own base: 2^32 of them, 32 levels deep.
+/// Self-referential base class listed twice yields 2^32 paths at depth 32 without cycle memoization.
 #[test]
 fn a_class_among_its_own_bases_is_searched_once() {
     let bases = |names: &[&str]| -> Vec<StreamerElement> {
@@ -140,7 +140,7 @@ fn a_class_among_its_own_bases_is_searched_once() {
     assert!(matches!(shape("a.b.found"), Shape::Vector(_)));
 }
 
-/// An object branch whose basket says it holds millions of entries in no bytes.
+/// An object branch whose basket claims millions of entries in zero payload bytes must not over-allocate.
 #[test]
 fn a_basket_of_entries_without_bytes_takes_no_memory() {
     let claimed = 4_000_000;
@@ -179,7 +179,7 @@ fn offset_tables_that_lie_are_refused() {
             change(&mut basket);
             let bad = with_basket(branch, basket);
             assert!(read(&file, &bad, 0, rows as i64).is_err(), "{name}: {what}");
-            // Any single entry is refused too, or read, but never a panic.
+            // Single-entry reads must also return `Ok` or `Err` without panicking.
             for entry in 0..rows as i64 {
                 let _ = (
                     read(&file, &bad, entry, entry + 1),
@@ -227,7 +227,7 @@ fn basket_tables_that_lie_are_refused_and_other_entries_still_read() {
             .iter_branches(&tree, &[&branch], 4)
             .map_or(true, |mut batches| {
                 let failed = batches.any(|batch| batch.is_err());
-                // Nothing comes after an error.
+                // Batch iteration must terminate cleanly after yielding an error.
                 failed && batches.next().is_none()
             }));
     };
@@ -247,7 +247,7 @@ fn basket_tables_that_lie_are_refused_and_other_entries_still_read() {
         b.write_basket = i32::MAX
     });
 
-    // More entries than the basket holds: those it does hold are still read.
+    // Requests exceeding basket count still decode available entries cleanly.
     let mut longer = whole.clone();
     longer.entries = 20;
     longer.basket_entry[1] = 20;

@@ -1,6 +1,6 @@
-//! Bytes all over a small file corrupted in turn, and everything the crate does with files done to each of the results:
-//! reading, merging, converting, updating. Each gives a value or an error, within little memory. The bytes that a
-//! checksum covers, all of them corrupted in turn, are never read as other values.
+//! Byte-level corruption sweep across a comprehensive ROOT file: exercises reading, merging,
+//! converting, and updating on every mutated byte, verifying no panics, bounded memory usage,
+//! and strict checksum rejection on RNTuple pages and envelopes.
 
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -20,7 +20,7 @@ use hep_root::write::{
 };
 use hep_root::{merge_sources, MergeOptions, RootFile, Values};
 
-/// Counts what each thread holds, and the most it held.
+/// Tracks per-thread live allocation bytes and peak allocation watermark.
 struct Counting;
 
 thread_local! {
@@ -59,11 +59,11 @@ unsafe impl GlobalAlloc for Counting {
 #[global_allocator]
 static ALLOCATOR: Counting = Counting;
 
-/// The most memory that anything done to a file of a few kilobytes may take.
+/// Per-thread memory cap for operations on a small few-kilobyte corrupted file.
 const MOST_MEMORY: isize = 24 << 20;
 
-/// Run `check` on `bytes` with the byte at each of `places` in turn replaced by a few others, on all cores. A panic or
-/// more than `MOST_MEMORY` fails the test with the place and the byte.
+/// Run `check` across `bytes` with each byte at `places` mutated in turn (parallelized across cores).
+/// Fails with the failing offset and mutated byte on any panic or allocation exceeding `MOST_MEMORY`.
 fn sweep(
     bytes: &[u8],
     places: impl IntoIterator<Item = usize>,
@@ -134,7 +134,7 @@ fn numbers(kind: Kind, bytes: Vec<u8>) -> FieldData {
     })
 }
 
-/// A schema with one field of each way to store values, and three entries of it.
+/// Build an RNTuple schema covering every writable field representation and three sample entries.
 fn ntuple() -> (RNTupleSchema, Vec<FieldData>) {
     let schema = RNTupleSchema::new()
         .field("i", FieldSpec::I32)
@@ -167,7 +167,7 @@ fn ntuple_options() -> RNTupleWriteOptions {
         .with_uuid([0x24; 16])
 }
 
-/// A file with one of everything that can be written, uncompressed so that each byte means something.
+/// Build an uncompressed ROOT file containing every supported object type so each byte carries structure.
 fn file_of_everything() -> Vec<u8> {
     let options = options(Compression::None);
     let mut file = FileWriter::new(Cursor::new(Vec::new()), "all.root", &options).unwrap();
@@ -224,7 +224,7 @@ fn file_of_everything() -> Vec<u8> {
     file.finish().unwrap().into_inner()
 }
 
-/// Read everything in a file in every way there is, however wrong what it says.
+/// Exercise every reader entry point on `bytes`, ignoring ordinary errors while ensuring no panic or OOM.
 fn read_everything(bytes: &[u8]) {
     let Ok(file) = open(bytes) else { return };
     let _ = file.streamer_infos();
@@ -275,7 +275,7 @@ fn read_tree(file: &RootFile<MemorySource>, tree: &hep_root::Tree) {
     }
 }
 
-/// Every `step`th place in a file, but in the list of its classes, 44 of its 54 kB, one in 20 of those.
+/// Sample every `step`th byte offset in `bytes`, subsampling the 44 KiB `StreamerInfo` section at 1-in-20.
 fn places(bytes: &[u8], step: usize) -> impl Iterator<Item = usize> {
     let file = open(bytes).unwrap();
     let start = file.header().seek_info as usize;
@@ -293,8 +293,7 @@ fn a_file_with_a_corrupted_byte_reads_as_an_error_or_a_value() {
     });
 }
 
-/// Merge the file `corrupted`, of which `bytes` is the original, in two ways, convert it and update it. How many of the
-/// four worked.
+/// Exercise merge (both raw-copy and re-encode), convert, and update against `corrupted`, returning how many succeeded.
 fn write_from(bytes: &[u8], corrupted: Vec<u8>) -> usize {
     let mut written = 0;
     let merge = MergeOptions::new()
@@ -363,7 +362,7 @@ fn every_truncated_file_is_refused() {
     }
 }
 
-/// A file with one RNTuple, with the checksums of its pages.
+/// Build a ROOT file containing a single checksummed RNTuple.
 fn ntuple_file(compression: Compression) -> Vec<u8> {
     let (schema, batch) = ntuple();
     let options = ntuple_options().with_compression(compression);
@@ -434,13 +433,13 @@ fn a_corrupted_envelope_is_refused_by_its_checksum() {
     }
 }
 
-/// Where the header, the footer and the page list of the RNTuple in `bytes` are, and how long, in that order.
+/// Locate `(offset, length)` for the RNTuple header, footer, and page-list envelopes in `bytes`.
 fn envelopes(bytes: &[u8]) -> [(usize, usize); 3] {
     let file = open(bytes).unwrap();
     let anchor = file.rntuple(file.key("ntuple").unwrap()).unwrap().anchor;
     let header = (anchor.seek_header as usize, anchor.nbytes_header as usize);
     let footer = (anchor.seek_footer as usize, anchor.nbytes_footer as usize);
-    // An envelope begins with its type (3 for a page list) in 16 bits and its length in 48.
+    // Envelope header layout: 16-bit envelope type (`3` = page list) + 48-bit byte length.
     let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap());
     let pages = (100..bytes.len() - 16)
         .filter(|&at| word(at) & 0xffff == 3)
@@ -461,9 +460,9 @@ fn corrupted_envelopes_with_right_checksums_never_panic() {
     let old_header = word(&bytes, envelopes[0].0 + envelopes[0].1 - 8);
     let accepted = AtomicUsize::new(0);
     for (start, length) in envelopes {
-        // Everything between the type and length of the envelope and its checksum.
+        // Checksum covers everything between the envelope type/length header and the trailing checksum.
         sweep(&bytes, start + 8..start + length - 8, |_, mut corrupted| {
-            // The header's checksum first: the other two envelopes repeat it.
+            // Recompute the header checksum first because footer and page list embed it.
             for (at, length) in envelopes {
                 let sum = at + length - 8;
                 let new = xxh3(&corrupted[at..sum]).to_le_bytes();

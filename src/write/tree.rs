@@ -150,7 +150,7 @@ pub enum Column {
     VectorString(Vec<Vec<String>>),
 }
 
-/// The length of each row, and all their values packed as little-endian bytes.
+/// Per-entry element lengths and concatenated little-endian value bytes for a column.
 fn pack_rows<T: Copy, const N: usize>(
     rows: &[Vec<T>],
     to_le: impl Fn(T) -> [u8; N],
@@ -163,7 +163,7 @@ fn pack_rows<T: Copy, const N: usize>(
     (rows.iter().map(Vec::len).collect(), values)
 }
 
-/// The typed constructors of the array columns: one of each shape per element type.
+/// Generate typed constructors for scalar, fixed-array, counted-array, and vector [`Column`]s.
 macro_rules! array_constructors {
     ($($kind:ident $t:ty, $to_le:expr => $fixed:ident $counted:ident $vector:ident;)*) => {
         impl Column {
@@ -277,7 +277,7 @@ impl Column {
         }
     }
 
-    /// Checks that the value bytes of an array column are as many as its shape says.
+    /// Verify that an array column's byte length matches its declared shape and element width.
     fn check(&self, what: &str, name: &str) -> Result<(), WriteError> {
         match self {
             Column::FixedArray { kind, len, values } => {
@@ -324,7 +324,7 @@ impl Column {
         }
     }
 
-    /// The bytes entry `row` of a variable-size column takes in its basket.
+    /// Serialized byte length of entry `row` in a variable-size column's basket.
     pub(crate) fn variable_entry_len(&self, row: usize) -> usize {
         match self {
             Column::Counted { kind, counts, .. } => counts[row] * kind.size(),
@@ -337,15 +337,14 @@ impl Column {
         }
     }
 
-    /// Append entry `row` of a variable-size column as a basket holds it. `values_at` is where the values of the row
-    /// start in those of the column, and moves on past them.
+    /// Append serialized bytes for entry `row` of a variable-size column, advancing `values_at` past its elements.
     pub(crate) fn append_variable_entry(&self, row: usize, values_at: &mut usize, out: &mut Buf) {
         let mut put_values = |out: &mut Buf, kind: Kind, count: usize, values: &[u8]| {
             let end = *values_at + count * kind.size();
             push_le_as_be(&mut out.0, &values[*values_at..end], kind.size());
             *values_at = end;
         };
-        // A std::vector is streamed with the version of the collection proxy, 10, and its size.
+        // Stream std::vector with collection-proxy version 10 and 4-byte element count.
         match self {
             Column::Counted {
                 kind,
@@ -485,7 +484,7 @@ pub(crate) struct PlacedBasket {
     pub first_entry: u64,
 }
 
-/// One branch of a [`TreeRecord`].
+/// Per-branch metadata used to serialize a [`TreeRecord`].
 pub(crate) struct BranchRecord<'a> {
     pub spec: &'a BranchSpec,
     pub baskets: &'a [PlacedBasket],
@@ -495,15 +494,15 @@ pub(crate) struct BranchRecord<'a> {
     pub counter_idx: Option<usize>,
 }
 
-/// A `TTree` to write whose baskets are all on disk.
+/// Metadata for serializing a `TTree` whose baskets have all been written to disk.
 pub(crate) struct TreeRecord<'a> {
     pub name: &'a str,
     pub title: &'a str,
     pub entries: u64,
     pub branches: Vec<BranchRecord<'a>>,
-    /// `fCompress` of the branches.
+    /// Per-branch `fCompress` setting.
     pub compress: i32,
-    /// `fAutoFlush`, or 0 for ROOT's default.
+    /// `fAutoFlush` setting (`0` uses ROOT's default).
     pub auto_flush: i64,
 }
 
@@ -639,7 +638,7 @@ pub(crate) fn is_counter_kind(kind: Kind) -> bool {
     )
 }
 
-/// The value of an integer column at `row`.
+/// Read the integer value at `row` from a scalar integer column.
 pub(crate) fn counter_value_at(column: &Column, row: usize) -> Option<i128> {
     Some(match column {
         Column::I8(v) => v[row].into(),
@@ -654,8 +653,8 @@ pub(crate) fn counter_value_at(column: &Column, row: usize) -> Option<i128> {
     })
 }
 
-/// Validate a batch of columns, one per branch: their shapes and equal lengths, that each entry fits a basket, and that
-/// counted columns hold what their counters say. Returns the number of entries and the largest value of each counter.
+/// Validate a batch of columns against `branches` (matching shapes, equal row counts, basket size limits,
+/// and counted-array lengths against counter values). Returns `(entry_count, max_counter_per_branch)`.
 pub(crate) fn validate_columns(
     tree_name: &str,
     specs: &[BranchSpec],
@@ -681,7 +680,7 @@ pub(crate) fn validate_columns(
         if !kind.is_variable() {
             continue;
         }
-        // An entry shares its basket with an offset table of at least 12 bytes.
+        // Reserve 12 bytes for the minimum variable-size entry-offset table overhead in a basket.
         for row in 0..n {
             let len = column.variable_entry_len(row);
             require(len <= MAX_OBJECT_SIZE - 12, || {
@@ -736,7 +735,7 @@ impl StoredObject for TreeRecord<'_> {
         }
     }
 
-    /// Checked before its first basket was written ([`validate_branch_specs`]).
+    /// Leaf descriptors were validated before writing the first basket ([`validate_branch_specs`]).
     fn check(&self) -> Result<(), WriteError> {
         Ok(())
     }
@@ -754,7 +753,7 @@ impl StoredObject for TreeRecord<'_> {
             entries => entries,
         };
         let mut classes = Classes::new(key_len);
-        // What refers to the leaf of each branch written so far.
+        // Back-reference tags for each branch's leaf serialized so far.
         let mut leaf_tags: Vec<u32> = Vec::with_capacity(self.branches.len());
         let mut b = Buf::default();
         b.versioned(20, |b| {
@@ -827,7 +826,7 @@ impl StoredObject for TreeRecord<'_> {
 }
 
 impl BranchRecord<'_> {
-    /// The branch behind its pointer in `fBranches`: a `TBranch`, or a `TBranchElement` around one.
+    /// Serialize one branch pointer in `fBranches` (`TBranch` or `TBranchElement`).
     fn write(
         &self,
         b: &mut Buf,
@@ -859,7 +858,7 @@ impl BranchRecord<'_> {
         });
     }
 
-    /// The `TBranch` (version 13) itself.
+    /// Serialize the `TBranch` (version 13) body.
     fn write_branch(
         &self,
         b: &mut Buf,
@@ -869,7 +868,7 @@ impl BranchRecord<'_> {
         compress: i32,
     ) {
         let BranchSpec { name, kind } = self.spec;
-        // The kind and length of the leaf (none for a `TLeafElement`), and its title.
+        // Leaf kind/length (absent for `TLeafElement`) and leaf title.
         let (leaf, leaf_title) = match kind {
             BranchKind::Scalar(kind) => (Some((*kind, 1)), name.clone()),
             BranchKind::FixedArray { kind, len } => {
@@ -954,7 +953,7 @@ impl BranchRecord<'_> {
         });
     }
 
-    /// The `TLeaf` of numbers, with the largest count seen when other branches are counted by it.
+    /// Serialize a numeric `TLeaf*`, recording `max_count` as `fMaximum` when other branches are counted by it.
     fn write_leaf(&self, b: &mut Buf, kind: Kind, len: i32, title: &str, counter: u32) {
         let (_, _, size, unsigned) = kind_leaf(kind);
         let largest = match kind {

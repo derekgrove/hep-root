@@ -665,7 +665,7 @@ impl Workspace {
                 })
             },
         );
-        // Both what the workspace lists of a dataset and what was read of it.
+        // Compare both workspace dataset summaries and extracted dataset payloads.
         let same_dataset = |old: &Dataset, new: &Dataset| {
             old.class_name == new.class_name
                 && old.entries == new.entries
@@ -712,8 +712,8 @@ impl Workspace {
     }
 }
 
-/// The items of `new` with a name `old` does not have, those of `old` with a name `new` does not have, and what
-/// `change` makes of each other item of `old` and the last one of `new` with its name.
+/// Diff two named item slices: returns `(added, removed, changed)` where `changed` pairs each
+/// retained item in `old` with the last item of the same name in `new`.
 fn diff_by_name<T: Clone, D>(
     old: &[T],
     new: &[T],
@@ -781,8 +781,7 @@ fn diff_snapshot(old: &NamedSet, new: &NamedSet) -> Option<SnapshotDiff> {
     })
 }
 
-/// Equality for `Workspace::diff`: a `NaN` is the same as any other `NaN`, and the titles of a dataset and its
-/// observables do not count.
+/// Semantic equality for [`Workspace::diff`]: treats `NaN == NaN` and ignores dataset/observable titles.
 trait Same {
     fn same(&self, other: &Self) -> bool;
 }
@@ -904,10 +903,8 @@ fn unsupported(message: String) -> Error {
     Error::Unsupported(message)
 }
 
-/// What may still be done with what a buffer holds: the bytes of memory to make from it, as many as the buffer may
-/// take when it is read (`members::memory_budget`), and as many references to follow. Pointers let many objects share
-/// one, so without it a tiny buffer whose objects refer to one large object again and again would take gigabytes, and
-/// one whose objects lead to others in many ways would never be done.
+/// Extraction budget bounding total allocated memory (`members::memory_budget`) and pointer dereferences
+/// for a single streamed buffer, preventing back-reference amplification from exhausting memory or CPU.
 struct Budget {
     memory: Cell<usize>,
     references: Cell<usize>,
@@ -946,8 +943,8 @@ impl Budget {
     }
 }
 
-/// An object of a streamed record, with the record its pointers lead into, the budget for what is made from it,
-/// and the name errors about that budget give.
+/// Lightweight handle to an [`Object`] inside a [`StreamedObject`] record together with its extraction [`Budget`]
+/// and error-context label.
 #[derive(Clone, Copy)]
 struct View<'r> {
     object: &'r Object,
@@ -963,7 +960,7 @@ impl std::ops::Deref for View<'_> {
     }
 }
 
-/// Reads the object of class `class` in a key's object bytes and makes a `T` of it.
+/// Parse a streamed object of `class` from a key's uncompressed bytes and extract a `T` via `make`.
 fn read<T>(
     infos: &StreamerTable,
     class: &str,
@@ -987,12 +984,12 @@ fn read<T>(
 }
 
 impl<'r> View<'r> {
-    /// The same object, with `what` as the name in errors about the budget.
+    /// Return a view of the same object using `what` as the label for budget errors.
     fn labelled(self, what: &'r str) -> View<'r> {
         View { what, ..self }
     }
 
-    /// The object as a `class`, charged for the `T` made of it.
+    /// Verify that this object inherits from `class`, update the error label to `what`, and charge for one `T`.
     fn expect<T>(self, class: &str, what: &'r str) -> Result<View<'r>> {
         if !self.is(class) {
             return Err(unsupported(format!(
@@ -1009,7 +1006,7 @@ impl<'r> View<'r> {
         self.budget.charge(bytes, self.what)
     }
 
-    /// Charges for `n` values of type `T`.
+    /// Charge the budget for `n` values of type `T`.
     fn charge_n<T>(&self, n: usize) -> Result<()> {
         self.charge(n.saturating_mul(size_of::<T>()))
     }
@@ -1019,18 +1016,18 @@ impl<'r> View<'r> {
         Ok(s.to_owned())
     }
 
-    /// The error for a member `name` that is absent or not what this reader expects.
+    /// Build an `Error::Unsupported` reporting that member `name` is missing or has an unexpected type.
     fn missing(&self, name: &str) -> Error {
         missing(self.object, name, self.object.get(name))
     }
 
-    /// The member `name` as `kind` gives it (`Value::as_f64`, ...).
+    /// Extract member `name` using accessor `kind` (e.g. `Value::as_f64`), or error if missing/wrong type.
     fn member<T>(&self, name: &str, kind: impl FnOnce(&'r Value) -> Option<T>) -> Result<T> {
         let value = self.object.get(name).and_then(kind);
         value.ok_or_else(|| self.missing(name))
     }
 
-    /// `member`, or `None` when the object has none of this name.
+    /// Like [`Self::member`], returning `Ok(None)` if member `name` is absent.
     fn optional<T>(
         &self,
         name: &str,
@@ -1050,7 +1047,7 @@ impl<'r> View<'r> {
         self.copy(self.str(name)?)
     }
 
-    /// The string member `name`, empty in a class version without it.
+    /// Read string member `name`, defaulting to an empty string when absent in older class versions.
     fn optional_string(&self, name: &str) -> Result<String> {
         self.copy(self.optional(name, Value::as_str)?.unwrap_or_default())
     }
@@ -1071,7 +1068,7 @@ impl<'r> View<'r> {
         self.member(name, Value::as_bool)
     }
 
-    /// The array member `name`, empty when it is null or the class version has none.
+    /// Read `f64` array member `name`, returning an empty vector when null or absent.
     fn doubles(&self, name: &str) -> Result<Vec<f64>> {
         if self.object.get(name).is_none_or(Value::is_null) {
             return Ok(Vec::new());
@@ -1081,21 +1078,21 @@ impl<'r> View<'r> {
         Ok(values.to_vec())
     }
 
-    /// The name and title, charged together with the `T` they are for.
+    /// Read `fName` and `fTitle`, charging the budget for both strings plus `size_of::<T>()`.
     fn name_and_title<T>(&self) -> Result<(String, String)> {
         let (name, title) = (self.str("fName")?, self.str("fTitle")?);
         self.charge(size_of::<T>() + name.len() + title.len())?;
         Ok((name.to_owned(), title.to_owned()))
     }
 
-    /// `fName` of a `TNamed` or `_name` of a collection, else empty.
+    /// Return `fName` (for `TNamed`) or `_name` (for collections), or `""` if neither exists.
     fn node_name(&self) -> &'r str {
         let name = |member| self.object.get_str(member);
         name("fName").or_else(|| name("_name")).unwrap_or_default()
     }
 
-    /// Its class, name and title. An object that is neither a `TNamed` nor a collection has an empty name and title
-    /// (ROOT's `GetName` and `GetTitle` give its class's name and description, which are not in the file).
+    /// Extract class, name, and title into a [`Node`]. Non-`TNamed`, non-collection objects receive
+    /// empty name/title (ROOT's runtime `GetName`/`GetTitle` defaults are not stored on disk).
     fn node(&self) -> Result<Node> {
         let class = self.class.as_str();
         let name = self.node_name();
@@ -1112,12 +1109,12 @@ impl<'r> View<'r> {
         View { object, ..*self }
     }
 
-    /// The object embedded as member `name`.
+    /// Return a view of the embedded object stored in member `name`.
     fn embedded(&self, name: &str) -> Result<View<'r>> {
         Ok(self.with(self.member(name, Value::as_object)?))
     }
 
-    /// The object `value` leads to, `None` for a null pointer; `what` names it in errors.
+    /// Dereference pointer `value` within this record (`Ok(None)` for null), naming `what` in errors.
     fn follow(&self, value: &'r Value, what: &str) -> Result<Option<View<'r>>> {
         self.budget.follow(self.what)?;
         match self.record.resolve(value) {
@@ -1129,14 +1126,13 @@ impl<'r> View<'r> {
         }
     }
 
-    /// The object an object pointer member leads to, `None` for a null pointer. `what` is the member's name, after
-    /// its class where errors give that (`RooAbsData::_dstore`).
+    /// Dereference pointer member `what` (`Ok(None)` for null). `what` may include a `Class::` prefix for errors.
     fn pointee(&self, what: &str) -> Result<Option<View<'r>>> {
         let name = what.rsplit_once("::").map_or(what, |(_, name)| name);
         self.follow(self.member(name, Some)?, what)
     }
 
-    /// `pointee`, also `None` when the object has no such member.
+    /// Like [`Self::pointee`], returning `Ok(None)` when the member is absent.
     fn optional_pointee(&self, what: &str) -> Result<Option<View<'r>>> {
         let name = what.rsplit_once("::").map_or(what, |(_, name)| name);
         match self.object.get(name) {
@@ -1145,7 +1141,7 @@ impl<'r> View<'r> {
         }
     }
 
-    /// The objects a list of object pointers leads to; a null pointer is an error.
+    /// Dereference every pointer in `items`, returning an error on any null entry.
     fn each<'a>(
         self,
         items: &'r [Value],
@@ -1160,8 +1156,8 @@ impl<'r> View<'r> {
         })
     }
 
-    /// The objects of a `RooAbsCollection` (`RooArgSet`, `RooArgList`, `RooSetProxy`, `RooListProxy`, ...): its
-    /// `_list`, a `vector<RooAbsArg*>` (class version 3) or a `RooLinkedList` (1 and 2).
+    /// Extract all elements of a `RooAbsCollection` (`RooArgSet`, `RooArgList`, proxies): reads `_list` as
+    /// `vector<RooAbsArg*>` (v3+) or `RooLinkedList` (v1–v2).
     fn collection(&self) -> Result<Vec<View<'r>>> {
         let items = match self.object.get("_list") {
             Some(Value::Array(items)) => items,
@@ -1173,7 +1169,7 @@ impl<'r> View<'r> {
         self.each(items, &self.object.class).collect()
     }
 
-    /// The objects of the `RooLinkedList` member `name`.
+    /// Extract all non-null objects from `RooLinkedList` member `name`.
     fn linked_list(&self, name: &str) -> Result<Vec<View<'r>>> {
         match self.object.get(name) {
             Some(Value::Object(list)) if list.class == "RooLinkedList" => {
@@ -1185,7 +1181,7 @@ impl<'r> View<'r> {
         }
     }
 
-    /// The objects of the `TList` or `TObjArray` member `name`, `None` for its null pointers.
+    /// Extract object pointers (`Option<View>`) from `TList` or `TObjArray` member `name`.
     fn pointers(&self, name: &str) -> Result<Vec<Option<View<'r>>>> {
         let items = self.embedded(name)?.member("objects", Value::as_array)?;
         items.iter().map(|value| self.follow(value, name)).collect()
@@ -1200,7 +1196,7 @@ impl<'r> View<'r> {
         self.strings(objects.iter().map(|o| o.node_name()))
     }
 
-    /// An element of a container of objects; the error for anything else is `wrong` and what it is.
+    /// Extract an embedded object element from a container, prefixing type-mismatch errors with `wrong`.
     fn element(&self, value: &'r Value, wrong: &str) -> Result<View<'r>> {
         match value.as_object() {
             Some(object) => Ok(self.with(object)),
@@ -1208,7 +1204,7 @@ impl<'r> View<'r> {
         }
     }
 
-    /// The `pair<string,int>`s of a container.
+    /// Extract `(String, i32)` entries from a container of `std::pair<std::string, int>`.
     fn labels(&self, pairs: &'r [Value], wrong: &str) -> Result<Vec<(String, i32)>> {
         self.charge_n::<(String, i32)>(pairs.len())?;
         let mut labels = Vec::with_capacity(pairs.len());
@@ -1244,7 +1240,7 @@ fn kahan_sum(values: &[f64]) -> f64 {
 // Variables, fit results and categories
 // ===========================================================================
 
-/// The binning of a `RooRealVar`; `None` for class version 1, which holds its range and bins itself.
+/// Extract a `RooRealVar`'s binning object (`Ok(None)` for class version 1, which stores bounds inline).
 fn binning<'r>(v: &View<'r>) -> Result<Option<View<'r>>> {
     if v.get("_binning").is_none() {
         return Ok(None);
@@ -1258,7 +1254,7 @@ fn binning<'r>(v: &View<'r>) -> Result<Option<View<'r>>> {
     }
 }
 
-/// The bounds of a `RooRealVar`.
+/// Extract `(min, max)` bounds of a `RooRealVar`.
 fn variable_bounds(v: &View) -> Result<(f64, f64)> {
     let Some(binning) = binning(v)? else {
         return Ok((v.float("fitMin")?, v.float("fitMax")?));
@@ -1306,7 +1302,7 @@ fn variable(v: View) -> Result<Variable> {
     })
 }
 
-/// The variables of a `RooArgSet` or `RooArgList`.
+/// Extract all `RooRealVar` elements from a `RooArgSet` or `RooArgList`.
 fn variables(set: View) -> Result<Vec<Variable>> {
     set.collection()?.into_iter().map(variable).collect()
 }
@@ -1322,7 +1318,7 @@ fn fit_result(fit: View) -> Result<FitResult> {
         None => Vec::new(),
     };
     fit.charge_n::<FitResult>(1)?;
-    // What a member points to, nothing for a null pointer.
+    // Resolve pointer members, returning an empty Vec for null pointers.
     let variables = |name| fit.pointee(name)?.map_or(Ok(Vec::new()), variables);
     let elements = |name| match fit.pointee(name)? {
         Some(matrix) if matrix.get("fElements").is_none() => Err(matrix.missing("fElements")),
@@ -1389,8 +1385,7 @@ pub fn parse_variables(
     read(&StreamerTable::new(infos), class, object, origin, variables)
 }
 
-/// The `RooCatType`s of a category: a `TObjArray` in class version 1 of `RooAbsCategory`, a `vector<RooCatType*>`
-/// in version 2.
+/// Extract the `RooCatType` entries of a category (`TObjArray` in `RooAbsCategory` v1, `vector<RooCatType*>` in v2).
 fn category_types<'r>(o: &View<'r>) -> Result<Vec<View<'r>>> {
     let what = "RooAbsCategory::_types";
     let items = match o.object.get("_types") {
@@ -1403,8 +1398,7 @@ fn category_types<'r>(o: &View<'r>) -> Result<Vec<View<'r>>> {
     o.each(items, what).collect()
 }
 
-/// The states of a `RooCategory` (or other `RooAbsCategory`): from `_stateNames` and `_insertionOrder` (class
-/// version 3 and later of `RooAbsCategory`), else from the `RooCatType`s of `_types` and `_value`.
+/// Extract a `RooCategory` (or `RooAbsCategory`): uses `_stateNames`/`_insertionOrder` (v3+) or `_types`/`_value` (v1–v2).
 fn category(o: View) -> Result<Category> {
     let o = o.labelled("RooCategory");
     let (name, title) = o.name_and_title::<Category>()?;
@@ -1439,7 +1433,7 @@ fn category(o: View) -> Result<Category> {
     })
 }
 
-/// Sorts states into the order of the labels in `order`, if those are the states' labels.
+/// Reorder `states` to match `_insertionOrder` when all state labels match.
 fn sort_states(states: &mut [(String, i32)], order: &[Value]) {
     let order: Vec<&str> = order.iter().filter_map(Value::as_str).collect();
     let known: HashSet<&str> = states.iter().map(|(label, _)| label.as_str()).collect();
@@ -1457,8 +1451,7 @@ fn sort_states(states: &mut [(String, i32)], order: &[Value]) {
 // RooDataHist
 // ===========================================================================
 
-/// One axis of a `RooDataHist`, from a variable of its `_vars`. `max_bins` bounds the edges made for it by the
-/// weights there are.
+/// Extract one `RooDataHist` axis from `_vars`, capping generated bin edges at `max_bins`.
 fn data_hist_axis(v: View, max_bins: usize) -> Result<DataHistAxis> {
     if v.class != "RooRealVar" {
         if !v.is("RooAbsCategory") {
@@ -1489,7 +1482,7 @@ fn data_hist_axis(v: View, max_bins: usize) -> Result<DataHistAxis> {
     }
     let (min, max) = variable_bounds(&v)?;
     let cap = max_bins.min(MAX_AXIS_BINS);
-    // The number of bins kept in member `member` of `from`, `of` in errors.
+    // Validate non-negative bin count in `member` of `from` against `cap`.
     let count = |from: &View, member: &str, of: &str| {
         let n = usize::try_from(from.int(member)?)
             .map_err(|_| unsupported(format!("{of} with negative {member}")))?;
@@ -1541,8 +1534,7 @@ fn data_hist_axis(v: View, max_bins: usize) -> Result<DataHistAxis> {
     })
 }
 
-/// The boundaries of the `RooBinning` `b` of the variable `v`: an array, or in class version 1 a `TList` of
-/// `RooDouble`s.
+/// Extract interior bin boundaries of a `RooBinning` (`Vec<f64>`, or a `TList` of `RooDouble`s in v1).
 fn boundaries(v: &View, b: &View, of: &str) -> Result<Vec<f64>> {
     let check = |n: usize, what: &str| {
         if n > MAX_AXIS_BINS {
@@ -1665,8 +1657,8 @@ pub fn parse_data_hist(infos: &[StreamerInfo], object: &[u8], origin: u64) -> Re
 // ===========================================================================
 
 impl DataSetData {
-    /// Sets the weights and, from the symmetric, low and high errors kept with them, their errors as
-    /// `RooDataSet::weightError(lo, hi, RooAbsData::SumW2)` gives them.
+    /// Store per-entry weights and derive low/high errors from symmetric/asymmetric error vectors
+    /// matching `RooDataSet::weightError(lo, hi, RooAbsData::SumW2)`.
     fn set_weights(
         &mut self,
         weights: Vec<f64>,
@@ -1696,8 +1688,7 @@ impl DataSetData {
         Ok(())
     }
 
-    /// Fills the columns and weights from the tree with the dataset's `entries`. `read` gives the values of one of
-    /// its branches, `None` when there is no such branch; `tree` names it in errors.
+    /// Populate dataset columns and weights from a backing tree of `entries` rows using `read(branch_name)`.
     fn fill(
         &mut self,
         entries: u64,
@@ -1739,7 +1730,7 @@ impl DataSetData {
     }
 }
 
-/// The values of a branch of a tree inside a `RooTreeDataStore`'s record, from the baskets kept in it.
+/// Decode values from a branch of an inline `TTree` stored inside a `RooTreeDataStore` record.
 fn inline_branch(branch: View, entries: usize) -> Result<Vec<f64>> {
     let name = branch.str("fName")?;
     let branch_error = |what: String| unsupported(format!("inline TTree branch {name}{what}"));
@@ -1822,7 +1813,7 @@ fn inline_branch(branch: View, entries: usize) -> Result<Vec<f64>> {
     }
     let mut out = crate::columns::values(kind, &bytes)?;
     if kind == Kind::Bool {
-        // Any byte but 0 is true.
+        // Treat any non-zero byte as true (1.0).
         out.iter_mut().for_each(|v| *v = v.min(1.0));
     }
     if out.len() != entries {
@@ -1834,8 +1825,7 @@ fn inline_branch(branch: View, entries: usize) -> Result<Vec<f64>> {
     Ok(out)
 }
 
-/// The observables of a `RooDataSet` without its weight variable (`_varsNoWgt`, or `_vars` in class versions without
-/// it), as columns still to be filled.
+/// Build empty observable columns for a `RooDataSet` from `_varsNoWgt` (or `_vars`), excluding `weight_variable`.
 fn data_set_columns(d: &View, weight_variable: Option<&str>) -> Result<Vec<DataColumn>> {
     let set = match d.object.get("_varsNoWgt").or_else(|| d.object.get("_vars")) {
         Some(Value::Object(set)) => d.with(set).labelled("RooDataSet schema"),
@@ -1873,8 +1863,8 @@ fn data_set_columns(d: &View, weight_variable: Option<&str>) -> Result<Vec<DataC
     Ok(columns)
 }
 
-/// The columns kept in a `RooVectorDataStore`, in its order: the reals, each with the symmetric, low and high errors
-/// of its values, then the categories. Of two of a kind with one name, the later takes the place of the earlier.
+/// Columns extracted from a `RooVectorDataStore` (reals with optional error triples, then categories).
+/// Duplicate columns of the same kind and name are overwritten by later entries.
 #[derive(Default)]
 struct StoredColumns {
     columns: Vec<Option<(DataColumn, [Vec<f64>; 3])>>,
@@ -1956,7 +1946,7 @@ impl StoredColumns {
     }
 }
 
-/// The columns in a list of a `RooVectorDataStore`, none when its class version has no such list.
+/// Iterate over column pointers in a `RooVectorDataStore` list member (empty if absent in this class version).
 fn columns_of<'a>(store: &View<'a>, list: &'a str) -> impl Iterator<Item = Result<View<'a>>> {
     let items = store.object.get_array(list).unwrap_or_default();
     store.each(items, list)
@@ -1967,7 +1957,7 @@ fn weight_variable(owner: &View) -> Result<Option<String>> {
     variable.map(|v| owner.copy(v.node_name())).transpose()
 }
 
-/// The name of the key of the tree ROOT 6 writes beside a `RooTreeDataStore` (`RooTreeDataStore::makeTreeName`).
+/// Compute ROOT 6's sibling tree key name for a `RooTreeDataStore` (`RooTreeDataStore::makeTreeName`).
 fn tree_key(store: &View) -> Result<String> {
     let (name, title) = (store.str("fName")?, store.str("fTitle")?);
     store.charge("RooTreeDataStore__".len() + name.len() + title.len())?;
@@ -1975,7 +1965,7 @@ fn tree_key(store: &View) -> Result<String> {
     Ok(format!("RooTreeDataStore_{name}_{title}"))
 }
 
-/// A `RooDataSet` and, when its entries are in a tree with a key of its own, the name of that key.
+/// Extract a `RooDataSet` and, when backed by an external `TTree` key, that tree's key name.
 fn data_set(d: View) -> Result<(DataSetData, Option<String>)> {
     let d = d.expect::<DataSetData>("RooDataSet", "RooDataSet")?;
     let mut data = DataSetData {
@@ -2023,7 +2013,7 @@ fn data_set(d: View) -> Result<(DataSetData, Option<String>)> {
         if let Some(sum) = store.get_f64("_sumWeight") {
             data.sum_entries = Some(sum);
         }
-        // The observables in the dataset's order, then what else the store has.
+        // Emit observables in dataset schema order first, followed by any extra columns in the store.
         data.columns = data_set_columns(&d, data.weight_variable.as_deref())?;
         for column in &mut data.columns {
             let is_category = matches!(column, DataColumn::Category { .. });
@@ -2174,7 +2164,7 @@ pub fn parse_formula_var(infos: &[StreamerInfo], object: &[u8], origin: u64) -> 
 // RooStats: ModelConfig, SamplingDistribution, HypoTestResult, HypoTestInverterResult
 // ===========================================================================
 
-/// A `ModelConfig`, with the members of the sets it names found in `named_sets`.
+/// Extract a `RooStats::ModelConfig`, resolving named-set references against `named_sets`.
 fn model_config(o: View, named_sets: &[NamedSet]) -> Result<ModelConfig> {
     let o = o.expect::<ModelConfig>("RooStats::ModelConfig", "RooStats::ModelConfig")?;
     let poi_set = o.optional_string("fPOIName")?;
@@ -2276,7 +2266,7 @@ fn hypo_test_inverter_result(o: View) -> Result<HypoTestInverterResult> {
     let mut upper_limit = o.float("fUpperLimit")?;
     let mut lower_limit = o.float("fLowerLimit")?;
 
-    // The range of the parameter of interest, when `SimpleInterval::fParameters` has it.
+    // Extract POI range from `SimpleInterval::fParameters` when available.
     let parameters = match o.object.get("fParameters") {
         Some(Value::Object(set)) => o.with(set).collection()?,
         _ => Vec::new(),
@@ -2323,7 +2313,7 @@ fn hypo_test_inverter_result(o: View) -> Result<HypoTestInverterResult> {
         o.get_i64("fInterpolOption") == Some(1),
         poi_bounds,
     );
-    // The limits are NaN in a result written before `UpperLimit()` or `LowerLimit()` was called.
+    // Limits remain NaN in files written before `UpperLimit()` or `LowerLimit()` was evaluated.
     if !points.is_empty() {
         if upper_limit.is_nan() {
             upper_limit = scan.observed_upper_limit();
@@ -2369,8 +2359,8 @@ pub fn parse_hypo_test_inverter_result(
 // RooWorkspace
 // ===========================================================================
 
-/// The entries of a data store: a `RooVectorDataStore`'s `_nEntries` (ROOT 5) or the length of its first column, a
-/// `RooTreeDataStore`'s tree's `fEntries`, the sum over a `RooCompositeDataStore`'s components.
+/// Return entry count of a data store (`_nEntries` or first column length for `RooVectorDataStore`,
+/// `fEntries` for inline `RooTreeDataStore`, or summed components for `RooCompositeDataStore`).
 fn store_entries(store: &View, depth: usize) -> Result<Option<u64>> {
     let unsigned = |n: i64| {
         u64::try_from(n).map_err(|_| unsupported(format!("{} with {n} entries", store.class)))
@@ -2421,7 +2411,7 @@ fn store_entries(store: &View, depth: usize) -> Result<Option<u64>> {
     }
 }
 
-/// What a workspace lists of a dataset.
+/// Extract summary metadata for a workspace dataset entry.
 fn dataset(d: View) -> Result<Dataset> {
     let d = d.labelled("RooWorkspace dataset");
     d.charge_n::<Dataset>(1)?;
@@ -2508,7 +2498,7 @@ fn hist_sum(d: &View) -> Result<Option<f64>> {
     Ok(counted.then(|| kahan_sum(weights)))
 }
 
-/// The set or snapshot `set`, whose name is the member `name` of `named`.
+/// Extract a named set or snapshot (`set`) using member `name` of `named` as its identifier.
 fn named_set(named: View, name: &str, set: View, is_snapshot: bool) -> Result<NamedSet> {
     let members = set.collection()?;
     named.charge_n::<NamedSet>(1)?;
@@ -2527,8 +2517,7 @@ fn named_set(named: View, name: &str, set: View, is_snapshot: bool) -> Result<Na
     })
 }
 
-/// A `RooWorkspace`, and for each of its `data_sets` with its entries in a tree of its own the dataset's place and
-/// the name of the tree's key.
+/// Extract a `RooWorkspace` together with `(data_set_index, external_tree_key)` pairs for external tree stores.
 fn workspace(w: View) -> Result<(Workspace, Vec<(usize, String)>)> {
     let mut nodes = Vec::new();
     let mut variables = Vec::new();
@@ -2561,7 +2550,7 @@ fn workspace(w: View) -> Result<(Workspace, Vec<(usize, String)>)> {
         if d.class == "RooDataHist" {
             data_hists.push(data_hist(d)?);
         } else if d.class == "RooDataSet" {
-            // The entries of a composite store are not read; the dataset is only listed.
+            // Skip entry extraction for composite stores (listed in `datasets` only).
             let store = d.pointee("RooAbsData::_dstore")?;
             let classes = ["RooVectorDataStore", "RooTreeDataStore"];
             if store.is_none_or(|store| classes.contains(&store.class.as_str())) {
@@ -2641,7 +2630,7 @@ pub fn parse_workspace(infos: &[StreamerInfo], object: &[u8], origin: u64) -> Re
 // RootFile accessors
 // ===========================================================================
 
-/// The path of `name` in the directory at `dir`, the file's own when empty.
+/// Join `dir` and `name`, returning `name` directly when `dir` is empty.
 fn beside(dir: &str, name: &str) -> String {
     if dir.is_empty() {
         name.to_owned()
@@ -2650,14 +2639,14 @@ fn beside(dir: &str, name: &str) -> String {
     }
 }
 
-/// `path` without outer slashes, and the directory it is in.
+/// Trim outer slashes from `path` and return `(trimmed_path, parent_dir)`.
 fn directory_of(path: &str) -> (&str, &str) {
     let path = path.trim_matches('/');
     (path, path.rsplit_once('/').map_or("", |(dir, _)| dir))
 }
 
 impl<S: ByteSource> RootFile<S> {
-    /// What `make` makes of the object behind `key`, of one of `classes`; an error names the key.
+    /// Read and decode a RooFit object behind `key` (verifying its class is in `classes`), tagging errors with the key.
     fn roofit<T>(
         &self,
         key: &Key,
@@ -2730,12 +2719,12 @@ impl<S: ByteSource> RootFile<S> {
         Ok(data)
     }
 
-    /// Fills a dataset from the tree with a key of its own that holds its entries.
+    /// Populate a `RooDataSet` from its external backing `TTree`.
     fn fill_from_tree(&self, data: &mut DataSetData, tree: &Tree) -> Result<()> {
         let entries = u64::try_from(tree.entries)
             .map_err(|_| unsupported(format!("tree {} of {} entries", tree.name, tree.entries)))?;
         let what = format!("RooTreeDataStore tree {}", tree.name);
-        // Reading a branch has its own bounds.
+        // Branch readers enforce their own allocation limits.
         let unlimited = Budget::new(usize::MAX);
         data.fill(entries, &what, &unlimited, |name| {
             let branch = tree.branch(name);
@@ -2816,8 +2805,7 @@ impl<S: ByteSource> RootFile<S> {
         self.workspace_in(&self.key_at(path)?, dir)
     }
 
-    /// The workspace behind `key`, with the entries and columns of its datasets' trees in the directory at `dir`,
-    /// as far as they are there.
+    /// Parse the workspace behind `key` and resolve external `RooTreeDataStore` trees in `dir` when present.
     fn workspace_in(&self, key: &Key, dir: &str) -> Result<Workspace> {
         let (mut w, trees) = self.roofit(key, &["RooWorkspace"], workspace)?;
         for d in w.datasets.iter_mut().chain(&mut w.embedded_datasets) {
@@ -2844,7 +2832,7 @@ impl<S: ByteSource> RootFile<S> {
     }
 }
 
-/// `None` when there is no such key.
+/// Convert `Err(Error::KeyNotFound(_))` into `Ok(None)`, propagating all other errors.
 fn if_there<T>(found: Result<T>) -> Result<Option<T>> {
     match found {
         Ok(found) => Ok(Some(found)),

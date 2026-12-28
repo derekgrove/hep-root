@@ -172,13 +172,13 @@ fn has_disallowed_url_chars(s: &str) -> bool {
     s.bytes().any(|b| b <= 0x20 || b == 0x7F || b == b'\\')
 }
 
-/// The authority of a URL as it was written: `rest` (all after `://`) up to the first `/`, `?`, or
-/// `#`. WHATWG parsing silently drops an empty `@` and a default port, so both are looked up here.
+/// Extract the raw authority segment from `rest` (after `://` up to `/`, `?`, or `#`).
+/// WHATWG URL parsing silently strips empty `@` userinfo and default ports, so inspect the raw text here.
 fn raw_authority(rest: &str) -> &str {
     rest.split(['/', '?', '#']).next().unwrap_or(rest)
 }
 
-/// `:port` if `parsed` has one that is not the scheme's default, or if `rest` spells the default out.
+/// Return `":port"` if `parsed` specifies a non-default port or if `rest` explicitly spells out the default port.
 fn written_port(parsed: &url::Url, rest: &str) -> String {
     let port = |p: u16| format!(":{p}");
     parsed.port().map(port).unwrap_or_else(|| {
@@ -208,7 +208,7 @@ fn has_userinfo(parsed: &url::Url) -> bool {
     !parsed.username().is_empty() || parsed.password().is_some()
 }
 
-/// Refuse a URL (`subject`, displayed as `shown`) that was found to embed credentials.
+/// Reject a URL (`subject`, displayed as `shown`) containing embedded userinfo credentials.
 fn refuse_userinfo(found: bool, subject: &str, shown: &str) -> Result<()> {
     if found {
         return Err(Error::Remote(format!(
@@ -248,8 +248,7 @@ impl Hop {
         Self::parse_endpoint(trimmed, "URL", ["URL", "URL"], &shown)
     }
 
-    /// Parse the `http(s)` URL `text`, called `subject` or a `noun` (when it cannot be parsed, and
-    /// when its port is `0`) and displayed as `shown` in errors.
+    /// Parse an `http(s)` URL `text`, formatting errors with `subject` / `noun` and sanitized display `shown`.
     fn parse_endpoint(text: &str, subject: &str, noun: [&str; 2], shown: &str) -> Result<Self> {
         let mut parsed = url::Url::parse(text)
             .map_err(|_| Error::Remote(format!("malformed {} '{shown}'", noun[0])))?;
@@ -272,7 +271,7 @@ impl Hop {
         if has_disallowed_url_chars(location) {
             return refuse("redirect Location contains disallowed characters");
         }
-        // What follows the slashes of a protocol-relative (`//...`) or schemed (`scheme://...`) location.
+        // Extract the portion after `//` for protocol-relative (`//...`) or schemed (`scheme://...`) locations.
         let rest = location.strip_prefix("//").or_else(|| {
             let (scheme, rest) = location.split_once("://")?;
             (!scheme.is_empty() && !scheme.contains(['/', '?', '#'])).then_some(rest)
@@ -539,7 +538,7 @@ fn is_strong_etag(etag: &str) -> bool {
     etag.len() >= 2 && etag.starts_with('"') && etag.ends_with('"')
 }
 
-/// What a storage door reports to identify the content it serves.
+/// Content-identity validators reported by a storage door (`ETag`, `Last-Modified`, Adler-32 digest).
 #[derive(Clone, Default)]
 struct Validators {
     adler32: Option<String>,
@@ -548,7 +547,7 @@ struct Validators {
 }
 
 impl Validators {
-    /// Read the validators of `resp`, skipping empty or malformed values.
+    /// Extract validators from `resp`, ignoring empty or malformed header values.
     fn of(resp: &ureq::Response) -> Self {
         Self {
             adler32: resp
@@ -560,7 +559,7 @@ impl Validators {
         }
     }
 
-    /// Fill in what is missing from `other`.
+    /// Populate any unset validator fields from `other`.
     fn or(self, other: Self) -> Self {
         Self {
             adler32: self.adler32.or(other.adler32),
@@ -676,8 +675,8 @@ fn normalize_and_validate_bearer_token(raw: &str, source: &str) -> Result<Secret
     )))
 }
 
-/// Read the bearer token file `path`, called `source` in errors. At a default location, where others
-/// may write too, it has to be the user's own ordinary file and may be absent or blank.
+/// Read a bearer token from `path` (`source` names it in errors). At default shared locations, require an
+/// owner-only regular file and treat missing or blank files as absent.
 fn read_bearer_token_file(
     path: &Path,
     default_location: bool,
@@ -1101,7 +1100,7 @@ fn build_agent(
         .build())
 }
 
-/// Identifies one version of the proxy file, to notice when it is renewed.
+/// File-metadata fingerprint used to detect VOMS proxy renewal on disk.
 #[derive(PartialEq, Eq)]
 struct ProxyStamp {
     path: String,
@@ -1129,13 +1128,13 @@ struct ProxyState {
 }
 
 impl ProxyState {
-    /// Load the proxy `creds` names, if usable, returning also why no agent could be built with it.
+    /// Load the proxy referenced by `creds` if usable, returning any agent-construction error alongside the state.
     fn load(
         creds: &voms_proxy::Credentials,
         roots: &rustls::RootCertStore,
         options: &RemoteOptions,
     ) -> (Self, Option<Error>) {
-        // Taken before reading, so that a renewal in the meantime is noticed the next time.
+        // Record the file fingerprint before reading so a concurrent renewal is detected on the next check.
         let stamp = creds.proxy.as_deref().and_then(proxy_stamp);
         let (status, loaded) = voms_proxy::examine(creds, voms_proxy::now());
         let built = loaded.map(|cert| build_agent(roots, Some(cert), options));
@@ -1162,7 +1161,7 @@ struct RemoteClientInner {
     options: RemoteOptions,
 }
 
-/// A URL resolved for a client: where to ask first, and how far to trust its redirects.
+/// Resolved storage-door entry point and redirect trust policy for a remote URL.
 #[derive(Clone)]
 struct Door {
     /// Sanitized original URL, naming the file in errors.
@@ -1179,15 +1178,15 @@ struct ProbeInfo {
     validators: Validators,
 }
 
-/// One request, as sent to each hop of a redirect chain.
+/// Request specification applied to each hop along a redirect chain.
 #[derive(Default)]
 struct Ask<'a> {
     method: &'a str,
-    /// The method after a `303 See Other`, which also drops the body.
+    /// HTTP method used after a `303 See Other` redirect (which also drops the request body).
     method_after_303: &'a str,
-    /// Protocol headers, sent to every hop.
+    /// Protocol headers sent on every hop.
     headers: &'a [(&'a str, &'a str)],
-    /// Headers of the caller, scoped by [`should_send_request_header`].
+    /// Caller-supplied headers gated by [`should_send_request_header`].
     caller_headers: &'a [(&'a str, &'a str)],
     body: Option<&'a str>,
     range_count: usize,
@@ -1196,7 +1195,7 @@ struct Ask<'a> {
 
 type HopResult = std::result::Result<(Target, ureq::Response), HopFailure>;
 
-/// Lock `mutex`; a panic while it was held is a bug worth stopping for.
+/// Acquire `mutex`, panicking if poisoned (poisoning indicates an internal invariant failure).
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().expect("mutex poisoned by an earlier panic")
 }
@@ -1313,7 +1312,7 @@ impl RemoteClient {
     }
 
     fn operation_deadline(&self) -> Option<Instant> {
-        // A timeout too long for the clock is no deadline.
+        // Treat timeouts that overflow `Instant` as no deadline rather than panicking.
         Instant::now().checked_add(self.inner.options.operation_timeout?)
     }
 
@@ -1484,7 +1483,7 @@ impl RemoteClient {
         });
     }
 
-    /// Report a failed request for the file `shown`; `retryable` overrides whether it may be repeated.
+    /// Emit a failure event for `shown`, overriding retryability with `retryable`.
     fn emit_hop_failure(
         &self,
         shown: &str,
@@ -1505,7 +1504,7 @@ impl RemoteClient {
         }
     }
 
-    /// Set the client's own headers as far as `trust` allows.
+    /// Attach client credentials and custom headers permitted by `trust`.
     fn apply_headers(
         &self,
         mut req: ureq::Request,
@@ -1513,7 +1512,7 @@ impl RemoteClient {
         switched_to_get: bool,
     ) -> ureq::Request {
         if let Some(token) = self.inner.bearer_token.as_ref().filter(|_| trust.bearer) {
-            // `concat` allocates once, so that wiping leaves no partial copy behind.
+            // Allocate once with `concat` so wiping the buffer leaves no partial secret copy behind.
             let auth = ["Bearer ", token.expose()].concat();
             req = req.set("Authorization", &auth);
             voms_proxy::wipe(&mut auth.into_bytes());
@@ -1571,8 +1570,7 @@ impl RemoteClient {
         })
     }
 
-    /// Send `ask` to `door` until it succeeds or fails for good, reporting the failures that are to
-    /// be `reported` to the observer.
+    /// Send `ask` to `door` with retries until success or permanent failure, emitting failures when `reported` is true.
     fn ask_door(
         &self,
         door: &Door,
@@ -1598,8 +1596,8 @@ impl RemoteClient {
         )
     }
 
-    /// Ask for the length and validators of a file with `HEAD`. With a fallback to a range request,
-    /// the answers that lead to it are not reported as failures.
+    /// Probe file length and validators via `HEAD`; when `fallback` allows falling back to a range GET,
+    /// intermediate `HEAD` rejections that trigger fallback are not emitted as failures.
     fn head_door(
         &self,
         door: &Door,
@@ -1708,7 +1706,7 @@ impl RemoteClient {
         })
     }
 
-    /// What is wrong with the local grid proxy, unless only its status message tells.
+    /// Map a local grid proxy status to a structured [`RemoteFailure`] variant, if applicable.
     fn proxy_problem(&self) -> Option<&'static str> {
         match lock(&self.inner.proxy_state).status.state {
             "none" => {
@@ -1719,7 +1717,7 @@ impl RemoteClient {
         }
     }
 
-    /// The error for a failed request for the file `shown`.
+    /// Classify a `ureq::Error` into `(RemoteFailure, Error)` for remote file `shown`.
     fn describe_failure(&self, shown: &str, fail: &HopFailure) -> Error {
         let what = match &fail.err {
             ureq::Error::Status(404 | 410, _) => {
@@ -1794,7 +1792,7 @@ struct HopTrust {
     require_https: bool,
 }
 
-/// Where to send a request, and what may be sent along.
+/// Request destination paired with the monotonic [`HopTrust`] level permitted for that hop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct Target {
     hop: Hop,
@@ -1872,7 +1870,7 @@ impl TrustScope {
     }
 }
 
-/// Why a redirect was refused; reported inside the `ureq::Error` of the request that met it.
+/// Reason a redirect was rejected, wrapped inside the resulting `ureq::Error`.
 #[derive(Debug)]
 enum RefusedRedirect {
     /// An HTTPS/DAVS/ROOT door redirected to this `http://` origin, which answered plain HTTP rather
@@ -1929,7 +1927,7 @@ fn spoke_plain_http(err: &ureq::Error) -> bool {
     matches!(err, ureq::Error::Transport(t) if grid_trust::tls_error(t) == Some(&not_tls))
 }
 
-/// Whether the server turned down the client certificate, rather than failing TLS some other way.
+/// Return whether a transport error indicates client-certificate rejection by the TLS peer.
 fn refuses_client_certificate(tls: &rustls::Error) -> bool {
     matches!(tls, rustls::Error::AlertReceived(alert) if grid_trust::refuses_certificate(*alert))
 }
@@ -1966,11 +1964,9 @@ fn is_body_header(name: &str) -> bool {
     )
 }
 
-/// Whether a caller's header goes to a hop. Body framing headers are dropped after a `303`. Without
-/// `trusted_headers`, only a strict allowlist of non-sensitive protocol framing headers is sent (e.g.
-/// WebDAV `PROPFIND` `Depth` and body `Content-Type` on `307`). Every other header (including
-/// `Authorization`, `Cookie`, `X-Auth-Token`, `X-API-Key`, `TransferHeaderAuthorization`, etc.) is
-/// treated as sensitive and stripped on untrusted hops.
+/// Decide whether caller header `name` may be sent on a hop. Drops body-framing headers after `303`.
+/// Without `trusted_headers`, allows only non-sensitive protocol framing headers (e.g. WebDAV `PROPFIND`
+/// `Depth` and `Content-Type` on `307`); strips all other headers (`Authorization`, `Cookie`, tokens, etc.).
 fn should_send_request_header(name: &str, trusted_headers: bool, switched_to_get: bool) -> bool {
     if is_body_header(name) {
         return !switched_to_get;
@@ -1994,12 +1990,12 @@ fn is_followed_redirect(code: u16) -> bool {
     matches!(code, 301 | 302 | 303 | 307 | 308)
 }
 
-/// Whether a door answered `HEAD` as one that serves only `GET` may.
+/// Return whether a `HEAD` error indicates a server that supports `GET` only (fallback-eligible).
 fn refuses_head(err: &ureq::Error) -> bool {
     matches!(err, ureq::Error::Status(400 | 403 | 405 | 501, _))
 }
 
-/// The file length given by `HTTP 416` with `Content-Range: bytes */<length>`.
+/// Extract total file length from an `HTTP 416` response carrying `Content-Range: bytes */<length>`.
 fn length_from_416(err: &ureq::Error) -> Option<u64> {
     match err {
         ureq::Error::Status(416, resp) => match content_range(resp)? {
@@ -2092,8 +2088,9 @@ fn describe_transport(failure: &ureq::Transport) -> String {
     parts.join(": ")
 }
 
-/// Request `start`, then up to [`MAX_REDIRECTS`] redirects of it. `send` gets each hop, what may be
-/// sent to it, and whether a `303` has switched to `GET`; it returns whether it presented the proxy.
+/// Execute `send` on `start` and follow up to [`MAX_REDIRECTS`] redirects, passing each hop,
+/// its monotonic [`HopTrust`], and whether a `303` switched the method to `GET`.
+/// `send` returns `(response, used_proxy)`.
 fn follow_redirects(
     start: &Target,
     scope: &TrustScope,
@@ -2177,7 +2174,7 @@ fn is_retryable_ureq(err: &ureq::Error, used_proxy: bool) -> bool {
 
 /// Convert civil date `(year, month 1..=12, day 1..=31)` to days since UNIX epoch (1970-01-01).
 fn civil_to_epoch_days(year: i64, month: u32, day: u32) -> Option<i64> {
-    // Four-digit years only, as in HTTP dates; a hostile year must not overflow what follows.
+    // Restrict to four-digit years per HTTP-date grammar so hostile years cannot overflow arithmetic below.
     if !(0..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
@@ -2313,7 +2310,7 @@ fn run_concurrent<T: Sync, R: Send>(
     out.into_iter().map(|(_, value)| value).collect()
 }
 
-/// Whether a failure is one that another replica may not have.
+/// Return whether `kind` is a transient or server-side failure eligible for replica failover.
 fn is_failover_eligible_failure(kind: &RemoteFailure) -> bool {
     matches!(
         kind,
@@ -2334,7 +2331,7 @@ struct StepError {
 
 type Step<T> = std::result::Result<T, StepError>;
 
-/// Why a multi-range request cannot be answered as asked.
+/// Reason a multi-range request was declined and requires fallback or step-down.
 enum Refusal {
     TooMany,
     TooWide,
@@ -2367,11 +2364,11 @@ fn chunk_by_bytes<T>(
     batches
 }
 
-/// Bytes of the file from an offset on.
+/// Contiguous file slice `(offset, bytes)`.
 type Span = (u64, Vec<u8>);
 
-/// Cut `ranges` out of `spans`, given `find` for the index of the span that covers a range. A span
-/// that is exactly one range is moved, not copied. Returns `None` if `find` does for any range.
+/// Extract each requested `(offset, len)` from `spans` using `find` to locate the covering span.
+/// Moves a span's buffer without copying when it matches a single range exactly; returns `None` if any range is uncovered.
 fn carve(
     mut spans: Vec<Span>,
     ranges: &[(u64, usize)],
@@ -2402,7 +2399,7 @@ fn carve(
     Some(out)
 }
 
-/// Complete `slots`, one per range, with `read` for those of `ranges` that have no bytes yet.
+/// Populate any `None` entries in `slots` by fetching their corresponding `ranges` via `read`.
 fn fill_missing(
     ranges: &[(u64, usize)],
     mut slots: Vec<Option<Vec<u8>>>,
@@ -2460,7 +2457,7 @@ impl BlockCache {
     }
 }
 
-/// The [`BlockCache`] of a [`RemoteFile`], with what is needed of it without locking.
+/// Thread-safe [`BlockCache`] wrapper caching immutable sizing parameters and atomic hit/miss counters outside the lock.
 struct FileCache {
     blocks: Mutex<BlockCache>,
     block_size: u64,
@@ -2481,13 +2478,13 @@ impl FileCache {
         }
     }
 
-    /// The first and last block holding the `len > 0` bytes at `offset`.
+    /// Inclusive `(first_block, last_block)` indices covering `len > 0` bytes starting at `offset`.
     fn blocks_of(&self, offset: u64, len: usize) -> (u64, u64) {
         let last = offset + len as u64 - 1;
         (offset / self.block_size, last / self.block_size)
     }
 
-    /// Fill `out` from consecutive `blocks`, of which the first holds `offset`.
+    /// Copy `out.len()` bytes starting at `offset` from contiguous cached `blocks`.
     fn copy_out<'a>(
         &self,
         blocks: impl IntoIterator<Item = &'a Arc<[u8]>>,
@@ -2505,13 +2502,13 @@ impl FileCache {
     }
 }
 
-/// The replica that is being read.
+/// State of the currently active replica URL.
 #[derive(Clone)]
 struct ActiveReplica {
     generation: u64,
     index: usize,
     door: Door,
-    /// Where the door last redirected to.
+    /// Last redirected disk-server target cached for direct range GETs.
     cached_target: Target,
     validators: Validators,
 }
@@ -2539,7 +2536,7 @@ pub struct RemoteFile {
     inner: Box<RemoteFileInner>,
 }
 
-/// The hop that answered a range request, for reporting what is wrong with its answer.
+/// Response validator and error-reporting context bound to the hop that answered a range request.
 struct Responder<'a> {
     file: &'a RemoteFile,
     active: &'a ActiveReplica,
@@ -2552,7 +2549,7 @@ impl Responder<'_> {
         self.file.record_failure(self.hop, kind, retryable, err)
     }
 
-    /// The bytes received are not those of the file that was opened.
+    /// Record and return an `Error::SourceChanged` failure when the remote file's content/metadata changed.
     fn changed(&self, what: impl Display) -> StepError {
         let err = Error::SourceChanged(format!("{}: {what}", self.active.door.shown));
         self.file
@@ -2567,7 +2564,7 @@ impl Responder<'_> {
         )
     }
 
-    /// Check a file length that `source` gives, if it gives one.
+    /// Verify an optional server-reported file length against the opened file length.
     fn check_len(&self, source: &str, reported: Option<u64>) -> Step<()> {
         let len = self.file.inner.len;
         match reported {
@@ -2578,7 +2575,7 @@ impl Responder<'_> {
         }
     }
 
-    /// Check the validators of `resp` against those the replica was opened with.
+    /// Verify `ETag` and `Last-Modified` response headers against the validators captured at open.
     fn check_validators(&self, resp: &ureq::Response) -> Step<()> {
         let opened = &self.active.validators;
         let (name, expected) = match (&opened.etag, &opened.last_modified) {
@@ -2594,7 +2591,7 @@ impl Responder<'_> {
         }
     }
 
-    /// Check that an `HTTP 206` holds exactly the `len` bytes at `offset`, asked for as `range`.
+    /// Verify an `HTTP 206` `Content-Range` header matches the requested `offset` and `len`.
     fn check_single_range(
         &self,
         resp: &ureq::Response,
@@ -2824,7 +2821,7 @@ impl RemoteFile {
         let replicas = self.inner.replica_urls.iter().enumerate();
         for (index, url) in replicas.skip(failed_index + 1) {
             self.check_deadline(deadline)?;
-            // An unreachable or missing replica leaves the next one in the list to try.
+            // Skip unreachable or missing replicas and continue trying the remaining list.
             let Ok((door, mut probe)) = self.inner.client.open_door(url, deadline) else {
                 continue;
             };
@@ -2949,7 +2946,7 @@ impl RemoteFile {
         answer
     }
 
-    /// Remember where `active` redirected to, unless there was a failover since.
+    /// Cache the redirected disk-server `target` for `active`, unless a replica failover intervened.
     fn cache_target(&self, active: &ActiveReplica, target: &Target) {
         let mut current = self.active();
         if current.generation == active.generation {
@@ -2957,7 +2954,7 @@ impl RemoteFile {
         }
     }
 
-    /// The file length `HTTP 416` reports, if it is not the one the file was opened with.
+    /// Return the total file length from an `HTTP 416` error if it differs from the opened file length.
     fn changed_len_from_416(&self, err: &ureq::Error) -> Option<u64> {
         length_from_416(err).filter(|&len| len != self.inner.len)
     }
@@ -2998,7 +2995,7 @@ impl RemoteFile {
         self.fail_step(kind, retryable, err)
     }
 
-    /// Fail a step with `err`, which was reported to the observer.
+    /// Record a step failure whose event has already been emitted to the observer.
     fn fail_step(&self, kind: RemoteFailure, retryable: bool, err: Error) -> StepError {
         let failover_eligible =
             !matches!(err, Error::SourceChanged(_)) && is_failover_eligible_failure(&kind);
@@ -3040,7 +3037,7 @@ impl RemoteFile {
             ));
         }
         responder.check_validators(&resp)?;
-        // Without its length, a full-file HTTP 200 must be seen to end where the opened file does.
+        // Without Content-Length, verify a full-file HTTP 200 ends at the opened file length (no trailing bytes).
         let mut check_end = false;
         if status == 206 {
             responder.check_single_range(&resp, offset, len, &range)?;
@@ -3125,7 +3122,7 @@ impl RemoteFile {
         Ok(())
     }
 
-    /// The bytes of a range all of which is cached.
+    /// Serve `[offset, offset + len)` directly from the block cache if every covering block is resident.
     fn try_read_range_from_cache(&self, offset: u64, len: usize) -> Option<Vec<u8>> {
         let cache = self.inner.cache.as_ref()?;
         if len == 0 {
@@ -3170,7 +3167,7 @@ impl RemoteFile {
         }
     }
 
-    /// Read `ranges` with one request.
+    /// Issue a single multi-range HTTP request for `ranges` (or a single-range GET if only one is non-empty).
     fn fetch_many_once(&self, ranges: &[(u64, usize)]) -> Fetched<Vec<Vec<u8>>> {
         let asked: Vec<_> = ranges.iter().copied().filter(|r| r.1 > 0).collect();
         let spans = match asked[..] {
@@ -3195,7 +3192,7 @@ impl RemoteFile {
         Ok(carve(spans, ranges, find).ok_or(Refusal::Unsupported))
     }
 
-    /// Ask for two or more `ranges` at once and return the spans of the file that were sent.
+    /// Issue a multi-range `Range` GET for two or more ranges and return the server-supplied byte spans.
     fn fetch_spans_once(&self, ranges: &[(u64, usize)]) -> Fetched<Vec<Span>> {
         let active = self.active().clone();
         let asked_bytes: u64 = ranges.iter().map(|&(_, len)| len as u64).sum();
@@ -3250,7 +3247,7 @@ impl RemoteFile {
         Ok(spans)
     }
 
-    /// Read the spans of a `multipart/byteranges` body.
+    /// Parse all byte spans from a `multipart/byteranges` response body.
     fn read_parts(
         &self,
         responder: &Responder,
@@ -3279,7 +3276,7 @@ impl RemoteFile {
         Ok(Ok(spans.collect()))
     }
 
-    /// Read an `HTTP 206` that answers several ranges with the one span around them.
+    /// Read a coalesced single-span `HTTP 206` response covering multiple requested ranges.
     fn read_coalesced(
         &self,
         responder: &Responder,
@@ -3351,7 +3348,7 @@ impl RemoteFile {
             Ok((at, bytes))
         });
         let spans = read.into_iter().collect::<Result<Vec<Span>>>()?;
-        // The spans are sorted, and each range lies in the last one that starts at or before it.
+        // Spans are sorted and disjoint, so each range lies in the last span starting at or before `at`.
         let find = |spans: &[Span], at: u64, _| spans.partition_point(|s| s.0 <= at).checked_sub(1);
         Ok(carve(spans, ranges, find).expect("every requested range lies inside a coalesced span"))
     }
@@ -3405,7 +3402,7 @@ impl RemoteFile {
     }
 }
 
-/// A multi-range read in progress. Ranges are handled by their index in `ranges`.
+/// State of an in-flight multi-range read; ranges are tracked by index into `ranges`.
 struct Batch<'a> {
     file: &'a RemoteFile,
     ranges: &'a [(u64, usize)],
@@ -3413,12 +3410,12 @@ struct Batch<'a> {
     read: Vec<Option<Vec<u8>>>,
 }
 
-/// What a round of multi-range requests left unread.
+/// Ranges remaining unread after a multi-range batch round.
 #[derive(Default)]
 struct Round {
-    /// Ranges of requests refused for having too many.
+    /// Range indices from batches rejected for exceeding server span limits.
     too_many: Vec<usize>,
-    /// The size of the largest such request.
+    /// Largest rejected batch size (used to pick the next step-down batch size).
     largest_refused: usize,
     too_wide: bool,
     unsupported: bool,
@@ -3430,7 +3427,7 @@ impl Batch<'_> {
         chunk_by_bytes(indices, max_count, max_bytes, |&i| self.ranges[i].1)
     }
 
-    /// Request each of `chunks`, concurrently.
+    /// Execute each batch in `chunks` concurrently up to `max_concurrency`.
     fn fetch(&mut self, chunks: &[&[usize]]) -> Result<Round> {
         let workers = self.file.options().max_concurrency;
         let answers = run_concurrent(chunks, workers, |indices| {
@@ -3457,8 +3454,8 @@ impl Batch<'_> {
         Ok(round)
     }
 
-    /// Ask for the ranges of requests with `too_many` in smaller ones, trying one before the rest, and
-    /// remember the size that works. Multi-range requests are given up if none does.
+    /// Retry `too_many` ranges in progressively smaller batches (probing one batch first to discover
+    /// an accepted batch size), falling back to single-range reads if no multi-range size succeeds.
     fn step_down(&mut self, mut refused: Round) -> Result<()> {
         let spans = &self.file.inner.spans;
         let mut too_wide = false;

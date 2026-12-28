@@ -1,5 +1,5 @@
-//! The `StreamerInfo` list of a file, kept entry by entry as bytes: it can be written behind a key of any length
-//! (class tags count from the start of the key) and merged with the list of another file, without loss.
+//! Per-entry raw `StreamerInfo` representation supporting lossless rebasing to any `TKey` header
+//! length (class tags are offset relative to key start) and deduplicated merging in `UPDATE` mode.
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
@@ -12,17 +12,17 @@ use crate::error::Result;
 /// ROOT 6.38.04 `StreamerInfo` covering all baseline v0.4.1 classes plus `TProfile3D`, `TEfficiency`,
 /// `TParameter<*>`, `TObjString`, `TBranchElement`, `TLeafElement`, and `ROOT::RNTuple`.
 pub(crate) const STREAMER_INFO_EXT: &[u8] = include_bytes!("streamer_info_ext.bin");
-/// The key length that both lists built into this crate count their class tags from.
+/// Key header length (`fKeylen`) used as the origin for class tags in the built-in `StreamerInfo` blobs.
 const BUILT_IN_ORIGIN: usize = 64;
 
-/// The version of a `TList` or `TObjArray`, and the bytes of its `TObject` and name.
+/// Parsed `TList` / `TObjArray` header: class version plus raw `TObject` and `fName` bytes.
 #[derive(Debug, Clone)]
 struct CollectionHead {
     version: u16,
     object_and_name: Vec<u8>,
 }
 
-/// The elements of one `TStreamerInfo`: the class and bytes of each, or `None` for a null pointer.
+/// Elements of one `TStreamerInfo`: `(class_name, raw_body)` or `None` for null pointers.
 #[derive(Debug, Clone)]
 struct Elements {
     head: CollectionHead,
@@ -63,21 +63,21 @@ fn normalize_long64(name: &str) -> String {
         .replace("long long", "Long64_t")
 }
 
-/// Reads a `StreamerInfo` list, holding every count and size against the bytes there are.
+/// Bounded parser for `StreamerInfo` `TList` payloads, validating all counts and spans against remaining bytes.
 struct Reader<'a> {
     c: Cursor<'a>,
     data: &'a [u8],
-    /// The class names seen, by the tag that later objects refer to them with.
+    /// Class names indexed by the back-reference tag used by subsequent objects.
     classes: HashMap<u32, String>,
 }
 
 impl<'a> Reader<'a> {
-    /// The bytes from `start` to the cursor.
+    /// Return the raw byte slice from `start` to the current cursor position.
     fn since(&self, start: usize) -> Vec<u8> {
         self.data[start..self.c.pos()].to_vec()
     }
 
-    /// The object pointer at the cursor: the object's class and where it ends, or `None` for a null pointer.
+    /// Parse an object pointer header, returning `(class_name, end_offset)` or `None` for a null pointer.
     fn pointer(&mut self) -> Result<Option<(String, usize)>> {
         let first = self.c.u32()?;
         if first == 0 {
@@ -112,14 +112,14 @@ impl<'a> Reader<'a> {
         Ok(Some((class, end)))
     }
 
-    /// The bytes of an object up to `end`.
+    /// Advance the cursor to `end` and return the consumed slice.
     fn body(&mut self, end: usize) -> Result<Vec<u8>> {
         let start = self.c.pos();
         self.c.seek(end)?;
         Ok(self.data[start..end].to_vec())
     }
 
-    /// Move on to where a block ends, which nothing in it may have run past.
+    /// Advance the cursor to block boundary `end`, rejecting any read that overran it.
     fn finish(&mut self, end: Option<usize>) -> Result<()> {
         match end {
             Some(end) if self.c.pos() > end => Err(self.c.error("runs past its byte count")),
@@ -128,8 +128,8 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// The start of a `TList` or `TObjArray` that ends by `limit`: where its byte count ends it, its version and name,
-    /// and its number of items, each of `item_size` bytes or more.
+    /// Parse a `TList` or `TObjArray` header bounded by `limit`, returning `(end, header, count)` after
+    /// verifying `count * item_size` fits in the remaining bytes.
     fn collection(
         &mut self,
         limit: usize,
@@ -156,7 +156,7 @@ impl<'a> Reader<'a> {
         }
     }
 
-    /// The option string that a `TList` of this version stores behind each item.
+    /// Parse the trailing per-item option string stored in `TList` version `version`.
     fn option(&mut self, list_version: u16) -> Result<Vec<u8>> {
         let len = match self.c.u8()? {
             255 if list_version == 5 => self.c.u32()? as usize,
@@ -270,7 +270,7 @@ impl<'a> Reader<'a> {
     }
 }
 
-/// Write a `TList` or `TObjArray` of `count` items that `body` writes.
+/// Write a `TList` or `TObjArray` header and `count` items emitted by `body`.
 fn put_collection(b: &mut Buf, head: &CollectionHead, count: usize, body: impl FnOnce(&mut Buf)) {
     b.versioned(head.version, |b| {
         b.bytes(&head.object_and_name).i32(count as i32);
@@ -299,7 +299,7 @@ impl RawStreamerList {
             .map_err(|e| WriteError::Invalid(format!("malformed StreamerInfo: {e}")))
     }
 
-    /// The list built into this crate: of the classes every file may hold, or the extended one.
+    /// Parse the built-in `StreamerInfo` list (baseline or extended).
     pub(crate) fn built_in(extended: bool) -> Self {
         Self::parse(built_in_bytes(extended), BUILT_IN_ORIGIN).expect("the built-in list is valid")
     }
@@ -395,7 +395,7 @@ fn built_in_bytes(extended: bool) -> &'static [u8] {
     }
 }
 
-/// The built-in list for a key of `key_len` bytes, borrowed when it needs no re-basing.
+/// Return the built-in `StreamerInfo` blob rebased to `key_len` (borrowing directly when `key_len == BUILT_IN_KEY_LEN`).
 pub(crate) fn built_in_list(extended: bool, key_len: usize) -> Cow<'static, [u8]> {
     if key_len == BUILT_IN_ORIGIN {
         Cow::Borrowed(built_in_bytes(extended))
@@ -404,7 +404,7 @@ pub(crate) fn built_in_list(extended: bool, key_len: usize) -> Cow<'static, [u8]
     }
 }
 
-/// The list that describes `ROOT::RNTuple` alone, for a key of `key_len` bytes.
+/// Return the minimal `ROOT::RNTuple`-only `StreamerInfo` blob rebased to `key_len`.
 pub(crate) fn rntuple_streamer_info(key_len: usize) -> Vec<u8> {
     let mut list = RawStreamerList::built_in(true);
     list.infos.retain(|info| info.class_name == "ROOT::RNTuple");

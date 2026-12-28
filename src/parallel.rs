@@ -54,20 +54,20 @@ pub(crate) fn effective_threads(setting: usize) -> usize {
     }
 }
 
-/// Items that several threads work on: each takes the next one until none is left or one has failed.
+/// Shared work queue processed concurrently by worker threads until drained or halted by an error/panic.
 struct Batch<T, U, E, F> {
     state: Mutex<BatchState<T, U, E>>,
-    /// Signalled when no thread is working on an item.
+    /// Signaled whenever `in_flight` drops to zero.
     idle: Condvar,
     work: F,
 }
 
 struct BatchState<T, U, E> {
     items: Enumerate<std::vec::IntoIter<T>>,
-    /// How many items are being worked on.
+    /// Number of items currently executing across worker threads.
     in_flight: usize,
     done: Vec<Option<U>>,
-    /// The error of the first item that failed, and its index.
+    /// Lowest-index error observed so far.
     error: Option<(usize, E)>,
     panic: Option<Box<dyn Any + Send>>,
 }
@@ -87,8 +87,9 @@ impl<T, U, E, F: Fn(usize, T) -> Result<U, E>> Batch<T, U, E, F> {
         }
     }
 
-    /// Work on items until there are no more to take. They are taken in order: when one has failed, all before it have
-    /// been taken and are worked on to their end, so that the first error is the same however many threads there are.
+    /// Pull and execute items in index order until exhausted or an error/panic occurs. Because items
+    /// are claimed in ascending index order, any earlier index is already in flight when a failure
+    /// happens, guaranteeing the lowest-index error wins regardless of thread scheduling.
     fn run(&self) {
         let mut state = lock(&self.state);
         while state.error.is_none() && state.panic.is_none() {
@@ -115,7 +116,7 @@ impl<T, U, E, F: Fn(usize, T) -> Result<U, E>> Batch<T, U, E, F> {
         }
     }
 
-    /// Wait for the items being worked on after `run`, and take the results; a panic of the work goes on here.
+    /// Wait for all in-flight items to complete and collect results, propagating any worker panic.
     fn finish(&self) -> Result<Vec<U>, E> {
         let mut state = lock(&self.state);
         while state.in_flight > 0 {
@@ -124,7 +125,7 @@ impl<T, U, E, F: Fn(usize, T) -> Result<U, E>> Batch<T, U, E, F> {
                 .wait(state)
                 .unwrap_or_else(PoisonError::into_inner);
         }
-        // A helper that only starts now finds nothing to do.
+        // Clear remaining items so any late-starting pool worker exits immediately.
         state.items = Vec::new().into_iter().enumerate();
         if let Some(panic) = state.panic.take() {
             drop(state);
@@ -144,7 +145,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// How many threads are to work on `items` of `total_bytes`; fewer than 2 for the calling thread alone.
+/// Number of threads to use for `items` totaling `total_bytes` (`<= 1` means run inline on the caller thread).
 fn threads_for(setting: usize, total_bytes: usize, items: usize) -> usize {
     if total_bytes < PARALLEL_MIN_BYTES {
         return 1;
@@ -282,7 +283,7 @@ where
         let batch = Arc::clone(&batch);
         Box::new(move || batch.run())
     });
-    // This thread works too: it gets everything done even if all threads of the pool are busy.
+    // Run on the calling thread too so work always completes even if all pool workers are busy.
     batch.run();
     batch.finish()
 }

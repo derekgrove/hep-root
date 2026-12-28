@@ -22,7 +22,7 @@ __all__ = ["main"]
 
 
 def _split_at_colon(spec: str) -> tuple[str, str] | None:
-    """The parts around the last colon that may separate a file from an object in it, if there is one.
+    """Split ``spec`` around its last valid file/object separator colon, returning ``None`` if absent.
 
     Ignores colons inside URL ``scheme://authority``, URL query strings, Windows drive letters
     (``C:\\...``), and the names of files that exist.
@@ -47,14 +47,14 @@ def _split_at_colon(spec: str) -> tuple[str, str] | None:
 
 
 def _colon_in_directory(file: str, key: str) -> bool:
-    """Whether the colon is part of a directory name, as in ``/dir:1/missing.root``, and not before ``dir/Events``."""
+    """Return whether the colon sits inside a directory name (e.g. ``/dir:1/missing.root``) rather than before a key."""
     if "://" in file or not ("/" in key or "\\" in key):
         return False
     return os.path.isdir(file) or (not os.path.isfile(file) and key.lower().endswith(".root"))
 
 
 def _split_open_spec(spec: str) -> tuple[str, str | None]:
-    """Split ``<file.root>:<object>`` for :func:`hep_root.open`; ``(spec, None)`` if it names no object."""
+    """Split ``<file.root>:<object>`` for :func:`hep_root.open`, returning ``(spec, None)`` if no object is specified."""
     parts = _split_at_colon(spec)
     if parts is None or not all(parts) or _colon_in_directory(*parts):
         return spec, None
@@ -67,7 +67,7 @@ def _split_spec(spec: str, *, require_key: bool) -> tuple[str, str | None]:
         raise ValueError("specification cannot be empty")
     parts = _split_at_colon(spec)
     if parts is not None:
-        # An optional object is the name of a single key, so that a colon before any `/` or `\\` is part of a directory.
+        # An optional object is a bare key name, so any colon preceding `/` or `\\` belongs to a directory path.
         in_directory = _colon_in_directory(*parts) if require_key else "/" in parts[1] or "\\" in parts[1]
         parts = None if in_directory else parts
     if parts is None:

@@ -51,7 +51,7 @@ pub struct NestedValues {
 /// Iterator over per-entry leaf index ranges (`Range<usize>`) for both flat and jagged [`Values`].
 #[derive(Debug, Clone)]
 pub struct EntryRanges<'a> {
-    /// The entries' counts still to come; `None` when each holds one value.
+    /// Remaining per-entry element counts, or `None` when every entry holds a single scalar value.
     counts: Option<std::slice::Iter<'a, usize>>,
     next: usize,
     flat_len: usize,
@@ -162,7 +162,7 @@ fn expect_kind(actual: Kind, expected: Kind, bytes: &[u8]) -> Result<()> {
     Ok(())
 }
 
-/// The flat values as each Rust type, the same for [`Values`] and [`NestedValues`].
+/// Generate flat typed extraction methods (`to_*_vec`) shared by [`Values`] and [`NestedValues`].
 macro_rules! flat_values_as {
     ($($name:ident: $kind:ident, $rust:ty, $read:expr;)*) => {
         impl Values {
@@ -195,7 +195,7 @@ flat_values_as! {
     to_f64_vec: F64, f64, f64::from_le_bytes;
 }
 
-/// Little-endian values of any type as `f64`.
+/// Widen little-endian numeric values of any [`Kind`] to `f64`.
 pub(crate) fn widened(kind: Kind, bytes: &[u8]) -> Vec<f64> {
     match kind {
         Kind::Bool => decode(bytes, |[byte]| f64::from(byte != 0)),
@@ -272,7 +272,7 @@ impl Values {
         }
     }
 
-    /// The values of each entry, of type `expected`.
+    /// Decode per-entry vectors of `expected` kind.
     fn jagged<const N: usize, T>(
         &self,
         expected: Kind,
@@ -424,7 +424,7 @@ pub(crate) fn swap_endian_in_place(bytes: &mut [u8], width: usize) {
     }
 }
 
-/// Refuse `first..last` unless it is a range within `0..entries`.
+/// Validate that `first..last` is a valid entry range within `0..entries`.
 pub(crate) fn check_range(first: i64, last: i64, entries: i64) -> Result<()> {
     let entry = if first < 0 || first > last {
         first
@@ -436,7 +436,7 @@ pub(crate) fn check_range(first: i64, last: i64, entries: i64) -> Result<()> {
     Err(Error::EntryOutOfRange { entry, entries })
 }
 
-/// An error in a basket of `branch`.
+/// Build a formatted [`Error::Format`] naming `branch` and `basket.key.seek_key`.
 fn basket_error(branch: &Branch, basket: &Basket, why: impl std::fmt::Display) -> Error {
     Error::format(
         basket.key.seek_key,
@@ -444,8 +444,8 @@ fn basket_error(branch: &Branch, basket: &Basket, why: impl std::fmt::Display) -
     )
 }
 
-/// Where each entry of a basket starts in its data, then where the last one ends: the bulk form of
-/// `Basket::entry_bounds`, with its checks, the whole offset table read once.
+/// Return byte offsets `[start_0, start_1, ..., end]` for every entry in `basket`.
+/// Bulk equivalent of [`Basket::entry_bounds`] that parses and validates the offset table once.
 fn entry_offsets(branch: &Branch, basket: &Basket) -> Result<Vec<usize>> {
     let at = basket.key.seek_key;
     let entries = usize::try_from(basket.nev_buf)
@@ -459,7 +459,7 @@ fn entry_offsets(branch: &Branch, basket: &Basket) -> Result<Vec<usize>> {
             ));
         }
         let size = border / entries.max(1);
-        // Entries of no bytes are refused, or a basket could claim any number of them.
+        // Reject zero-byte fixed-size entries so a corrupt basket cannot claim arbitrarily many entries.
         if size * entries != border || (size == 0 && entries > 0) {
             return Err(Error::format(
                 at,
@@ -491,7 +491,7 @@ fn entry_offsets(branch: &Branch, basket: &Basket) -> Result<Vec<usize>> {
     if entries == 0 {
         return Ok(vec![0]);
     }
-    // Counted from the start of the key; one before the data becomes a number past every end.
+    // Offsets are relative to the start of the TKey; values before key_len underflow into an out-of-bounds usize.
     let key_len = i64::from(basket.key.key_len);
     let mut offsets = Vec::with_capacity(entries + 1);
     offsets.extend(
@@ -574,7 +574,7 @@ fn select_baskets(branch: &Branch, first: i64, last: i64) -> Result<Vec<(&Branch
     select_baskets_with_monotonic(branch, monotonic, first, last)
 }
 
-/// Which of `basket`'s entries, numbered within it, are among `first..last`.
+/// Compute the local entry index range inside `basket` overlapping `first..last`.
 fn basket_slice(branch: &Branch, basket: &Basket, first: i64, last: i64) -> Result<Range<usize>> {
     let start = basket.first_entry;
     if basket.nev_buf < 0 {
@@ -598,7 +598,7 @@ fn basket_slice(branch: &Branch, basket: &Basket, first: i64, last: i64) -> Resu
     Ok((from - start) as usize..(to - start) as usize)
 }
 
-/// Check that the baskets of `branch` held all of entries `first..last`; `what` names what was read.
+/// Verify that the decoded baskets supplied all `last - first` entries for `branch`.
 fn require_entries(branch: &Branch, what: &str, read: usize, first: i64, last: i64) -> Result<()> {
     if read as i64 == last - first {
         return Ok(());
@@ -612,8 +612,8 @@ fn require_entries(branch: &Branch, what: &str, read: usize, first: i64, last: i
     })
 }
 
-/// The `wanted` baskets in order: each the one already `held`, or else read from the file, all of
-/// those at once and each once. Also which of `wanted` were read.
+/// Resolve `wanted` baskets in order: reuse any basket returned by `held`, and fetch all remaining
+/// distinct on-disk baskets in a single coalesced pass. Also returns the indices in `wanted` that were fetched.
 fn fetch_baskets<S: ByteSource>(
     file: &RootFile<S>,
     wanted: &[(&Branch, usize)],
@@ -636,12 +636,15 @@ fn fetch_baskets<S: ByteSource>(
             })),
         });
     }
-    let stored: Vec<(&Branch, usize)> = read.iter().map(|&i| wanted[i]).collect();
-    let stored: Vec<Arc<Basket>> = file
-        .read_stored_baskets(&stored)?
-        .into_iter()
-        .map(Arc::new)
-        .collect();
+    let stored: Vec<Arc<Basket>> = if read.is_empty() {
+        Vec::new()
+    } else {
+        let missing: Vec<(&Branch, usize)> = read.iter().map(|&i| wanted[i]).collect();
+        file.read_stored_baskets(&missing)?
+            .into_iter()
+            .map(Arc::new)
+            .collect()
+    };
     let baskets = slots
         .into_iter()
         .map(|slot| match slot {
@@ -721,28 +724,28 @@ pub(crate) fn for_each_entry_in_range<S: ByteSource>(
     require_entries(branch, &branch.name, read, first, last)
 }
 
-/// Entries `entries` of a basket whose every entry takes `stride` bytes, or `None` when it does not
-/// hold such entries.
+/// Return the raw byte slice for `entries` in a fixed-stride basket (`stride` bytes per entry),
+/// or `None` if the basket size does not match `nev_buf * stride`.
 fn fixed_entries(basket: &Basket, entries: Range<usize>, stride: usize) -> Option<&[u8]> {
     let held = usize::try_from(basket.nev_buf).ok()?.checked_mul(stride)?;
     (basket.border().ok()? == held)
         .then(|| &basket.data[entries.start * stride..entries.end * stride])
 }
 
-/// How the numbers of a branch are read.
+/// Decoding configuration for a numeric branch.
 #[derive(Clone, Copy)]
 struct Decoder {
     kind: Kind,
-    /// The encoding of `Float16_t` and `Double32_t` values.
+    /// Optional compressed-float encoding for `Float16_t` and `Double32_t` leaves.
     pack: Option<FloatPack>,
-    /// Each entry is one value, so that entries have no counts.
+    /// True when each entry holds exactly one scalar value (`Values::counts` is `None`).
     scalar: bool,
-    /// Each entry is a `std::vector` with its header.
+    /// True when each entry is an unsplit `std::vector` with a 10-byte collection header.
     vector: bool,
 }
 
 impl Decoder {
-    /// Refused as `columns::Kind::of` refuses a branch.
+    /// Construct a decoder for `branch`, returning `Error::Unsupported` if [`Kind::of`] rejects it.
     fn of<S: ByteSource>(file: &RootFile<S>, branch: &Branch) -> Result<Self> {
         let scalar = scalar(branch);
         Ok(Decoder {
@@ -753,7 +756,7 @@ impl Decoder {
         })
     }
 
-    /// Entries `first..last` of `branch` from the `baskets` holding them.
+    /// Decode entries `first..last` of `branch` from `baskets`.
     fn values(
         &self,
         branch: &Branch,
@@ -774,8 +777,7 @@ impl Decoder {
         Ok(values)
     }
 
-    /// Append `entries` (numbered within the basket) to `values`: the values of a run of entries lie
-    /// back to back, so all are copied and turned little-endian at once.
+    /// Append local `entries` from `basket` into `values`, copying and byte-swapping contiguous runs in bulk.
     fn take(
         &self,
         branch: &Branch,
@@ -1118,11 +1120,11 @@ impl<S: ByteSource> RootFile<S> {
 // ---------------------------------------------------------------------------
 // Cluster-aligned / fixed-size multi-branch batch iteration (tail-basket reuse)
 
-/// How many entries a batch holds.
+/// Batch sizing policy for [`BatchState`].
 pub(crate) enum BatchSize {
-    /// Whole clusters of at least this many entries.
+    /// Cluster-aligned batches containing at least this many entries.
     Clusters(i64),
-    /// This many entries (at least 1), and what is left in the last.
+    /// Fixed-size batches of this many entries (`>= 1`), with a shorter final batch if needed.
     Fixed(i64),
 }
 
@@ -1131,10 +1133,10 @@ enum Schedule {
     Fixed { next: i64, size: i64 },
 }
 
-/// One branch of a [`BatchState`].
+/// Per-branch tracking state within [`BatchState`].
 struct BatchColumn {
     monotonic: bool,
-    /// The last basket read, when later batches need more of its entries.
+    /// Retained tail basket when it straddles the current batch boundary into the next batch.
     tail: Option<Arc<Basket>>,
 }
 
@@ -1211,7 +1213,7 @@ impl BatchState {
         }
     }
 
-    /// The next batch and its entries; `None` after the last one or an error.
+    /// Read and return the next `(entry_range, columns)` batch, or `None` once exhausted or after an error.
     pub(crate) fn next_batch<S: ByteSource>(
         &mut self,
         file: &RootFile<S>,

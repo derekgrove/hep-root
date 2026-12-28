@@ -258,7 +258,7 @@ impl RNTuple {
         Some(chain)
     }
 
-    /// `chain` for each of `paths`.
+    /// Resolve each dotted field path in `paths` into its ancestor-to-leaf field ID chain.
     fn chains(&self, paths: &[&str]) -> Result<Vec<Vec<usize>>> {
         let chain = |path: &&str| {
             self.chain(path).ok_or_else(|| {
@@ -268,7 +268,7 @@ impl RNTuple {
         paths.iter().map(chain).collect()
     }
 
-    /// Refuses a range of entries that does not lie in the RNTuple.
+    /// Validate that `first..last` is a valid entry range within `0..self.entries`.
     fn check_entries(&self, first: u64, last: u64) -> Result<()> {
         if first <= last && last <= self.entries {
             return Ok(());
@@ -280,7 +280,7 @@ impl RNTuple {
         })
     }
 
-    /// Field `id` for an error message.
+    /// Format field `id` as a readable identifier for error messages.
     fn describe(&self, id: usize) -> String {
         format!("RNTuple {}, field {}", self.name, self.path(id))
     }
@@ -343,7 +343,7 @@ impl RNTuple {
                 uncompressed_bytes: pages.uncompressed,
             });
         }
-        // A field comes after its parent, so that from the last to the first each one's total is complete.
+        // Children appear after their parent, so iterating in reverse rolls up totals bottom-up.
         let mut with_subfields = own.clone();
         for field in self.fields.iter().rev() {
             if let Some(parent) = field.parent {
@@ -383,7 +383,7 @@ impl RNTuple {
     }
 }
 
-/// How many pages there are of something, and their bytes.
+/// Page count and compressed/uncompressed byte totals for a field or column.
 #[derive(Clone, Copy, Default)]
 struct PageTotals {
     pages: u64,
@@ -401,7 +401,7 @@ impl PageTotals {
     }
 }
 
-/// `uncompressed / compressed`, or 1 when empty.
+/// Compression ratio `uncompressed / compressed`, or `1.0` when empty.
 fn compression_ratio(uncompressed: u64, compressed: u64) -> f64 {
     if compressed == 0 {
         1.0
@@ -580,9 +580,8 @@ fn structure(code: u16) -> Structure {
 }
 
 impl RNTuple {
-    /// Adds a schema description (the header's, or the footer's extension) to the fields, columns and streamer infos
-    /// so far, and its alias columns `(physical column, field)` to `aliases`: field IDs and physical column IDs
-    /// continue from those before.
+    /// Append a schema description (from the header or footer extension) to `fields`, `columns`, and `streamers`,
+    /// recording alias columns `(physical_column, field)` in `aliases` with monotonically continuing IDs.
     fn add_schema(
         &mut self,
         schema: Schema,
@@ -758,7 +757,7 @@ fn attach_columns(
         f.columns.push(column);
     }
     for f in fields {
-        // Stable, so that the columns of a representation stay in the order of their indices.
+        // Preserve column index order within each representation via stable sort.
         f.columns.sort_by_key(|&c| columns[c].representation);
     }
     Ok(())
@@ -865,7 +864,7 @@ fn column_range(
 ) -> Result<ColumnRange> {
     let malformed = |why: String| Err(Error::format(at, format!("RNTuple {why}")));
     let id = column.id;
-    // A range without a first element is one of a suppressed column.
+    // A column range without a first element index marks a suppressed column.
     let suppressed = found
         .as_ref()
         .map_or(column.suppressed_until_first, |found| {
@@ -973,7 +972,7 @@ pub(crate) fn read_blobs<B: ByteSource + ?Sized>(
     let total_budget = file_size.saturating_mul(2);
     let (mut total_bytes, mut total_chunked_bytes) = (0u64, 0u64);
     let mut first_spans = Vec::with_capacity(blobs.len());
-    // For a blob of several chunks, how much of it the first one holds.
+    // Byte length stored in the first chunk of a multi-chunk blob.
     let mut heads: Vec<Option<usize>> = Vec::with_capacity(blobs.len());
     for &(offset, size) in blobs {
         let malformed = |why: String| Err(Error::format(offset, format!("{what}{why}")));
@@ -1094,7 +1093,7 @@ pub fn open_with_anchor<B: ByteSource + ?Sized>(
         .chain(page_lists.map(|list| (list.offset, list.size)))
         .collect();
     check_non_overlapping_envelopes(&envelopes, max, file_size)?;
-    // One page list at a time, so that the bytes of each are dropped before the next.
+    // Parse one page list at a time so each page-list buffer is freed before reading the next.
     for (g, group) in footer.groups.iter().enumerate() {
         let Locator { offset, size } = group.page_list;
         let raw = read_blobs(source, &[(offset, size)], max, "an RNTuple page list")?;
