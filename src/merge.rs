@@ -412,7 +412,7 @@ fn compression_from_header(fcompress: u32) -> Compression {
 ///
 /// When the `remote` Cargo feature is enabled, elements of `inputs` may be local paths or remote
 /// URLs (`root://`, `davs://`, `https://`, `http://`); all remote inputs share one
-/// [`crate::remote::RemoteClient`].
+/// `remote::RemoteClient`.
 pub fn merge_files<P: AsRef<Path>>(
     inputs: &[P],
     output: impl AsRef<Path>,

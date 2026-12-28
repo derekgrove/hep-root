@@ -897,7 +897,7 @@ pub fn chain_to_rntuple<S: ByteSource, W: Write + Seek>(
 /// existing file; refuses if `output` matches any local input).
 ///
 /// When the `remote` Cargo feature is enabled, elements of `inputs` may be local paths or remote
-/// URLs (`root://`, `davs://`, `https://`, `http://`), sharing one [`crate::remote::RemoteClient`].
+/// URLs (`root://`, `davs://`, `https://`, `http://`), sharing one `remote::RemoteClient`.
 pub fn chain_to_rntuple_file<P: AsRef<Path>>(
     inputs: &[P],
     tree_path: &str,
