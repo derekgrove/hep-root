@@ -45,6 +45,27 @@ pub struct Profile {
 }
 
 impl Profile {
+    /// A profile read, from its base, its bins, the stored sums of the profiled value, and that value's range.
+    pub(crate) fn from_parts(
+        mut histogram: Histogram,
+        bins: &crate::profile::ProfileBins,
+        value_sums: [f64; 2],
+        (min, max): (f64, f64),
+    ) -> Self {
+        histogram
+            .stats
+            .get_or_insert_with(Vec::new)
+            .extend(value_sums);
+        Profile {
+            histogram,
+            bin_entries: bins.bin_entries.clone(),
+            bin_sumw2: bins.bin_sumw2.clone(),
+            error_mode: bins.error_mode,
+            min,
+            max,
+        }
+    }
+
     fn of(histogram: Histogram) -> Self {
         let cells = histogram.contents.len();
         let mut histogram = histogram;
@@ -287,19 +308,12 @@ impl From<&crate::Profile> for Profile {
     /// a `TH1D`), with the six stored sums, and its bin entries, sums of squared weights, error mode and y range.
     /// Read back, it equals the profile read (`tests/write.rs` checks this on every profile of `objects.root`).
     fn from(p: &crate::Profile) -> Self {
-        let mut histogram = Histogram::from(&p.histogram);
-        let h = &p.histogram;
-        histogram.stats = Some(vec![
-            h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2, p.tsumwy, p.tsumwy2,
-        ]);
-        Profile {
-            histogram,
-            bin_entries: p.bins.bin_entries.clone(),
-            bin_sumw2: p.bins.bin_sumw2.clone(),
-            error_mode: p.bins.error_mode,
-            min: p.y_min,
-            max: p.y_max,
-        }
+        Profile::from_parts(
+            Histogram::from(&p.histogram),
+            &p.bins,
+            [p.tsumwy, p.tsumwy2],
+            (p.y_min, p.y_max),
+        )
     }
 }
 
@@ -307,20 +321,12 @@ impl From<&crate::Profile2D> for Profile {
     /// The profile as read, to write back: its base as [`Histogram`] carries it from a [`crate::Histogram2D`] (as
     /// a `TH2D`), with the nine stored sums, and its bin entries, sums of squared weights, error mode and z range.
     fn from(p: &crate::Profile2D) -> Self {
-        let mut histogram = Histogram::from(&p.histogram);
-        let h = &p.histogram;
-        histogram.stats = Some(vec![
-            h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2, h.tsumwy, h.tsumwy2, h.tsumwxy, p.tsumwz,
-            p.tsumwz2,
-        ]);
-        Profile {
-            histogram,
-            bin_entries: p.bins.bin_entries.clone(),
-            bin_sumw2: p.bins.bin_sumw2.clone(),
-            error_mode: p.bins.error_mode,
-            min: p.z_min,
-            max: p.z_max,
-        }
+        Profile::from_parts(
+            Histogram::from(&p.histogram),
+            &p.bins,
+            [p.tsumwz, p.tsumwz2],
+            (p.z_min, p.z_max),
+        )
     }
 }
 
@@ -328,19 +334,11 @@ impl From<&crate::Profile3D> for Profile {
     /// The profile as read, to write back: its base as [`Histogram`] carries it from a [`crate::Histogram3D`] (as
     /// a `TH3D`), with the thirteen stored sums, and its bin entries, sums of squared weights, error mode and t range.
     fn from(p: &crate::Profile3D) -> Self {
-        let mut histogram = Histogram::from(&p.histogram);
-        let h = &p.histogram;
-        histogram.stats = Some(vec![
-            h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2, h.tsumwy, h.tsumwy2, h.tsumwxy, h.tsumwz,
-            h.tsumwz2, h.tsumwxz, h.tsumwyz, p.tsumwt, p.tsumwt2,
-        ]);
-        Profile {
-            histogram,
-            bin_entries: p.bins.bin_entries.clone(),
-            bin_sumw2: p.bins.bin_sumw2.clone(),
-            error_mode: p.bins.error_mode,
-            min: p.t_min,
-            max: p.t_max,
-        }
+        Profile::from_parts(
+            Histogram::from(&p.histogram),
+            &p.bins,
+            [p.tsumwt, p.tsumwt2],
+            (p.t_min, p.t_max),
+        )
     }
 }

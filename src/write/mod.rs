@@ -38,14 +38,14 @@
 //! # Ok::<(), hep_root::write::WriteError>(())
 //! ```
 
-mod buf;
+pub(crate) mod buf;
 pub(crate) mod compress;
 mod graph;
 mod histogram;
-mod objects;
+pub(crate) mod objects;
 mod profile;
 mod streaming;
-mod tree;
+pub(crate) mod tree;
 mod update;
 
 use std::collections::HashSet;

@@ -458,13 +458,23 @@ pub fn is_tree(class: &str) -> bool {
 /// The tree behind `key` from its object bytes: a `TTree`, or a `TNtuple`/`TNtupleD`, whose object is a version
 /// header, then its TTree base, then `fNvar`.
 fn tree_from_object(key: &Key, object: &[u8], origin: u64) -> Result<Tree> {
-    if key.class_name == "TTree" {
-        return parse_tree(object, origin);
+    let (record, origin) = tree_record(&key.class_name, object, origin)?;
+    parse_tree(record, origin)
+}
+
+/// The TTree record in the object bytes of a tree of this class, and its origin.
+pub(crate) fn tree_record<'a>(
+    class: &str,
+    object: &'a [u8],
+    origin: u64,
+) -> Result<(&'a [u8], u64)> {
+    if class == "TTree" {
+        return Ok((object, origin));
     }
     let mut c = Cursor::new(object, origin);
     c.version()?;
     let at = c.pos();
-    parse_tree(&object[at..], origin + at as u64)
+    Ok((&object[at..], origin + at as u64))
 }
 
 /// Whether a key's class is an RNTuple (ROOT 6.34+ `ROOT::RNTuple`, earlier `ROOT::Experimental::RNTuple`).

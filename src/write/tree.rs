@@ -900,7 +900,7 @@ pub(crate) fn is_counter_kind(kind: Kind) -> bool {
     )
 }
 
-fn counter_value_at(col: &Column, row: usize) -> Option<Result<u64, i64>> {
+pub(crate) fn counter_value_at(col: &Column, row: usize) -> Option<Result<u64, i64>> {
     match col {
         Column::I8(v) => Some(u64::try_from(v[row]).map_err(|_| v[row] as i64)),
         Column::U8(v) => Some(Ok(v[row] as u64)),

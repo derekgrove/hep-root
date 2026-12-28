@@ -689,6 +689,11 @@ pub struct Histogram1D {
 }
 
 impl Histogram1D {
+    /// The stored sums, in the order `TH1::GetStats` returns them.
+    pub(crate) fn stored_stats(&self) -> Vec<f64> {
+        vec![self.tsumw, self.tsumw2, self.tsumwx, self.tsumwx2]
+    }
+
     /// The contents of the bins, without underflow and overflow.
     pub fn values(&self) -> &[f64] {
         &self.contents[1..=self.bins]
@@ -1014,6 +1019,19 @@ pub struct Histogram2D {
 }
 
 impl Histogram2D {
+    /// The stored sums, in the order `TH2::GetStats` returns them.
+    pub(crate) fn stored_stats(&self) -> Vec<f64> {
+        vec![
+            self.tsumw,
+            self.tsumw2,
+            self.tsumwx,
+            self.tsumwx2,
+            self.tsumwy,
+            self.tsumwy2,
+            self.tsumwxy,
+        ]
+    }
+
     /// The cell of x bin `ix` and y bin `iy` (0 to `bins + 1` on each axis): `ix + (nx + 2) * iy`.
     pub fn cell(&self, ix: usize, iy: usize) -> Option<usize> {
         let (nx, ny) = (
@@ -1201,6 +1219,23 @@ pub struct Histogram3D {
 }
 
 impl Histogram3D {
+    /// The stored sums, in the order `TH3::GetStats` returns them.
+    pub(crate) fn stored_stats(&self) -> Vec<f64> {
+        vec![
+            self.tsumw,
+            self.tsumw2,
+            self.tsumwx,
+            self.tsumwx2,
+            self.tsumwy,
+            self.tsumwy2,
+            self.tsumwxy,
+            self.tsumwz,
+            self.tsumwz2,
+            self.tsumwxz,
+            self.tsumwyz,
+        ]
+    }
+
     /// The cell of bins `(ix, iy, iz)` (0 to `bins + 1` on each axis): `ix + (nx + 2) * (iy + (ny + 2) * iz)`.
     pub fn cell(&self, ix: usize, iy: usize, iz: usize) -> Option<usize> {
         let (nx, ny, nz) = (
@@ -1675,6 +1710,15 @@ impl AnyHistogram {
             AnyHistogram::One(h) => [&h.x_axis, &h.y_axis, &h.z_axis],
             AnyHistogram::Two(h) => [&h.x_axis, &h.y_axis, &h.z_axis],
             AnyHistogram::Three(h) => [&h.x_axis, &h.y_axis, &h.z_axis],
+        }
+    }
+
+    /// The stored sums, in the order `GetStats` returns them.
+    pub(crate) fn stored_stats(&self) -> Vec<f64> {
+        match self {
+            AnyHistogram::One(h) => h.stored_stats(),
+            AnyHistogram::Two(h) => h.stored_stats(),
+            AnyHistogram::Three(h) => h.stored_stats(),
         }
     }
 }

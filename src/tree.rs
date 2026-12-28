@@ -1073,6 +1073,93 @@ impl BasketCache {
 struct Refs {
     classes: HashMap<u64, String>,
     leaves: HashMap<u64, Leaf>,
+    /// Filled when asked for.
+    extras: Option<TreeExtras>,
+}
+
+/// What a tree's record says beyond a [`Tree`]: what merging trees by their raw baskets needs.
+#[derive(Default)]
+pub(crate) struct TreeExtras {
+    pub saved_bytes: i64,
+    pub flushed_bytes: i64,
+    /// Whether a branch keeps its baskets in another file (`TBranch::fFileName`).
+    pub has_external_file: bool,
+    /// One for each branch of the tree, at any depth, a parent before its sub-branches.
+    pub branches: Vec<BranchExtras>,
+    /// The stored ranges of the integer leaves by name, those of counters written inside other leaves included.
+    pub leaf_ranges_by_name: HashMap<String, LeafRange>,
+}
+
+#[derive(Default)]
+pub(crate) struct BranchExtras {
+    /// `TBranchElement::fMaximum`.
+    pub element_max: Option<i32>,
+    /// The stored ranges of the branch's integer leaves, by their place in `fLeaves`.
+    pub leaf_ranges: HashMap<usize, LeafRange>,
+}
+
+/// `fMinimum` and `fMaximum` of an integer leaf.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct LeafRange {
+    pub unsigned: bool,
+    pub min: i128,
+    pub max: i128,
+}
+
+impl LeafRange {
+    /// The bytes of one value of an integer leaf class, `None` for the classes without a range of integers.
+    pub fn width(class: &str) -> Option<usize> {
+        match class {
+            "TLeafB" => Some(1),
+            "TLeafS" => Some(2),
+            "TLeafI" => Some(4),
+            "TLeafL" | "TLeafG" => Some(8),
+            _ => None,
+        }
+    }
+
+    /// Read the range that follows the `TLeaf` base of a leaf of this class; `None` (and nothing read) if it has none.
+    pub fn read(c: &mut Cursor, class: &str, unsigned: bool) -> Result<Option<Self>> {
+        let Some(width) = Self::width(class) else {
+            return Ok(None);
+        };
+        let mut value = || -> Result<i128> {
+            let mut bytes = [0u8; 8];
+            bytes[..width].copy_from_slice(c.bytes(width)?);
+            let shift = 64 - 8 * width as u32;
+            Ok(if unsigned {
+                i128::from(u64::from_be_bytes(bytes) >> shift)
+            } else {
+                i128::from(i64::from_be_bytes(bytes) >> shift)
+            })
+        };
+        Ok(Some(LeafRange {
+            unsigned,
+            min: value()?,
+            max: value()?,
+        }))
+    }
+
+    /// The range holding both; `None` for a signed and an unsigned one.
+    pub fn union(self, other: Self) -> Option<Self> {
+        (self.unsigned == other.unsigned).then_some(LeafRange {
+            unsigned: self.unsigned,
+            min: self.min.min(other.min),
+            max: self.max.max(other.max),
+        })
+    }
+}
+
+/// Widen the ranges in `into` by those in `from`.
+pub(crate) fn merge_leaf_ranges<K: Eq + std::hash::Hash>(
+    into: &mut HashMap<K, LeafRange>,
+    from: impl IntoIterator<Item = (K, LeafRange)>,
+) {
+    for (leaf, range) in from {
+        into.entry(leaf)
+            .and_modify(|merged| *merged = merged.union(range).unwrap_or(*merged))
+            .or_insert(range);
+    }
 }
 
 enum Element {
@@ -1239,6 +1326,11 @@ fn parse_branch(
             branch_version.version
         )));
     }
+    // Sub-branches come after it: this is the branch's place in depth-first order.
+    let extras_at = refs.extras.as_mut().map_or(0, |extras| {
+        extras.branches.push(BranchExtras::default());
+        extras.branches.len() - 1
+    });
     let (name, title) = c.tnamed()?;
     c.skip_versioned("TAttFill")?;
     let compress = c.i32()?;
@@ -1257,7 +1349,7 @@ fn parse_branch(
     let tot_bytes = c.i64()?;
     let zip_bytes = c.i64()?;
     let branches = parse_branch_array(c, refs, depth, unread)?;
-    let leaves = parse_leaf_array(c, refs)?;
+    let leaves = parse_leaf_array(c, refs, extras_at)?;
     let (mut embedded, kept_unread) =
         parse_basket_array(c, refs, write_basket.max(0) as usize, &name)?;
     if max_baskets < 0 {
@@ -1296,7 +1388,10 @@ fn parse_branch(
         next = next.saturating_add(i64::from(basket.nev_buf));
     }
     let embedded_baskets = embedded.into_iter().map(Arc::new).collect();
-    let _file_name = c.string()?;
+    let file_name = c.string()?;
+    if let Some(extras) = &mut refs.extras {
+        extras.has_external_file |= !file_name.is_empty();
+    }
     if let Some(branch_end) = branch_version.end {
         c.seek(branch_end)?;
     }
@@ -1312,14 +1407,19 @@ fn parse_branch(
         } else {
             c.i32()?
         };
-        let element_id = c.i32()?;
+        let (element_id, element_type, streamer_type) = (c.i32()?, c.i32()?, c.i32()?);
+        if let Some(extras) = &mut refs.extras {
+            if c.pos() + 4 <= end {
+                extras.branches[extras_at].element_max = Some(c.i32()?);
+            }
+        }
         (
             class_name,
             checksum,
             class_version,
             element_id,
-            c.i32()?,
-            c.i32()?,
+            element_type,
+            streamer_type,
         )
     } else {
         (String::new(), 0, 0, -1, 0, -1)
@@ -1364,15 +1464,15 @@ fn parse_branch(
 /// Parse the `TObjArray` of leaves: the class decides the value type; a
 /// `TLeafElement` carries its streamer type code after the `TLeaf` base. A
 /// leaf written earlier in the tree object comes as a reference to it.
-fn parse_leaf_array(c: &mut Cursor, refs: &mut Refs) -> Result<Vec<Leaf>> {
+fn parse_leaf_array(c: &mut Cursor, refs: &mut Refs, branch: usize) -> Result<Vec<Leaf>> {
     let header = c.version()?;
     c.tobject()?;
     let _name = c.string()?;
     let n = c.i32()?;
     let _lower_bound = c.i32()?;
     let mut out = Vec::new();
-    for _ in 0..n.max(0) {
-        if let Some(leaf) = read_leaf(c, refs, 0)? {
+    for slot in 0..n.max(0) as usize {
+        if let Some(leaf) = read_leaf(c, refs, Some((branch, slot)), 0)? {
             out.push(leaf);
         }
     }
@@ -1383,8 +1483,14 @@ fn parse_leaf_array(c: &mut Cursor, refs: &mut Refs) -> Result<Vec<Leaf>> {
 }
 
 /// One leaf object (or a reference to one already read) at the cursor; `None`
-/// for a null, an unknown reference or an object that is not a `TLeaf*`.
-fn read_leaf(c: &mut Cursor, refs: &mut Refs, depth: usize) -> Result<Option<Leaf>> {
+/// for a null, an unknown reference or an object that is not a `TLeaf*`. `place` is the branch and the slot of its
+/// `fLeaves` being read, `None` for the counter written inside another leaf.
+fn read_leaf(
+    c: &mut Cursor,
+    refs: &mut Refs,
+    place: Option<(usize, usize)>,
+    depth: usize,
+) -> Result<Option<Leaf>> {
     if depth > MAX_TREE_DEPTH {
         return Err(c.error(format!(
             "leaf counter chain nested deeper than {MAX_TREE_DEPTH} levels"
@@ -1399,25 +1505,35 @@ fn read_leaf(c: &mut Cursor, refs: &mut Refs, depth: usize) -> Result<Option<Lea
         c.seek(end)?;
         return Ok(None);
     }
-    let _leaf_version = c.version()?;
+    let leaf_version = c.version()?;
     let base = c.version()?;
     let (name, title) = c.tnamed()?;
     let len = c.i32()?;
     let _len_type = c.i32()?;
     let offset = c.i32()?;
-    let _is_range = c.u8()?;
+    let has_range = c.u8()? != 0;
     let unsigned = c.u8()? != 0;
     // fLeafCount: the counter leaf, written in full the first time and as a reference after that.
-    let counter_leaf = read_leaf(c, refs, depth + 1)?;
+    let counter_leaf = read_leaf(c, refs, None, depth + 1)?;
     let (count, leaf_count_at) = match counter_leaf {
         Some(counter) => (Some(counter.name), (counter.at != 0).then_some(counter.at)),
         None => (None, None),
     };
+    if let Some(base_end) = base.end {
+        c.seek(base_end)?;
+    }
+    if let Some(extras) = &mut refs.extras {
+        if has_range && leaf_version.version == 1 {
+            if let Some(range) = LeafRange::read(c, &class, unsigned)? {
+                if let Some((branch, slot)) = place {
+                    extras.branches[branch].leaf_ranges.insert(slot, range);
+                }
+                merge_leaf_ranges(&mut extras.leaf_ranges_by_name, [(name.clone(), range)]);
+            }
+        }
+    }
     let mut element_type = -1;
     if class == "TLeafElement" {
-        if let Some(base_end) = base.end {
-            c.seek(base_end)?;
-        }
         let _id = c.i32()?;
         element_type = c.i32()?;
     }
@@ -1558,8 +1674,21 @@ pub fn entries_from_start(start: &[u8]) -> Option<i64> {
 }
 
 pub fn parse_tree(object: &[u8], origin: u64) -> Result<Tree> {
+    parse_tree_record(object, origin, &mut Refs::default())
+}
+
+/// A tree, with what else its record says of it.
+pub(crate) fn parse_tree_with_extras(object: &[u8], origin: u64) -> Result<(Tree, TreeExtras)> {
+    let mut refs = Refs {
+        extras: Some(TreeExtras::default()),
+        ..Refs::default()
+    };
+    let tree = parse_tree_record(object, origin, &mut refs)?;
+    Ok((tree, refs.extras.unwrap_or_default()))
+}
+
+fn parse_tree_record(object: &[u8], origin: u64, refs: &mut Refs) -> Result<Tree> {
     let mut c = Cursor::new(object, origin);
-    let mut refs = Refs::default();
     let header = c.version()?;
     let version = header.version;
     if !(16..=20).contains(&version) {
@@ -1572,9 +1701,11 @@ pub fn parse_tree(object: &[u8], origin: u64) -> Result<Tree> {
     let entries = c.i64()?;
     let _tot_bytes = c.i64()?;
     let _zip_bytes = c.i64()?;
-    let _saved_bytes = c.i64()?;
-    if version >= 18 {
-        let _flushed_bytes = c.i64()?;
+    let saved_bytes = c.i64()?;
+    let flushed_bytes = if version >= 18 { c.i64()? } else { 0 };
+    if let Some(extras) = &mut refs.extras {
+        extras.saved_bytes = saved_bytes;
+        extras.flushed_bytes = flushed_bytes;
     }
     let _weight = c.f64()?;
     let _timer_interval = c.i32()?;
@@ -1614,7 +1745,7 @@ pub fn parse_tree(object: &[u8], origin: u64) -> Result<Tree> {
         c.skip_versioned("TIOFeatures")?;
     }
     let mut unread_branches = Vec::new();
-    let branches = parse_branch_array(&mut c, &mut refs, 0, &mut unread_branches)?;
+    let branches = parse_branch_array(&mut c, refs, 0, &mut unread_branches)?;
     Ok(Tree {
         name,
         title,

@@ -216,7 +216,7 @@ impl Efficiency {
     }
 }
 
-fn histogram_from_any(h: &AnyHistogram) -> Histogram {
+pub(crate) fn histogram_from_any(h: &AnyHistogram) -> Histogram {
     match h {
         AnyHistogram::One(h) => Histogram::from(h),
         AnyHistogram::Two(h) => Histogram::from(h),

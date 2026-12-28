@@ -605,7 +605,9 @@ struct CompiledSchema {
     has_optional: bool,
 }
 
-fn leaf_info(spec: &FieldSpec) -> Option<(Kind, bool, bool, ColumnType, ColumnType)> {
+/// For a field with one column of numbers: its kind, whether it is a `std::byte` or a `char`, and its split (default)
+/// and plain column types.
+pub(crate) fn leaf_info(spec: &FieldSpec) -> Option<(Kind, bool, bool, ColumnType, ColumnType)> {
     use ColumnType::*;
     Some(match spec {
         FieldSpec::Bool => (Kind::Bool, false, false, Bit, Bit),
@@ -1446,6 +1448,11 @@ impl<S: RBlobSink> RNTupleWriter<S> {
 
     pub(crate) fn entries(&self) -> u64 {
         self.current_cluster_first_entry + self.cluster_entries_written
+    }
+
+    /// The types of the physical columns, in column ID order.
+    pub(crate) fn column_types(&self) -> Vec<ColumnType> {
+        self.columns.iter().map(|c| c.spec.column_type).collect()
     }
 
     fn cluster_uncompressed_bytes(&self) -> u64 {

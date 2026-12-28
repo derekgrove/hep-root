@@ -872,7 +872,7 @@ impl From<&Histogram1D> for Histogram {
         w.contents = h.contents.clone();
         w.sumw2 = h.sumw2.clone();
         w.entries = Some(h.entries);
-        w.stats = Some(vec![h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2]);
+        w.stats = Some(h.stored_stats());
         w.bin_error_option = h.bin_error_option;
         w
     }
@@ -900,9 +900,7 @@ impl From<&Histogram2D> for Histogram {
         w.contents = h.contents.clone();
         w.sumw2 = h.sumw2.clone();
         w.entries = Some(h.entries);
-        w.stats = Some(vec![
-            h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2, h.tsumwy, h.tsumwy2, h.tsumwxy,
-        ]);
+        w.stats = Some(h.stored_stats());
         w.bin_error_option = h.bin_error_option;
         w
     }
@@ -934,11 +932,7 @@ impl From<&Histogram3D> for Histogram {
         w.contents = h.contents.clone();
         w.sumw2 = h.sumw2.clone();
         w.entries = Some(h.entries);
-        let s = [
-            h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2, h.tsumwy, h.tsumwy2, h.tsumwxy, h.tsumwz,
-            h.tsumwz2, h.tsumwxz, h.tsumwyz,
-        ];
-        w.stats = Some(s.to_vec());
+        w.stats = Some(h.stored_stats());
         w.bin_error_option = h.bin_error_option;
         w
     }
