@@ -21,73 +21,62 @@ from . import _hep_root as _ext  # type: ignore[attr-defined]
 __all__ = ["main"]
 
 
-def _is_windows_drive_split(left: str, right: str) -> bool:
-    return len(left) == 1 and left[0].isalpha() and right.startswith(("\\", "/"))
+def _split_at_colon(spec: str) -> tuple[str, str] | None:
+    """The parts around the last colon that may separate a file from an object in it, if there is one.
+
+    Ignores colons inside URL ``scheme://authority``, URL query strings, Windows drive letters
+    (``C:\\...``), and the names of files that exist.
+    """
+    start, stop = 0, len(spec)
+    scheme = spec.find("://")
+    if scheme != -1:
+        start = spec.find("/", scheme + 3)
+        if start == -1:
+            return None
+        query = spec.find("?", start)
+        stop = stop if query == -1 else query
+    elif os.path.exists(spec):
+        return None
+    colon = spec.rfind(":", start, stop)
+    if colon == -1:
+        return None
+    file, key = spec[:colon], spec[colon + 1 :]
+    if start == 0 and len(file) == 1 and file.isalpha() and key.startswith(("\\", "/")):
+        return None
+    return file, key
+
+
+def _colon_in_directory(file: str, key: str) -> bool:
+    """Whether the colon is part of a directory name, as in ``/dir:1/missing.root``, and not before ``dir/Events``."""
+    if "://" in file or not ("/" in key or "\\" in key):
+        return False
+    return os.path.isdir(file) or (not os.path.isfile(file) and key.lower().endswith(".root"))
+
+
+def _split_open_spec(spec: str) -> tuple[str, str | None]:
+    """Split ``<file.root>:<object>`` for :func:`hep_root.open`; ``(spec, None)`` if it names no object."""
+    parts = _split_at_colon(spec)
+    if parts is None or not all(parts) or _colon_in_directory(*parts):
+        return spec, None
+    return parts
 
 
 def _split_spec(spec: str, *, require_key: bool) -> tuple[str, str | None]:
-    """Split ``<file.root>:<object>`` (or optional ``<file.root>[:<object>]``).
-
-    Ignores colons inside URL ``scheme://authority``, URL query strings, Windows drive
-    letters (``C:\\...``), and directory path components (``/dir:1/file.root``).
-    """
+    """Split ``<file.root>:<object>`` (or optional ``<file.root>[:<object>]``)."""
     if not spec:
         raise ValueError("specification cannot be empty")
-
-    # For URLs (scheme://authority/path:tree), ignore colons inside `scheme://authority`
-    # and any `?query` suffix.
-    search_start = 0
-    search_end = len(spec)
-    scheme_pos = spec.find("://")
-    is_url = scheme_pos != -1
-    if is_url:
-        after_scheme = scheme_pos + 3
-        slash = spec.find("/", after_scheme)
-        if slash == -1:
-            if require_key:
-                raise ValueError(f"expected <file.root>:<path>, got {spec!r}")
-            return spec, None
-        search_start = slash
-        qpos = spec.find("?", search_start)
-        if qpos != -1:
-            search_end = qpos
-    elif os.path.exists(spec):
+    parts = _split_at_colon(spec)
+    if parts is not None:
+        # An optional object is the name of a single key, so that a colon before any `/` or `\\` is part of a directory.
+        in_directory = _colon_in_directory(*parts) if require_key else "/" in parts[1] or "\\" in parts[1]
+        parts = None if in_directory else parts
+    if parts is None:
         if require_key:
             raise ValueError(f"expected <file.root>:<path>, got {spec!r}")
         return spec, None
-
-    rel = spec[search_start:search_end].rfind(":")
-    idx = (search_start + rel) if rel != -1 else -1
-    if idx == -1:
-        if require_key:
-            raise ValueError(f"expected <file.root>:<path>, got {spec!r}")
-        return spec, None
-
-    file_part = spec[:idx]
-    key_part = spec[idx + 1 :]
-    if search_start == 0 and _is_windows_drive_split(file_part, key_part):
-        if require_key:
-            raise ValueError(f"expected <file.root>:<path>, got {spec!r}")
-        return spec, None
-
-    # A colon inside a directory component (e.g. `/tmp/dir:1/out.root`) has a path separator
-    # in the right-hand part. For optional output specs (`require_key=False`), RNTuple names
-    # are single key names, so any `/` or `\` in `key_part` means the colon belongs to a
-    # directory name. For `require_key=True`, detect directory colons when `key_part` ends
-    # with `.root` (or `file_part` is a directory) while still allowing `a.root:dir/Events`.
-    has_sep = "/" in key_part or "\\" in key_part
-    if has_sep:
-        if not require_key:
-            return spec, None
-        if not is_url and (
-            os.path.isdir(file_part)
-            or (not os.path.isfile(file_part) and key_part.lower().endswith(".root"))
-        ):
-            raise ValueError(f"expected <file.root>:<path>, got {spec!r}")
-
-    if not file_part or not key_part:
+    if not all(parts):
         raise ValueError(f"invalid <file.root>:<path> specification {spec!r}")
-    return file_part, key_part
+    return parts
 
 
 def _write_bytes(stream: Any, data: bytes) -> None:

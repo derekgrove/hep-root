@@ -30,6 +30,11 @@ except ImportError:
     ak = None
 
 try:
+    import pandas as pd
+except ImportError:
+    pd = None
+
+try:
     import polars as pl
 except ImportError:
     pl = None
@@ -210,12 +215,16 @@ class TestEfficiencyAndAnalysisObjects(unittest.TestCase):
         node["next"] = [node]
         for tag, convert in (("objects", hep_root._convert_tree_branch), ("streamed", hep_root._convert_rntuple_field)):
             for library in ("ak", "arrow"):
+                if (ak if library == "ak" else pa) is None:
+                    continue
                 with self.subTest(tag=tag, library=library):
                     self.assertEqual(convert((tag, plain), library).tolist()[0]["b"], [shared, shared])
                     with self.assertRaisesRegex(ValueError, "refer back to themselves"):
                         convert((tag, [node]), library)
             self.assertIs(convert((tag, [node]), "py")[0], node)
-            self.assertIs(convert((tag, [node]), "pd").iloc[0], node)
+            self.assertIs(convert((tag, [node]), "np")[0], node)
+            if pd is not None:
+                self.assertIs(convert((tag, [node]), "pd").iloc[0], node)
 
 
 class TestTreeReadingAndEcosystemInterop(unittest.TestCase):

@@ -132,12 +132,21 @@ fn run_cli<'py>(py: Python<'py>, args: Vec<String>) -> PyResult<(u8, Py<PyBytes>
 }
 
 #[pymodule(gil_used = true)]
-fn _hep_root(m: &Bound<'_, PyModule>) -> PyResult<()> {
-    m.add("__version__", env!("CARGO_PKG_VERSION"))?;
-    m.add_function(wrap_pyfunction!(classify, m)?)?;
-    m.add_function(wrap_pyfunction!(run_cli, m)?)?;
-    m.add_function(wrap_pyfunction!(convert::contains_itself, m)?)?;
-    read::register(m)?;
-    write::register(m)?;
-    Ok(())
+mod _hep_root {
+    #[pymodule_export]
+    #[allow(non_upper_case_globals)]
+    const __version__: &str = env!("CARGO_PKG_VERSION");
+
+    #[pymodule_export]
+    use super::convert::contains_itself;
+    #[pymodule_export]
+    use super::read::{
+        hist_errors_poisson, hist_find_bin, hist_integral_and_error, hist_mean_std, hist_project,
+        hist_rebin, proxy_status, resolve_url, PyBranchBatchIter, PyLazyTreeChain, PyRNTuple,
+        PyRNTupleChain, PyRootFile, PyTree, PyTreeChain,
+    };
+    #[pymodule_export]
+    use super::write::{merge_files, tree_to_rntuple_file, PyFileWriter, PyRNTupleWriter};
+    #[pymodule_export]
+    use super::{classify, run_cli};
 }
