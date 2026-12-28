@@ -841,7 +841,7 @@ fn read_other_branch_batch<S: ByteSource>(
             let mut offsets = Vec::with_capacity(expected_entries.min(65_536).saturating_add(1));
             let mut bytes = Vec::new();
             offsets.push(0u64);
-            crate::bulk::for_each_entry_in_range(file, branch, first, last, |raw| {
+            crate::bulk::for_each_entry_in_range(file, branch, first, last, |raw, _| {
                 let s = crate::strings::value(branch, raw)?;
                 bytes.extend_from_slice(s.as_bytes());
                 let next = u64::try_from(bytes.len()).map_err(|_| {
@@ -863,7 +863,7 @@ fn read_other_branch_batch<S: ByteSource>(
             vec_offsets.push(0u64);
             str_offsets.push(0u64);
             let mut total_strings = 0u64;
-            crate::bulk::for_each_entry_in_range(file, branch, first, last, |raw| {
+            crate::bulk::for_each_entry_in_range(file, branch, first, last, |raw, _| {
                 let strs = crate::strings::vector_values(branch, raw)?;
                 let count = u64::try_from(strs.len()).map_err(|_| {
                     Error::format(

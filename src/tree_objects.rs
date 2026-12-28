@@ -12,6 +12,7 @@
 //!   each entry holds the class's base classes and members directly without an outer version header,
 //!   described by `(branch.class_version, branch.checksum)`.
 
+use crate::bulk::for_each_entry_in_range;
 use crate::error::{Error, Result};
 use crate::file::RootFile;
 use crate::members::{
@@ -19,7 +20,7 @@ use crate::members::{
     parse_stl_container, parse_unsplit_members, StreamedObject, StreamerTable,
 };
 use crate::source::ByteSource;
-use crate::tree::{Basket, Branch};
+use crate::tree::Branch;
 
 fn is_unsplit_branch_element(branch: &Branch) -> bool {
     branch.kind == "TBranchElement"
@@ -112,89 +113,12 @@ fn decode_entry(
         ),
         BranchMode::StlContainer => parse_stl_container(table, &branch.class_name, bytes, origin),
     };
-    res.map_err(|e| match e {
-        Error::Format { offset, message } => Error::format(
-            offset,
-            format!("branch {} ({}): {message}", branch.name, branch.class_name),
-        ),
-        Error::Unsupported(message) => Error::Unsupported(format!(
-            "branch {} ({}): {message}",
+    res.map_err(|e| {
+        e.within(format_args!(
+            "branch {} ({})",
             branch.name, branch.class_name
-        )),
-        other => other,
+        ))
     })
-}
-
-/// Entry byte ranges `(start, end)` within `basket.data`, validated against `fLast` and `basket.data.len()`.
-fn basket_entry_bounds(branch: &Branch, basket: &Basket) -> Result<Vec<(usize, usize)>> {
-    let at = basket.key.seek_key;
-    let entries = usize::try_from(basket.nev_buf)
-        .map_err(|_| Error::format(at, format!("negative basket fNevBuf {}", basket.nev_buf)))?;
-    let key_len = basket.key.key_len as usize;
-    let border = usize::try_from(basket.last)
-        .ok()
-        .and_then(|last| last.checked_sub(key_len))
-        .ok_or_else(|| Error::format(at, "basket fLast precedes its key"))?;
-    if border > basket.data.len() {
-        return Err(Error::format(
-            at,
-            format!(
-                "basket fLast {} beyond {} data bytes",
-                basket.last,
-                basket.data.len()
-            ),
-        ));
-    }
-    if branch.entry_offset_len <= 0 {
-        let size = border / entries.max(1);
-        if size * entries.max(1) != border {
-            return Err(Error::format(
-                at,
-                format!(
-                    "fixed-size basket of {border} bytes is not divisible by {entries} entries"
-                ),
-            ));
-        }
-        return Ok((0..entries).map(|i| (i * size, (i + 1) * size)).collect());
-    }
-    let table_end = entries
-        .checked_mul(4)
-        .and_then(|n| n.checked_add(4))
-        .and_then(|n| border.checked_add(n))
-        .ok_or_else(|| Error::format(at, "basket entry offset table size overflows"))?;
-    let table = basket
-        .data
-        .get(border..table_end)
-        .ok_or_else(|| Error::format(at, "basket entry offset table is cut short"))?;
-    let n = i32::from_be_bytes(table[..4].try_into().unwrap());
-    if n < 0 || (n as usize) < entries {
-        return Err(Error::format(
-            at,
-            format!("entry offset table has {n} entries, basket holds {entries}"),
-        ));
-    }
-    let offset = |i: usize| {
-        i32::from_be_bytes(table[4 + i * 4..8 + i * 4].try_into().unwrap()) as i64 - key_len as i64
-    };
-    (0..entries)
-        .map(|i| {
-            let (start, end) = (
-                offset(i),
-                if i + 1 < entries {
-                    offset(i + 1)
-                } else {
-                    border as i64
-                },
-            );
-            if start < 0 || start > end || end > border as i64 {
-                return Err(Error::format(
-                    at,
-                    format!("entry offsets {start}..{end} outside basket data {border}"),
-                ));
-            }
-            Ok((start as usize, end as usize))
-        })
-        .collect()
 }
 
 impl<S: ByteSource> RootFile<S> {
@@ -211,17 +135,7 @@ impl<S: ByteSource> RootFile<S> {
         let basket = self.read_basket_cached(branch, index)?;
         let (start, end) = basket.entry_bounds(branch, entry)?;
         let origin = (basket.key.key_len as u64).saturating_add(start as u64);
-        let slice = basket.data.get(start..end).ok_or_else(|| {
-            Error::format(
-                basket.key.seek_key,
-                format!(
-                    "branch {}: entry slice {start}..{end} outside {} bytes",
-                    branch.name,
-                    basket.data.len()
-                ),
-            )
-        })?;
-        decode_entry(&table, branch, mode, slice, origin)
+        decode_entry(&table, branch, mode, &basket.data[start..end], origin)
     }
 
     /// Read entries `first..last` of an unsplit object branch or `std::vector<Object>` branch in
@@ -246,131 +160,11 @@ impl<S: ByteSource> RootFile<S> {
         last: i64,
     ) -> Result<Vec<StreamedObject>> {
         let mode = branch_mode(branch)?;
-        if first < 0 || first > last || last > branch.entries {
-            let entry = if first < 0 || first > last {
-                first
-            } else {
-                last
-            };
-            return Err(Error::EntryOutOfRange {
-                entry,
-                entries: branch.entries,
-            });
-        }
-        if first == last {
-            return Ok(Vec::new());
-        }
-        let baskets = branch.write_basket.max(0) as usize;
-        if branch.basket_entry.len() < baskets + 1 {
-            return Err(Error::format(
-                0,
-                format!(
-                    "branch {}: its basket table is shorter than its baskets",
-                    branch.name
-                ),
-            ));
-        }
-        let kept = branch
-            .embedded_baskets
-            .iter()
-            .filter(|b| b.nev_buf > 0)
-            .map(|b| {
-                (
-                    b.index,
-                    b.first_entry,
-                    b.first_entry.saturating_add(i64::from(b.nev_buf)),
-                )
-            });
-        let wanted: Vec<(&Branch, usize)> = (0..baskets)
-            .map(|i| (i, branch.basket_entry[i], branch.basket_entry[i + 1]))
-            .chain(kept)
-            .filter(|&(_, start, end)| start < last && end > first)
-            .map(|(i, _, _)| (branch, i))
-            .collect();
-
-        let expected = usize::try_from(last - first).map_err(|_| {
-            Error::Unsupported(format!(
-                "branch {}: invalid range {first}..{last}",
-                branch.name
-            ))
+        let mut out = Vec::new();
+        for_each_entry_in_range(self, branch, first, last, |bytes, origin| {
+            out.push(decode_entry(table, branch, mode, bytes, origin)?);
+            Ok(())
         })?;
-        let mut out = Vec::with_capacity(expected.min(1024));
-        for basket in self.read_baskets(&wanted)? {
-            let at = basket.key.seek_key;
-            let start = basket.first_entry;
-            let entries = i64::from(basket.nev_buf);
-            if entries < 0 {
-                return Err(Error::format(
-                    at,
-                    format!(
-                        "branch {}: basket has negative fNevBuf {entries}",
-                        branch.name
-                    ),
-                ));
-            }
-            let basket_end = start.checked_add(entries).ok_or_else(|| {
-                Error::format(
-                    at,
-                    format!(
-                        "branch {}: basket entry range starting at {start} overflows",
-                        branch.name
-                    ),
-                )
-            })?;
-            let lo = first.max(start);
-            let hi = last.min(basket_end);
-            if lo > hi {
-                return Err(Error::format(
-                    at,
-                    format!("branch {}: basket entry range {start}..{basket_end} does not overlap requested {first}..{last}", branch.name),
-                ));
-            }
-            let from = usize::try_from(lo - start)
-                .map_err(|_| Error::format(at, "basket local start index overflow"))?;
-            let to = usize::try_from(hi - start)
-                .map_err(|_| Error::format(at, "basket local end index overflow"))?;
-            let bounds = basket_entry_bounds(branch, &basket)?;
-            let selected = bounds.get(from..to).ok_or_else(|| {
-                Error::format(
-                    at,
-                    format!(
-                        "branch {}: basket entry range {from}..{to} outside {} entries",
-                        branch.name,
-                        bounds.len()
-                    ),
-                )
-            })?;
-            let key_len = basket.key.key_len as u64;
-            for &(s, e) in selected {
-                let slice = basket.data.get(s..e).ok_or_else(|| {
-                    Error::format(
-                        at,
-                        format!(
-                            "branch {}: entry slice {s}..{e} outside {} bytes",
-                            branch.name,
-                            basket.data.len()
-                        ),
-                    )
-                })?;
-                let origin = key_len.saturating_add(s as u64);
-                out.push(decode_entry(table, branch, mode, slice, origin)?);
-            }
-        }
-        if out.len() as i64 != last - first {
-            if let Some(why) = &branch.kept_unread {
-                return Err(Error::Unsupported(format!(
-                    "branch {}: entries {first} to {last}: {why}",
-                    branch.name
-                )));
-            }
-            return Err(Error::format(
-                0,
-                format!(
-                    "branch {}: its baskets do not hold entries {first} to {last}",
-                    branch.name
-                ),
-            ));
-        }
         Ok(out)
     }
 }

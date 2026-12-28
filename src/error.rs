@@ -38,4 +38,15 @@ impl Error {
             message: message.to_string(),
         }
     }
+
+    /// The same error, saying that it was met in `place` when it is about what the file holds.
+    pub(crate) fn within(self, place: impl fmt::Display) -> Self {
+        match self {
+            Error::Format { offset, message } => {
+                Error::format(offset, format_args!("{place}: {message}"))
+            }
+            Error::Unsupported(message) => Error::Unsupported(format!("{place}: {message}")),
+            other => other,
+        }
+    }
 }
