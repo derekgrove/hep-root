@@ -28,7 +28,7 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 
-use crate::columns::Kind;
+use crate::columns::{plain_leaf_kind, Kind};
 use crate::error::{Error, Result};
 use crate::file::{Key, RootFile};
 use crate::members::{
@@ -1762,20 +1762,9 @@ fn inline_branch(branch: View, entries: usize) -> Result<Vec<f64>> {
             " leaf {class} has non-scalar fLen {len}"
         )));
     }
-    let kind = match (class, leaf.get_bool("fIsUnsigned").unwrap_or(false)) {
-        ("TLeafO", _) => Kind::Bool,
-        ("TLeafB", false) => Kind::I8,
-        ("TLeafB", true) => Kind::U8,
-        ("TLeafS", false) => Kind::I16,
-        ("TLeafS", true) => Kind::U16,
-        ("TLeafI", false) => Kind::I32,
-        ("TLeafI", true) => Kind::U32,
-        ("TLeafL" | "TLeafG", false) => Kind::I64,
-        ("TLeafL" | "TLeafG", true) => Kind::U64,
-        ("TLeafF", _) => Kind::F32,
-        ("TLeafD", _) => Kind::F64,
-        _ => return Err(branch_error(format!(" leaf class {class}"))),
-    };
+    let unsigned = leaf.get_bool("fIsUnsigned").unwrap_or(false);
+    let kind = plain_leaf_kind(class, unsigned)
+        .ok_or_else(|| branch_error(format!(" leaf class {class}")))?;
     let width = kind.size();
 
     let mut bytes = Vec::new();
@@ -2685,12 +2674,8 @@ impl<S: ByteSource> RootFile<S> {
         }
         let table = self.streamer_table()?;
         let (object, origin) = self.read_object(key)?;
-        let named = |message| format!("{} {}: {message}", key.class_name, key.name);
-        read(&table, &key.class_name, &object, origin, make).map_err(|e| match e {
-            Error::Format { offset, message } => Error::format(offset, named(message)),
-            Error::Unsupported(message) => unsupported(named(message)),
-            other => other,
-        })
+        read(&table, &key.class_name, &object, origin, make)
+            .map_err(|e| e.within(format_args!("{} {}", key.class_name, key.name)))
     }
 
     /// The `RooFitResult` behind `key`. Reuses the file's cached `StreamerTable` across calls.

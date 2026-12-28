@@ -299,8 +299,8 @@ pub(crate) fn basic(name: &str) -> Option<Kind> {
 }
 
 /// The value type of a plain leaf class, stored as wide as [`Kind::size`].
-fn plain_leaf_kind(leaf: &Leaf) -> Option<Kind> {
-    Some(match (leaf.class.as_str(), leaf.unsigned) {
+pub(crate) fn plain_leaf_kind(class: &str, unsigned: bool) -> Option<Kind> {
+    Some(match (class, unsigned) {
         ("TLeafO", _) => Kind::Bool,
         ("TLeafB", false) => Kind::I8,
         ("TLeafB", true) => Kind::U8,
@@ -350,7 +350,10 @@ fn column(branch: &Branch) -> std::result::Result<(Kind, Layout), String> {
     let [leaf] = branch.leaves.as_slice() else {
         return Err(format!("{} leaves, expected one", branch.leaves.len()));
     };
-    let kind = match (plain_leaf_kind(leaf), leaf.class.as_str()) {
+    let kind = match (
+        plain_leaf_kind(&leaf.class, leaf.unsigned),
+        leaf.class.as_str(),
+    ) {
         (Some(kind), _) => kind,
         (None, "TLeafF16") => Kind::F32,
         (None, "TLeafD32") => Kind::F64,
@@ -406,7 +409,7 @@ pub struct LeafLayout {
 /// Basic fixed-width numeric [`Kind`] for a plain `TLeaf*` (excluding variable-width strings and
 /// packed floats whose wire width differs from `Kind::size()`).
 pub fn basic_leaf_kind(leaf: &Leaf) -> Result<Kind> {
-    plain_leaf_kind(leaf).ok_or_else(|| {
+    plain_leaf_kind(&leaf.class, leaf.unsigned).ok_or_else(|| {
         Error::Unsupported(format!(
             "leaf {}: class {} is not a fixed-width basic numeric leaf",
             leaf.name, leaf.class
@@ -459,7 +462,7 @@ pub fn fixed_leaf_layout(branch: &Branch, leaf: &Leaf) -> Result<LeafLayout> {
                 l.name, l.offset
             )));
         }
-        let kind = plain_leaf_kind(l).ok_or_else(|| {
+        let kind = plain_leaf_kind(&l.class, l.unsigned).ok_or_else(|| {
             refused(
                 branch,
                 format!(

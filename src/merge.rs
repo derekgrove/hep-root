@@ -31,7 +31,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use crate::bulk::Values;
-use crate::columns::{basic, vector_element, Kind};
+use crate::columns::{basic, plain_leaf_kind, vector_element, Kind};
 use crate::cursor::{Cursor, BYTE_COUNT_MASK, CLASS_MASK, MAP_OFFSET, NEW_CLASS_TAG};
 use crate::efficiency::Efficiency as ReadEfficiency;
 use crate::error::{Error, Result};
@@ -1658,24 +1658,12 @@ fn branch_to_spec(full_path: &str, branch: &Branch) -> Result<BranchSpec> {
             branch.kind
         )));
     }
-    let kind = match (leaf.class.as_str(), leaf.unsigned) {
-        ("TLeafO", _) => Kind::Bool,
-        ("TLeafB", false) => Kind::I8,
-        ("TLeafB", true) => Kind::U8,
-        ("TLeafS", false) => Kind::I16,
-        ("TLeafS", true) => Kind::U16,
-        ("TLeafI", false) => Kind::I32,
-        ("TLeafI", true) => Kind::U32,
-        ("TLeafG" | "TLeafL", false) => Kind::I64,
-        ("TLeafG" | "TLeafL", true) => Kind::U64,
-        ("TLeafF", _) => Kind::F32,
-        ("TLeafD", _) => Kind::F64,
-        (other, _) => {
-            return Err(unsupported(format!(
-                "branch {name:?} has unsupported leaf class {other} for merging"
-            )));
-        }
-    };
+    let kind = plain_leaf_kind(&leaf.class, leaf.unsigned).ok_or_else(|| {
+        unsupported(format!(
+            "branch {name:?} has unsupported leaf class {} for merging",
+            leaf.class
+        ))
+    })?;
     let kind = match (&leaf.count, leaf.len) {
         (Some(counter), 1) => BranchKind::CountedArray {
             kind,
