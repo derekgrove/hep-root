@@ -1,6 +1,8 @@
 //! A big-endian output buffer with ROOT's framing helpers: byte-counted version headers, `TObject`, `TNamed`,
 //! `TString` and `TArrayD`.
 
+use std::collections::HashMap;
+
 pub(crate) const BYTE_COUNT: u32 = 0x4000_0000;
 pub(crate) const CLASS_MASK: u32 = 0x8000_0000;
 pub(crate) const NEW_CLASS: u32 = 0xFFFF_FFFF;
@@ -98,71 +100,37 @@ impl Buf {
 /// tag after, counted from the start of the key (`origin`, the key's length) plus `kMapOffset` (2).
 pub(crate) struct Classes {
     origin: usize,
-    seen: Vec<(&'static str, u32)>,
+    seen: HashMap<String, u32>,
 }
 
 impl Classes {
     pub(crate) fn new(origin: usize) -> Self {
         Classes {
             origin,
-            seen: Vec::new(),
+            seen: HashMap::new(),
         }
+    }
+
+    /// The tag that refers to what starts at `at` in the record.
+    pub(crate) fn tag(&self, at: usize) -> u32 {
+        (self.origin + at + 2) as u32
     }
 
     /// An object of `class` behind a pointer: its byte count, its class tag, then what `body` writes.
     pub(crate) fn object(
         &mut self,
         b: &mut Buf,
-        class: &'static str,
+        class: &str,
         body: impl FnOnce(&mut Buf, &mut Classes),
     ) {
         let at = b.len();
         b.u32(0);
-        match self.seen.iter().find(|c| c.0 == class) {
-            Some(&(_, tag)) => {
+        match self.seen.get(class) {
+            Some(&tag) => {
                 b.u32(CLASS_MASK | tag);
             }
             None => {
-                self.seen.push((class, (self.origin + b.len() + 2) as u32));
-                b.u32(NEW_CLASS).bytes(class.as_bytes()).u8(0);
-            }
-        }
-        body(b, self);
-        b.close_count(at);
-    }
-}
-
-/// Dynamic-class-name counterpart to [`Classes`], used when re-encoding `StreamerInfo` `TList`s with arbitrary
-/// class names and key lengths.
-pub(crate) struct DynClasses {
-    origin: usize,
-    seen: std::collections::HashMap<String, u32>,
-}
-
-impl DynClasses {
-    pub(crate) fn new(origin: usize) -> Self {
-        DynClasses {
-            origin,
-            seen: std::collections::HashMap::new(),
-        }
-    }
-
-    /// An object of dynamic `class` behind a pointer: its byte count, its class tag, then what `body` writes.
-    pub(crate) fn object(
-        &mut self,
-        b: &mut Buf,
-        class: &str,
-        body: impl FnOnce(&mut Buf, &mut DynClasses),
-    ) {
-        let at = b.len();
-        b.u32(0);
-        match self.seen.get(class).copied() {
-            Some(tag) => {
-                b.u32(CLASS_MASK | tag);
-            }
-            None => {
-                let tag = (self.origin + b.len() + 2) as u32;
-                self.seen.insert(class.to_string(), tag);
+                self.seen.insert(class.to_string(), self.tag(b.len()));
                 b.u32(NEW_CLASS).bytes(class.as_bytes()).u8(0);
             }
         }

@@ -7,6 +7,7 @@
 //! keeps in `TAxis::fLabels`.
 
 use super::buf::{Buf, Classes, MUST_CLEANUP};
+use super::record::{Label, StoredObject};
 use super::{check_key, check_name, WriteError, MAX_OBJECT_SIZE};
 use crate::histogram::{BinErrorOption, Histogram1D, Histogram2D, Histogram3D};
 
@@ -530,10 +531,6 @@ impl Histogram {
         }
     }
 
-    pub(crate) fn check(&self) -> Result<(), WriteError> {
-        self.check_as(self.class.name(), [4, 7, 11][self.class.dimension() - 1])
-    }
-
     /// `check`, for a histogram written as `class` (a profile's base is written as the profile), whose `stats`
     /// hold `sums` values when given.
     pub(crate) fn check_as(&self, class: &str, sums: usize) -> Result<(), WriteError> {
@@ -683,16 +680,6 @@ impl Histogram {
             )));
         }
         Ok(())
-    }
-
-    /// The object record (what follows the key header); `keylen` is the length of its key, from whose start the
-    /// class tags of the label lists count.
-    pub(crate) fn record(&self, keylen: usize) -> Vec<u8> {
-        let (entries, s) = self.statistics();
-        let mut classes = Classes::new(keylen);
-        let mut b = Buf::default();
-        self.write(&mut b, &mut classes, entries, &s);
-        b.0
     }
 
     /// The histogram's class record with these statistics (the first 4, 7 or 11 of `s` are written).
@@ -935,5 +922,54 @@ impl From<&Histogram3D> for Histogram {
         w.stats = Some(h.stored_stats());
         w.bin_error_option = h.bin_error_option;
         w
+    }
+}
+
+impl StoredObject for Histogram {
+    fn what(&self) -> &'static str {
+        "histogram"
+    }
+
+    fn label(&self) -> Label<'_> {
+        Label {
+            class: self.class.name(),
+            name: &self.name,
+            title: &self.title,
+        }
+    }
+
+    fn check(&self) -> Result<(), WriteError> {
+        self.check_as(self.class.name(), [4, 7, 11][self.class.dimension() - 1])
+    }
+
+    fn record(&self, key_len: usize) -> Vec<u8> {
+        let (entries, s) = self.statistics();
+        let mut b = Buf::default();
+        self.write(&mut b, &mut Classes::new(key_len), entries, &s);
+        b.0
+    }
+
+    fn classes(&self) -> Vec<(&'static str, i32)> {
+        let mut classes = vec![
+            (self.class.name(), self.class.version() as i32),
+            ("TH1", 8),
+            ("TAxis", 10),
+            ("TAttAxis", 4),
+            ("TAttLine", 2),
+            ("TAttFill", 2),
+            ("TAttMarker", 3),
+            ("TNamed", 1),
+            ("TObject", 1),
+            ("TList", 5),
+        ];
+        match self.class.dimension() {
+            2 => classes.push(("TH2", 5)),
+            3 => classes.extend([("TH3", 6), ("TAtt3D", 1)]),
+            _ => {}
+        }
+        if self.labels.iter().any(|labels| !labels.is_empty()) {
+            classes.extend([("THashList", 0), ("TObjString", 1)]);
+        }
+        classes
     }
 }

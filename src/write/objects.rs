@@ -1,8 +1,9 @@
 //! Additional ROOT object writers: `TEfficiency` (version 2), `TParameter<T>` (version 2), `TObjString`
 //! (version 1), and `TNamed` (version 1), streamed as ROOT 6.38 writes them.
 
-use super::buf::{Buf, Classes, MUST_CLEANUP};
+use super::buf::{string_len, Buf, Classes, MUST_CLEANUP};
 use super::histogram::Histogram;
+use super::record::{Label, StoredObject};
 use super::{check_key, check_name, WriteError, MAX_OBJECT_SIZE};
 use crate::cursor::STREAMED_MEMBER_WISE;
 use crate::efficiency::EfficiencyStatistic;
@@ -15,7 +16,7 @@ const PAIR_DOUBLE_CHECKSUM: u32 = 0x00d7_bed2;
 /// `TParameter::kIsConst` (`BIT(21)`), set by `TParameter<T>(name, val)`.
 const PARAMETER_IS_CONST: u32 = 1 << 21;
 /// The title `TObjString::GetTitle()` returns and ROOT writes in a `TObjString` key.
-pub(crate) const OBJ_STRING_TITLE: &str = "Collectable string class";
+const OBJ_STRING_TITLE: &str = "Collectable string class";
 
 /// A `TEfficiency` to write: passed and total histograms (1D, 2D or 3D, with matching binning), statistical
 /// interval option, confidence level, Beta priors and flags.
@@ -81,8 +82,22 @@ impl Efficiency {
             uses_bin_prior: false,
         }
     }
+}
 
-    pub(crate) fn check(&self) -> Result<(), WriteError> {
+impl StoredObject for Efficiency {
+    fn what(&self) -> &'static str {
+        "efficiency"
+    }
+
+    fn label(&self) -> Label<'_> {
+        Label {
+            class: "TEfficiency",
+            name: &self.name,
+            title: &self.title,
+        }
+    }
+
+    fn check(&self) -> Result<(), WriteError> {
         let what = format!("efficiency {:?}", self.name);
         check_name(&self.name, "efficiency")?;
         check_key("TEfficiency", &self.name, &self.title)?;
@@ -122,43 +137,28 @@ impl Efficiency {
                 self.beta_bin_parameters.len()
             )));
         }
-        let est = self.estimated_size();
-        if est > MAX_OBJECT_SIZE as u64 {
-            return Err(WriteError::Invalid(format!("{what}: its record would take about {est} bytes; an object holds at most {MAX_OBJECT_SIZE}")));
+        let hist_bytes = |h: &Histogram| {
+            h.contents.len() as u64 * h.class.width() as u64 + h.sumw2.len() as u64 * 8
+        };
+        let size = hist_bytes(&self.passed)
+            + hist_bytes(&self.total)
+            + self.beta_bin_parameters.len() as u64 * 16
+            + 2048;
+        if size > MAX_OBJECT_SIZE as u64 {
+            return Err(WriteError::Invalid(format!("{what}: its record would take about {size} bytes; an object holds at most {MAX_OBJECT_SIZE}")));
         }
         Ok(())
     }
 
-    pub(crate) fn estimated_size(&self) -> u64 {
-        let hist_bytes = |h: &Histogram| {
-            h.contents.len() as u64 * h.class.width() as u64 + h.sumw2.len() as u64 * 8
-        };
-        hist_bytes(&self.passed)
-            + hist_bytes(&self.total)
-            + self.beta_bin_parameters.len() as u64 * 16
-            + 2048
-    }
-
-    /// The `TEfficiency` record (version 2); `keylen` is the length of its key, from whose start class tags count.
-    pub(crate) fn record(&self, keylen: usize) -> Vec<u8> {
-        let mut classes = Classes::new(keylen);
+    fn record(&self, key_len: usize) -> Vec<u8> {
+        let mut classes = Classes::new(key_len);
         let mut b = Buf::default();
-        let mut bits = MUST_CLEANUP;
-        if self.is_bayesian {
-            bits |= 1 << 14;
-        }
-        if self.posterior_mode {
-            bits |= 1 << 15;
-        }
-        if self.shortest_interval {
-            bits |= 1 << 16;
-        }
-        if self.uses_bin_prior {
-            bits |= 1 << 17;
-        }
-        if self.uses_weights {
-            bits |= 1 << 18;
-        }
+        let bits = MUST_CLEANUP
+            | (self.is_bayesian as u32) << 14
+            | (self.posterior_mode as u32) << 15
+            | (self.shortest_interval as u32) << 16
+            | (self.uses_bin_prior as u32) << 17
+            | (self.uses_weights as u32) << 18;
         let stat_code = match self.statistic {
             EfficiencyStatistic::ClopperPearson => 0,
             EfficiencyStatistic::Normal => 1,
@@ -213,6 +213,17 @@ impl Efficiency {
             b.f64(self.weight);
         });
         b.0
+    }
+
+    fn classes(&self) -> Vec<(&'static str, i32)> {
+        let mut classes = self.passed.classes();
+        classes.extend(self.total.classes());
+        classes.push(("TEfficiency", 2));
+        classes
+    }
+
+    fn needs_extended_streamer_info(&self) -> bool {
+        true
     }
 }
 
@@ -330,37 +341,47 @@ impl Parameter {
     pub fn class_name(&self) -> &'static str {
         self.value.class_name()
     }
+}
 
-    pub(crate) fn check(&self) -> Result<(), WriteError> {
-        check_name(&self.name, "parameter")?;
-        check_key(self.class_name(), &self.name, "")?;
-        Ok(())
+impl StoredObject for Parameter {
+    fn what(&self) -> &'static str {
+        "parameter"
     }
 
-    /// The `TParameter<T>` record (version 2).
-    pub(crate) fn record(&self) -> Vec<u8> {
+    fn label(&self) -> Label<'_> {
+        Label {
+            class: self.class_name(),
+            name: &self.name,
+            title: "",
+        }
+    }
+
+    fn check(&self) -> Result<(), WriteError> {
+        check_name(&self.name, "parameter")?;
+        check_key(self.class_name(), &self.name, "")
+    }
+
+    fn record(&self, _key_len: usize) -> Vec<u8> {
         let mut b = Buf::default();
         b.versioned(2, |b| {
             b.tobject(self.bits).string(&self.name);
             match self.value {
-                ParameterValue::Bool(v) => {
-                    b.u8(v as u8);
-                }
-                ParameterValue::I32(v) => {
-                    b.i32(v);
-                }
-                ParameterValue::I64(v) => {
-                    b.i64(v);
-                }
-                ParameterValue::F32(v) => {
-                    b.f32(v);
-                }
-                ParameterValue::F64(v) => {
-                    b.f64(v);
-                }
-            }
+                ParameterValue::Bool(v) => b.u8(v as u8),
+                ParameterValue::I32(v) => b.i32(v),
+                ParameterValue::I64(v) => b.i64(v),
+                ParameterValue::F32(v) => b.f32(v),
+                ParameterValue::F64(v) => b.f64(v),
+            };
         });
         b.0
+    }
+
+    fn classes(&self) -> Vec<(&'static str, i32)> {
+        vec![(self.class_name(), 2), ("TObject", 1)]
+    }
+
+    fn needs_extended_streamer_info(&self) -> bool {
+        true
     }
 }
 
@@ -388,24 +409,54 @@ impl ObjString {
             unique_id,
         }
     }
+}
 
-    pub(crate) fn check(&self, key_name: &str) -> Result<(), WriteError> {
-        check_name(key_name, "ObjString")?;
-        check_key("TObjString", key_name, OBJ_STRING_TITLE)?;
-        let size = 16u64 + super::buf::string_len(&self.value) as u64;
+/// An object stored under a key named `name`, which need not be its own name.
+pub(crate) struct Keyed<'a, T> {
+    pub name: &'a str,
+    pub object: &'a T,
+}
+
+impl StoredObject for Keyed<'_, ObjString> {
+    fn what(&self) -> &'static str {
+        "ObjString"
+    }
+
+    fn label(&self) -> Label<'_> {
+        Label {
+            class: "TObjString",
+            name: self.name,
+            title: OBJ_STRING_TITLE,
+        }
+    }
+
+    fn check(&self) -> Result<(), WriteError> {
+        let name = self.name;
+        check_name(name, "ObjString")?;
+        check_key("TObjString", name, OBJ_STRING_TITLE)?;
+        let size = 16 + string_len(&self.object.value) as u64;
         if size > MAX_OBJECT_SIZE as u64 {
-            return Err(WriteError::Invalid(format!("ObjString {key_name:?}: its record takes {size} bytes; an object holds at most {MAX_OBJECT_SIZE}")));
+            return Err(WriteError::Invalid(format!("ObjString {name:?}: its record takes {size} bytes; an object holds at most {MAX_OBJECT_SIZE}")));
         }
         Ok(())
     }
 
     /// The `TObjString` record (version 1).
-    pub(crate) fn record(&self) -> Vec<u8> {
+    fn record(&self, _key_len: usize) -> Vec<u8> {
         let mut b = Buf::default();
         b.versioned(1, |b| {
-            b.u16(1).u32(self.unique_id).u32(0).string(&self.value);
+            b.u16(1).u32(self.object.unique_id).u32(0);
+            b.string(&self.object.value);
         });
         b.0
+    }
+
+    fn classes(&self) -> Vec<(&'static str, i32)> {
+        vec![("TObjString", 1), ("TObject", 1)]
+    }
+
+    fn needs_extended_streamer_info(&self) -> bool {
+        true
     }
 }
 
@@ -435,16 +486,33 @@ impl Named {
         }
     }
 
-    pub(crate) fn check(&self) -> Result<(), WriteError> {
-        self.check_with_key_name(&self.name)
+    /// The object under a key of its own name.
+    pub(crate) fn keyed(&self) -> Keyed<'_, Named> {
+        Keyed {
+            name: &self.name,
+            object: self,
+        }
+    }
+}
+
+impl StoredObject for Keyed<'_, Named> {
+    fn what(&self) -> &'static str {
+        "Named"
     }
 
-    pub(crate) fn check_with_key_name(&self, key_name: &str) -> Result<(), WriteError> {
+    fn label(&self) -> Label<'_> {
+        Label {
+            class: "TNamed",
+            name: self.name,
+            title: &self.object.title,
+        }
+    }
+
+    fn check(&self) -> Result<(), WriteError> {
+        let (key_name, Named { name, title }) = (self.name, self.object);
         check_name(key_name, "Named")?;
-        check_key("TNamed", key_name, &self.title)?;
-        let size = 16u64
-            .saturating_add(super::buf::string_len(&self.name) as u64)
-            .saturating_add(super::buf::string_len(&self.title) as u64);
+        check_key("TNamed", key_name, title)?;
+        let size = 16 + string_len(name) as u64 + string_len(title) as u64;
         if size > MAX_OBJECT_SIZE as u64 {
             return Err(WriteError::Invalid(format!(
                 "Named {key_name:?}: its record takes {size} bytes; an object holds at most {MAX_OBJECT_SIZE}"
@@ -454,10 +522,14 @@ impl Named {
     }
 
     /// The `TNamed` record (version 1).
-    pub(crate) fn record(&self) -> Vec<u8> {
+    fn record(&self, _key_len: usize) -> Vec<u8> {
         let mut b = Buf::default();
-        b.tnamed(&self.name, &self.title, 0);
+        b.tnamed(&self.object.name, &self.object.title, 0);
         b.0
+    }
+
+    fn classes(&self) -> Vec<(&'static str, i32)> {
+        vec![("TNamed", 1), ("TObject", 1)]
     }
 }
 

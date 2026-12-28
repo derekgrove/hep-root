@@ -44,6 +44,8 @@ mod graph;
 mod histogram;
 pub(crate) mod objects;
 mod profile;
+pub(crate) mod record;
+mod streamers;
 mod streaming;
 pub(crate) mod tree;
 mod update;
@@ -53,12 +55,13 @@ use std::io::{BufWriter, Cursor, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use buf::string_len;
 pub use compress::Compression;
 pub use graph::{Graph, GraphClass};
 pub use histogram::{Axis, Histogram, HistogramClass};
+use objects::Keyed;
 pub use objects::{Efficiency, Named, ObjString, Parameter, ParameterValue};
 pub use profile::Profile;
+use record::StoredObject;
 pub use streaming::{FileWriter, RNTupleStream, TreeWriter};
 pub use tree::{BranchKind, BranchSpec, Column, Tree};
 pub use update::{CycleSpec, FileUpdater};
@@ -189,6 +192,12 @@ impl Directory {
         self.items.is_empty()
     }
 
+    /// Check `object` and claim its name.
+    fn admit(&mut self, object: &dyn StoredObject) -> Result<(), WriteError> {
+        object.check()?;
+        self.claim(object.label().name, object.what())
+    }
+
     fn claim(&mut self, name: &str, what: &str) -> Result<(), WriteError> {
         if !self.names.insert(name.to_string()) {
             return Err(WriteError::Invalid(format!(
@@ -202,8 +211,7 @@ impl Directory {
     /// least one bin, finite and with increasing edges; `bins + 2` contents and none or `bins + 2` sums of squared
     /// weights; for a `TH1F`, no finite content beyond the `f32` range; a record of at most [`MAX_OBJECT_SIZE`].
     pub fn add_histogram(&mut self, histogram: Histogram) -> Result<(), WriteError> {
-        histogram.check()?;
-        self.claim(&histogram.name, "histogram")?;
+        self.admit(&histogram)?;
         self.items.push(Item::Histogram(histogram));
         Ok(())
     }
@@ -212,8 +220,7 @@ impl Directory {
     /// x values, and as many of each error as the class has (none for a `TGraph`), equal low and high errors for a
     /// `TGraphErrors`; a record of at most [`MAX_OBJECT_SIZE`].
     pub fn add_graph(&mut self, graph: Graph) -> Result<(), WriteError> {
-        graph.check()?;
-        self.claim(&graph.name, "graph")?;
+        self.admit(&graph)?;
         self.items.push(Item::Graph(graph));
         Ok(())
     }
@@ -222,40 +229,35 @@ impl Directory {
     /// or `TH3D`, one sum of weight times y/z/t squared (the base's `sumw2`) and one bin entry per cell, and none or
     /// one sum of squared weights per cell.
     pub fn add_profile(&mut self, profile: Profile) -> Result<(), WriteError> {
-        profile.check()?;
-        self.claim(&profile.histogram.name, "profile")?;
+        self.admit(&profile)?;
         self.items.push(Item::Profile(profile));
         Ok(())
     }
 
     /// Add a `TEfficiency` after validating its passed/total histograms, binning, confidence level, and priors.
     pub fn add_efficiency(&mut self, efficiency: Efficiency) -> Result<(), WriteError> {
-        efficiency.check()?;
-        self.claim(&efficiency.name, "efficiency")?;
+        self.admit(&efficiency)?;
         self.items.push(Item::Efficiency(Box::new(efficiency)));
         Ok(())
     }
 
     /// Add a `TParameter<T>` after validating its name.
     pub fn add_parameter(&mut self, parameter: Parameter) -> Result<(), WriteError> {
-        parameter.check()?;
-        self.claim(&parameter.name, "parameter")?;
+        self.admit(&parameter)?;
         self.items.push(Item::Parameter(parameter));
         Ok(())
     }
 
     /// Add a `TObjString` under key `name`.
     pub fn add_obj_string(&mut self, name: &str, obj: ObjString) -> Result<(), WriteError> {
-        obj.check(name)?;
-        self.claim(name, "ObjString")?;
+        self.admit(&Keyed { name, object: &obj })?;
         self.items.push(Item::ObjString(name.to_string(), obj));
         Ok(())
     }
 
     /// Add a `TNamed` after validating its name and title.
     pub fn add_named(&mut self, named: Named) -> Result<(), WriteError> {
-        named.check()?;
-        self.claim(&named.name, "Named")?;
+        self.admit(&named.keyed())?;
         self.items.push(Item::Named(named));
         Ok(())
     }
@@ -313,7 +315,6 @@ impl Directory {
         options: &Options,
         hard_limit: Option<u64>,
     ) -> Result<W, WriteError> {
-        let _ = checked_threshold(options)?;
         let mut fw = FileWriter::new_with_config(writer, file_name, options, hard_limit, true)?;
         write_directory_items(&mut fw, "", self)?;
         fw.finish()
@@ -328,7 +329,7 @@ impl Directory {
             .file_name()
             .map(|n| n.to_string_lossy().into_owned())
             .unwrap_or_default();
-        let _ = validate_file_options(&name, options)?;
+        validate_file_options(&name, options)?;
         write_replacing(
             path,
             &[],
@@ -394,7 +395,7 @@ pub(crate) fn checked_threshold(options: &Options) -> Result<u64, WriteError> {
 }
 
 /// Validate that `options.auto_flush >= 0` (`0` = legacy per-branch flush, positive = entries per cluster).
-pub(crate) fn checked_auto_flush(options: &Options) -> Result<i64, WriteError> {
+fn checked_auto_flush(options: &Options) -> Result<i64, WriteError> {
     if options.auto_flush < 0 {
         return Err(WriteError::Invalid(format!(
             "auto_flush {} must be >= 0 (0 = legacy per-branch flushing, positive = entries per cluster)",
@@ -405,21 +406,23 @@ pub(crate) fn checked_auto_flush(options: &Options) -> Result<i64, WriteError> {
 }
 
 /// Upfront validation of file-level options (`TFile` key name, `TDatime`, compression setting,
-/// `large_file_threshold`, and `auto_flush`) before creating or truncating any output file.
-pub(crate) fn validate_file_options(
-    file_name: &str,
-    options: &Options,
-) -> Result<(u32, i32, u64), WriteError> {
+/// `large_file_threshold`, and `auto_flush`) before creating or truncating any output file. Returns the `TDatime`.
+pub(crate) fn validate_file_options(file_name: &str, options: &Options) -> Result<u32, WriteError> {
     check_key("TFile", file_name, "")?;
+    check_options(options)
+}
+
+/// Validate the options that do not depend on the name of the file, and return the `TDatime` to write.
+fn check_options(options: &Options) -> Result<u32, WriteError> {
     let dt = datime(options.time.unwrap_or_else(|| {
         std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs())
     }))?;
-    let setting = options.compression.effective_setting()?;
-    let threshold = checked_threshold(options)?;
-    let _ = checked_auto_flush(options)?;
-    Ok((dt, setting, threshold))
+    options.compression.effective_setting()?;
+    checked_threshold(options)?;
+    checked_auto_flush(options)?;
+    Ok(dt)
 }
 
 fn truncate_utf8(s: &str, max_bytes: usize) -> &str {
@@ -578,7 +581,7 @@ pub(crate) fn check_name(name: &str, what: &str) -> Result<(), WriteError> {
 
 /// A key's header (`fKeylen` is 16-bit) holds its class, name and title.
 pub(crate) fn check_key(class: &str, name: &str, title: &str) -> Result<(), WriteError> {
-    if key_len(class, name, title) > i16::MAX as usize {
+    if record::key_len_for(false, class, name, title) > i16::MAX as usize {
         return Err(WriteError::Invalid(format!(
             "{class} {:?}: its name and title take {} bytes; a key holds at most {} for its class, name and title",
             if name.len() > 40 { format!("{}...", name.chars().take(40).collect::<String>()) } else { name.to_string() },
@@ -587,11 +590,6 @@ pub(crate) fn check_key(class: &str, name: &str, title: &str) -> Result<(), Writ
         )));
     }
     Ok(())
-}
-
-/// The length of a small (32-bit) key header: 26 bytes of fields and the three strings.
-fn key_len(class: &str, name: &str, title: &str) -> usize {
-    26 + string_len(class) + string_len(name) + string_len(title)
 }
 
 /// `TDatime` of a time in seconds since 1970 (UTC): year - 1995, month, day, hour, minute, second in 6, 4, 5, 5, 6

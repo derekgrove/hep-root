@@ -50,7 +50,8 @@ use crate::tree::{
 };
 use crate::write::buf::Buf;
 use crate::write::objects::histogram_from_any;
-use crate::write::tree::{counter_value_at, is_counter_kind};
+use crate::write::record::{BasketMeta, RecordWriter};
+use crate::write::tree::{basket_key_len, counter_value_at, is_counter_kind, PlacedBasket};
 use crate::write::{
     BranchKind, BranchSpec, Column, Compression, Efficiency as WriteEfficiency, FileWriter,
     Graph as WriteGraph, GraphClass, Histogram as WriteHistogram, HistogramClass,
@@ -1830,12 +1831,7 @@ struct PlannedBasket<'a> {
     branch_idx: usize,
     branch: &'a str,
     title: String,
-    first_entry: u64,
-    entries: usize,
-    buffer_size: usize,
-    nev_buf_size: i32,
-    obj_len: usize,
-    last: usize,
+    meta: BasketMeta,
     payload: BasketPayload,
 }
 
@@ -1887,11 +1883,6 @@ fn verify_compressed_blocks(
         rest = next;
     }
     total == expected_obj_len
-}
-
-fn dst_basket_key_len(branch: &str, tree: &str) -> usize {
-    let sl = |s: &str| s.len() + if s.len() < 255 { 1 } else { 5 };
-    34 + sl("TBasket") + sl(branch) + sl(tree) + 19
 }
 
 struct SpanSlice {
@@ -2106,7 +2097,7 @@ fn plan_basket<'a, S: ByteSource>(
     // Entry offsets count from the start of the key, so a payload with a table of them is only valid under a key of
     // the same length; one without can go under any key.
     let new_title = title.unwrap_or(&key.title);
-    let new_key_len = dst_basket_key_len(&key.name, new_title);
+    let new_key_len = basket_key_len(&key.name, new_title);
     let same_layout = if basket.branch.entry_offset_len > 0 {
         key_len == new_key_len && key.title == new_title
     } else {
@@ -2143,12 +2134,14 @@ fn plan_basket<'a, S: ByteSource>(
         branch_idx: basket.branch_idx,
         branch: &basket.branch.name,
         title: new_title.to_string(),
-        first_entry: basket.first_entry,
-        entries,
-        buffer_size: positive_or(buffer_size, DEFAULT_BASKET_SIZE),
-        nev_buf_size,
-        obj_len,
-        last: new_key_len + data_len,
+        meta: BasketMeta {
+            buffer_size: positive_or(buffer_size, DEFAULT_BASKET_SIZE),
+            nev_buf_size,
+            entries,
+            first_entry: basket.first_entry,
+            obj_len,
+            last: new_key_len + data_len,
+        },
         payload: BasketPayload::InFile(FileBasket {
             file_idx: basket.file_idx,
             seek,
@@ -2361,22 +2354,13 @@ impl<I: InputSet + ?Sized> ObjectMerge<'_, I> {
                     .map_err(map_write_err)?;
                 tw.basket_size = basket_size;
                 copy_baskets(self.inputs, &plan, |basket, payload| {
-                    tw.append_raw_basket(
-                        basket.branch_idx,
-                        basket.buffer_size,
-                        basket.nev_buf_size,
-                        basket.entries,
-                        basket.first_entry,
-                        basket.obj_len,
-                        basket.last,
-                        payload,
-                    )
-                    .map_err(map_write_err)
+                    tw.append_raw_basket(basket.branch_idx, &basket.meta, payload)
+                        .map_err(map_write_err)
                 })?;
                 for (branch_idx, max) in counter_maxima {
                     tw.raise_counter_max(branch_idx, max);
                 }
-                tw.set_total_entries(total_entries).map_err(map_write_err)?;
+                tw.set_total_entries(total_entries);
                 tw.finish().map_err(map_write_err)?;
                 return Ok(TreeMergeResult::FastCopied);
             }
@@ -3083,34 +3067,19 @@ mod schema_agnostic_tree {
     const MAX_TLIST_ITEMS: usize = 100_000;
     const MAX_TLIST_DEPTH: usize = 16;
 
-    /// Placement metadata returned when a raw `TBasket` payload is written to the output `TFile`.
-    #[derive(Debug, Clone, Copy)]
-    pub(super) struct PlacedRawBasket {
-        pub seek: u64,
-        pub nbytes: usize,
-        pub tot_bytes: usize,
-        pub first_entry: u64,
-    }
-
     /// Minimal sink interface required by the schema-agnostic `TTree` fast-copy merger.
     pub(super) trait RawTreeSink {
         fn dir_seek(&mut self, dir: &str) -> Result<u64>;
         fn merge_streamer_infos(&mut self, data: &[u8], origin: usize) -> Result<()>;
-        #[allow(clippy::too_many_arguments)]
         fn write_raw_basket_payload(
             &mut self,
             branch: &str,
             tree: &str,
             pdir: u64,
-            cycle: i16,
-            buffer_size: usize,
-            nev_buf_size: i32,
-            nev_buf: usize,
-            first_entry: u64,
-            obj_len: usize,
-            last: usize,
+            cycle: u16,
+            meta: &BasketMeta,
             raw_payload: &[u8],
-        ) -> Result<PlacedRawBasket>;
+        ) -> Result<PlacedBasket>;
         fn add_raw_object(
             &mut self,
             dir: &str,
@@ -3135,36 +3104,12 @@ mod schema_agnostic_tree {
             branch: &str,
             tree: &str,
             pdir: u64,
-            cycle: i16,
-            buffer_size: usize,
-            nev_buf_size: i32,
-            nev_buf: usize,
-            first_entry: u64,
-            obj_len: usize,
-            last: usize,
+            cycle: u16,
+            meta: &BasketMeta,
             raw_payload: &[u8],
-        ) -> Result<PlacedRawBasket> {
-            let p = FileWriter::write_raw_basket_payload(
-                self,
-                branch,
-                tree,
-                pdir,
-                cycle,
-                buffer_size,
-                nev_buf_size,
-                nev_buf,
-                first_entry,
-                obj_len,
-                last,
-                raw_payload,
-            )
-            .map_err(map_write_err)?;
-            Ok(PlacedRawBasket {
-                seek: p.seek,
-                nbytes: p.nbytes,
-                tot_bytes: p.tot_bytes,
-                first_entry: p.first_entry,
-            })
+        ) -> Result<PlacedBasket> {
+            self.write_basket(true, branch, tree, pdir, cycle, meta, raw_payload)
+                .map_err(map_write_err)
         }
 
         fn add_raw_object(
@@ -3291,7 +3236,7 @@ mod schema_agnostic_tree {
             "" => key_name,
             title => title,
         };
-        let new_key_len = dst_basket_key_len(&branch.name, title);
+        let new_key_len = basket_key_len(&branch.name, title);
         if new_key_len > i16::MAX as usize || basket.data.len() > MAX_OBJECT_SIZE {
             return None;
         }
@@ -3334,12 +3279,14 @@ mod schema_agnostic_tree {
             branch_idx,
             branch: &branch.name,
             title: title.to_string(),
-            first_entry,
-            entries,
-            buffer_size: positive_or(branch.basket_size, DEFAULT_BASKET_SIZE),
-            nev_buf_size,
-            obj_len: data.len(),
-            last: new_key_len + data_len,
+            meta: BasketMeta {
+                buffer_size: positive_or(branch.basket_size, DEFAULT_BASKET_SIZE),
+                nev_buf_size,
+                entries,
+                first_entry,
+                obj_len: data.len(),
+                last: new_key_len + data_len,
+            },
             payload: BasketPayload::Packed(pack(&data, compression, COMPRESS_ABOVE).into_owned()),
         })
     }
@@ -3387,7 +3334,7 @@ mod schema_agnostic_tree {
         pub entry_number: i64,
         pub tot_bytes: i64,
         pub zip_bytes: i64,
-        pub baskets: Vec<PlacedRawBasket>,
+        pub baskets: Vec<PlacedBasket>,
         pub element_max: Option<i32>,
         pub leaf_ranges: HashMap<usize, LeafRange>,
     }
@@ -4177,11 +4124,11 @@ mod schema_agnostic_tree {
         // 4. Try to patch the record BEFORE writing any baskets to `sink`, so any unsupported
         //    trailing field (`fBranchRef`, complex `fUserInfo`, etc.) bails cleanly with zero side effects!
         for basket in &plan {
-            patches[basket.branch_idx].baskets.push(PlacedRawBasket {
+            patches[basket.branch_idx].baskets.push(PlacedBasket {
                 seek: 100,
                 nbytes: 100,
-                tot_bytes: basket.obj_len,
-                first_entry: basket.first_entry,
+                tot_bytes: basket.meta.obj_len,
+                first_entry: basket.meta.first_entry,
             });
         }
         let patch = |stats: &PatchedTreeStats, patches: &[PatchedBranchData], dst_origin: usize| {
@@ -4212,13 +4159,8 @@ mod schema_agnostic_tree {
                 basket.branch,
                 &basket.title,
                 pdir,
-                patch.baskets.len().min(i16::MAX as usize) as i16,
-                basket.buffer_size,
-                basket.nev_buf_size,
-                basket.entries,
-                basket.first_entry,
-                basket.obj_len,
-                basket.last,
+                patch.baskets.len().min(i16::MAX as usize) as u16,
+                &basket.meta,
                 payload,
             )?;
             patch.tot_bytes = patch.tot_bytes.saturating_add(placed.tot_bytes as i64);
@@ -4502,16 +4444,19 @@ mod tests {
             branch: &str,
             tree: &str,
             pdir: u64,
-            cycle: i16,
-            buffer_size: usize,
-            nev_buf_size: i32,
-            nev_buf: usize,
-            first_entry: u64,
-            obj_len: usize,
-            last: usize,
+            cycle: u16,
+            meta: &BasketMeta,
             raw_payload: &[u8],
-        ) -> Result<PlacedRawBasket> {
-            let kl = dst_basket_key_len(branch, tree);
+        ) -> Result<PlacedBasket> {
+            let &BasketMeta {
+                buffer_size,
+                nev_buf_size,
+                entries: nev_buf,
+                first_entry,
+                obj_len,
+                last,
+            } = meta;
+            let kl = basket_key_len(branch, tree);
             let nbytes = kl + raw_payload.len();
             let seek = self.buf.len() as u64;
             let mut h = Vec::with_capacity(kl);
@@ -4537,7 +4482,7 @@ mod tests {
             self.buf.extend_from_slice(&h);
             self.buf.extend_from_slice(raw_payload);
             self.baskets_written += 1;
-            Ok(PlacedRawBasket {
+            Ok(PlacedBasket {
                 seek,
                 nbytes,
                 tot_bytes: kl + obj_len,

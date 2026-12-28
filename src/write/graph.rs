@@ -4,6 +4,7 @@
 //! or a `TGraphAsymmErrors` (version 3, then `fEXlow`, `fEXhigh`, `fEYlow` and `fEYhigh`).
 
 use super::buf::{Buf, Classes, MUST_CLEANUP};
+use super::record::{Label, StoredObject};
 use super::{check_key, check_name, WriteError, MAX_OBJECT_SIZE};
 
 /// Which class a graph is written as.
@@ -148,7 +149,48 @@ impl Graph {
         )
     }
 
-    pub(crate) fn check(&self) -> Result<(), WriteError> {
+    /// The `TGraph` base, version 5.
+    fn tgraph(&self, b: &mut Buf, classes: &mut Classes) {
+        b.versioned(5, |b| {
+            b.tnamed(&self.name, &self.title, MUST_CLEANUP | CLIP_FRAME);
+            b.versioned(2, |b| {
+                b.i16(1).i16(1).i16(1); // TAttLine: colour, style, width
+            });
+            b.versioned(2, |b| {
+                b.i16(0).i16(1000); // TAttFill: colour, style
+            });
+            b.versioned(3, |b| {
+                b.i16(1).i16(1).f32(1.0); // TAttMarker: colour, style, size
+            });
+            b.i32(self.x.len() as i32);
+            points(b, &self.x);
+            points(b, &self.y);
+            classes.object(b, "TList", |b, _| {
+                b.versioned(5, |b| {
+                    b.tobject(0).string("").i32(0); // fFunctions: an empty TList
+                });
+            });
+            b.u32(0); // fHistogram
+            b.f64(self.minimum).f64(self.maximum);
+            b.string(""); // fOption
+        });
+    }
+}
+
+impl StoredObject for Graph {
+    fn what(&self) -> &'static str {
+        "graph"
+    }
+
+    fn label(&self) -> Label<'_> {
+        Label {
+            class: self.class.name(),
+            name: &self.name,
+            title: &self.title,
+        }
+    }
+
+    fn check(&self) -> Result<(), WriteError> {
         let what = format!("graph {:?}", self.name);
         check_name(&self.name, "graph")?;
         check_key(self.class.name(), &self.name, &self.title)?;
@@ -208,10 +250,8 @@ impl Graph {
         Ok(())
     }
 
-    /// The object record (what follows the key header); `keylen` is the length of its key, from whose start the
-    /// class tag of the list of functions counts.
-    pub(crate) fn record(&self, keylen: usize) -> Vec<u8> {
-        let mut classes = Classes::new(keylen);
+    fn record(&self, key_len: usize) -> Vec<u8> {
+        let mut classes = Classes::new(key_len);
         let mut b = Buf::default();
         match self.class {
             GraphClass::TGraph => self.tgraph(&mut b, &mut classes),
@@ -234,31 +274,12 @@ impl Graph {
         b.0
     }
 
-    /// The `TGraph` base, version 5.
-    fn tgraph(&self, b: &mut Buf, classes: &mut Classes) {
-        b.versioned(5, |b| {
-            b.tnamed(&self.name, &self.title, MUST_CLEANUP | CLIP_FRAME);
-            b.versioned(2, |b| {
-                b.i16(1).i16(1).i16(1); // TAttLine: colour, style, width
-            });
-            b.versioned(2, |b| {
-                b.i16(0).i16(1000); // TAttFill: colour, style
-            });
-            b.versioned(3, |b| {
-                b.i16(1).i16(1).f32(1.0); // TAttMarker: colour, style, size
-            });
-            b.i32(self.x.len() as i32);
-            points(b, &self.x);
-            points(b, &self.y);
-            classes.object(b, "TList", |b, _| {
-                b.versioned(5, |b| {
-                    b.tobject(0).string("").i32(0); // fFunctions: an empty TList
-                });
-            });
-            b.u32(0); // fHistogram
-            b.f64(self.minimum).f64(self.maximum);
-            b.string(""); // fOption
-        });
+    fn classes(&self) -> Vec<(&'static str, i32)> {
+        let mut classes = vec![("TGraph", 5), ("TNamed", 1), ("TObject", 1), ("TList", 5)];
+        if self.class != GraphClass::TGraph {
+            classes.push((self.class.name(), 3));
+        }
+        classes
     }
 }
 

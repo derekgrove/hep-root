@@ -3364,3 +3364,113 @@ fn f7_file_updater_crash_injection_across_delete_replace_and_truncation() {
         }
     }
 }
+
+/// A file of `h1` and `h2` where the key list puts the record of `h1` at `seek`.
+fn file_listing_h1_at(seek: impl Fn(&RootFile<MemorySource>) -> u32) -> Vec<u8> {
+    let mut dir = Directory::new();
+    for (name, value) in [("h1", 1.0), ("h2", 2.0)] {
+        let axis = Axis::Fixed {
+            bins: 2,
+            min: 0.0,
+            max: 2.0,
+        };
+        let histogram = Histogram::new(HistogramClass::TH1D, name, name, axis);
+        dir.add_histogram(histogram.with_values(&[value, value]))
+            .unwrap();
+    }
+    let mut bytes = dir.to_bytes("listed.root", &fixed_opts()).unwrap();
+    let file = open_mem(bytes.clone());
+    let key = file.key("h1").unwrap();
+    let (at, len) = (key.seek_key as usize, key.key_len as usize);
+    let header = bytes[at..at + len].to_vec();
+    let listed = bytes
+        .windows(len)
+        .rposition(|window| window == header)
+        .unwrap();
+    assert!(listed > at, "the key list holds a copy of the header");
+    bytes[listed + 18..listed + 22].copy_from_slice(&seek(&file).to_be_bytes());
+    bytes
+}
+
+/// A key list that puts a key where it is not must not get what is there marked as a gap: not the file header, not
+/// another record, and not a place past the end, which would make the file grow to reach it.
+#[test]
+fn updater_does_not_free_records_that_are_not_where_the_key_list_says() {
+    type Place = fn(&RootFile<MemorySource>) -> u32;
+    let places: [(&str, Place); 5] = [
+        ("the file header", |_| 0),
+        ("the top directory", |_| 100),
+        ("another record", |f| f.key("h2").unwrap().seek_key as u32),
+        ("inside a record", |f| {
+            f.key("h2").unwrap().seek_key as u32 + 7
+        }),
+        ("past the end", |_| i32::MAX as u32 - 1000),
+    ];
+    for (what, place) in places {
+        for replace in [false, true] {
+            let what = format!("{what}, replace: {replace}");
+            let bytes = file_listing_h1_at(place);
+            let before = bytes.len();
+            let mut updater = FileUpdater::from_vec(bytes, &fixed_opts()).unwrap();
+            if replace {
+                let parameter = Parameter::i32("h1", 7);
+                updater.replace_parameter("", &parameter).unwrap();
+            } else {
+                assert_eq!(
+                    updater.delete("", "h1", CycleSpec::All).unwrap(),
+                    1,
+                    "{what}"
+                );
+            }
+            let bytes = updater.finish().unwrap().into_inner();
+            assert!(bytes.len() < before + 100_000, "{what}: {}", bytes.len());
+
+            let file = open_mem(bytes);
+            assert_eq!(file.key("h1").is_ok(), replace, "{what}");
+            assert_eq!(
+                file.histogram(file.key("h2").unwrap()).unwrap().values(),
+                [2.0, 2.0],
+                "{what}"
+            );
+        }
+    }
+}
+
+/// A header that gives the `StreamerInfo` record more bytes than its key says must not get the record behind it freed.
+#[test]
+fn updater_frees_only_the_streamer_info_record_when_it_replaces_it() {
+    let mut dir = Directory::new();
+    dir.add_named(Named::new("n", "title")).unwrap();
+    // The TFree record behind the StreamerInfo takes 44 bytes and the file name, as much as the records added below:
+    // 26 and 7 bytes, the key name, and 1; then 17 and the name again, and 1.
+    let mut bytes = dir.to_bytes("info-record1.root", &fixed_opts()).unwrap();
+    for name in ["r1", "r2", "r3", "r4"] {
+        let mut updater = FileUpdater::from_vec(bytes, &fixed_opts()).unwrap();
+        for i in 0..4 {
+            let named = Named::new(format!("{name}{i:02}"), "");
+            updater.add_named("", &named).unwrap();
+        }
+        bytes = updater.finish().unwrap().into_inner();
+    }
+    let file = open_mem(bytes.clone());
+    let info_end = file.header().seek_info + u64::from(file.header().nbytes_info);
+    let behind = file.keys().iter().find(|k| k.seek_key == info_end);
+    let behind = behind.expect("a record right behind the StreamerInfo");
+    let (name, too_many) = (
+        behind.name.clone(),
+        file.header().nbytes_info + behind.nbytes,
+    );
+    bytes[41..45].copy_from_slice(&too_many.to_be_bytes());
+
+    // The list lacks the classes of a parameter, so it is replaced.
+    let mut updater = FileUpdater::from_vec(bytes, &fixed_opts()).unwrap();
+    updater.add_parameter("", &Parameter::i32("p", 1)).unwrap();
+    let bytes = updater.finish().unwrap().into_inner();
+    let file = open_mem(bytes.clone());
+    assert_eq!(file.named_at(&name).unwrap().name, name);
+    // It would refuse a file whose free list has a record in use.
+    let mut updater = FileUpdater::from_vec(bytes, &fixed_opts()).unwrap();
+    updater.add_named("", &Named::new("more", "")).unwrap();
+    let file = open_mem(updater.finish().unwrap().into_inner());
+    assert_eq!(file.named_at(&name).unwrap().name, name);
+}

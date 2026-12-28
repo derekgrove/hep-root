@@ -5,6 +5,7 @@
 
 use super::buf::{Buf, Classes};
 use super::histogram::{Axis, Histogram, HistogramClass};
+use super::record::{Label, StoredObject};
 use super::WriteError;
 use crate::profile::ProfileErrorMode;
 
@@ -222,8 +223,21 @@ impl Profile {
         }
         s
     }
+}
 
-    pub(crate) fn check(&self) -> Result<(), WriteError> {
+impl StoredObject for Profile {
+    fn what(&self) -> &'static str {
+        "profile"
+    }
+
+    fn label(&self) -> Label<'_> {
+        Label {
+            class: self.class_name(),
+            ..self.histogram.label()
+        }
+    }
+
+    fn check(&self) -> Result<(), WriteError> {
         let h = &self.histogram;
         let what = format!("profile {:?}", h.name);
         if !matches!(
@@ -273,10 +287,9 @@ impl Profile {
         Ok(())
     }
 
-    /// The object record (what follows the key header); `keylen` is the length of its key.
-    pub(crate) fn record(&self, keylen: usize) -> Vec<u8> {
+    fn record(&self, key_len: usize) -> Vec<u8> {
         let (entries, s) = self.statistics();
-        let mut classes = Classes::new(keylen);
+        let mut classes = Classes::new(key_len);
         let mut b = Buf::default();
         let mode = match self.error_mode {
             ProfileErrorMode::Mean => 0,
@@ -300,6 +313,20 @@ impl Profile {
             b.array_d(&self.bin_sumw2);
         });
         b.0
+    }
+
+    fn classes(&self) -> Vec<(&'static str, i32)> {
+        let version = match self.histogram.class.dimension() {
+            1 => 7,
+            _ => 8,
+        };
+        let mut classes = self.histogram.classes();
+        classes.push((self.class_name(), version));
+        classes
+    }
+
+    fn needs_extended_streamer_info(&self) -> bool {
+        self.histogram.class.dimension() == 3
     }
 }
 
