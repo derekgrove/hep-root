@@ -93,6 +93,27 @@ impl Buf {
             b.tobject(bits).string(name).string(title);
         })
     }
+    /// `TAttLine` (colour, style, width), `TAttFill` (colour, style) and ROOT's default `TAttMarker`.
+    pub(crate) fn attributes(&mut self, line: [i16; 3], fill: [i16; 2]) -> &mut Self {
+        self.versioned(2, |b| {
+            b.i16(line[0]).i16(line[1]).i16(line[2]);
+        });
+        self.fill_attributes(fill);
+        self.versioned(3, |b| {
+            b.i16(1).i16(1).f32(1.0);
+        })
+    }
+    pub(crate) fn fill_attributes(&mut self, [colour, style]: [i16; 2]) -> &mut Self {
+        self.versioned(2, |b| {
+            b.i16(colour).i16(style);
+        })
+    }
+    /// An empty `TList` with these `TObject` bits.
+    pub(crate) fn empty_list(&mut self, bits: u32) -> &mut Self {
+        self.versioned(5, |b| {
+            b.tobject(bits).string("").i32(0);
+        })
+    }
 }
 
 /// The classes of the objects one record holds behind pointers (`TBufferFile::WriteObjectAny`): an object's byte

@@ -3,7 +3,7 @@
 use std::borrow::Cow;
 use std::io::Write as _;
 
-use super::WriteError;
+use super::{invalid, WriteError};
 
 /// Objects of this size or smaller are never compressed by `TKey` (ROOT's rule in `TKey`).
 pub const COMPRESS_ABOVE: usize = 256;
@@ -45,17 +45,11 @@ impl Compression {
         match self {
             Compression::None => Ok(0),
             Compression::Zlib(level @ 1..=9) => Ok(100 + level as i32),
-            Compression::Zlib(level) => Err(WriteError::Invalid(format!(
-                "zlib level {level}; it is 1 to 9"
-            ))),
             Compression::Lz4(level @ 1..=9) => Ok(400 + level as i32),
-            Compression::Lz4(level) => Err(WriteError::Invalid(format!(
-                "lz4 level {level}; it is 1 to 9"
-            ))),
             Compression::Zstd(level @ 1..=22) => Ok(500 + level as i32),
-            Compression::Zstd(level) => Err(WriteError::Invalid(format!(
-                "zstd level {level}; it is 1 to 22"
-            ))),
+            Compression::Zlib(level) => Err(invalid(format!("zlib level {level}; it is 1 to 9"))),
+            Compression::Lz4(level) => Err(invalid(format!("lz4 level {level}; it is 1 to 9"))),
+            Compression::Zstd(level) => Err(invalid(format!("zstd level {level}; it is 1 to 22"))),
         }
     }
 

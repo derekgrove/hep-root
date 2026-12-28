@@ -6,7 +6,7 @@ use std::collections::HashMap;
 
 use super::buf::{string_len, Buf, Classes, BYTE_COUNT, MUST_CLEANUP};
 use super::record::{Label, StoredObject};
-use super::{check_key, check_name, WriteError, MAX_OBJECT_SIZE};
+use super::{check_key, check_name, invalid, require, WriteError, MAX_OBJECT_SIZE};
 use crate::columns::Kind;
 
 /// `TIOFeatures` written as ROOT does: byte count 7, version 0, its class checksum, no bits set.
@@ -277,31 +277,15 @@ impl Column {
         }
     }
 
-    /// Validate internal byte lengths and array dimensions of one column.
-    pub(crate) fn check(&self, what: &str, name: &str) -> Result<(), WriteError> {
+    /// Checks that the value bytes of an array column are as many as its shape says.
+    fn check(&self, what: &str, name: &str) -> Result<(), WriteError> {
         match self {
             Column::FixedArray { kind, len, values } => {
-                if *len == 0 || *len > i32::MAX as usize {
-                    return Err(WriteError::Invalid(format!(
-                        "{what}: column {name:?} fixed array length {len} must be in 1..={}",
-                        i32::MAX
-                    )));
-                }
-                let Some(stride) = len.checked_mul(kind.size()) else {
-                    return Err(WriteError::Invalid(format!(
-                        "{what}: column {name:?} fixed array stride overflows"
-                    )));
-                };
-                if stride > MAX_OBJECT_SIZE {
-                    return Err(WriteError::Invalid(format!("{what}: column {name:?} fixed entry size {stride} exceeds {MAX_OBJECT_SIZE}")));
-                }
-                if values.len() % stride != 0 {
-                    return Err(WriteError::Invalid(format!(
-                        "{what}: column {name:?} has {} bytes, not a multiple of fixed entry size {stride} ({len} x {})",
-                        values.len(),
-                        kind.size()
-                    )));
-                }
+                let (size, bytes) = (kind.size(), values.len());
+                let stride = len * size;
+                require(bytes % stride == 0, || {
+                    format!("{what}: column {name:?} has {bytes} bytes, not a multiple of fixed entry size {stride} ({len} x {size})")
+                })
             }
             Column::Counted {
                 kind,
@@ -314,28 +298,22 @@ impl Column {
                 counts,
                 values,
             } => {
-                let total_elems = counts
-                    .iter()
-                    .try_fold(0usize, |acc, &c| acc.checked_add(c))
+                let mut counts = counts.iter();
+                let elements = counts
+                    .try_fold(0usize, |sum, &count| sum.checked_add(count))
                     .ok_or_else(|| {
-                        WriteError::Invalid(format!(
-                            "{what}: column {name:?} element count overflows"
-                        ))
+                        invalid(format!("{what}: column {name:?} element count overflows"))
                     })?;
-                let expected = total_elems.checked_mul(kind.size()).ok_or_else(|| {
-                    WriteError::Invalid(format!("{what}: column {name:?} byte length overflows"))
+                let expected = elements.checked_mul(kind.size()).ok_or_else(|| {
+                    invalid(format!("{what}: column {name:?} byte length overflows"))
                 })?;
-                if values.len() != expected {
-                    return Err(WriteError::Invalid(format!(
-                        "{what}: column {name:?} has {} value bytes, expected {expected} for {total_elems} {} values",
-                        values.len(),
-                        kind.name()
-                    )));
-                }
+                require(values.len() == expected, || {
+                    let (bytes, kind) = (values.len(), kind.name());
+                    format!("{what}: column {name:?} has {bytes} value bytes, expected {expected} for {elements} {kind} values")
+                })
             }
-            _ => {}
+            _ => Ok(()),
         }
-        Ok(())
     }
 
     /// Total uncompressed value bytes for a flat scalar column.
@@ -544,67 +522,53 @@ pub(crate) fn validate_branch_specs(
     let what = format!("tree {tree_name:?}");
     check_name(tree_name, "tree")?;
     check_key("TTree", tree_name, tree_title)?;
-    if specs.is_empty() {
-        return Err(WriteError::Invalid(format!("{what} has no columns")));
-    }
+    require(!specs.is_empty(), || format!("{what} has no columns"))?;
     let mut seen: HashMap<&str, usize> = HashMap::with_capacity(specs.len());
     let mut counter_idx = vec![None; specs.len()];
     let mut is_counter = vec![false; specs.len()];
     for (i, spec) in specs.iter().enumerate() {
-        check_name(&spec.name, &format!("{what}: branch"))?;
-        if seen.contains_key(spec.name.as_str()) {
-            return Err(WriteError::Invalid(format!(
-                "{what}: two columns are named {:?}",
-                spec.name
-            )));
-        }
-        if basket_key_len(&spec.name, tree_name) > i16::MAX as usize {
-            return Err(WriteError::Invalid(format!(
-                "{what}: the branch and tree names of column {:?} are too long for a basket key",
-                spec.name
-            )));
-        }
+        let name = spec.name.as_str();
+        check_name(name, &format!("{what}: branch"))?;
+        require(!seen.contains_key(name), || {
+            format!("{what}: two columns are named {name:?}")
+        })?;
+        let key_fits = basket_key_len(name, tree_name) <= i16::MAX as usize;
+        require(key_fits, || {
+            format!("{what}: the branch and tree names of column {name:?} are too long for a basket key")
+        })?;
         match &spec.kind {
             BranchKind::FixedArray { kind, len } => {
-                if *len == 0 || *len > i32::MAX as usize {
-                    return Err(WriteError::Invalid(format!(
-                        "{what}: branch {:?} fixed array length {len} must be in 1..={}",
-                        spec.name,
-                        i32::MAX
-                    )));
-                }
+                let most = i32::MAX as usize;
+                require((1..=most).contains(len), || {
+                    format!(
+                        "{what}: branch {name:?} fixed array length {len} must be in 1..={most}"
+                    )
+                })?;
                 let stride = len.checked_mul(kind.size()).ok_or_else(|| {
-                    WriteError::Invalid(format!(
-                        "{what}: branch {:?} fixed array stride overflows",
-                        spec.name
+                    invalid(format!(
+                        "{what}: branch {name:?} fixed array stride overflows"
                     ))
                 })?;
-                if stride > MAX_OBJECT_SIZE {
-                    return Err(WriteError::Invalid(format!(
-                        "{what}: branch {:?} fixed entry size {stride} exceeds {MAX_OBJECT_SIZE}",
-                        spec.name
-                    )));
-                }
+                require(stride <= MAX_OBJECT_SIZE, || {
+                    format!("{what}: branch {name:?} fixed entry size {stride} exceeds {MAX_OBJECT_SIZE}")
+                })?;
             }
             BranchKind::CountedArray { counter, .. } => {
-                let Some(&ci) = seen.get(counter.as_str()) else {
-                    return Err(WriteError::Invalid(format!(
-                        "{what}: counted branch {:?} references counter {counter:?}, which must appear as an earlier integer scalar branch",
-                        spec.name
-                    )));
+                let refused = |why: &str| {
+                    invalid(format!("{what}: counted branch {name:?} references counter {counter:?}, which must {why}"))
                 };
+                let &ci = seen
+                    .get(counter.as_str())
+                    .ok_or_else(|| refused("appear as an earlier integer scalar branch"))?;
                 if !matches!(specs[ci].kind, BranchKind::Scalar(k) if is_counter_kind(k)) {
-                    return Err(WriteError::Invalid(format!(
-                        "{what}: counted branch {:?} references counter {counter:?}, which must be an integer scalar branch",
-                        spec.name
-                    )));
+                    return Err(refused("be an integer scalar branch"));
                 }
                 counter_idx[i] = Some(ci);
                 is_counter[ci] = true;
             }
             _ => {}
         }
-        seen.insert(spec.name.as_str(), i);
+        seen.insert(name, i);
     }
     Ok(ValidatedSpecs {
         counter_idx,
@@ -641,19 +605,14 @@ impl Tree {
         self.check_streaming()?;
         let what = format!("tree {:?}", self.name);
         let n = self.entries();
-        if n > i32::MAX as usize {
-            return Err(WriteError::Invalid(format!(
-                "{what}: {n} entries; a basket holds at most {}",
-                i32::MAX
-            )));
-        }
+        require(n <= i32::MAX as usize, || {
+            format!("{what}: {n} entries; a basket holds at most {}", i32::MAX)
+        })?;
         for (name, column) in &self.columns {
             let bytes = column.scalar_byte_len().unwrap_or(0);
-            if bytes > MAX_OBJECT_SIZE as u64 {
-                return Err(WriteError::Invalid(format!(
-                    "{what}: column {name:?} holds {bytes} bytes of values; a column is written as one basket, which holds at most {MAX_OBJECT_SIZE}"
-                )));
-            }
+            require(bytes <= MAX_OBJECT_SIZE as u64, || {
+                format!("{what}: column {name:?} holds {bytes} bytes of values; a column is written as one basket, which holds at most {MAX_OBJECT_SIZE}")
+            })?;
         }
         Ok(())
     }
@@ -680,18 +639,19 @@ pub(crate) fn is_counter_kind(kind: Kind) -> bool {
     )
 }
 
-pub(crate) fn counter_value_at(col: &Column, row: usize) -> Option<Result<u64, i64>> {
-    match col {
-        Column::I8(v) => Some(u64::try_from(v[row]).map_err(|_| v[row] as i64)),
-        Column::U8(v) => Some(Ok(v[row] as u64)),
-        Column::I16(v) => Some(u64::try_from(v[row]).map_err(|_| v[row] as i64)),
-        Column::U16(v) => Some(Ok(v[row] as u64)),
-        Column::I32(v) => Some(u64::try_from(v[row]).map_err(|_| v[row] as i64)),
-        Column::U32(v) => Some(Ok(v[row] as u64)),
-        Column::I64(v) => Some(u64::try_from(v[row]).map_err(|_| v[row])),
-        Column::U64(v) => Some(Ok(v[row])),
-        _ => None,
-    }
+/// The value of an integer column at `row`.
+pub(crate) fn counter_value_at(column: &Column, row: usize) -> Option<i128> {
+    Some(match column {
+        Column::I8(v) => v[row].into(),
+        Column::U8(v) => v[row].into(),
+        Column::I16(v) => v[row].into(),
+        Column::U16(v) => v[row].into(),
+        Column::I32(v) => v[row].into(),
+        Column::U32(v) => v[row].into(),
+        Column::I64(v) => v[row].into(),
+        Column::U64(v) => v[row].into(),
+        _ => return None,
+    })
 }
 
 /// Validate a batch of columns, one per branch: their shapes and equal lengths, that each entry fits a basket, and that
@@ -702,42 +662,31 @@ pub(crate) fn validate_columns(
     validated: &ValidatedSpecs,
     columns: &[&Column],
 ) -> Result<(usize, Vec<i32>), WriteError> {
-    let invalid = |message: String| {
-        Err(WriteError::Invalid(format!(
-            "tree {tree_name:?}: {message}"
-        )))
-    };
-    if columns.len() != specs.len() {
+    let what = format!("tree {tree_name:?}");
+    require(columns.len() == specs.len(), || {
         let (expected, got) = (specs.len(), columns.len());
-        return invalid(format!("expected {expected} columns, got {got}"));
-    }
+        format!("{what}: expected {expected} columns, got {got}")
+    })?;
     let n = columns.first().map_or(0, |c| c.len());
     for (BranchSpec { name, kind }, column) in specs.iter().zip(columns) {
-        column.check(&format!("tree {tree_name:?}"), name)?;
-        if column.branch_kind() != *kind {
-            return invalid(format!(
-                "column {name:?} has kind {:?}, expected {kind:?}",
-                column.branch_kind()
-            ));
-        }
-        if column.len() != n {
-            return invalid(format!(
-                "column {name:?} has {} values, column {:?} has {n}",
-                column.len(),
-                specs[0].name
-            ));
-        }
+        let given = column.branch_kind();
+        require(given == *kind, || {
+            format!("{what}: column {name:?} has kind {given:?}, expected {kind:?}")
+        })?;
+        column.check(&what, name)?;
+        require(column.len() == n, || {
+            let (len, first) = (column.len(), &specs[0].name);
+            format!("{what}: column {name:?} has {len} values, column {first:?} has {n}")
+        })?;
         if !kind.is_variable() {
             continue;
         }
         // An entry shares its basket with an offset table of at least 12 bytes.
         for row in 0..n {
             let len = column.variable_entry_len(row);
-            if len > MAX_OBJECT_SIZE - 12 {
-                return invalid(format!(
-                    "branch {name:?} entry at row {row} takes {len} bytes, exceeding single-basket limit {MAX_OBJECT_SIZE}"
-                ));
-            }
+            require(len <= MAX_OBJECT_SIZE - 12, || {
+                format!("{what}: branch {name:?} entry at row {row} takes {len} bytes, exceeding single-basket limit {MAX_OBJECT_SIZE}")
+            })?;
         }
     }
 
@@ -748,30 +697,26 @@ pub(crate) fn validate_columns(
     for (i, column) in columns.iter().enumerate() {
         let name = &specs[i].name;
         if validated.is_counter[i] {
+            let mut largest = 0;
             for row in 0..n {
-                match count_at(i, row) {
-                    Ok(count) => {
-                        max_counts[i] = max_counts[i].max(count.min(i32::MAX as u64) as i32);
-                    }
-                    Err(count) => {
-                        return invalid(format!(
-                            "counter column {name:?} has negative count {count} at row {row}"
-                        ));
-                    }
-                }
+                let count = count_at(i, row);
+                require(count >= 0, || {
+                    format!(
+                        "{what}: counter column {name:?} has negative count {count} at row {row}"
+                    )
+                })?;
+                largest = largest.max(count);
             }
+            max_counts[i] = i32::try_from(largest).unwrap_or(i32::MAX);
         }
         if let (Some(counter), Column::Counted { counts, .. }) = (validated.counter_idx[i], column)
         {
             for (row, &got) in counts.iter().enumerate() {
                 let expected = count_at(counter, row);
-                if expected != Ok(got as u64) {
-                    return invalid(format!(
-                        "counted column {name:?} has {got} values at row {row}, but counter {:?} is {}",
-                        specs[counter].name,
-                        expected.map_or_else(|negative| negative.to_string(), |n| n.to_string())
-                    ));
-                }
+                require(expected == got as i128, || {
+                    let counter = &specs[counter].name;
+                    format!("{what}: counted column {name:?} has {got} values at row {row}, but counter {counter:?} is {expected}")
+                })?;
             }
         }
     }
@@ -814,15 +759,7 @@ impl StoredObject for TreeRecord<'_> {
         let mut b = Buf::default();
         b.versioned(20, |b| {
             b.tnamed(self.name, self.title, MUST_CLEANUP);
-            b.versioned(2, |b| {
-                b.i16(602).i16(1).i16(1); // TAttLine
-            });
-            b.versioned(2, |b| {
-                b.i16(0).i16(1001); // TAttFill
-            });
-            b.versioned(3, |b| {
-                b.i16(1).i16(1).f32(1.0); // TAttMarker
-            });
+            b.attributes([602, 1, 1], [0, 1001]);
             // fEntries, fTotBytes, fZipBytes, fSavedBytes, fFlushedBytes, fWeight
             b.i64(entries).i64(tot_bytes).i64(zip_bytes);
             b.i64(0).i64(0).f64(1.0);
@@ -953,9 +890,7 @@ impl BranchRecord<'_> {
         let zip_bytes: i64 = self.baskets.iter().map(|bk| bk.nbytes as i64).sum();
         b.versioned(13, |b| {
             b.tnamed(name, &title, BRANCH_BITS);
-            b.versioned(2, |b| {
-                b.i16(0).i16(1001); // TAttFill
-            });
+            b.fill_attributes([0, 1001]);
             // fCompress, fBasketSize, fEntryOffsetLen, fWriteBasket, fEntryNumber
             b.i32(compress)
                 .i32(self.basket_size.min(i32::MAX as usize) as i32)

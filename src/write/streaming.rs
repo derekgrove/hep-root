@@ -24,8 +24,8 @@ use super::tree::{
 };
 use super::update::FileUpdater;
 use super::{
-    check_key, check_name, validate_file_options, Options, WriteError, BEGIN, DEFAULT_BASKET_SIZE,
-    DIR_RECORD, FILE_VERSION, MAX_OBJECT_SIZE,
+    already_held, check_key, check_name, invalid, require, validate_file_options, Options,
+    WriteError, BEGIN, DEFAULT_BASKET_SIZE, DIR_RECORD, FILE_VERSION, MAX_OBJECT_SIZE,
 };
 use crate::rntuple::write::RNTupleWriter;
 use crate::rntuple::{EntryValue, FieldData, RNTupleSchema, RNTupleWriteOptions};
@@ -453,11 +453,8 @@ impl<W: Write + Seek> RecordWriter for FileWriter<W> {
     }
 
     fn new_cycle(&self, dir_id: usize, what: &str, name: &str) -> Result<u16, WriteError> {
-        if self.dirs[dir_id].names.contains(name) {
-            return Err(WriteError::Invalid(format!(
-                "{what} {name:?}: the directory already holds an item of that name"
-            )));
-        }
+        let new = !self.dirs[dir_id].names.contains(name);
+        require(new, || already_held(what, name))?;
         Ok(1)
     }
 
@@ -712,13 +709,10 @@ impl<'a, W: Write + Seek> TreeWriter<'a, W> {
     }
 
     fn check_not_poisoned(&self) -> Result<(), WriteError> {
-        if self.poisoned {
-            return Err(WriteError::Invalid(format!(
-                "tree {:?}: writer is poisoned after an earlier write failure",
-                self.name
-            )));
-        }
-        Ok(())
+        require(!self.poisoned, || {
+            let name = &self.name;
+            format!("tree {name:?}: writer is poisoned after an earlier write failure")
+        })
     }
 
     /// Override the target uncompressed basket size (`TBranch::fBasketSize`) for branch `branch_name`.
@@ -730,12 +724,11 @@ impl<'a, W: Write + Seek> TreeWriter<'a, W> {
         basket_size: usize,
     ) -> Result<&mut Self, WriteError> {
         self.check_not_poisoned()?;
-        let Some(idx) = self.specs.iter().position(|s| s.name == branch_name) else {
-            return Err(WriteError::Invalid(format!(
-                "tree {:?}: unknown branch {branch_name:?}",
-                self.name
-            )));
-        };
+        let mut specs = self.specs.iter();
+        let idx = specs.position(|s| s.name == branch_name).ok_or_else(|| {
+            let name = &self.name;
+            invalid(format!("tree {name:?}: unknown branch {branch_name:?}"))
+        })?;
         self.states[idx].basket_size = Some(if basket_size == 0 {
             DEFAULT_BASKET_SIZE
         } else {
@@ -758,12 +751,10 @@ impl<'a, W: Write + Seek> TreeWriter<'a, W> {
         if n == 0 {
             return Ok(());
         }
-        if self.entries.saturating_add(n as u64) > i64::MAX as u64 {
-            return Err(WriteError::Invalid(format!(
-                "tree {:?}: entry count overflows i64",
-                self.name
-            )));
-        }
+        let entries = self.entries.saturating_add(n as u64);
+        require(entries <= i64::MAX as u64, || {
+            format!("tree {:?}: entry count overflows i64", self.name)
+        })?;
         for (state, max_count) in self.states.iter_mut().zip(max_counts) {
             state.max_count = state.max_count.max(max_count);
         }

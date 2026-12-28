@@ -2210,24 +2210,23 @@ fn scan_counter_branch_max<S: ByteSource>(
     batch_entries: usize,
 ) -> Result<i32> {
     let step = i64::try_from(batch_entries).unwrap_or(i64::MAX).max(1);
-    let mut largest = 0u64;
+    let mut largest = 0;
     for batch in file.iter_branches(tree, &[branch], step)? {
         let values = batch?.pop().expect("single branch batch");
         let column = values_to_scalar_column(values, kind)?;
         for row in 0..column.len() {
             let count = counter_value_at(&column, row).expect("an integer column");
-            largest = largest.max(count.map_err(|negative| {
-                Error::format(
+            if count < 0 {
+                let name = &branch.name;
+                return Err(Error::format(
                     0,
-                    format!(
-                        "counter branch {:?} has negative count {negative}",
-                        branch.name
-                    ),
-                )
-            })?);
+                    format!("counter branch {name:?} has negative count {count}"),
+                ));
+            }
+            largest = largest.max(count);
         }
     }
-    Ok(largest.min(i32::MAX as u64) as i32)
+    Ok(i32::try_from(largest).unwrap_or(i32::MAX))
 }
 
 impl<I: InputSet + ?Sized> ObjectMerge<'_, I> {

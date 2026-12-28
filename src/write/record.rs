@@ -6,8 +6,8 @@ use super::buf::{string_len, Buf};
 use super::compress::{self, Compression};
 use super::tree::{basket_key_len_for, PlacedBasket};
 use super::{
-    check_key, random_uuid, validate_file_options, Options, WriteError, BEGIN, DEFAULT_BASKET_SIZE,
-    DIR_RECORD, MAX_FILE_SIZE, MAX_OBJECT_SIZE,
+    check_key, invalid, random_uuid, require, validate_file_options, Options, WriteError, BEGIN,
+    DEFAULT_BASKET_SIZE, DIR_RECORD, MAX_FILE_SIZE, MAX_OBJECT_SIZE,
 };
 use crate::cursor::Cursor;
 
@@ -35,8 +35,11 @@ pub(crate) fn key_len_for(is_large: bool, class: &str, name: &str, title: &str) 
 }
 
 fn checked_i32(value: usize, what: &str) -> Result<i32, WriteError> {
-    i32::try_from(value)
-        .map_err(|_| WriteError::Invalid(format!("{what} ({value}) exceeds {}", i32::MAX)))
+    i32::try_from(value).map_err(|_| invalid(format!("{what} ({value}) exceeds {}", i32::MAX)))
+}
+
+fn checked_i16(value: usize, what: &str) -> Result<i16, WriteError> {
+    i16::try_from(value).map_err(|_| invalid(format!("{what} ({value}) exceeds {}", i16::MAX)))
 }
 
 /// Append file offsets, in 64 or 32 bits.
@@ -74,10 +77,6 @@ pub(crate) fn key_header_for(
     dt: u32,
     cycle: u16,
 ) -> Result<Vec<u8>, WriteError> {
-    let checked_i16 = |value: usize, what: &str| {
-        i16::try_from(value)
-            .map_err(|_| WriteError::Invalid(format!("{what} ({value}) exceeds {}", i16::MAX)))
-    };
     let key_len = key_len_for(is_large, class, name, title);
     let mut b = Buf(Vec::with_capacity(key_len));
     b.i32(checked_i32(nbytes, "TKey nbytes")?)
@@ -134,7 +133,7 @@ pub(crate) fn file_header_bytes(
 ) -> Result<[u8; BEGIN], WriteError> {
     let version = root_version
         .checked_add(if is_large { 1_000_000 } else { 0 })
-        .ok_or_else(|| WriteError::Invalid(format!("TFile version overflow ({root_version})")))?;
+        .ok_or_else(|| invalid(format!("TFile version overflow ({root_version})")))?;
     let mut h = Buf(Vec::with_capacity(BEGIN));
     h.bytes(b"root")
         .i32(version)
@@ -194,12 +193,12 @@ pub(crate) fn key_list<'a>(
     let len = keys
         .clone()
         .try_fold(4usize, |sum, key| sum.checked_add(key.len()));
-    let Some(len) = len.filter(|&len| len <= MAX_OBJECT_SIZE) else {
-        return Err(WriteError::Invalid(format!(
-            "{} {:?}: key list exceeds maximum ROOT object size ({MAX_OBJECT_SIZE} bytes)",
-            label.class, label.name
-        )));
-    };
+    let len = len.filter(|&len| len <= MAX_OBJECT_SIZE).ok_or_else(|| {
+        let Label { class, name, .. } = label;
+        invalid(format!(
+            "{class} {name:?}: key list exceeds maximum ROOT object size ({MAX_OBJECT_SIZE} bytes)"
+        ))
+    })?;
     let mut b = Buf(Vec::with_capacity(len));
     b.i32(keys.len() as i32);
     for key in keys {
@@ -258,15 +257,12 @@ impl DirEntry {
         name: String,
         title: String,
     ) -> Result<Self, WriteError> {
-        let bad =
-            |e: crate::Error| WriteError::Invalid(format!("malformed TDirectory record: {e}"));
+        let bad = |e: crate::Error| invalid(format!("malformed TDirectory record: {e}"));
         let mut c = Cursor::new(bytes, record_at);
         let version = c.u16().map_err(bad)?;
-        if version != 5 && version != 1005 {
-            return Err(WriteError::Invalid(format!(
-                "unsupported TDirectory version {version} for UPDATE mode (expected version 5 or 1005)"
-            )));
-        }
+        require(matches!(version, 5 | 1005), || {
+            format!("unsupported TDirectory version {version} for UPDATE mode (expected version 5 or 1005)")
+        })?;
         let read = move || -> crate::Result<Self> {
             let ctime = c.u32()?;
             let _mtime = c.u32()?;
@@ -375,12 +371,9 @@ impl Layout {
     pub fn key_len(&self, label: Label<'_>, pdir: u64) -> Result<usize, WriteError> {
         let Label { class, name, title } = label;
         let len = key_len_for(self.large_key(self.pos, pdir), class, name, title);
-        if len > i16::MAX as usize {
-            return Err(WriteError::Invalid(format!(
-                "{class} {name:?}: key header exceeds {}",
-                i16::MAX
-            )));
-        }
+        require(len <= i16::MAX as usize, || {
+            format!("{class} {name:?}: key header exceeds {}", i16::MAX)
+        })?;
         Ok(len)
     }
 
@@ -493,14 +486,11 @@ pub(crate) trait RecordWriter {
         cycle: u16,
         data: &[u8],
     ) -> Result<Placed, WriteError> {
-        if data.len() > MAX_OBJECT_SIZE {
-            return Err(WriteError::Invalid(format!(
-                "{} {:?}: its record takes {} bytes; an object holds at most {MAX_OBJECT_SIZE}",
-                label.class,
-                label.name,
-                data.len()
-            )));
-        }
+        let size = data.len();
+        require(size <= MAX_OBJECT_SIZE, || {
+            let Label { class, name, .. } = label;
+            format!("{class} {name:?}: its record takes {size} bytes; an object holds at most {MAX_OBJECT_SIZE}")
+        })?;
         let compression = self.layout().compression;
         let packed = compress::pack(data, compression, compress::COMPRESS_ABOVE);
         self.write_record(label, pdir, cycle, data.len(), &packed)
@@ -561,12 +551,10 @@ pub(crate) trait RecordWriter {
 
     /// Write an `RBlob` of `uncompressed_len` bytes, packed as `payload`, and return the offset of its payload.
     fn write_blob(&mut self, payload: &[u8], uncompressed_len: usize) -> Result<u64, WriteError> {
-        if payload.len() > MAX_OBJECT_SIZE || uncompressed_len > MAX_OBJECT_SIZE {
-            return Err(WriteError::Invalid(format!(
-                "RBlob payload ({} bytes, uncompressed {uncompressed_len}) exceeds {MAX_OBJECT_SIZE}",
-                payload.len()
-            )));
-        }
+        let size = payload.len();
+        require(size.max(uncompressed_len) <= MAX_OBJECT_SIZE, || {
+            format!("RBlob payload ({size} bytes, uncompressed {uncompressed_len}) exceeds {MAX_OBJECT_SIZE}")
+        })?;
         let (dt, pdir) = (self.layout().dt, self.layout().begin);
         let nbytes = RBLOB_KEY_LEN + payload.len();
         let header = |at| {
@@ -604,27 +592,20 @@ pub(crate) trait RecordWriter {
     ) -> Result<PlacedBasket, WriteError> {
         let BasketMeta { obj_len, last, .. } = *meta;
         let what = || format!("tree {tree:?}: branch {branch:?}");
-        if obj_len > MAX_OBJECT_SIZE || payload.len() > obj_len {
-            return Err(WriteError::Invalid(format!(
-                "{} raw basket lengths invalid (payload {}, obj_len {obj_len})",
-                what(),
-                payload.len()
-            )));
-        }
+        let size = payload.len();
+        require(obj_len <= MAX_OBJECT_SIZE && size <= obj_len, || {
+            let what = what();
+            format!("{what} raw basket lengths invalid (payload {size}, obj_len {obj_len})")
+        })?;
         let key_len = basket_key_len_for(is_large, branch, tree);
-        if key_len > i16::MAX as usize {
-            return Err(WriteError::Invalid(format!(
-                "{} basket key header exceeds {}",
-                what(),
-                i16::MAX
-            )));
-        }
-        if last < key_len || last - key_len > obj_len {
-            return Err(WriteError::Invalid(format!(
-                "{} raw basket fLast {last} out of range for keylen {key_len} and obj_len {obj_len}",
-                what()
-            )));
-        }
+        require(key_len <= i16::MAX as usize, || {
+            format!("{} basket key header exceeds {}", what(), i16::MAX)
+        })?;
+        let filled = last.checked_sub(key_len);
+        require(filled.is_some_and(|len| len <= obj_len), || {
+            let what = what();
+            format!("{what} raw basket fLast {last} out of range for keylen {key_len} and obj_len {obj_len}")
+        })?;
         let entries = checked_i32(meta.entries, "TBasket nev_buf")?;
         let buffer_size = match meta.buffer_size {
             0 => DEFAULT_BASKET_SIZE,

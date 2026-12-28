@@ -4,9 +4,9 @@
 //! `TProfile3D` version 8 likewise after its `TH3D` base (version 4), with `fTmin`, `fTmax`, `fTsumwt`, `fTsumwt2`.
 
 use super::buf::{Buf, Classes};
-use super::histogram::{Axis, Histogram, HistogramClass};
+use super::histogram::{effective_entries, Axis, Histogram, HistogramClass};
 use super::record::{Label, StoredObject};
-use super::WriteError;
+use super::{require, WriteError, MAX_OBJECT_SIZE};
 use crate::profile::ProfileErrorMode;
 
 /// A profile to write, laid out as the reader's [`crate::Profile`], [`crate::Profile2D`] and [`crate::Profile3D`]: a
@@ -67,9 +67,8 @@ impl Profile {
         }
     }
 
-    fn of(histogram: Histogram) -> Self {
+    fn of(mut histogram: Histogram) -> Self {
         let cells = histogram.contents.len();
-        let mut histogram = histogram;
         histogram.sumw2 = vec![0.0; cells];
         Profile {
             histogram,
@@ -118,108 +117,43 @@ impl Profile {
         }
     }
 
+    fn version(&self) -> u16 {
+        match self.histogram.class.dimension() {
+            1 => 7,
+            _ => 8,
+        }
+    }
+
     /// `fEntries` and the 6, 9, or 13 sums `TProfile::GetStats`, `TProfile2D::GetStats`, or `TProfile3D::GetStats`
     /// returns, as documented on the type. Sums that are not given are all 0 for a profile whose base does not have
     /// one content per cell (which `add_profile` refuses).
     pub fn statistics(&self) -> (f64, Vec<f64>) {
         let h = &self.histogram;
         let s = h.stats.clone().unwrap_or_else(|| self.sums());
-        let (s0, s1) = (
-            s.first().copied().unwrap_or(0.0),
-            s.get(1).copied().unwrap_or(0.0),
-        );
-        (
-            h.entries.unwrap_or(if s0 > 0.0 && s1 > 0.0 {
-                s0 * s0 / s1
-            } else {
-                s0.abs()
-            }),
-            s,
-        )
+        let entries = h.entries.unwrap_or_else(|| effective_entries(&s, true));
+        (entries, s)
     }
 
     fn sums(&self) -> Vec<f64> {
         let h = &self.histogram;
-        let dim = h.class.dimension();
-        let [nx, ny, nz] = h.shape();
-        let at = |v: &[f64], cell: usize| v.get(cell).copied().unwrap_or(0.0);
-        let center = |i: usize, bin: usize| {
-            if h.extendable(i) {
-                0.0
-            } else {
-                h.axis(i).center(bin)
-            }
-        };
-        let mut s = vec![
-            0.0;
-            match dim {
-                3 => 13,
-                2 => 9,
-                _ => 6,
-            }
-        ];
         if h.cells() != Some(h.contents.len()) {
-            return s; // not checked yet, and without its cells: nothing is summed
+            return vec![0.0; h.class.sums() + 2]; // not checked yet, and without its cells: nothing is summed
         }
-        if dim == 3 {
-            for iz in 1..nz - 1 {
-                let z = center(2, iz);
-                for iy in 1..ny - 1 {
-                    let y = center(1, iy);
-                    for ix in 1..nx - 1 {
-                        let cell = ix + nx * (iy + ny * iz);
-                        let w = at(&self.bin_entries, cell);
-                        let w2 = if self.bin_sumw2.is_empty() {
-                            w
-                        } else {
-                            at(&self.bin_sumw2, cell)
-                        };
-                        let x = center(0, ix);
-                        s[0] += w;
-                        s[1] += w2;
-                        s[2] += w * x;
-                        s[3] += w * x * x;
-                        s[4] += w * y;
-                        s[5] += w * y * y;
-                        s[6] += w * x * y;
-                        s[7] += w * z;
-                        s[8] += w * z * z;
-                        s[9] += w * x * z;
-                        s[10] += w * y * z;
-                        s[11] += at(&h.contents, cell);
-                        s[12] += at(&h.sumw2, cell);
-                    }
-                }
-            }
-            return s;
-        }
-        let rows = if dim == 2 { 1..ny - 1 } else { 0..1 };
-        for iy in rows {
-            let y = if dim == 2 { center(1, iy) } else { 0.0 };
-            for ix in 1..nx - 1 {
-                let cell = ix + nx * iy;
-                let w = at(&self.bin_entries, cell);
-                let w2 = if self.bin_sumw2.is_empty() {
+        let at = |v: &[f64], cell: usize| v.get(cell).copied().unwrap_or(0.0);
+        let mut s = h.moments(|cell| {
+            let w = at(&self.bin_entries, cell);
+            let unweighted = self.bin_sumw2.is_empty();
+            (
+                w,
+                if unweighted {
                     w
                 } else {
                     at(&self.bin_sumw2, cell)
-                };
-                let x = center(0, ix);
-                s[0] += w;
-                s[1] += w2;
-                s[2] += w * x;
-                s[3] += w * x * x;
-                if dim == 2 {
-                    s[4] += w * y;
-                    s[5] += w * y * y;
-                    s[6] += w * x * y;
-                    s[7] += at(&h.contents, cell);
-                    s[8] += at(&h.sumw2, cell);
-                } else {
-                    s[4] += at(&h.contents, cell);
-                    s[5] += at(&h.sumw2, cell);
-                }
-            }
+                },
+            )
+        });
+        for v in [&h.contents, &h.sumw2] {
+            s.push(h.bins().fold(0.0, |sum, (cell, _)| sum + at(v, cell)));
         }
         s
     }
@@ -240,51 +174,35 @@ impl StoredObject for Profile {
     fn check(&self) -> Result<(), WriteError> {
         let h = &self.histogram;
         let what = format!("profile {:?}", h.name);
-        if !matches!(
-            h.class,
-            HistogramClass::TH1D | HistogramClass::TH2D | HistogramClass::TH3D
-        ) {
-            return Err(WriteError::Invalid(format!(
-                "{what}: the base of a profile is a TH1D, TH2D, or TH3D, not a {}",
-                h.class.name()
-            )));
-        }
-        let stat_count = match h.class.dimension() {
-            3 => 13,
-            2 => 9,
-            _ => 6,
-        };
-        h.check_as(self.class_name(), stat_count)?;
+        let base = h.class;
+        let doubles = [
+            HistogramClass::TH1D,
+            HistogramClass::TH2D,
+            HistogramClass::TH3D,
+        ];
+        require(doubles.contains(&base), || {
+            let class = base.name();
+            format!("{what}: the base of a profile is a TH1D, TH2D, or TH3D, not a {class}")
+        })?;
+        h.check_as(self.class_name(), base.sums() + 2)?;
         let cells = h.contents.len();
-        if h.sumw2.len() != cells {
-            return Err(WriteError::Invalid(format!(
-                "{what}: {} sums of weight times y squared (the base's sumw2) for {cells} cells",
-                h.sumw2.len()
-            )));
-        }
-        if self.bin_entries.len() != cells {
-            return Err(WriteError::Invalid(format!(
-                "{what}: {} bin entries for {cells} cells",
-                self.bin_entries.len()
-            )));
-        }
-        if !self.bin_sumw2.is_empty() && self.bin_sumw2.len() != cells {
-            return Err(WriteError::Invalid(format!(
-                "{what}: {} sums of squared weights for {cells} cells; there are none or {cells}",
-                self.bin_sumw2.len()
-            )));
-        }
-        let extra_bytes = (self.bin_entries.len() as u64 + self.bin_sumw2.len() as u64) * 8;
-        let base_bytes = (cells as u64 * 2) * 8;
-        if base_bytes.saturating_add(extra_bytes).saturating_add(2048)
-            > super::MAX_OBJECT_SIZE as u64
-        {
-            return Err(WriteError::Invalid(format!(
-                "{what}: its record would exceed the single-object limit ({} bytes)",
-                super::MAX_OBJECT_SIZE
-            )));
-        }
-        Ok(())
+        let (sumw2, entries, bin_sumw2) =
+            (h.sumw2.len(), self.bin_entries.len(), self.bin_sumw2.len());
+        require(sumw2 == cells, || {
+            format!("{what}: {sumw2} sums of weight times y squared (the base's sumw2) for {cells} cells")
+        })?;
+        require(entries == cells, || {
+            format!("{what}: {entries} bin entries for {cells} cells")
+        })?;
+        require(bin_sumw2 == 0 || bin_sumw2 == cells, || {
+            format!("{what}: {bin_sumw2} sums of squared weights for {cells} cells; there are none or {cells}")
+        })?;
+        let size = (3 * cells + bin_sumw2) as u64 * 8 + 2048;
+        require(size <= MAX_OBJECT_SIZE as u64, || {
+            format!(
+                "{what}: its record would exceed the single-object limit ({MAX_OBJECT_SIZE} bytes)"
+            )
+        })
     }
 
     fn record(&self, key_len: usize) -> Vec<u8> {
@@ -297,31 +215,20 @@ impl StoredObject for Profile {
             ProfileErrorMode::SpreadI => 2,
             ProfileErrorMode::SpreadG => 3,
         };
-        let (version, tail) = match self.histogram.class.dimension() {
-            3 => (8, &s[11..13]),
-            2 => (8, &s[7..9]),
-            _ => (7, &s[4..6]),
-        };
-        b.versioned(version, |b| {
-            self.histogram.write(b, &mut classes, entries, &s);
+        let (sums, value_sums) = s.split_at(self.histogram.class.sums());
+        b.versioned(self.version(), |b| {
+            self.histogram.write(b, &mut classes, entries, sums);
             b.array_d(&self.bin_entries);
-            b.i32(mode)
-                .f64(self.min)
-                .f64(self.max)
-                .f64(tail[0])
-                .f64(tail[1]);
+            b.i32(mode).f64(self.min).f64(self.max);
+            b.f64(value_sums[0]).f64(value_sums[1]);
             b.array_d(&self.bin_sumw2);
         });
         b.0
     }
 
     fn classes(&self) -> Vec<(&'static str, i32)> {
-        let version = match self.histogram.class.dimension() {
-            1 => 7,
-            _ => 8,
-        };
         let mut classes = self.histogram.classes();
-        classes.push((self.class_name(), version));
+        classes.push((self.class_name(), self.version().into()));
         classes
     }
 

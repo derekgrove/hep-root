@@ -4,7 +4,7 @@
 use super::buf::{string_len, Buf, Classes, MUST_CLEANUP};
 use super::histogram::Histogram;
 use super::record::{Label, StoredObject};
-use super::{check_key, check_name, WriteError, MAX_OBJECT_SIZE};
+use super::{check_key, check_name, check_size, invalid, require, WriteError, MAX_OBJECT_SIZE};
 use crate::cursor::STREAMED_MEMBER_WISE;
 use crate::efficiency::EfficiencyStatistic;
 use crate::histogram::AnyHistogram;
@@ -103,51 +103,31 @@ impl StoredObject for Efficiency {
         check_key("TEfficiency", &self.name, &self.title)?;
         self.passed.check()?;
         self.total.check()?;
-        if self.passed.class.dimension() != self.total.class.dimension()
-            || self.passed.axes != self.total.axes
-        {
-            return Err(WriteError::Invalid(format!(
-                "{what}: passed and total histograms have different binning"
-            )));
-        }
-        if !(self.confidence_level.is_finite()
-            && self.confidence_level > 0.0
-            && self.confidence_level < 1.0)
-        {
-            return Err(WriteError::Invalid(format!(
-                "{what}: confidence level {} must lie in (0, 1)",
-                self.confidence_level
-            )));
-        }
-        if !self.beta_alpha.is_finite() || !self.beta_beta.is_finite() {
-            return Err(WriteError::Invalid(format!(
-                "{what}: Beta prior parameters ({}, {}) must be finite",
-                self.beta_alpha, self.beta_beta
-            )));
-        }
-        if !self.weight.is_finite() {
-            return Err(WriteError::Invalid(format!(
-                "{what}: weight {} must be finite",
-                self.weight
-            )));
-        }
-        if self.beta_bin_parameters.len() > i32::MAX as usize {
-            return Err(WriteError::Invalid(format!(
-                "{what}: {} per-bin prior entries do not fit",
-                self.beta_bin_parameters.len()
-            )));
-        }
+        let same_binning = self.passed.class.dimension() == self.total.class.dimension()
+            && self.passed.axes == self.total.axes;
+        require(same_binning, || {
+            format!("{what}: passed and total histograms have different binning")
+        })?;
+        let (level, weight) = (self.confidence_level, self.weight);
+        require(level > 0.0 && level < 1.0, || {
+            format!("{what}: confidence level {level} must lie in (0, 1)")
+        })?;
+        let (alpha, beta) = (self.beta_alpha, self.beta_beta);
+        require(alpha.is_finite() && beta.is_finite(), || {
+            format!("{what}: Beta prior parameters ({alpha}, {beta}) must be finite")
+        })?;
+        require(weight.is_finite(), || {
+            format!("{what}: weight {weight} must be finite")
+        })?;
+        let priors = self.beta_bin_parameters.len();
+        require(priors <= i32::MAX as usize, || {
+            format!("{what}: {priors} per-bin prior entries do not fit")
+        })?;
         let hist_bytes = |h: &Histogram| {
             h.contents.len() as u64 * h.class.width() as u64 + h.sumw2.len() as u64 * 8
         };
-        let size = hist_bytes(&self.passed)
-            + hist_bytes(&self.total)
-            + self.beta_bin_parameters.len() as u64 * 16
-            + 2048;
-        if size > MAX_OBJECT_SIZE as u64 {
-            return Err(WriteError::Invalid(format!("{what}: its record would take about {size} bytes; an object holds at most {MAX_OBJECT_SIZE}")));
-        }
-        Ok(())
+        let histograms = hist_bytes(&self.passed) + hist_bytes(&self.total);
+        check_size(&what, histograms + priors as u64 * 16 + 2048)
     }
 
     fn record(&self, key_len: usize) -> Vec<u8> {
@@ -174,15 +154,7 @@ impl StoredObject for Efficiency {
         let (t_entries, t_stats) = self.total.statistics();
         b.versioned(2, |b| {
             b.tnamed(&self.name, &self.title, bits);
-            b.versioned(2, |b| {
-                b.i16(1).i16(1).i16(1); // TAttLine
-            });
-            b.versioned(2, |b| {
-                b.i16(19).i16(1001); // TAttFill
-            });
-            b.versioned(3, |b| {
-                b.i16(1).i16(1).f32(1.0); // TAttMarker
-            });
+            b.attributes([1, 1, 1], [19, 1001]);
             b.f64(self.beta_alpha).f64(self.beta_beta);
             // fBeta_bin_params: std::vector<std::pair<double, double>>, member-wise (version 10 | STREAMED_MEMBER_WISE)
             b.versioned(10 | STREAMED_MEMBER_WISE, |b| {
@@ -197,11 +169,8 @@ impl StoredObject for Efficiency {
                 }
             });
             b.f64(self.confidence_level);
-            // fFunctions: inline empty TList (version 5)
-            b.versioned(5, |b| {
-                b.tobject(0).string("").i32(0);
-            });
-            // fPassedHistogram
+            b.empty_list(0); // fFunctions
+                             // fPassedHistogram
             classes.object(b, self.passed.class.name(), |b, classes| {
                 self.passed.write(b, classes, p_entries, &p_stats);
             });
@@ -417,6 +386,18 @@ pub(crate) struct Keyed<'a, T> {
     pub object: &'a T,
 }
 
+impl<T> Keyed<'_, T>
+where
+    Self: StoredObject,
+{
+    fn check_exact_size(&self, size: usize) -> Result<(), WriteError> {
+        require(size <= MAX_OBJECT_SIZE, || {
+            let (what, name) = (self.what(), self.name);
+            format!("{what} {name:?}: its record takes {size} bytes; an object holds at most {MAX_OBJECT_SIZE}")
+        })
+    }
+}
+
 impl StoredObject for Keyed<'_, ObjString> {
     fn what(&self) -> &'static str {
         "ObjString"
@@ -434,11 +415,7 @@ impl StoredObject for Keyed<'_, ObjString> {
         let name = self.name;
         check_name(name, "ObjString")?;
         check_key("TObjString", name, OBJ_STRING_TITLE)?;
-        let size = 16 + string_len(&self.object.value) as u64;
-        if size > MAX_OBJECT_SIZE as u64 {
-            return Err(WriteError::Invalid(format!("ObjString {name:?}: its record takes {size} bytes; an object holds at most {MAX_OBJECT_SIZE}")));
-        }
-        Ok(())
+        self.check_exact_size(16 + string_len(&self.object.value))
     }
 
     /// The `TObjString` record (version 1).
@@ -512,13 +489,7 @@ impl StoredObject for Keyed<'_, Named> {
         let (key_name, Named { name, title }) = (self.name, self.object);
         check_name(key_name, "Named")?;
         check_key("TNamed", key_name, title)?;
-        let size = 16 + string_len(name) as u64 + string_len(title) as u64;
-        if size > MAX_OBJECT_SIZE as u64 {
-            return Err(WriteError::Invalid(format!(
-                "Named {key_name:?}: its record takes {size} bytes; an object holds at most {MAX_OBJECT_SIZE}"
-            )));
-        }
-        Ok(())
+        self.check_exact_size(16 + string_len(name) + string_len(title))
     }
 
     /// The `TNamed` record (version 1).
@@ -554,30 +525,21 @@ impl TryFrom<&crate::analysis::Parameter> for Parameter {
         let norm = crate::members::normalise(&p.class_name);
         let value = match p.value {
             crate::analysis::ParameterValue::Bool(v) => ParameterValue::Bool(v),
-            crate::analysis::ParameterValue::Float(v) => {
-                if norm == "TParameter<float>" || norm == "TParameter<Float_t>" {
-                    ParameterValue::F32(v as f32)
-                } else {
-                    ParameterValue::F64(v)
-                }
-            }
-            crate::analysis::ParameterValue::Int(v) => {
-                if (norm == "TParameter<int>" || norm == "TParameter<Int_t>")
-                    && i32::try_from(v).is_ok()
-                {
-                    ParameterValue::I32(v as i32)
-                } else {
-                    ParameterValue::I64(v)
-                }
-            }
+            crate::analysis::ParameterValue::Float(v) => match norm.as_str() {
+                "TParameter<float>" | "TParameter<Float_t>" => ParameterValue::F32(v as f32),
+                _ => ParameterValue::F64(v),
+            },
+            crate::analysis::ParameterValue::Int(v) => match (norm.as_str(), i32::try_from(v)) {
+                ("TParameter<int>" | "TParameter<Int_t>", Ok(v)) => ParameterValue::I32(v),
+                _ => ParameterValue::I64(v),
+            },
             crate::analysis::ParameterValue::UInt(v) => {
-                let i = i64::try_from(v).map_err(|_| {
-                    WriteError::Invalid(format!(
-                        "parameter {:?}: unsigned value {v} exceeds i64::MAX (TParameter<Long64_t>)",
-                        p.name
+                ParameterValue::I64(i64::try_from(v).map_err(|_| {
+                    let name = &p.name;
+                    invalid(format!(
+                        "parameter {name:?}: unsigned value {v} exceeds i64::MAX (TParameter<Long64_t>)"
                     ))
-                })?;
-                ParameterValue::I64(i)
+                })?)
             }
         };
         Ok(Parameter {

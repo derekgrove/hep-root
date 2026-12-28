@@ -21,17 +21,15 @@ use super::record::{
 use super::streamers::RawStreamerList;
 use super::streaming::{split_dir_path, RNTupleAnchor, RNTupleStream, Target, TreeWriter};
 use super::tree::{BranchSpec, Tree};
-use super::{check_name, check_options, Options, WriteError, BEGIN, DIR_RECORD, FILE_VERSION};
+use super::{
+    check_name, check_options, invalid, Options, WriteError, BEGIN, DIR_RECORD, FILE_VERSION,
+};
 use crate::cursor::Cursor;
 use crate::file::{object_from_raw, parse_header, parse_key, FileHeader, Key};
 use crate::rntuple::{RNTupleSchema, RNTupleWriteOptions};
 
 /// Threshold below which key header + payload are coalesced into a single `write_all` syscall.
 const COALESCE_WRITE_LIMIT: usize = 256 * 1024;
-
-fn invalid(message: impl Into<String>) -> WriteError {
-    WriteError::Invalid(message.into())
-}
 
 /// The bytes a record of `nbytes` bytes at `seek` takes, if there are any.
 fn record_span(seek: u64, nbytes: u32) -> Option<Span> {

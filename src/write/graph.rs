@@ -5,7 +5,7 @@
 
 use super::buf::{Buf, Classes, MUST_CLEANUP};
 use super::record::{Label, StoredObject};
-use super::{check_key, check_name, WriteError, MAX_OBJECT_SIZE};
+use super::{check_key, check_name, check_size, require, WriteError};
 
 /// Which class a graph is written as.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,22 +153,12 @@ impl Graph {
     fn tgraph(&self, b: &mut Buf, classes: &mut Classes) {
         b.versioned(5, |b| {
             b.tnamed(&self.name, &self.title, MUST_CLEANUP | CLIP_FRAME);
-            b.versioned(2, |b| {
-                b.i16(1).i16(1).i16(1); // TAttLine: colour, style, width
-            });
-            b.versioned(2, |b| {
-                b.i16(0).i16(1000); // TAttFill: colour, style
-            });
-            b.versioned(3, |b| {
-                b.i16(1).i16(1).f32(1.0); // TAttMarker: colour, style, size
-            });
+            b.attributes([1, 1, 1], [0, 1000]);
             b.i32(self.x.len() as i32);
             points(b, &self.x);
             points(b, &self.y);
             classes.object(b, "TList", |b, _| {
-                b.versioned(5, |b| {
-                    b.tobject(0).string("").i32(0); // fFunctions: an empty TList
-                });
+                b.empty_list(0); // fFunctions
             });
             b.u32(0); // fHistogram
             b.f64(self.minimum).f64(self.maximum);
@@ -194,60 +184,43 @@ impl StoredObject for Graph {
         let what = format!("graph {:?}", self.name);
         check_name(&self.name, "graph")?;
         check_key(self.class.name(), &self.name, &self.title)?;
-        let n = self.x.len();
-        if self.y.len() != n {
-            return Err(WriteError::Invalid(format!(
-                "{what}: {n} x values and {} y values",
-                self.y.len()
-            )));
-        }
-        if n > i32::MAX as usize {
-            return Err(WriteError::Invalid(format!(
-                "{what}: {n} points do not fit a TGraph"
-            )));
-        }
-        let errors = [
+        let class = self.class.name();
+        let (n, ys) = (self.x.len(), self.y.len());
+        require(ys == n, || {
+            format!("{what}: {n} x values and {ys} y values")
+        })?;
+        require(n <= i32::MAX as usize, || {
+            format!("{what}: {n} points do not fit a TGraph")
+        })?;
+        let (expected, arrays) = match self.class {
+            GraphClass::TGraph => (0, 2),
+            GraphClass::TGraphErrors => (n, 4),
+            GraphClass::TGraphAsymmErrors => (n, 6),
+        };
+        for (field, errors) in [
             ("ex_low", &self.ex_low),
             ("ex_high", &self.ex_high),
             ("ey_low", &self.ey_low),
             ("ey_high", &self.ey_high),
-        ];
-        for (field, e) in errors {
-            let expected = if self.class == GraphClass::TGraph {
-                0
-            } else {
-                n
-            };
-            if e.len() != expected {
-                return Err(WriteError::Invalid(format!(
-                    "{what}: {} values in {field}; a {} with {n} points has {expected}",
-                    e.len(),
-                    self.class.name()
-                )));
-            }
+        ] {
+            let given = errors.len();
+            require(given == expected, || {
+                format!(
+                    "{what}: {given} values in {field}; a {class} with {n} points has {expected}"
+                )
+            })?;
         }
         if self.class == GraphClass::TGraphErrors {
             // NaN errors are compared by their bits, so a NaN is written as given
             let same =
                 |a: &[f64], b: &[f64]| a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits());
-            if !same(&self.ex_low, &self.ex_high) || !same(&self.ey_low, &self.ey_high) {
-                return Err(WriteError::Invalid(format!(
-                    "{what}: a TGraphErrors has one error per point in x and one in y, but ex_low and ex_high (or ey_low and ey_high) differ; write a TGraphAsymmErrors"
-                )));
-            }
+            let symmetric = same(&self.ex_low, &self.ex_high) && same(&self.ey_low, &self.ey_high);
+            require(symmetric, || {
+                format!("{what}: a TGraphErrors has one error per point in x and one in y, but ex_low and ex_high (or ey_low and ey_high) differ; write a TGraphAsymmErrors")
+            })?;
         }
-        let arrays = if self.class == GraphClass::TGraphAsymmErrors {
-            6
-        } else if self.class == GraphClass::TGraphErrors {
-            4
-        } else {
-            2
-        };
-        let size = n as u64 * 8 * arrays + (self.name.len() + self.title.len()) as u64 + 1024;
-        if size > MAX_OBJECT_SIZE as u64 {
-            return Err(WriteError::Invalid(format!("{what}: its record would take about {size} bytes; an object holds at most {MAX_OBJECT_SIZE}")));
-        }
-        Ok(())
+        let strings = (self.name.len() + self.title.len()) as u64;
+        check_size(&what, n as u64 * 8 * arrays + strings + 1024)
     }
 
     fn record(&self, key_len: usize) -> Vec<u8> {

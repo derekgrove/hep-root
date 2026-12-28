@@ -6,9 +6,11 @@
 //! `fTsumwz`, `fTsumwz2`, `fTsumwxz`, `fTsumwyz`) for three. Bin labels are the `THashList` of `TObjString`s ROOT
 //! keeps in `TAxis::fLabels`.
 
+use std::collections::HashSet;
+
 use super::buf::{Buf, Classes, MUST_CLEANUP};
 use super::record::{Label, StoredObject};
-use super::{check_key, check_name, WriteError, MAX_OBJECT_SIZE};
+use super::{check_key, check_name, check_size, invalid, require, WriteError};
 use crate::histogram::{BinErrorOption, Histogram1D, Histogram2D, Histogram3D};
 
 /// Which class a histogram is written as: its dimension (1, 2 or 3) and the kind of its contents (`C` 8-bit, `S`
@@ -78,6 +80,11 @@ impl HistogramClass {
     /// The content kind: `C`, `S`, `I`, `L`, `F` or `D`.
     fn kind(self) -> u8 {
         self.name().as_bytes()[3]
+    }
+
+    /// How many sums `TH1::GetStats` returns.
+    pub(super) fn sums(self) -> usize {
+        [4, 7, 11][self.dimension() - 1]
     }
 
     /// The bytes one content takes.
@@ -161,51 +168,35 @@ impl Axis {
     fn check(&self, what: &str) -> Result<(), WriteError> {
         match self {
             Axis::Fixed { bins, min, max } => {
-                if *bins < 1 {
-                    return Err(WriteError::Invalid(format!(
-                        "{what}: an axis needs at least one bin, not {bins}"
-                    )));
-                }
-                if !(min.is_finite() && max.is_finite() && min < max) {
-                    return Err(WriteError::Invalid(format!(
-                        "{what}: the axis range [{min}, {max}] is not finite and increasing"
-                    )));
-                }
+                require(*bins >= 1, || {
+                    format!("{what}: an axis needs at least one bin, not {bins}")
+                })?;
+                require(min.is_finite() && max.is_finite() && min < max, || {
+                    format!("{what}: the axis range [{min}, {max}] is not finite and increasing")
+                })?;
             }
             Axis::Variable(edges) => {
-                if edges.len() < 2 {
-                    return Err(WriteError::Invalid(format!(
-                        "{what}: a variable axis needs at least two edges, not {}",
-                        edges.len()
-                    )));
-                }
+                require(edges.len() >= 2, || {
+                    let n = edges.len();
+                    format!("{what}: a variable axis needs at least two edges, not {n}")
+                })?;
                 if let Some(e) = edges.iter().find(|e| !e.is_finite()) {
-                    return Err(WriteError::Invalid(format!(
-                        "{what}: the axis edge {e} is not finite"
-                    )));
+                    return Err(invalid(format!("{what}: the axis edge {e} is not finite")));
                 }
                 if let Some(k) = edges.windows(2).position(|w| w[0] >= w[1]) {
-                    return Err(WriteError::Invalid(format!(
-                        "{what}: the axis edges must increase, but edge {} is {} and edge {} is {}",
-                        k,
-                        edges[k],
-                        k + 1,
-                        edges[k + 1]
+                    let (next, low, high) = (k + 1, edges[k], edges[k + 1]);
+                    return Err(invalid(format!(
+                        "{what}: the axis edges must increase, but edge {k} is {low} and edge {next} is {high}"
                     )));
                 }
             }
         }
-        if self.bins() > i32::MAX as usize - 2 {
-            return Err(WriteError::Invalid(format!(
-                "{what}: {} bins do not fit a TH1",
-                self.bins()
-            )));
-        }
-        Ok(())
+        let bins = self.bins();
+        require(bins <= i32::MAX as usize - 2, || {
+            format!("{what}: {bins} bins do not fit a TH1")
+        })
     }
 }
-
-const AXES: [&str; 3] = ["x", "y", "z"];
 
 /// A histogram to write, laid out as the reader's [`Histogram1D`], [`Histogram2D`] and [`Histogram3D`]: `contents`
 /// and `sumw2` hold every cell, underflow and overflow included, in ROOT's global-bin order (the cell of bins
@@ -370,29 +361,34 @@ impl Histogram {
         })
     }
 
+    /// Every bin between underflow and overflow, in global-bin order: its cell, and its number on each axis (0 on one
+    /// the histogram does not bin).
+    pub(super) fn bins(&self) -> impl Iterator<Item = (usize, [usize; 3])> {
+        let [nx, ny, nz] = self.shape();
+        let inner = |n: usize| if n == 1 { 0..1 } else { 1..n - 1 };
+        inner(nz).flat_map(move |iz| {
+            inner(ny).flat_map(move |iy| {
+                let row = nx * (iy + ny * iz);
+                inner(nx).map(move |ix| (row + ix, [ix, iy, iz]))
+            })
+        })
+    }
+
     /// `values` between zero flow cells: in one dimension `[0, values..., 0]` whatever their number; in more, one
     /// value per bin in global-bin order, or `values` as given when they are not one per bin, for `check` to refuse.
     fn flows(&self, values: &[f64]) -> Vec<f64> {
-        let [nx, ny, nz] = self.shape();
         if self.class.dimension() == 1 {
-            let mut v = Vec::with_capacity(values.len() + 2);
-            v.push(0.0);
-            v.extend_from_slice(values);
-            v.push(0.0);
-            return v;
+            return [&[0.0], values, &[0.0]].concat();
         }
-        let inner = |n: usize| if n == 1 { 0..1 } else { 1..n - 1 };
-        if values.len() != inner(nx).len() * inner(ny).len() * inner(nz).len() {
-            return values.to_vec();
-        }
-        let mut cells = vec![0.0; nx * ny * nz];
-        let mut next = values.iter();
-        for iz in inner(nz) {
-            for iy in inner(ny) {
-                for ix in inner(nx) {
-                    cells[ix + nx * (iy + ny * iz)] = *next.next().expect("one value per bin");
-                }
-            }
+        let bins = self.shape().map(|n| if n == 1 { 1 } else { n - 2 });
+        // more cells than a TH1 holds are refused too: none are made
+        let cells = match self.cells() {
+            Some(cells) if values.len() == bins.iter().product::<usize>() => cells,
+            _ => return values.to_vec(),
+        };
+        let mut cells = vec![0.0; cells];
+        for ((cell, _), &value) in self.bins().zip(values) {
+            cells[cell] = value;
         }
         cells
     }
@@ -423,263 +419,176 @@ impl Histogram {
     /// refuses).
     pub fn statistics(&self) -> (f64, Vec<f64>) {
         let s = self.stats.clone().unwrap_or_else(|| self.sums());
-        let (s0, s1) = (
-            s.first().copied().unwrap_or(0.0),
-            s.get(1).copied().unwrap_or(0.0),
-        );
-        let entries = self
-            .entries
-            .unwrap_or(if !self.sumw2.is_empty() && s0 > 0.0 && s1 > 0.0 {
-                s0 * s0 / s1
-            } else {
-                s0.abs()
-            });
-        (entries, s)
+        let entries = self.entries;
+        (
+            entries.unwrap_or_else(|| effective_entries(&s, !self.sumw2.is_empty())),
+            s,
+        )
     }
 
     /// The sums from the bins, as `TH1::ResetStats` computes them (see the type).
     fn sums(&self) -> Vec<f64> {
         // a histogram not checked yet may not have its cells: nothing is summed (and nothing allocated for them)
+        let weighted = !self.sumw2.is_empty();
         let consistent = self.cells() == Some(self.contents.len())
-            && (self.sumw2.is_empty() || self.sumw2.len() == self.contents.len());
+            && (!weighted || self.sumw2.len() == self.contents.len());
         if !consistent {
-            return vec![0.0; [4, 7, 11][self.class.dimension() - 1]];
+            return vec![0.0; self.class.sums()];
         }
         let w = self.stored();
-        let sumw2 = |cell: usize| self.sumw2[cell];
-        let [nx, ny, nz] = self.shape();
-        let center = |i: usize, bin: usize| {
-            if self.extendable(i) {
-                0.0
-            } else {
-                self.axis(i).center(bin)
+        let dimension = self.class.dimension();
+        let mut s = self.moments(|cell| {
+            let variance = if weighted { self.sumw2[cell] } else { w[cell] };
+            if dimension == 2 {
+                return (w[cell], variance); // TH1::GetBinErrorSqUnchecked
             }
-        };
-        // TH1::GetBinError squared again by TH1::GetStats and TH3::GetStats, so the sum is rounded as ROOT's is
-        let err2 = |cell: usize| {
-            let e = if self.sumw2.is_empty() {
-                w[cell].abs().sqrt()
-            } else {
-                sumw2(cell).sqrt()
+            // TH1::GetBinError squared again by TH1::GetStats and TH3::GetStats, so the sum is rounded as ROOT's is
+            let error = if weighted { variance } else { variance.abs() }.sqrt();
+            (w[cell], error * error)
+        });
+        if dimension == 1 && self.extendable(0) {
+            s[2..].fill(0.0);
+        }
+        s
+    }
+
+    /// The sums `TH1::GetStats` returns (4, 7 or 11) of the bins with the weights, and their variances, that `weight`
+    /// gives for their cells. On an axis that is alphanumeric and extendable the bin centres count as 0.
+    pub(super) fn moments(&self, weight: impl Fn(usize) -> (f64, f64)) -> Vec<f64> {
+        let shape = self.shape();
+        let centers = [0, 1, 2].map(|i| {
+            let (axis, zero) = (self.axis(i), self.extendable(i));
+            let bins = 0..shape[i].max(2) - 1;
+            let center = |bin| {
+                if bin == 0 || zero {
+                    0.0
+                } else {
+                    axis.center(bin)
+                }
             };
-            e * e
-        };
-        match self.class.dimension() {
-            1 => {
-                let mut s = vec![0.0; 4];
-                for (bin, &c) in w.iter().enumerate().take(nx - 1).skip(1) {
-                    s[0] += c;
-                    s[1] += err2(bin);
-                    if !self.extendable(0) {
-                        let x = self.axis(0).center(bin);
-                        s[2] += c * x;
-                        s[3] += c * x * x;
-                    }
-                }
-                s
+            bins.map(center).collect::<Vec<f64>>()
+        });
+        let dimension = self.class.dimension();
+        let mut s = vec![0.0; self.class.sums()];
+        for (cell, [ix, iy, iz]) in self.bins() {
+            let (w, variance) = weight(cell);
+            let (x, y, z) = (centers[0][ix], centers[1][iy], centers[2][iz]);
+            s[0] += w;
+            s[1] += variance;
+            s[2] += w * x;
+            s[3] += w * x * x;
+            if dimension > 1 {
+                s[4] += w * y;
+                s[5] += w * y * y;
+                s[6] += w * x * y;
             }
-            2 => {
-                let mut s = vec![0.0; 7];
-                for iy in 1..ny - 1 {
-                    let y = center(1, iy);
-                    for ix in 1..nx - 1 {
-                        let x = center(0, ix);
-                        let cell = ix + nx * iy;
-                        let (wx, wy) = (w[cell] * x, w[cell] * y);
-                        s[0] += w[cell];
-                        // TH1::GetBinErrorSqUnchecked: fSumw2, or the content itself
-                        s[1] += if self.sumw2.is_empty() {
-                            w[cell]
-                        } else {
-                            sumw2(cell)
-                        };
-                        s[2] += wx;
-                        s[3] += wx * x;
-                        s[4] += wy;
-                        s[5] += wy * y;
-                        s[6] += wx * y;
-                    }
-                }
-                s
-            }
-            _ => {
-                let mut s = vec![0.0; 11];
-                for iz in 1..nz - 1 {
-                    let z = center(2, iz);
-                    for iy in 1..ny - 1 {
-                        let y = center(1, iy);
-                        for ix in 1..nx - 1 {
-                            let x = center(0, ix);
-                            let cell = ix + nx * (iy + ny * iz);
-                            let c = w[cell];
-                            s[0] += c;
-                            s[1] += err2(cell);
-                            s[2] += c * x;
-                            s[3] += c * x * x;
-                            s[4] += c * y;
-                            s[5] += c * y * y;
-                            s[6] += c * x * y;
-                            s[7] += c * z;
-                            s[8] += c * z * z;
-                            s[9] += c * x * z;
-                            s[10] += c * y * z;
-                        }
-                    }
-                }
-                s
+            if dimension > 2 {
+                s[7] += w * z;
+                s[8] += w * z * z;
+                s[9] += w * x * z;
+                s[10] += w * y * z;
             }
         }
+        s
     }
 
     /// `check`, for a histogram written as `class` (a profile's base is written as the profile), whose `stats`
     /// hold `sums` values when given.
     pub(crate) fn check_as(&self, class: &str, sums: usize) -> Result<(), WriteError> {
         let what = format!("histogram {:?}", self.name);
+        let own_class = self.class.name();
         check_name(&self.name, "histogram")?;
         check_key(class, &self.name, &self.title)?;
         let dimension = self.class.dimension();
-        if self.axes.len() != dimension {
-            return Err(WriteError::Invalid(format!(
-                "{what}: a {} takes {dimension} axes, not {}",
-                self.class.name(),
-                self.axes.len()
-            )));
-        }
+        require(self.axes.len() == dimension, || {
+            let n = self.axes.len();
+            format!("{what}: a {own_class} takes {dimension} axes, not {n}")
+        })?;
         for axis in &self.axes {
             axis.check(&what)?;
         }
-        let bins = self
-            .axes
-            .iter()
-            .map(|a| a.bins().to_string())
-            .collect::<Vec<_>>()
-            .join(" x ");
-        let cells = self
-            .axes
-            .iter()
-            .try_fold(1usize, |n, a| n.checked_mul(a.bins() + 2))
-            .filter(|&n| n <= i32::MAX as usize);
-        let Some(cells) = cells else {
-            return Err(WriteError::Invalid(format!(
-                "{what}: {bins} bins make more cells than a TH1 holds ({})",
-                i32::MAX
-            )));
-        };
-        if self.contents.len() != cells {
-            return Err(WriteError::Invalid(format!(
-                "{what}: {} contents for {bins} bins; contents hold {cells} cells, underflow and overflow included",
-                self.contents.len()
-            )));
-        }
-        if !self.sumw2.is_empty() && self.sumw2.len() != cells {
-            return Err(WriteError::Invalid(format!(
-                "{what}: {} sums of squared weights for {bins} bins; there are none or {cells}, underflow and overflow included",
-                self.sumw2.len()
-            )));
-        }
-        for (i, labels) in self.labels.iter().enumerate() {
-            if i >= dimension && !labels.is_empty() {
-                return Err(WriteError::Invalid(format!(
-                    "{what}: labels on the {} axis, which a {} does not bin",
-                    AXES[i],
-                    self.class.name()
-                )));
-            }
+        let bins: Vec<String> = self.axes.iter().map(|a| a.bins().to_string()).collect();
+        let bins = bins.join(" x ");
+        let cells = self.cells().ok_or_else(|| {
+            let most = i32::MAX;
+            invalid(format!(
+                "{what}: {bins} bins make more cells than a TH1 holds ({most})"
+            ))
+        })?;
+        let (contents, sumw2) = (self.contents.len(), self.sumw2.len());
+        require(contents == cells, || {
+            format!("{what}: {contents} contents for {bins} bins; contents hold {cells} cells, underflow and overflow included")
+        })?;
+        require(sumw2 == 0 || sumw2 == cells, || {
+            format!("{what}: {sumw2} sums of squared weights for {bins} bins; there are none or {cells}, underflow and overflow included")
+        })?;
+        for (i, (axis, labels)) in ["x", "y", "z"].iter().zip(&self.labels).enumerate() {
+            require(i < dimension || labels.is_empty(), || {
+                format!("{what}: labels on the {axis} axis, which a {own_class} does not bin")
+            })?;
             let n = self.axis(i).bins();
-            let mut labelled = std::collections::HashSet::with_capacity(labels.len());
+            let mut labelled = HashSet::with_capacity(labels.len());
             for (bin, _) in labels {
-                if !(1..=n).contains(bin) {
-                    return Err(WriteError::Invalid(format!(
-                        "{what}: a label for bin {bin} of the {} axis, whose bins are 1 to {n}",
-                        AXES[i]
-                    )));
-                }
-                if !labelled.insert(*bin) {
-                    return Err(WriteError::Invalid(format!(
-                        "{what}: two labels for bin {bin} of the {} axis",
-                        AXES[i]
-                    )));
-                }
+                require((1..=n).contains(bin), || {
+                    format!(
+                        "{what}: a label for bin {bin} of the {axis} axis, whose bins are 1 to {n}"
+                    )
+                })?;
+                require(labelled.insert(*bin), || {
+                    format!("{what}: two labels for bin {bin} of the {axis} axis")
+                })?;
             }
         }
         if let Some(stats) = &self.stats {
-            if stats.len() != sums {
-                return Err(WriteError::Invalid(format!(
-                    "{what}: {} statistics given; a {class} stores {sums}",
-                    stats.len()
-                )));
-            }
+            require(stats.len() == sums, || {
+                let n = stats.len();
+                format!("{what}: {n} statistics given; a {class} stores {sums}")
+            })?;
         }
         // the record: the cells, the sums of squared weights, the edges, the strings, and under 2 kB of other fields
-        let edges: usize = self
-            .axes
-            .iter()
-            .map(|a| {
-                if let Axis::Variable(e) = a {
-                    e.len()
-                } else {
-                    0
-                }
-            })
-            .sum();
-        let labels: usize = self
+        let edges = self.axes.iter().map(|axis| match axis {
+            Axis::Fixed { .. } => 0,
+            Axis::Variable(edges) => edges.len(),
+        });
+        let titles = [&self.x_title, &self.y_title, &self.z_title];
+        let titles = titles.into_iter().chain([&self.name, &self.title]);
+        let labels = self
             .labels
             .iter()
             .flatten()
-            .map(|(_, l)| l.len() + 40)
-            .sum();
-        let strings = self.name.len()
-            + self.title.len()
-            + self.x_title.len()
-            + self.y_title.len()
-            + self.z_title.len()
-            + labels;
+            .map(|(_, label)| label.len() + 40);
+        let strings = titles.map(String::len).chain(labels).sum::<usize>();
         let size = cells as u64 * self.class.width() as u64
-            + (self.sumw2.len() as u64 + edges as u64) * 8
+            + (sumw2 + edges.sum::<usize>()) as u64 * 8
             + strings as u64
             + 2048;
-        if size > MAX_OBJECT_SIZE as u64 {
-            return Err(WriteError::Invalid(format!("{what}: its record would take about {size} bytes; an object holds at most {MAX_OBJECT_SIZE}")));
-        }
+        check_size(&what, size)?;
         let (min, max) = match self.class.kind() {
-            b'C' => (i8::MIN as i64, i8::MAX as i64),
-            b'S' => (i16::MIN as i64, i16::MAX as i64),
-            b'I' => (i32::MIN as i64, i32::MAX as i64),
+            b'C' => (i8::MIN.into(), i8::MAX.into()),
+            b'S' => (i16::MIN.into(), i16::MAX.into()),
+            b'I' => (i32::MIN.into(), i32::MAX.into()),
             b'L' => (i64::MIN, i64::MAX),
             b'F' => {
-                if let Some(k) = self
-                    .contents
-                    .iter()
-                    .position(|c| c.is_finite() && (*c as f32).is_infinite())
-                {
-                    return Err(WriteError::Invalid(format!(
-                        "{what}: content {} of cell {k} does not fit a {} (32-bit floats)",
-                        self.contents[k],
-                        self.class.name()
-                    )));
-                }
-                return Ok(());
+                let too_large = |c: &f64| c.is_finite() && (*c as f32).is_infinite();
+                return match self.contents.iter().position(too_large) {
+                    None => Ok(()),
+                    Some(k) => Err(invalid(format!(
+                        "{what}: content {} of cell {k} does not fit a {own_class} (32-bit floats)",
+                        self.contents[k]
+                    ))),
+                };
             }
             _ => return Ok(()),
         };
-        // i64::MAX as f64 is 2^63, the first double past it
-        let fits = |c: f64| {
-            c.fract() == 0.0
-                && c >= min as f64
-                && if max == i64::MAX {
-                    c < max as f64
-                } else {
-                    c <= max as f64
-                }
-        };
-        if let Some(k) = self.contents.iter().position(|&c| !fits(c)) {
-            return Err(WriteError::Invalid(format!(
-                "{what}: content {} of cell {k} is not an integer from {min} to {max}, which a {} holds",
-                self.contents[k],
-                self.class.name()
-            )));
+        // i64::MAX as f64 is 2^63, the first double past it, also after adding 1
+        let misfit = |c: &f64| !(c.fract() == 0.0 && *c >= min as f64 && *c < max as f64 + 1.0);
+        match self.contents.iter().position(misfit) {
+            None => Ok(()),
+            Some(k) => Err(invalid(format!(
+                "{what}: content {} of cell {k} is not an integer from {min} to {max}, which a {own_class} holds",
+                self.contents[k]
+            ))),
         }
-        Ok(())
     }
 
     /// The histogram's class record with these statistics (the first 4, 7 or 11 of `s` are written).
@@ -722,47 +631,19 @@ impl Histogram {
     fn th1(&self, b: &mut Buf, classes: &mut Classes, entries: f64, s: &[f64]) {
         b.versioned(8, |b| {
             b.tnamed(&self.name, &self.title, MUST_CLEANUP);
-            b.versioned(2, |b| {
-                b.i16(602).i16(1).i16(1); // TAttLine: colour, style, width
-            });
-            b.versioned(2, |b| {
-                b.i16(0).i16(1001); // TAttFill: colour, style
-            });
-            b.versioned(3, |b| {
-                b.i16(1).i16(1).f32(1.0); // TAttMarker: colour, style, size
-            });
+            b.attributes([602, 1, 1], [0, 1001]);
             b.i32(self.contents.len() as i32);
             // ROOT's TH1 constructor sets the y axis title offset to 0, the others keep 1
-            for (i, (name, title)) in [
-                ("xaxis", &self.x_title),
-                ("yaxis", &self.y_title),
-                ("zaxis", &self.z_title),
-            ]
-            .into_iter()
-            .enumerate()
-            {
-                let bits2 = if self.extendable(i) { 3 } else { 0 }; // kAlphanumeric | kCanExtend
-                taxis(
-                    b,
-                    classes,
-                    name,
-                    title,
-                    self.axis(i),
-                    if i == 1 { 0.0 } else { 1.0 },
-                    &self.labels[i],
-                    bits2,
-                );
-            }
+            taxis(b, classes, "xaxis", &self.x_title, self, 0, 1.0);
+            taxis(b, classes, "yaxis", &self.y_title, self, 1, 0.0);
+            taxis(b, classes, "zaxis", &self.z_title, self, 2, 1.0);
             b.i16(0).i16(1000); // fBarOffset, fBarWidth
             b.f64(entries).f64(s[0]).f64(s[1]).f64(s[2]).f64(s[3]);
             b.f64(-1111.0).f64(-1111.0).f64(0.0); // fMaximum, fMinimum, fNormFactor
             b.array_d(&[]); // fContour
             b.array_d(&self.sumw2);
             b.string(""); // fOption
-            b.versioned(5, |b| {
-                // fFunctions: an empty TList
-                b.tobject(1 << 16).string("").i32(0);
-            });
+            b.empty_list(1 << 16); // fFunctions
             b.i32(0).u8(0); // fBufferSize, fBuffer (none)
             let option = match self.bin_error_option {
                 BinErrorOption::Normal => 0,
@@ -774,19 +655,19 @@ impl Histogram {
     }
 }
 
-/// `TAxis` version 10 with ROOT's default `TAttAxis` (version 4), its labels and `fBits2`.
-#[allow(clippy::too_many_arguments)]
+/// `TAxis` version 10 of axis `i` of `h` with ROOT's default `TAttAxis` (version 4), its labels and `fBits2`.
 fn taxis(
     b: &mut Buf,
     classes: &mut Classes,
     name: &str,
     title: &str,
-    axis: &Axis,
+    h: &Histogram,
+    i: usize,
     title_offset: f32,
-    labels: &[(usize, String)],
-    bits2: u16,
 ) {
+    let (axis, labels) = (h.axis(i), &h.labels[i]);
     let (min, max) = axis.range();
+    let bits2 = if h.extendable(i) { 3 } else { 0 }; // kAlphanumeric | kCanExtend
     b.versioned(10, |b| {
         b.tnamed(name, title, 0);
         b.versioned(4, |b| {
@@ -833,7 +714,55 @@ fn taxis(
     });
 }
 
-impl From<&Histogram1D> for Histogram {
+/// `fEntries` as `TH1::ResetStats` sets it from the sums `s`: the effective number of entries when the sums are of
+/// weights, else their absolute sum.
+pub(super) fn effective_entries(s: &[f64], weighted: bool) -> f64 {
+    match *s {
+        [w, w2, ..] if weighted && w > 0.0 && w2 > 0.0 => w * w / w2,
+        [w, ..] => w.abs(),
+        [] => 0.0,
+    }
+}
+
+/// The histogram to write of one that was read.
+macro_rules! from_read {
+    ($($(#[$doc:meta])* $read:ident as $default:ident;)*) => {
+        $(
+            impl From<&$read> for Histogram {
+                $(#[$doc])*
+                fn from(h: &$read) -> Self {
+                    let class = HistogramClass::from_name(&h.class_name)
+                        .filter(|class| class.dimension() == $default.dimension())
+                        .unwrap_or($default);
+                    let axes = [&h.x_axis, &h.y_axis, &h.z_axis];
+                    let binned = &axes[..class.dimension()];
+                    let mut labels: [Vec<(usize, String)>; 3] = Default::default();
+                    for (labels, axis) in labels.iter_mut().zip(binned) {
+                        labels.clone_from(&axis.labels);
+                    }
+                    let [x_title, y_title, z_title] = axes.map(|axis| axis.title.clone());
+                    Histogram {
+                        class,
+                        name: h.name.clone(),
+                        title: h.title.clone(),
+                        axes: binned.iter().map(|axis| Axis::of(axis)).collect(),
+                        x_title,
+                        y_title,
+                        z_title,
+                        labels,
+                        contents: h.contents.clone(),
+                        sumw2: h.sumw2.clone(),
+                        entries: Some(h.entries),
+                        stats: Some(h.stored_stats().to_vec()),
+                        bin_error_option: h.bin_error_option,
+                    }
+                }
+            }
+        )*
+    };
+}
+
+from_read! {
     /// The histogram as read, to write back: its class (a `TProfile`'s base as a `TH1D`), name, title, binning,
     /// contents (an integer kind's as the reader widened them: a `TH1L` count above 2^53 is the double it was rounded
     /// to), `fSumw2`, `fEntries`, the stored statistics, the titles of its three axes, the bin labels of its x axis
@@ -847,82 +776,14 @@ impl From<&Histogram1D> for Histogram {
     /// gives them one bin from 0 to 1), the `TObject` bits (written with `kMustCleanup`, as ROOT writes an object
     /// its directory holds), and what the reader does not keep: the functions attached to the histogram, its
     /// drawing option, contour levels, fixed minimum and maximum, normalisation factor, buffer and `fStatOverflows`.
-    fn from(h: &Histogram1D) -> Self {
-        let class = HistogramClass::from_name(&h.class_name)
-            .filter(|c| c.dimension() == 1)
-            .unwrap_or(TH1D);
-        let mut w = Histogram::new(class, h.name.clone(), h.title.clone(), Axis::of(&h.x_axis));
-        w.x_title = h.x_axis.title.clone();
-        w.y_title = h.y_axis.title.clone();
-        w.z_title = h.z_axis.title.clone();
-        w.labels[0] = h.x_axis.labels.clone();
-        w.contents = h.contents.clone();
-        w.sumw2 = h.sumw2.clone();
-        w.entries = Some(h.entries);
-        w.stats = Some(h.stored_stats().to_vec());
-        w.bin_error_option = h.bin_error_option;
-        w
-    }
-}
-
-impl From<&Histogram2D> for Histogram {
+    Histogram1D as TH1D;
     /// The histogram as read, to write back: as for [`Histogram1D`], with the binning, title and labels of its x
     /// and y axes, the title of its z axis, and the seven stored sums (a `TProfile2D`'s base as a `TH2D`). Not
     /// carried: as for [`Histogram1D`], with `fScalefactor` (written as 1, what the `TH2` constructors set).
-    fn from(h: &Histogram2D) -> Self {
-        let class = HistogramClass::from_name(&h.class_name)
-            .filter(|c| c.dimension() == 2)
-            .unwrap_or(TH2D);
-        let mut w = Histogram::new_2d(
-            class,
-            h.name.clone(),
-            h.title.clone(),
-            Axis::of(&h.x_axis),
-            Axis::of(&h.y_axis),
-        );
-        w.x_title = h.x_axis.title.clone();
-        w.y_title = h.y_axis.title.clone();
-        w.z_title = h.z_axis.title.clone();
-        w.labels = [h.x_axis.labels.clone(), h.y_axis.labels.clone(), Vec::new()];
-        w.contents = h.contents.clone();
-        w.sumw2 = h.sumw2.clone();
-        w.entries = Some(h.entries);
-        w.stats = Some(h.stored_stats().to_vec());
-        w.bin_error_option = h.bin_error_option;
-        w
-    }
-}
-
-impl From<&Histogram3D> for Histogram {
+    Histogram2D as TH2D;
     /// The histogram as read, to write back: as for [`Histogram1D`], with the binning, title and labels of its
     /// three axes and the eleven stored sums.
-    fn from(h: &Histogram3D) -> Self {
-        let class = HistogramClass::from_name(&h.class_name)
-            .filter(|c| c.dimension() == 3)
-            .unwrap_or(TH3D);
-        let mut w = Histogram::new_3d(
-            class,
-            h.name.clone(),
-            h.title.clone(),
-            Axis::of(&h.x_axis),
-            Axis::of(&h.y_axis),
-            Axis::of(&h.z_axis),
-        );
-        w.x_title = h.x_axis.title.clone();
-        w.y_title = h.y_axis.title.clone();
-        w.z_title = h.z_axis.title.clone();
-        w.labels = [
-            h.x_axis.labels.clone(),
-            h.y_axis.labels.clone(),
-            h.z_axis.labels.clone(),
-        ];
-        w.contents = h.contents.clone();
-        w.sumw2 = h.sumw2.clone();
-        w.entries = Some(h.entries);
-        w.stats = Some(h.stored_stats().to_vec());
-        w.bin_error_option = h.bin_error_option;
-        w
-    }
+    Histogram3D as TH3D;
 }
 
 impl StoredObject for Histogram {
@@ -939,7 +800,7 @@ impl StoredObject for Histogram {
     }
 
     fn check(&self) -> Result<(), WriteError> {
-        self.check_as(self.class.name(), [4, 7, 11][self.class.dimension() - 1])
+        self.check_as(self.class.name(), self.class.sums())
     }
 
     fn record(&self, key_len: usize) -> Vec<u8> {

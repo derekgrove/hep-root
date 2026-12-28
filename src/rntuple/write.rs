@@ -30,7 +30,7 @@ use crate::write::buf::Buf;
 use crate::write::compress::{pack, Compression, RBlobSink};
 use crate::write::record::{key_len_for, RecordWriter};
 use crate::write::streaming::{FileWriter, RNTupleAnchor};
-use crate::write::{Options, WriteError};
+use crate::write::{invalid, require, Options, WriteError};
 
 /// Maximum uncompressed/compressed payload placed in a single `RBlob` key (1 GiB, matching ROOT 6.38's default
 /// `fMaxKeySize`).
@@ -567,18 +567,14 @@ pub(crate) fn leaf_info(spec: &FieldSpec) -> Option<(Kind, bool, bool, ColumnTyp
 }
 
 fn check_rntuple_identifier(kind: &str, name: &str) -> Result<(), WriteError> {
-    if name.is_empty() {
-        return Err(WriteError::Invalid(format!("{kind} with an empty name")));
-    }
-    if let Some(bad) = name
-        .chars()
-        .find(|&c| matches!(c, '.' | '/' | '\\' | ' ') || c.is_ascii_control())
-    {
-        return Err(WriteError::Invalid(format!(
+    require(!name.is_empty(), || format!("{kind} with an empty name"))?;
+    let refused = |&c: &char| matches!(c, '.' | '/' | '\\' | ' ') || c.is_ascii_control();
+    match name.chars().find(refused) {
+        None => Ok(()),
+        Some(bad) => Err(invalid(format!(
             "{kind} {name:?}: names cannot contain {bad:?}"
-        )));
+        ))),
     }
-    Ok(())
 }
 
 impl CompiledSchema {
@@ -607,9 +603,7 @@ impl CompiledSchema {
         let mut ids = Vec::with_capacity(fields.len());
         for (name, spec) in fields {
             check_rntuple_identifier("RNTuple field", name)?;
-            if !seen.insert(name.as_str()) {
-                return Err(WriteError::Invalid(duplicate(name)));
-            }
+            require(seen.insert(name.as_str()), || duplicate(name))?;
             ids.push(self.compile_field(name, spec, parent, depth)?);
         }
         Ok(ids)
@@ -622,9 +616,9 @@ impl CompiledSchema {
         parent: Option<u32>,
         depth: usize,
     ) -> Result<usize, WriteError> {
-        if depth > MAX_FIELD_DEPTH {
-            return Err(WriteError::Invalid(format!("RNTuple field {name:?} is nested {depth} deep, exceeding MAX_FIELD_DEPTH ({MAX_FIELD_DEPTH})")));
-        }
+        require(depth <= MAX_FIELD_DEPTH, || {
+            format!("RNTuple field {name:?} is nested {depth} deep, exceeding MAX_FIELD_DEPTH ({MAX_FIELD_DEPTH})")
+        })?;
         let mut encoding = None;
         let (mut description, mut type_alias) = ("", "");
         loop {
@@ -633,11 +627,11 @@ impl CompiledSchema {
                     spec: inner,
                     encoding: own,
                 } => {
-                    if encoding.replace(*own).is_some() {
-                        return Err(WriteError::Invalid(format!(
+                    require(encoding.replace(*own).is_none(), || {
+                        format!(
                             "RNTuple field {name:?}: nested FieldSpec::Encoded is not supported"
-                        )));
-                    }
+                        )
+                    })?;
                     spec = inner;
                 }
                 // The outermost annotation counts.
@@ -658,8 +652,7 @@ impl CompiledSchema {
             }
         }
         let id = self.fields.len();
-        let field =
-            u32::try_from(id).map_err(|_| WriteError::Invalid("too many RNTuple fields".into()))?;
+        let field = u32::try_from(id).map_err(|_| invalid("too many RNTuple fields"))?;
         // The subfields and columns, compiled next, are numbered after it.
         self.fields.push(CompiledField {
             parent: parent.unwrap_or(field),
@@ -684,7 +677,7 @@ impl CompiledSchema {
         field: u32,
         depth: usize,
     ) -> Result<Node, WriteError> {
-        let refuse = |why: String| Err(WriteError::Invalid(format!("field {name:?}{why}")));
+        let refuse = |why: String| Err(invalid(format!("field {name:?}{why}")));
         let without_column = encoding == ColumnEncoding::Default;
         Ok(match spec {
             FieldSpec::String => Node::String {
@@ -765,17 +758,15 @@ impl CompiledSchema {
             ColumnEncoding::Plain => ColumnType::Index64,
             ColumnEncoding::Explicit(own) => own,
         };
-        if !column_type.is_index() {
-            return Err(WriteError::Invalid(format!(
-                "field {name:?}: column type {column_type:?} is not an index column (expected Index32, Index64, SplitIndex32, or SplitIndex64)"
-            )));
-        }
+        require(column_type.is_index(), || {
+            format!("field {name:?}: column type {column_type:?} is not an index column (expected Index32, Index64, SplitIndex32, or SplitIndex64)")
+        })?;
         self.push_column(field, column_type)
     }
 
     fn push_column(&mut self, field: u32, column_type: ColumnType) -> Result<usize, WriteError> {
         let bits = column_type.fixed_bits().ok_or_else(|| {
-            WriteError::Invalid(format!(
+            invalid(format!(
                 "column type {column_type:?} does not have a fixed bit width"
             ))
         })?;
@@ -860,9 +851,7 @@ impl LeBuf {
         let total = (self.0.len() as u64)
             .checked_add(16)
             .filter(|&t| t < (1u64 << 48))
-            .ok_or_else(|| {
-                WriteError::Invalid("RNTuple envelope exceeds 48-bit length limit".into())
-            })?;
+            .ok_or_else(|| invalid("RNTuple envelope exceeds 48-bit length limit"))?;
         let mut out = Vec::with_capacity(total as usize);
         out.extend_from_slice(&((total << 16) | kind as u64).to_le_bytes());
         out.extend_from_slice(&self.0);
@@ -1126,12 +1115,10 @@ fn validate_writer_inputs(
 ) -> Result<(CompiledSchema, u32), WriteError> {
     check_rntuple_identifier("RNTuple", name)?;
     let compression_setting = options.compression.setting()? as u32;
-    if options.page_size == 0 || options.page_size > MAX_PAGE_SIZE {
-        return Err(WriteError::Invalid(format!(
-            "RNTuple page_size {} is out of range (1..={MAX_PAGE_SIZE})",
-            options.page_size
-        )));
-    }
+    let page_size = options.page_size;
+    require((1..=MAX_PAGE_SIZE).contains(&page_size), || {
+        format!("RNTuple page_size {page_size} is out of range (1..={MAX_PAGE_SIZE})")
+    })?;
     Ok((CompiledSchema::compile(schema)?, compression_setting))
 }
 
@@ -1160,21 +1147,19 @@ fn checksum_len(checksum: bool) -> usize {
 fn check_cluster_entries(entries: Option<u64>) -> Result<u64, WriteError> {
     entries
         .filter(|&entries| entries <= MAX_CLUSTER_ENTRIES)
-        .ok_or_else(|| {
-            WriteError::Invalid("cluster entry count exceeds 56-bit Format 1.0 limit".into())
-        })
+        .ok_or_else(|| invalid("cluster entry count exceeds 56-bit Format 1.0 limit"))
 }
 
 fn checked_total_entries(entries: u64, more: u64) -> Result<u64, WriteError> {
     entries
         .checked_add(more)
-        .ok_or_else(|| WriteError::Invalid("total RNTuple entry count overflows u64".into()))
+        .ok_or_else(|| invalid("total RNTuple entry count overflows u64"))
 }
 
 fn checked_total_elements(elements: u64, more: u32) -> Result<u64, WriteError> {
     elements
         .checked_add(more.into())
-        .ok_or_else(|| WriteError::Invalid("RNTuple column element count overflow".into()))
+        .ok_or_else(|| invalid("RNTuple column element count overflow"))
 }
 
 /// Format 1.0 RNTuple writer over any [`RBlobSink`].
@@ -1237,7 +1222,7 @@ impl<S: RBlobSink> RNTupleWriter<S> {
     }
 
     fn invalid<T>(&self, why: impl std::fmt::Display) -> Result<T, WriteError> {
-        Err(WriteError::Invalid(format!("RNTuple {}: {why}", self.name)))
+        Err(invalid(format!("RNTuple {}: {why}", self.name)))
     }
 
     fn check_not_poisoned(&self) -> Result<(), WriteError> {
@@ -1307,7 +1292,7 @@ impl<S: RBlobSink> RNTupleWriter<S> {
             let total_bytes = lens.fold(0, usize::saturating_add);
             let seal = |_, page: PendingPage| -> Result<(usize, SealedPage), WriteError> {
                 let raw = encode_native(page.column_type, &page.native, page.elements)
-                    .map_err(WriteError::Invalid)?;
+                    .map_err(invalid)?;
                 let body = pack(&raw, compression, 0);
                 let mut payload = Vec::with_capacity(body.len() + checksum_len(checksums));
                 payload.extend_from_slice(&body);
@@ -1589,7 +1574,7 @@ impl<S: RBlobSink> RNTupleWriter<S> {
                 min_entry: clusters[0].first_entry,
                 entry_span: clusters.iter().map(|c| c.entries).sum(),
                 clusters: u32::try_from(clusters.len())
-                    .map_err(|_| WriteError::Invalid("too many clusters in one group".into()))?,
+                    .map_err(|_| invalid("too many clusters in one group"))?,
                 page_list_length: page_list.len() as u64,
                 page_list: write_envelope(
                     &mut writer.sink,
@@ -1626,17 +1611,16 @@ fn check_integer(column: ColumnType, value: i128, field: &str) -> Result<(), Wri
         Some(_) => format!("value {value} is out of range for {column:?} column"),
         None => format!("column type {column:?} does not accept integer values"),
     };
-    Err(WriteError::Invalid(format!("field {field:?}: {why}")))
+    Err(invalid(format!("field {field:?}: {why}")))
 }
 
 /// Refuse a double that a column of floats would not hold as the same class of number.
 fn check_double(column: ColumnType, value: f64, field: &str) -> Result<(), WriteError> {
-    if native_kind(column) == Some(Kind::F32) && (value as f32).classify() != value.classify() {
-        return Err(WriteError::Invalid(format!(
-            "field {field:?}: double {value:e} cannot be narrowed to {column:?}"
-        )));
-    }
-    Ok(())
+    let narrowed = native_kind(column) == Some(Kind::F32);
+    require(
+        !narrowed || (value as f32).classify() == value.classify(),
+        || format!("field {field:?}: double {value:e} cannot be narrowed to {column:?}"),
+    )
 }
 
 fn validate_entry(
@@ -1702,22 +1686,18 @@ fn validate_entry(
         (Node::Array { size, .. }, _) => format!("expected EntryValue::List of length {size}"),
         (Node::Record { .. }, _) => "expected EntryValue::Record".into(),
     };
-    Err(WriteError::Invalid(format!(
-        "field {:?} ({}): {expected}",
-        f.name, f.type_name
-    )))
+    let (name, class) = (&f.name, &f.type_name);
+    Err(invalid(format!("field {name:?} ({class}): {expected}")))
 }
 
 fn push_index_offset(col: &mut ColumnBuffer, count: u64, field: &str) -> Result<(), WriteError> {
     let end = col
         .cluster_offset
         .checked_add(count)
-        .ok_or_else(|| WriteError::Invalid(format!("field {field:?}: cluster offset overflow")))?;
-    if col.elem_size == 4 && end > u32::MAX as u64 {
-        return Err(WriteError::Invalid(format!(
-            "field {field:?}: cluster offset {end} exceeds 32-bit index column limit",
-        )));
-    }
+        .ok_or_else(|| invalid(format!("field {field:?}: cluster offset overflow")))?;
+    require(col.elem_size != 4 || end <= u32::MAX as u64, || {
+        format!("field {field:?}: cluster offset {end} exceeds 32-bit index column limit")
+    })?;
     col.cluster_offset = end;
     col.push_integer(end.into());
     Ok(())
@@ -1779,11 +1759,7 @@ fn validate_offsets(
     exact_end: bool,
     field: &str,
 ) -> Result<(), WriteError> {
-    let refuse = |why: String| {
-        Err(WriteError::Invalid(format!(
-            "field {field:?}: FieldData {why}"
-        )))
-    };
+    let refuse = |why: String| Err(invalid(format!("field {field:?}: FieldData {why}")));
     let (Some(&first), Some(&last)) = (offsets.first(), offsets.last()) else {
         return refuse("offsets cannot be empty".into());
     };
@@ -1865,7 +1841,7 @@ impl<'a> FieldBatch<'a> {
     ) -> Result<Self, WriteError> {
         let f = &schema.fields[field];
         let name = f.name.as_str();
-        let refuse = |why: String| Err(WriteError::Invalid(format!("field {name:?}{why}")));
+        let refuse = |why: String| Err(invalid(format!("field {name:?}{why}")));
         let index = |&column: &usize| IndexColumn {
             column,
             field: name,
@@ -2187,11 +2163,10 @@ fn validate_file_inputs(
     options: &RNTupleWriteOptions,
 ) -> Result<(), WriteError> {
     for (class, name) in [("TFile", file_name), ("ROOT::RNTuple", name)] {
-        if key_len_for(true, class, name, "") > i16::MAX as usize {
-            return Err(WriteError::Invalid(format!(
-                "{class} {name:?}: key header exceeds 16-bit fKeylen limit"
-            )));
-        }
+        let fits = key_len_for(true, class, name, "") <= i16::MAX as usize;
+        require(fits, || {
+            format!("{class} {name:?}: key header exceeds 16-bit fKeylen limit")
+        })?;
     }
     validate_writer_inputs(name, schema, options)?;
     if let Some(time) = options.time {

@@ -199,12 +199,9 @@ impl Directory {
     }
 
     fn claim(&mut self, name: &str, what: &str) -> Result<(), WriteError> {
-        if !self.names.insert(name.to_string()) {
-            return Err(WriteError::Invalid(format!(
-                "{what} {name:?}: the directory already holds an item of that name"
-            )));
-        }
-        Ok(())
+        require(self.names.insert(name.to_string()), || {
+            already_held(what, name)
+        })
     }
 
     /// Add a histogram, after checking it: a name not empty, without `/` and new to this directory; an axis of at
@@ -385,23 +382,21 @@ fn write_directory_items<W: Write + Seek>(
 /// Validate that `options.large_file_threshold <= MAX_FILE_SIZE` (required so 32-bit `TFree` trailing
 /// segments `MAX_FILE_SIZE` and 32-bit `TKey`/`TDirectory`/`TFile` offsets never overflow).
 pub(crate) fn checked_threshold(options: &Options) -> Result<u64, WriteError> {
-    if options.large_file_threshold > MAX_FILE_SIZE {
-        return Err(WriteError::Invalid(format!(
-            "large_file_threshold {} exceeds MAX_FILE_SIZE ({MAX_FILE_SIZE})",
-            options.large_file_threshold
-        )));
-    }
-    Ok(options.large_file_threshold)
+    let threshold = options.large_file_threshold;
+    require(threshold <= MAX_FILE_SIZE, || {
+        format!("large_file_threshold {threshold} exceeds MAX_FILE_SIZE ({MAX_FILE_SIZE})")
+    })?;
+    Ok(threshold)
 }
 
 /// Validate that `options.auto_flush >= 0` (`0` = legacy per-branch flush, positive = entries per cluster).
 fn checked_auto_flush(options: &Options) -> Result<i64, WriteError> {
-    if options.auto_flush < 0 {
-        return Err(WriteError::Invalid(format!(
+    require(options.auto_flush >= 0, || {
+        format!(
             "auto_flush {} must be >= 0 (0 = legacy per-branch flushing, positive = entries per cluster)",
             options.auto_flush
-        )));
-    }
+        )
+    })?;
     Ok(options.auto_flush)
 }
 
@@ -566,30 +561,51 @@ pub(crate) fn write_replacing<T, E: From<std::io::Error>>(
     Ok(value)
 }
 
+pub(crate) fn invalid(message: impl Into<String>) -> WriteError {
+    WriteError::Invalid(message.into())
+}
+
+fn already_held(what: &str, name: &str) -> String {
+    format!("{what} {name:?}: the directory already holds an item of that name")
+}
+
+/// `WriteError::Invalid` with the message `why` gives, unless `ok`.
+pub(crate) fn require(ok: bool, why: impl FnOnce() -> String) -> Result<(), WriteError> {
+    if ok {
+        Ok(())
+    } else {
+        Err(invalid(why()))
+    }
+}
+
+/// Refuses an object whose record would take about `size` bytes, when that is more than an object holds.
+fn check_size(what: &str, size: u64) -> Result<(), WriteError> {
+    require(size <= MAX_OBJECT_SIZE as u64, || {
+        format!("{what}: its record would take about {size} bytes; an object holds at most {MAX_OBJECT_SIZE}")
+    })
+}
+
 /// A name that can be found again by path: not empty, without `/`.
 pub(crate) fn check_name(name: &str, what: &str) -> Result<(), WriteError> {
-    if name.is_empty() {
-        return Err(WriteError::Invalid(format!("{what} with an empty name")));
-    }
-    if name.contains('/') {
-        return Err(WriteError::Invalid(format!(
-            "{what} {name:?}: a name cannot contain '/', which separates directories in a path"
-        )));
-    }
-    Ok(())
+    require(!name.is_empty(), || format!("{what} with an empty name"))?;
+    require(!name.contains('/'), || {
+        format!("{what} {name:?}: a name cannot contain '/', which separates directories in a path")
+    })
 }
 
 /// A key's header (`fKeylen` is 16-bit) holds its class, name and title.
 pub(crate) fn check_key(class: &str, name: &str, title: &str) -> Result<(), WriteError> {
-    if record::key_len_for(false, class, name, title) > i16::MAX as usize {
-        return Err(WriteError::Invalid(format!(
+    let fits = record::key_len_for(false, class, name, title) <= i16::MAX as usize;
+    require(fits, || {
+        let shown: String = name.chars().take(40).collect();
+        let more = if name.len() > 40 { "..." } else { "" };
+        format!(
             "{class} {:?}: its name and title take {} bytes; a key holds at most {} for its class, name and title",
-            if name.len() > 40 { format!("{}...", name.chars().take(40).collect::<String>()) } else { name.to_string() },
+            shown + more,
             name.len() + title.len(),
             i16::MAX as usize - 26
-        )));
-    }
-    Ok(())
+        )
+    })
 }
 
 /// `TDatime` of a time in seconds since 1970 (UTC): year - 1995, month, day, hour, minute, second in 6, 4, 5, 5, 6
@@ -607,11 +623,9 @@ pub(crate) fn datime(secs: u64) -> Result<u32, WriteError> {
     let day = doy - (153 * mp + 2) / 5 + 1;
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 };
-    if !(1995..=2058).contains(&year) {
-        return Err(WriteError::Invalid(format!(
-            "time {secs} falls in {year}; a TDatime holds the years 1995 to 2058"
-        )));
-    }
+    require((1995..=2058).contains(&year), || {
+        format!("time {secs} falls in {year}; a TDatime holds the years 1995 to 2058")
+    })?;
     Ok((((year - 1995) << 26)
         | (month << 22)
         | (day << 17)
