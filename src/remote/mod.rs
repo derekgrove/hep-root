@@ -21,7 +21,6 @@
 
 pub mod multipart;
 
-use std::collections::{HashMap, VecDeque};
 use std::fmt::Display;
 use std::io::Read;
 use std::path::{Path, PathBuf};
@@ -30,6 +29,7 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::error::{Error, Result};
+use crate::lru::Lru;
 use crate::source::{is_remote_url, joined, strip_file_url, ByteSource, LocalFile};
 use multipart::{parse_boundary, parse_content_range, parse_parts, ContentRange, NotedReader};
 
@@ -2425,12 +2425,8 @@ fn fill_missing(
 struct BlockCache {
     block_size: usize,
     max_bytes: usize,
-    total_bytes: usize,
     epoch: u64,
-    tick: u64,
-    entries: HashMap<u64, (Arc<[u8]>, u64)>,
-    /// `(block, tick)` of every access, oldest first; only the latest of a block still counts.
-    order: VecDeque<(u64, u64)>,
+    blocks: Lru<Arc<[u8]>>,
 }
 
 impl BlockCache {
@@ -2438,68 +2434,29 @@ impl BlockCache {
         Self {
             block_size: read_ahead_bytes.max(1).min(max_bytes.max(1)),
             max_bytes,
-            total_bytes: 0,
             epoch: 0,
-            tick: 0,
-            entries: HashMap::new(),
-            order: VecDeque::new(),
+            blocks: Lru::default(),
         }
-    }
-
-    fn get(&mut self, block: u64) -> Option<Arc<[u8]>> {
-        let entry = self.entries.get_mut(&block)?;
-        self.tick += 1;
-        entry.1 = self.tick;
-        let data = Arc::clone(&entry.0);
-        self.order.push_back((block, self.tick));
-        self.maybe_compact_order();
-        Some(data)
     }
 
     fn get_all_present(&mut self, first: u64, last: u64) -> Option<Vec<Arc<[u8]>>> {
-        if !(first..=last).all(|block| self.entries.contains_key(&block)) {
+        if !(first..=last).all(|block| self.blocks.contains(block)) {
             return None;
         }
-        (first..=last).map(|block| self.get(block)).collect()
+        (first..=last).map(|block| self.blocks.get(block)).collect()
     }
 
     fn insert_if_epoch(&mut self, epoch: u64, block: u64, data: Arc<[u8]>) {
-        if epoch != self.epoch || data.is_empty() || data.len() > self.max_bytes {
-            return;
+        if epoch == self.epoch && !data.is_empty() {
+            let size = data.len();
+            self.blocks
+                .insert(block, data, size, usize::MAX, self.max_bytes);
         }
-        if let Some((old, _)) = self.entries.remove(&block) {
-            self.total_bytes -= old.len();
-        }
-        while self.total_bytes + data.len() > self.max_bytes {
-            let Some((oldest, tick)) = self.order.pop_front() else {
-                break;
-            };
-            if self.entries.get(&oldest).is_some_and(|e| e.1 == tick) {
-                if let Some((evicted, _)) = self.entries.remove(&oldest) {
-                    self.total_bytes -= evicted.len();
-                }
-            }
-        }
-        self.total_bytes += data.len();
-        self.tick += 1;
-        self.entries.insert(block, (data, self.tick));
-        self.order.push_back((block, self.tick));
-        self.maybe_compact_order();
     }
 
     fn invalidate(&mut self, new_epoch: u64) {
         self.epoch = new_epoch;
-        self.entries.clear();
-        self.order.clear();
-        self.total_bytes = 0;
-    }
-
-    fn maybe_compact_order(&mut self) {
-        if self.order.len() > self.entries.len().saturating_mul(4).max(64) {
-            let entries = &self.entries;
-            self.order
-                .retain(|(block, tick)| entries.get(block).is_some_and(|e| e.1 == *tick));
-        }
+        self.blocks = Lru::default();
     }
 }
 
@@ -3138,7 +3095,7 @@ impl RemoteFile {
         let (first, last) = cache.blocks_of(offset, buf.len());
         let mut blocks: Vec<Option<Arc<[u8]>>> = {
             let mut held = lock(&cache.blocks);
-            (first..=last).map(|block| held.get(block)).collect()
+            (first..=last).map(|block| held.blocks.get(block)).collect()
         };
         let missing: Vec<u64> = (first..=last)
             .zip(&blocks)
@@ -4417,21 +4374,21 @@ mod tests {
         cache.insert_if_epoch(0, 0, Arc::from([0u8; 10]));
         cache.insert_if_epoch(0, 1, Arc::from([1u8; 10]));
         cache.insert_if_epoch(0, 2, Arc::from([2u8; 10]));
-        assert_eq!(cache.total_bytes, 30);
+        assert_eq!(cache.blocks.size(), 30);
 
         // Access block 0 so block 1 becomes least recently used.
-        assert_eq!(cache.get(0).as_deref(), Some(&[0u8; 10][..]));
+        assert_eq!(cache.blocks.get(0).as_deref(), Some(&[0u8; 10][..]));
         // Inserting block 3 must evict block 1, keeping 0, 2, 3.
         cache.insert_if_epoch(0, 3, Arc::from([3u8; 10]));
-        assert_eq!(cache.total_bytes, 30);
-        assert!(cache.get(1).is_none());
-        assert_eq!(cache.get(0).as_deref(), Some(&[0u8; 10][..]));
-        assert_eq!(cache.get(2).as_deref(), Some(&[2u8; 10][..]));
-        assert_eq!(cache.get(3).as_deref(), Some(&[3u8; 10][..]));
+        assert_eq!(cache.blocks.size(), 30);
+        assert!(cache.blocks.get(1).is_none());
+        assert_eq!(cache.blocks.get(0).as_deref(), Some(&[0u8; 10][..]));
+        assert_eq!(cache.blocks.get(2).as_deref(), Some(&[2u8; 10][..]));
+        assert_eq!(cache.blocks.get(3).as_deref(), Some(&[3u8; 10][..]));
 
         // Stale epoch inserts are silently ignored.
         cache.insert_if_epoch(99, 4, Arc::from([4u8; 10]));
-        assert!(cache.get(4).is_none());
+        assert!(cache.blocks.get(4).is_none());
 
         // get_all_present requires every block in the range to be present.
         assert!(cache.get_all_present(0, 3).is_none());
@@ -4439,12 +4396,15 @@ mod tests {
 
         // Invalidation clears everything and advances epoch.
         cache.invalidate(1);
-        assert_eq!(cache.total_bytes, 0);
-        assert!(cache.get(0).is_none());
+        assert_eq!(cache.blocks.size(), 0);
+        assert!(cache.blocks.get(0).is_none());
         cache.insert_if_epoch(0, 0, Arc::from([9u8; 10]));
-        assert!(cache.get(0).is_none(), "old epoch insert must be ignored");
+        assert!(
+            cache.blocks.get(0).is_none(),
+            "old epoch insert must be ignored"
+        );
         cache.insert_if_epoch(1, 0, Arc::from([7u8; 10]));
-        assert_eq!(cache.get(0).as_deref(), Some(&[7u8; 10][..]));
+        assert_eq!(cache.blocks.get(0).as_deref(), Some(&[7u8; 10][..]));
     }
 
     #[test]

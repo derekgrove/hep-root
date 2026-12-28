@@ -58,6 +58,7 @@ pub mod file;
 pub mod float_pack;
 pub mod graph;
 pub mod histogram;
+mod lru;
 pub mod members;
 pub mod merge;
 pub mod objects;

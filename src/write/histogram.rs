@@ -647,12 +647,7 @@ impl Histogram {
             b.string(""); // fOption
             b.empty_list(1 << 16); // fFunctions
             b.i32(0).u8(0); // fBufferSize, fBuffer (none)
-            let option = match self.bin_error_option {
-                BinErrorOption::Normal => 0,
-                BinErrorOption::Poisson => 1,
-                BinErrorOption::Poisson2 => 2,
-            };
-            b.i32(option).i32(2); // fBinStatErrOpt, fStatOverflows (kNeutral)
+            b.i32(self.bin_error_option as i32).i32(2); // fBinStatErrOpt, fStatOverflows (kNeutral)
         });
     }
 }

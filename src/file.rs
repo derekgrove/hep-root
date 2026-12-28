@@ -2,7 +2,7 @@
 //! `TNtuple`) inside TDirectories (`tree_at`, `trees_listing`); any object by
 //! its path (`key_at`) and one-dimensional histograms (`histogram_at`).
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::ops::{Deref, Range};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -11,6 +11,7 @@ use crate::cursor::Cursor;
 use crate::decompress::{decompress, decompress_prefix};
 use crate::error::{Error, Result};
 use crate::histogram::{parse_histogram1d, Histogram1D};
+use crate::lru::Lru;
 use crate::source::{ByteSource, Counting, ReadStats};
 use crate::tree::{parse_tree, BasketCache, Tree};
 
@@ -45,11 +46,11 @@ impl FileHeader {
     }
 
     pub fn uuid_string(&self) -> String {
-        let u = &self.uuid;
-        format!(
-            "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
-            u[0], u[1], u[2], u[3], u[4], u[5], u[6], u[7], u[8], u[9], u[10], u[11], u[12], u[13], u[14], u[15]
-        )
+        let hex = |bytes: Range<usize>| -> String {
+            let bytes = self.uuid[bytes].iter();
+            bytes.map(|byte| format!("{byte:02x}")).collect()
+        };
+        [0..4, 4..6, 6..8, 8..10, 10..16].map(hex).join("-")
     }
 }
 
@@ -130,16 +131,6 @@ pub(crate) struct SpanBytes {
 }
 
 impl SpanBytes {
-    #[inline]
-    pub(crate) fn as_slice(&self) -> &[u8] {
-        &self.buf[self.range.clone()]
-    }
-
-    #[inline]
-    pub(crate) fn len(&self) -> usize {
-        self.range.len()
-    }
-
     #[cfg(test)]
     pub(crate) fn shares_backing(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.buf, &other.buf)
@@ -151,14 +142,7 @@ impl Deref for SpanBytes {
 
     #[inline]
     fn deref(&self) -> &[u8] {
-        self.as_slice()
-    }
-}
-
-impl AsRef<[u8]> for SpanBytes {
-    #[inline]
-    fn as_ref(&self) -> &[u8] {
-        self.as_slice()
+        &self.buf[self.range.clone()]
     }
 }
 
@@ -201,15 +185,9 @@ pub(crate) fn read_span_slices_from<B: ByteSource + ?Sized>(
     asked
         .iter()
         .map(|&(offset, len)| {
-            let at = ranges
-                .partition_point(|(first, _)| *first <= offset)
-                .checked_sub(1)
-                .ok_or_else(|| Error::format(offset, "span missing from joined ranges"))?;
-            let from = usize::try_from(offset - ranges[at].0)
-                .map_err(|_| Error::format(offset, "span offset overflow"))?;
-            let end = from
-                .checked_add(len)
-                .ok_or_else(|| Error::format(offset, "span length overflow"))?;
+            let at = ranges.partition_point(|&(first, _)| first <= offset) - 1;
+            let from = (offset - ranges[at].0) as usize;
+            let end = from + len;
             if end > raws[at].len() {
                 return Err(Error::SourceChanged(format!(
                     "source returned {} bytes for range of {} bytes at byte {}",
@@ -231,89 +209,55 @@ const MAX_CACHED_DIR_KEYS: usize = 200_000;
 /// Maximum number of subdirectories kept in the per-file directory cache (bounds empty directories).
 const MAX_CACHED_DIRS: usize = 4_096;
 
-/// Parsed key lookup specification (`"name"` for highest cycle or `"name;cycle"` for an explicit cycle).
-enum KeyQuery<'a> {
-    Latest(&'a str),
-    Cycle(&'a str, u16),
-}
-
-/// Parse `"name"` or `"name;cycle"` (strict ASCII positive `u16` cycle; rejects `;0` and non-numeric cycles).
-fn parse_key_query(spec: &str) -> Result<KeyQuery<'_>> {
-    let Some((name, cyc_str)) = spec.rsplit_once(';') else {
-        return Ok(KeyQuery::Latest(spec));
+/// The name and cycle of a key as `"name"` (the highest cycle, given as `None`) or `"name;cycle"` (a positive `u16`
+/// in digits alone).
+fn parse_key_query(spec: &str) -> Result<(&str, Option<u16>)> {
+    let Some((name, cycle)) = spec.rsplit_once(';') else {
+        return Ok((spec, None));
     };
-    if cyc_str.is_empty() || !cyc_str.bytes().all(|b| b.is_ascii_digit()) {
-        return Err(Error::KeyNotFound(format!("invalid key cycle in {spec:?}")));
+    let digits = cycle.bytes().all(|b| b.is_ascii_digit());
+    match cycle.parse() {
+        Ok(cycle @ 1..) if digits => Ok((name, Some(cycle))),
+        _ => Err(Error::KeyNotFound(format!("invalid key cycle in {spec:?}"))),
     }
-    let cycle: u16 = cyc_str
-        .parse()
-        .ok()
-        .filter(|&c| c > 0)
-        .ok_or_else(|| Error::KeyNotFound(format!("invalid key cycle in {spec:?}")))?;
-    Ok(KeyQuery::Cycle(name, cycle))
 }
 
-/// Index entry for one key name inside a directory without duplicating `String` keys across cycles.
-enum NameEntry {
-    /// Only one key exists for this name (the common case).
-    One { idx: usize, order_pos: usize },
-    /// Multiple cycles exist for this name.
-    Many {
-        latest: usize,
-        order_pos: usize,
-        cycles: HashMap<u16, usize>,
-    },
+/// The keys of one name in a directory.
+struct SameName {
+    /// Where its highest cycle is in [`DirIndex::latest_order`].
+    order_pos: usize,
+    /// The key of each cycle, when there is more than one.
+    cycles: Option<HashMap<u16, usize>>,
 }
 
 /// O(1) index over a directory's key list for both latest-cycle (`"name"`) and explicit-cycle
 /// (`"name;cycle"`) lookups, plus first-appearance latest-cycle iteration order.
 struct DirIndex {
-    by_name: HashMap<String, NameEntry>,
+    by_name: HashMap<String, SameName>,
     latest_order: Vec<usize>,
 }
 
 impl DirIndex {
     fn new(keys: &[Key]) -> Self {
-        let mut by_name: HashMap<String, NameEntry> = HashMap::with_capacity(keys.len());
+        let mut by_name: HashMap<String, SameName> = HashMap::with_capacity(keys.len());
         let mut latest_order: Vec<usize> = Vec::with_capacity(keys.len());
         for (i, key) in keys.iter().enumerate() {
-            match by_name.get_mut(&key.name) {
-                None => {
-                    let order_pos = latest_order.len();
-                    latest_order.push(i);
-                    by_name.insert(key.name.clone(), NameEntry::One { idx: i, order_pos });
-                }
-                Some(entry) => match entry {
-                    NameEntry::One { idx, order_pos } => {
-                        let first_idx = *idx;
-                        let pos = *order_pos;
-                        let mut cycles = HashMap::with_capacity(2);
-                        cycles.insert(keys[first_idx].cycle, first_idx);
-                        cycles.entry(key.cycle).or_insert(i);
-                        let latest = if key.cycle > keys[first_idx].cycle {
-                            latest_order[pos] = i;
-                            i
-                        } else {
-                            first_idx
-                        };
-                        *entry = NameEntry::Many {
-                            latest,
-                            order_pos: pos,
-                            cycles,
-                        };
-                    }
-                    NameEntry::Many {
-                        latest,
-                        order_pos,
-                        cycles,
-                    } => {
-                        cycles.entry(key.cycle).or_insert(i);
-                        if key.cycle > keys[*latest].cycle {
-                            *latest = i;
-                            latest_order[*order_pos] = i;
-                        }
-                    }
-                },
+            let Some(same) = by_name.get_mut(&key.name) else {
+                let order_pos = latest_order.len();
+                latest_order.push(i);
+                let same = SameName {
+                    order_pos,
+                    cycles: None,
+                };
+                by_name.insert(key.name.clone(), same);
+                continue;
+            };
+            let latest = &mut latest_order[same.order_pos];
+            let first = || HashMap::from([(keys[*latest].cycle, *latest)]);
+            let cycles = same.cycles.get_or_insert_with(first);
+            cycles.entry(key.cycle).or_insert(i);
+            if key.cycle > keys[*latest].cycle {
+                *latest = i;
             }
         }
         DirIndex {
@@ -324,18 +268,17 @@ impl DirIndex {
 
     /// Resolve `"name"` or `"name;cycle"` in O(1); returns `Err` for malformed cycles and `Ok(None)` when absent.
     fn lookup<'a>(&self, keys: &'a [Key], spec: &str) -> Result<Option<&'a Key>> {
-        let query = parse_key_query(spec)?;
-        let idx = match query {
-            KeyQuery::Latest(name) => self.by_name.get(name).map(|e| match e {
-                NameEntry::One { idx, .. } => *idx,
-                NameEntry::Many { latest, .. } => *latest,
-            }),
-            KeyQuery::Cycle(name, cycle) => self.by_name.get(name).and_then(|e| match e {
-                NameEntry::One { idx, .. } => (keys[*idx].cycle == cycle).then_some(*idx),
-                NameEntry::Many { cycles, .. } => cycles.get(&cycle).copied(),
-            }),
+        let (name, cycle) = parse_key_query(spec)?;
+        let Some(same) = self.by_name.get(name) else {
+            return Ok(None);
         };
-        Ok(idx.map(|i| &keys[i]))
+        let latest = self.latest_order[same.order_pos];
+        let found = match (cycle, &same.cycles) {
+            (None, _) => Some(latest),
+            (Some(cycle), None) => Some(latest).filter(|&at| keys[at].cycle == cycle),
+            (Some(cycle), Some(cycles)) => cycles.get(&cycle).copied(),
+        };
+        Ok(found.map(|at| &keys[at]))
     }
 }
 
@@ -356,56 +299,6 @@ impl DirListing {
     }
 }
 
-/// Bounded LRU cache of subdirectory key lists, keyed by `TDirectory` `key.seek_key`.
-#[derive(Default)]
-struct DirCache {
-    map: HashMap<u64, (Arc<DirListing>, u64)>,
-    order: BTreeMap<u64, u64>,
-    tick: u64,
-    total_keys: usize,
-}
-
-impl DirCache {
-    fn get(&mut self, seek_key: u64) -> Option<Arc<DirListing>> {
-        let listing = self.map.get(&seek_key).map(|(l, _)| Arc::clone(l))?;
-        self.tick += 1;
-        let tick = self.tick;
-        if let Some((_, last)) = self.map.get_mut(&seek_key) {
-            self.order.remove(last);
-            *last = tick;
-            self.order.insert(tick, seek_key);
-        }
-        Some(listing)
-    }
-
-    fn insert(&mut self, seek_key: u64, listing: Arc<DirListing>) {
-        let len = listing.keys.len();
-        if len > MAX_CACHED_DIR_KEYS {
-            return;
-        }
-        if let Some((old, last)) = self.map.insert(seek_key, (listing, 0)) {
-            self.total_keys -= old.keys.len();
-            self.order.remove(&last);
-        }
-        self.total_keys += len;
-        self.tick += 1;
-        let tick = self.tick;
-        if let Some((_, last)) = self.map.get_mut(&seek_key) {
-            *last = tick;
-        }
-        self.order.insert(tick, seek_key);
-        while self.total_keys > MAX_CACHED_DIR_KEYS || self.order.len() > MAX_CACHED_DIRS {
-            if let Some((_, oldest)) = self.order.pop_first() {
-                if let Some((evicted, _)) = self.map.remove(&oldest) {
-                    self.total_keys -= evicted.keys.len();
-                }
-            } else {
-                break;
-            }
-        }
-    }
-}
-
 pub struct RootFile<S: ByteSource> {
     source: Counting<S>,
     header: FileHeader,
@@ -418,7 +311,7 @@ pub struct RootFile<S: ByteSource> {
     /// holds hundreds of thousands of keys).
     names: OnceLock<DirIndex>,
     /// Bounded LRU cache of subdirectory key lists and latest-cycle indexes, keyed by `key.seek_key`.
-    dir_cache: Mutex<DirCache>,
+    dir_cache: Mutex<Lru<Arc<DirListing>>>,
     /// Cached parsed file-level `TStreamerInfo` list, populated lazily on first use.
     streamer_infos_cache: OnceLock<Arc<Vec<crate::streamer_info::StreamerInfo>>>,
     /// Cached parsed streamer-info table, populated lazily on first use.
@@ -460,11 +353,46 @@ pub fn is_tree(class: &str) -> bool {
     matches!(class, "TTree" | "TNtuple" | "TNtupleD")
 }
 
+/// The names in a path, without the empty ones that leading, trailing and repeated `/` make.
+fn path_parts(path: &str) -> Vec<&str> {
+    path.split('/').filter(|part| !part.is_empty()).collect()
+}
+
+fn is_directory(key: &Key) -> bool {
+    key.class_name.starts_with("TDirectory")
+}
+
+/// Refuses a key that is not a tree's; `path` is what it was asked for as.
+fn check_tree(key: &Key, path: &str) -> Result<()> {
+    if is_tree(&key.class_name) {
+        return Ok(());
+    }
+    let class = &key.class_name;
+    Err(Error::KeyNotFound(format!(
+        "{path} is a {class} not a TTree"
+    )))
+}
+
+/// The value in `cell`, made the first time (by whichever thread is first, when several are).
+fn cached<T>(cell: &OnceLock<Arc<T>>, make: impl FnOnce() -> Result<T>) -> Result<Arc<T>> {
+    if let Some(value) = cell.get() {
+        return Ok(Arc::clone(value));
+    }
+    let value = Arc::new(make()?);
+    Ok(Arc::clone(cell.get_or_init(|| value)))
+}
+
 /// The tree behind `key` from its object bytes: a `TTree`, or a `TNtuple`/`TNtupleD`, whose object is a version
 /// header, then its TTree base, then `fNvar`.
 fn tree_from_object(key: &Key, object: &[u8], origin: u64) -> Result<Tree> {
     let (record, origin) = tree_record(&key.class_name, object, origin)?;
     parse_tree(record, origin)
+}
+
+/// The tree behind `key` from the key's on-disk bytes.
+fn tree_from_raw(key: &Key, raw: &[u8]) -> Result<Tree> {
+    let (object, origin) = object_from_raw(key, raw)?;
+    tree_from_object(key, &object, origin)
 }
 
 /// The TTree record in the object bytes of a tree of this class, and its origin.
@@ -505,12 +433,14 @@ pub fn latest_cycles(keys: &[Key]) -> Vec<&Key> {
     out
 }
 
-/// Errors of the source itself (a listing stops on them) rather than of one object's contents (it skips those).
-fn source_error(error: &Error) -> bool {
-    matches!(
-        error,
-        Error::Io(_) | Error::Remote(_) | Error::SourceChanged(_)
-    )
+/// The object read for a listing, which skips the ones whose contents are bad (`None`) but stops on errors of the
+/// source itself.
+fn readable<T>(object: Result<T>) -> Result<Option<T>> {
+    match object {
+        Ok(object) => Ok(Some(object)),
+        Err(e @ (Error::Io(_) | Error::Remote(_) | Error::SourceChanged(_))) => Err(e),
+        Err(_) => Ok(None),
+    }
 }
 
 /// Enough for the header and the top directory record even under a long file name (a CMS ntuple name puts it near
@@ -605,7 +535,7 @@ impl<S: ByteSource> RootFile<S> {
             keys,
             baskets: BasketCache::new(DEFAULT_BASKET_CACHE),
             names: OnceLock::new(),
-            dir_cache: Mutex::new(DirCache::default()),
+            dir_cache: Mutex::default(),
             streamer_infos_cache: OnceLock::new(),
             streamer_table: OnceLock::new(),
             decompression_threads: AtomicUsize::new(0),
@@ -661,28 +591,16 @@ impl<S: ByteSource> RootFile<S> {
     pub(crate) fn cached_streamer_infos(
         &self,
     ) -> Result<Arc<Vec<crate::streamer_info::StreamerInfo>>> {
-        if let Some(infos) = self.streamer_infos_cache.get() {
-            return Ok(Arc::clone(infos));
-        }
-        let infos = Arc::new(self.streamer_infos()?);
-        let _ = self.streamer_infos_cache.set(Arc::clone(&infos));
-        Ok(self
-            .streamer_infos_cache
-            .get()
-            .map(Arc::clone)
-            .unwrap_or(infos))
+        cached(&self.streamer_infos_cache, || self.streamer_infos())
     }
 
     /// Cached reusable [`crate::members::StreamerTable`] built from the file's `TStreamerInfo` list
     /// on first call.
     pub fn streamer_table(&self) -> Result<Arc<crate::members::StreamerTable>> {
-        if let Some(table) = self.streamer_table.get() {
-            return Ok(Arc::clone(table));
-        }
-        let infos = self.cached_streamer_infos()?;
-        let table = Arc::new(crate::members::StreamerTable::new(&infos));
-        let _ = self.streamer_table.set(Arc::clone(&table));
-        Ok(self.streamer_table.get().map(Arc::clone).unwrap_or(table))
+        cached(&self.streamer_table, || {
+            let infos = self.cached_streamer_infos()?;
+            Ok(crate::members::StreamerTable::new(&infos))
+        })
     }
 
     /// Read any `TKey` object generically through the file's `TStreamerInfo`-driven object engine.
@@ -738,15 +656,14 @@ impl<S: ByteSource> RootFile<S> {
     /// Cached handle to the `TDirectory` at `path` (`""` or `"/"` for the top directory, or
     /// `"dir/sub"` at any depth; leading, trailing, and repeated `/` separators are ignored).
     pub fn dir_at(&self, path: &str) -> Result<DirHandle<'_, S>> {
-        let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-        if parts.is_empty() {
-            return Ok(self.root_dir());
-        }
-        let listing = self.walk_directory_parts(&parts, path.trim_matches('/'))?;
-        Ok(DirHandle {
-            file: self,
-            path: parts.join("/"),
-            source: DirSource::Sub(listing),
+        let parts = path_parts(path);
+        Ok(match self.walk(None, &parts, path.trim_matches('/'))? {
+            None => self.root_dir(),
+            Some(listing) => DirHandle {
+                file: self,
+                path: parts.join("/"),
+                source: DirSource::Sub(listing),
+            },
         })
     }
 
@@ -761,12 +678,11 @@ impl<S: ByteSource> RootFile<S> {
     /// The top-level tree `name` (a `TTree`, `TNtuple` or `TNtupleD`).
     pub fn tree(&self, name: &str) -> Result<Tree> {
         let key = self.key(name)?;
-        if !is_tree(&key.class_name) {
-            return Err(Error::KeyNotFound(format!(
-                "{name} is a {} not a TTree",
-                key.class_name
-            )));
-        }
+        check_tree(key, name)?;
+        self.tree_of(key)
+    }
+
+    fn tree_of(&self, key: &Key) -> Result<Tree> {
         let (object, origin) = self.read_object(key)?;
         tree_from_object(key, &object, origin)
     }
@@ -774,9 +690,7 @@ impl<S: ByteSource> RootFile<S> {
     /// The tree at `path`: a top-level `name` or `dir/sub/name` inside TDirectories (the highest cycle of each
     /// name, as `key`). Any depth; a leading `/` is ignored.
     pub fn tree_at(&self, path: &str) -> Result<Tree> {
-        let key = self.tree_key(path)?;
-        let (object, origin) = self.read_object(&key)?;
-        tree_from_object(&key, &object, origin)
+        self.tree_of(&self.tree_key(path)?)
     }
 
     /// A tree's entries without reading its branch records, which are most of a large tree's record (5.6 MB of a
@@ -805,103 +719,96 @@ impl<S: ByteSource> RootFile<S> {
     /// The key of the tree at `path`, as `tree_at` finds it.
     pub fn tree_key(&self, path: &str) -> Result<Key> {
         let key = self.key_at(path)?;
-        if !is_tree(&key.class_name) {
-            return Err(Error::KeyNotFound(format!(
-                "{} is a {} not a TTree",
-                path.trim_matches('/'),
-                key.class_name
-            )));
-        }
+        check_tree(&key, path.trim_matches('/'))?;
         Ok(key)
     }
 
     /// Cached subdirectory listing for `key` (verified to be a `TDirectory*`).
     fn directory_listing(&self, key: &Key) -> Result<Arc<DirListing>> {
-        if !key.class_name.starts_with("TDirectory") {
+        if !is_directory(key) {
+            let Key {
+                name, class_name, ..
+            } = key;
             return Err(Error::KeyNotFound(format!(
-                "{} is a {} not a TDirectory",
-                key.name, key.class_name
+                "{name} is a {class_name} not a TDirectory"
             )));
         }
-        if let Some(hit) = self
+        let kept = self
             .dir_cache
             .lock()
             .expect("dir cache lock")
-            .get(key.seek_key)
-        {
-            return Ok(hit);
+            .get(key.seek_key);
+        if let Some(listing) = kept {
+            return Ok(listing);
         }
         let (object, origin) = self.read_object(key)?;
         let directory = parse_directory(&object, key.seek_key + origin)?;
         let keys = if directory.nbytes_keys == 0 {
             Vec::new()
         } else {
-            parse_key_list(
-                &self.read(directory.seek_keys, directory.nbytes_keys as usize)?,
-                directory.seek_keys,
-            )?
+            let list = self.read(directory.seek_keys, directory.nbytes_keys as usize)?;
+            parse_key_list(&list, directory.seek_keys)?
         };
-        let listing = Arc::new(DirListing::new(keys));
-        self.dir_cache
-            .lock()
-            .expect("dir cache lock")
-            .insert(key.seek_key, Arc::clone(&listing));
-        Ok(listing)
+        Ok(self.keep_directory(key.seek_key, keys))
     }
 
-    /// Walk non-empty directory segments `dirs`, returning the cached [`DirListing`] of the final directory.
-    fn walk_directory_parts(&self, dirs: &[&str], display_path: &str) -> Result<Arc<DirListing>> {
-        let mut current: Option<Arc<DirListing>> = None;
+    /// The listing of the directory behind the key at `seek_key`, kept for the next time.
+    fn keep_directory(&self, seek_key: u64, keys: Vec<Key>) -> Arc<DirListing> {
+        let size = keys.len();
+        let listing = Arc::new(DirListing::new(keys));
+        self.dir_cache.lock().expect("dir cache lock").insert(
+            seek_key,
+            Arc::clone(&listing),
+            size,
+            MAX_CACHED_DIRS,
+            MAX_CACHED_DIR_KEYS,
+        );
+        listing
+    }
+
+    /// The directory that the names `dirs` lead to from `current` (`None` for the top directory), as part of the path
+    /// `shown`.
+    fn walk(
+        &self,
+        mut current: Option<Arc<DirListing>>,
+        dirs: &[&str],
+        shown: &str,
+    ) -> Result<Option<Arc<DirListing>>> {
         for &dir in dirs {
             let key = match &current {
-                None => self.root_index().lookup(&self.keys, dir)?.cloned(),
-                Some(listing) => listing.get(dir)?.cloned(),
+                None => self.root_index().lookup(&self.keys, dir)?,
+                Some(listing) => listing.get(dir)?,
             };
             let key = key
-                .filter(|k| k.class_name.starts_with("TDirectory"))
-                .ok_or_else(|| Error::KeyNotFound(format!("{display_path}: no directory {dir}")))?;
-            current = Some(self.directory_listing(&key)?);
+                .filter(|key| is_directory(key))
+                .ok_or_else(|| Error::KeyNotFound(format!("{shown}: no directory {dir}")))?;
+            current = Some(self.directory_listing(key)?);
         }
-        Ok(current.expect("dirs is non-empty"))
-    }
-
-    /// Walk directory components in `path`, returning `None` for the top directory or the cached
-    /// [`DirListing`] of the final subdirectory.
-    fn directory_listing_at(&self, path: &str) -> Result<Option<Arc<DirListing>>> {
-        let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
-        if parts.is_empty() {
-            return Ok(None);
-        }
-        Ok(Some(
-            self.walk_directory_parts(&parts, path.trim_matches('/'))?,
-        ))
+        Ok(current)
     }
 
     /// The key of the object at `path`: a top-level `name` or `dir/sub/name` inside TDirectories,
     /// selecting the highest cycle by default or a specific cycle via `"name;cycle"` (e.g.
     /// `"deep/a/b/h2;1"`). Any depth; leading, trailing, and repeated `/` separators are ignored.
     pub fn key_at(&self, path: &str) -> Result<Key> {
-        let parts: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
+        let parts = path_parts(path);
         let Some((&name, dirs)) = parts.split_last() else {
             return Err(Error::KeyNotFound(path.trim_matches('/').to_string()));
         };
-        if dirs.is_empty() {
-            return self.key(name).cloned();
+        match self.walk(None, dirs, &dirs.join("/"))? {
+            None => self.key(name).cloned(),
+            Some(listing) => listing
+                .get(name)?
+                .cloned()
+                .ok_or_else(|| Error::KeyNotFound(parts.join("/"))),
         }
-        let listing = self.walk_directory_parts(dirs, &dirs.join("/"))?;
-        listing
-            .get(name)?
-            .cloned()
-            .ok_or_else(|| Error::KeyNotFound(parts.join("/")))
     }
 
     /// The keys of the TDirectory at `path` (`dir/sub`; `""` or `/` for the top directory), every cycle, in the
     /// order of its key list (`latest_cycles` keeps the highest cycle of each name).
     pub fn directory_keys_at(&self, path: &str) -> Result<Vec<Key>> {
-        match self.directory_listing_at(path)? {
-            None => Ok(self.keys.clone()),
-            Some(listing) => Ok(listing.keys.clone()),
-        }
+        let directory = self.walk(None, &path_parts(path), path.trim_matches('/'))?;
+        Ok(directory.map_or_else(|| self.keys.clone(), |listing| listing.keys.clone()))
     }
 
     /// The one-dimensional histogram (`TH1C`, `TH1S`, `TH1I`, `TH1L`, `TH1F`, `TH1D`) behind `key`.
@@ -950,7 +857,7 @@ impl<S: ByteSource> RootFile<S> {
                         trees.push((path, key));
                     } else if is_rntuple(&key.class_name) {
                         listing.rntuples.push(path);
-                    } else if key.class_name.starts_with("TDirectory") {
+                    } else if is_directory(key) {
                         subdirectories.push((path, key));
                     }
                 }
@@ -960,16 +867,12 @@ impl<S: ByteSource> RootFile<S> {
                 .map(|(_, k)| (k.seek_key, k.nbytes as u64))
                 .collect();
             for ((path, key), raw) in trees.iter().zip(self.read_span_slices(&spans)?) {
-                match object_from_raw(key, &raw)
-                    .and_then(|(object, origin)| tree_from_object(key, &object, origin))
-                {
-                    Ok(tree) => listing.trees.push(ListedTree {
+                if let Some(tree) = readable(tree_from_raw(key, &raw))? {
+                    listing.trees.push(ListedTree {
                         path: path.clone(),
                         entries: tree.entries,
                         branches: tree.branches.len(),
-                    }),
-                    Err(e) if source_error(&e) => return Err(e),
-                    Err(_) => {}
+                    });
                 }
             }
             let open = if down < depth {
@@ -979,8 +882,7 @@ impl<S: ByteSource> RootFile<S> {
             };
             budget -= open;
             listing.unopened += subdirectories.len() - open;
-            let next = self.directories(&subdirectories[..open])?;
-            level = next;
+            level = self.directories(&subdirectories[..open])?;
             if level.is_empty() {
                 break;
             }
@@ -997,20 +899,14 @@ impl<S: ByteSource> RootFile<S> {
             .collect();
         let mut records = Vec::new();
         for ((path, key), raw) in directories.iter().zip(self.read_span_slices(&spans)?) {
-            match object_from_raw(key, &raw)
-                .and_then(|(object, origin)| parse_directory(&object, key.seek_key + origin))
-            {
-                Ok(directory) if directory.nbytes_keys > 0 => {
-                    records.push((format!("{path}/"), key.seek_key, directory))
+            let directory = object_from_raw(key, &raw)
+                .and_then(|(object, origin)| parse_directory(&object, key.seek_key + origin));
+            match readable(directory)? {
+                Some(directory) if directory.nbytes_keys > 0 => {
+                    records.push((format!("{path}/"), key.seek_key, directory));
                 }
-                Ok(_) => {
-                    self.dir_cache
-                        .lock()
-                        .expect("dir cache lock")
-                        .insert(key.seek_key, Arc::new(DirListing::new(Vec::new())));
-                }
-                Err(e) if source_error(&e) => return Err(e),
-                Err(_) => {}
+                Some(_) => drop(self.keep_directory(key.seek_key, Vec::new())),
+                None => {}
             }
         }
         let spans: Vec<(u64, u64)> = records
@@ -1021,17 +917,9 @@ impl<S: ByteSource> RootFile<S> {
         for ((prefix, seek_key, directory), list) in
             records.into_iter().zip(self.read_span_slices(&spans)?)
         {
-            match parse_key_list(&list, directory.seek_keys) {
-                Ok(keys) => {
-                    let listing = Arc::new(DirListing::new(keys.clone()));
-                    self.dir_cache
-                        .lock()
-                        .expect("dir cache lock")
-                        .insert(seek_key, listing);
-                    out.push((prefix, keys));
-                }
-                Err(e) if source_error(&e) => return Err(e),
-                Err(_) => {}
+            if let Some(keys) = readable(parse_key_list(&list, directory.seek_keys))? {
+                self.keep_directory(seek_key, keys.clone());
+                out.push((prefix, keys));
             }
         }
         Ok(out)
@@ -1050,10 +938,7 @@ impl<S: ByteSource> RootFile<S> {
         let raws = self.read_span_slices(&spans)?;
         keys.iter()
             .zip(raws)
-            .map(|(key, raw)| {
-                let (object, origin) = object_from_raw(key, &raw)?;
-                tree_from_object(key, &object, origin)
-            })
+            .map(|(key, raw)| tree_from_raw(key, &raw))
             .collect()
     }
 
@@ -1080,7 +965,7 @@ impl<S: ByteSource> RootFile<S> {
             ));
         }
         let slices = self.read_span_slices(spans)?;
-        Ok(slices.into_iter().map(|s| s.as_slice().to_vec()).collect())
+        Ok(slices.iter().map(|slice| slice.to_vec()).collect())
     }
 }
 
@@ -1151,68 +1036,40 @@ impl<'a, S: ByteSource> DirHandle<'a, S> {
     /// `"name;cycle"` (explicit positive cycle `>= 1`).
     pub fn key(&self, name: &str) -> Result<&Key> {
         let keys = self.keys();
-        self.index().lookup(keys, name)?.ok_or_else(|| {
-            let full = if self.path.is_empty() {
-                name.to_string()
-            } else {
-                format!("{}/{name}", self.path)
-            };
-            Error::KeyNotFound(full)
-        })
+        let key = self.index().lookup(keys, name)?;
+        key.ok_or_else(|| Error::KeyNotFound(self.path_of(name)))
+    }
+
+    /// The path from the top directory of `name` in this one.
+    fn path_of(&self, name: &str) -> String {
+        if self.path.is_empty() {
+            name.to_string()
+        } else {
+            format!("{}/{name}", self.path)
+        }
     }
 
     /// Cached handle to subdirectory `name` (or relative path `"sub/nested"`) beneath this directory.
     pub fn dir(&self, name: &str) -> Result<DirHandle<'a, S>> {
-        let parts: Vec<&str> = name.split('/').filter(|s| !s.is_empty()).collect();
-        let Some((&first, rest)) = parts.split_first() else {
+        let parts = path_parts(name);
+        let Some((first, rest)) = parts.split_first() else {
             return Err(Error::KeyNotFound(name.to_string()));
         };
-        let first_key = self.key(first)?.clone();
-        if !first_key.class_name.starts_with("TDirectory") {
-            return Err(Error::KeyNotFound(format!(
-                "{} is a {} not a TDirectory",
-                first_key.name, first_key.class_name
-            )));
-        }
-        let mut current = self.file.directory_listing(&first_key)?;
-        for &seg in rest {
-            let key = current
-                .get(seg)?
-                .cloned()
-                .filter(|k| k.class_name.starts_with("TDirectory"))
-                .ok_or_else(|| {
-                    let prefix = if self.path.is_empty() {
-                        parts.join("/")
-                    } else {
-                        format!("{}/{}", self.path, parts.join("/"))
-                    };
-                    Error::KeyNotFound(format!("{prefix}: no directory {seg}"))
-                })?;
-            current = self.file.directory_listing(&key)?;
-        }
-        let path = if self.path.is_empty() {
-            parts.join("/")
-        } else {
-            format!("{}/{}", self.path, parts.join("/"))
-        };
+        let path = self.path_of(&parts.join("/"));
+        let listing = self.file.directory_listing(self.key(first)?)?;
+        let listing = self.file.walk(Some(listing), rest, &path)?;
         Ok(DirHandle {
             file: self.file,
             path,
-            source: DirSource::Sub(current),
+            source: DirSource::Sub(listing.expect("a directory below the first")),
         })
     }
 
     /// The tree (`TTree`, `TNtuple`, or `TNtupleD`) named `name` (`"t"` or `"t;cycle"`) in this directory.
     pub fn tree(&self, name: &str) -> Result<Tree> {
         let key = self.key(name)?;
-        if !is_tree(&key.class_name) {
-            return Err(Error::KeyNotFound(format!(
-                "{name} is a {} not a TTree",
-                key.class_name
-            )));
-        }
-        let (object, origin) = self.file.read_object(key)?;
-        tree_from_object(key, &object, origin)
+        check_tree(key, name)?;
+        self.file.tree_of(key)
     }
 
     /// The one-dimensional histogram (`TH1C`..=`TH1D`) named `name` in this directory.
@@ -1281,7 +1138,7 @@ impl<'a, S: ByteSource> DirHandle<'a, S> {
         if self.path.is_empty() {
             self.file.workspace(key)
         } else {
-            self.file.workspace_at(&format!("{}/{name}", self.path))
+            self.file.workspace_at(&self.path_of(name))
         }
     }
 
@@ -1616,7 +1473,7 @@ mod tests {
                 s.shares_backing(&slices[0]),
                 "span {i} should share one Arc<Vec<u8>>"
             );
-            assert_eq!(s.as_slice(), &data[i..2000]);
+            assert_eq!(&s[..], &data[i..2000]);
         }
     }
 }

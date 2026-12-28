@@ -25,7 +25,7 @@ use crate::histogram::{
 };
 use crate::streamed::{array_f64, record};
 
-/// `TProfile::fErrorMode`, set by the option of `TProfile::BuildOptions` / `SetErrorOption`.
+/// `TProfile::fErrorMode`, in the order of its values, set by the option of `TProfile::BuildOptions` / `SetErrorOption`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ProfileErrorMode {
     /// `kERRORMEAN` (option `""`): the error of the mean, the standard deviation of y over the square root of the

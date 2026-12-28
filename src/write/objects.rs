@@ -139,17 +139,6 @@ impl StoredObject for Efficiency {
             | (self.shortest_interval as u32) << 16
             | (self.uses_bin_prior as u32) << 17
             | (self.uses_weights as u32) << 18;
-        let stat_code = match self.statistic {
-            EfficiencyStatistic::ClopperPearson => 0,
-            EfficiencyStatistic::Normal => 1,
-            EfficiencyStatistic::Wilson => 2,
-            EfficiencyStatistic::AgrestiCoull => 3,
-            EfficiencyStatistic::FeldmanCousins => 4,
-            EfficiencyStatistic::BayesianJeffrey => 5,
-            EfficiencyStatistic::BayesianUniform => 6,
-            EfficiencyStatistic::Bayesian => 7,
-            EfficiencyStatistic::MidP => 8,
-        };
         let (p_entries, p_stats) = self.passed.statistics();
         let (t_entries, t_stats) = self.total.statistics();
         b.versioned(2, |b| {
@@ -174,7 +163,7 @@ impl StoredObject for Efficiency {
             classes.object(b, self.passed.class.name(), |b, classes| {
                 self.passed.write(b, classes, p_entries, &p_stats);
             });
-            b.i32(stat_code);
+            b.i32(self.statistic as i32);
             // fTotalHistogram
             classes.object(b, self.total.class.name(), |b, classes| {
                 self.total.write(b, classes, t_entries, &t_stats);

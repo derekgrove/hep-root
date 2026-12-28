@@ -2162,7 +2162,7 @@ fn copy_baskets<I: InputSet + ?Sized>(
         inputs.with_file(file_idx, |file| {
             let raws = file.read_span_slices(&spans)?;
             for ((planned, basket), raw) in planned.iter().zip(&batch).zip(raws) {
-                let payload = raw.as_slice().get(basket.key_len..).ok_or_else(|| {
+                let payload = raw.get(basket.key_len..).ok_or_else(|| {
                     Error::format(
                         basket.seek,
                         "raw basket shorter than its key header during fast copy",

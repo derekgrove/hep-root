@@ -52,18 +52,11 @@ impl FloatPack {
             None => (after_comma, None),
         };
 
-        // Parse optional 3rd field `nbits` using sscanf("%d")-style prefix scanning; default 32,
-        // and any parsed value outside 2..=32 is reset to 32 (matching ROOT's GetRange).
-        let mut nbits: u32 = 32;
-        if let Some(bits_str) = s_nbits {
-            if let Some(b) = scan_c_int(bits_str) {
-                if (2..=32).contains(&b) {
-                    nbits = b as u32;
-                } else {
-                    nbits = 32;
-                }
-            }
-        }
+        // The number of bits as sscanf("%d") reads it; 32 without one, or for one outside 2..=32 (as GetRange).
+        let nbits = s_nbits
+            .and_then(scan_c_int)
+            .filter(|bits| (2..=32).contains(bits))
+            .map_or(32, |bits| bits as u32);
 
         let xmin = parse_root_bound(s_min);
         let xmax = parse_root_bound(s_max);
@@ -139,39 +132,31 @@ impl FloatPack {
 
     /// Decode one packed value from its big-endian wire bytes into `f64`.
     pub fn decode_f64(self, bytes: &[u8]) -> Result<f64> {
+        let wrong_size = |what: &str| {
+            let (expected, got) = (self.wire_size(), bytes.len());
+            Error::format(
+                0,
+                format!("expected {expected} bytes for {what}, got {got}"),
+            )
+        };
         match self {
             FloatPack::PlainF32 => {
-                let raw: [u8; 4] = bytes.try_into().map_err(|_| {
-                    Error::format(
-                        0,
-                        format!("expected 4 bytes for float, got {}", bytes.len()),
-                    )
-                })?;
-                Ok(f32::from_be_bytes(raw) as f64)
+                let raw = bytes.try_into().map_err(|_| wrong_size("float"))?;
+                Ok(f32::from_be_bytes(raw).into())
             }
             FloatPack::Range { min, max, bits } => {
                 let factor = Self::validate_range(min, max, bits)?;
-                let raw: [u8; 4] = bytes.try_into().map_err(|_| {
-                    Error::format(
-                        0,
-                        format!("expected 4 bytes for quantized float, got {}", bytes.len()),
-                    )
-                })?;
-                let q = u32::from_be_bytes(raw) as f64;
-                Ok(min + q / factor)
+                let raw = bytes
+                    .try_into()
+                    .map_err(|_| wrong_size("quantized float"))?;
+                Ok(min + f64::from(u32::from_be_bytes(raw)) / factor)
             }
             FloatPack::Truncated { bits } => {
                 Self::validate_truncated(bits)?;
-                if bytes.len() != 3 {
-                    return Err(Error::format(
-                        0,
-                        format!("expected 3 bytes for truncated float, got {}", bytes.len()),
-                    ));
-                }
-                Ok(
-                    decode_truncated(bytes[0], u16::from_be_bytes([bytes[1], bytes[2]]), bits)
-                        as f64,
-                )
+                let raw = bytes
+                    .try_into()
+                    .map_err(|_| wrong_size("truncated float"))?;
+                Ok(decode_truncated(raw, bits).into())
             }
         }
     }
@@ -195,64 +180,34 @@ impl FloatPack {
             ));
         }
         let n = raw.len() / width;
-        let elem_size = if to_f64 { 8usize } else { 4usize };
-        let add_bytes = n
-            .checked_mul(elem_size)
-            .ok_or_else(|| Error::format(0, "packed float output size overflow"))?;
-        match self {
-            FloatPack::PlainF32 => {
-                out.reserve(add_bytes);
-                if to_f64 {
-                    for c in raw.chunks_exact(4) {
-                        let v = f64::from(f32::from_be_bytes([c[0], c[1], c[2], c[3]]));
-                        out.extend_from_slice(&v.to_le_bytes());
-                    }
-                } else {
-                    for c in raw.chunks_exact(4) {
-                        out.extend_from_slice(&[c[3], c[2], c[1], c[0]]);
-                    }
-                }
+        if n.checked_mul(8).is_none() {
+            return Err(Error::format(0, "packed float output size overflow"));
+        }
+        match (self, to_f64) {
+            (FloatPack::PlainF32, true) => {
+                decode_each(raw, out, |raw| {
+                    f64::from(f32::from_be_bytes(raw)).to_le_bytes()
+                });
             }
-            FloatPack::Range { min, max, bits } => {
+            (FloatPack::PlainF32, false) => {
+                decode_each(raw, out, |raw| u32::from_be_bytes(raw).to_le_bytes());
+            }
+            (FloatPack::Range { min, max, bits }, _) => {
                 let factor = Self::validate_range(min, max, bits)?;
-                out.reserve(add_bytes);
+                let value = |raw| min + f64::from(u32::from_be_bytes(raw)) / factor;
                 if to_f64 {
-                    for c in raw.chunks_exact(4) {
-                        let v =
-                            min + f64::from(u32::from_be_bytes([c[0], c[1], c[2], c[3]])) / factor;
-                        out.extend_from_slice(&v.to_le_bytes());
-                    }
+                    decode_each(raw, out, |raw| value(raw).to_le_bytes());
                 } else {
-                    for c in raw.chunks_exact(4) {
-                        let v = (min
-                            + f64::from(u32::from_be_bytes([c[0], c[1], c[2], c[3]])) / factor)
-                            as f32;
-                        out.extend_from_slice(&v.to_le_bytes());
-                    }
+                    decode_each(raw, out, |raw| (value(raw) as f32).to_le_bytes());
                 }
             }
-            FloatPack::Truncated { bits } => {
+            (FloatPack::Truncated { bits }, _) => {
                 Self::validate_truncated(bits)?;
-                let mask = (1u32 << (bits + 1)) - 1;
-                let shift = 23 - bits;
-                let sign_bit = 1u32 << (bits + 1);
-                out.reserve(add_bytes);
+                let value = |raw| decode_truncated(raw, bits);
                 if to_f64 {
-                    for c in raw.chunks_exact(3) {
-                        let mant = u16::from_be_bytes([c[1], c[2]]) as u32;
-                        let combined = ((c[0] as u32) << 23) | ((mant & mask) << shift);
-                        let val = f32::from_bits(combined);
-                        let v = f64::from(if (mant & sign_bit) != 0 { -val } else { val });
-                        out.extend_from_slice(&v.to_le_bytes());
-                    }
+                    decode_each(raw, out, |raw| f64::from(value(raw)).to_le_bytes());
                 } else {
-                    for c in raw.chunks_exact(3) {
-                        let mant = u16::from_be_bytes([c[1], c[2]]) as u32;
-                        let combined = ((c[0] as u32) << 23) | ((mant & mask) << shift);
-                        let val = f32::from_bits(combined);
-                        let v = if (mant & sign_bit) != 0 { -val } else { val };
-                        out.extend_from_slice(&v.to_le_bytes());
-                    }
+                    decode_each(raw, out, |raw| value(raw).to_le_bytes());
                 }
             }
         }
@@ -260,130 +215,99 @@ impl FloatPack {
     }
 }
 
-/// Decode ROOT's 3-byte truncated float (`TBufferFile::ReadWithNbits`). Caller guarantees `bits` in `2..=14`.
-fn decode_truncated(exp: u8, mant: u16, bits: u32) -> f32 {
-    let mant_u32 = mant as u32;
-    let mask = (1u32 << (bits + 1)) - 1;
-    let combined = ((exp as u32) << 23) | ((mant_u32 & mask) << (23 - bits));
-    let val = f32::from_bits(combined);
-    if (mant_u32 & (1u32 << (bits + 1))) != 0 {
-        -val
-    } else {
-        val
+/// Append what `decode` makes of each `WIDTH` bytes of `raw`.
+fn decode_each<const WIDTH: usize, const SIZE: usize>(
+    raw: &[u8],
+    out: &mut Vec<u8>,
+    decode: impl Fn([u8; WIDTH]) -> [u8; SIZE],
+) {
+    out.reserve(raw.len() / WIDTH * SIZE);
+    for packed in raw.chunks_exact(WIDTH) {
+        out.extend_from_slice(&decode(packed.try_into().expect("a whole chunk")));
     }
 }
 
-fn is_c_space(b: u8) -> bool {
-    matches!(b, b' ' | b'\t' | b'\n' | b'\r' | 0x0b | 0x0c)
+/// Decode ROOT's 3-byte truncated float (`TBufferFile::ReadWithNbits`). Caller guarantees `bits` in `2..=14`.
+fn decode_truncated([exponent, high, low]: [u8; 3], bits: u32) -> f32 {
+    let mantissa = u32::from(u16::from_be_bytes([high, low]));
+    let sign_bit = 1 << (bits + 1);
+    let magnitude = (mantissa & (sign_bit - 1)) << (23 - bits);
+    let value = f32::from_bits(u32::from(exponent) << 23 | magnitude);
+    if mantissa & sign_bit != 0 {
+        -value
+    } else {
+        value
+    }
+}
+
+/// What C's `isspace` calls a space.
+fn is_c_space(c: char) -> bool {
+    matches!(c, ' ' | '\t' | '\n' | '\r' | '\x0b' | '\x0c')
+}
+
+/// `s` without a sign, if it starts with one.
+fn unsigned(s: &str) -> &str {
+    s.strip_prefix(['+', '-']).unwrap_or(s)
+}
+
+/// How many decimal digits `s` starts with.
+fn digits(s: &str) -> usize {
+    s.bytes().take_while(u8::is_ascii_digit).count()
 }
 
 /// Locate the bracketed `[xmin, xmax]` / `[xmin, xmax, nbits]` specification inside `title`,
 /// matching ROOT's `TStreamerElement::GetRange` (search for `[...]`; if it contains no comma,
 /// try the next `[...]` once).
 fn find_range_spec(title: &str) -> Option<&str> {
-    let i1 = title.find('[')?;
-    let after1 = &title[i1 + 1..];
-    let end1 = after1.find(']')?;
-    let first = &after1[..end1];
+    let (_, after) = title.split_once('[')?;
+    let (first, rest) = after.split_once(']')?;
     if first.contains(',') {
         return Some(first);
     }
-    let rest = &after1[end1 + 1..];
-    let i2 = rest.find('[')?;
-    let after2 = &rest[i2 + 1..];
-    let end2 = after2.find(']')?;
-    let second = &after2[..end2];
+    let (_, after) = rest.split_once('[')?;
+    let (second, _) = after.split_once(']')?;
     second.contains(',').then_some(second)
 }
 
 /// `sscanf("%d")`-style signed decimal integer prefix scanner (non-panicking, saturating).
 fn scan_c_int(s: &str) -> Option<i64> {
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() && is_c_space(bytes[i]) {
-        i += 1;
-    }
-    if i >= bytes.len() {
+    let s = s.trim_start_matches(is_c_space);
+    let number = unsigned(s);
+    let number = &number[..digits(number)];
+    if number.is_empty() {
         return None;
     }
-    let neg = match bytes[i] {
-        b'-' => {
-            i += 1;
-            true
-        }
-        b'+' => {
-            i += 1;
-            false
-        }
-        _ => false,
-    };
-    let start = i;
-    let mut acc: i64 = 0;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        let d = (bytes[i] - b'0') as i64;
-        acc = acc.saturating_mul(10).saturating_add(d);
-        i += 1;
-    }
-    if i == start {
-        return None;
-    }
-    Some(if neg { acc.saturating_neg() } else { acc })
+    let magnitude = number.parse().unwrap_or(i64::MAX); // too many digits
+    Some(if s.starts_with('-') {
+        -magnitude
+    } else {
+        magnitude
+    })
 }
 
 /// `sscanf("%lg")`-style floating-point prefix scanner (decimal floats plus `inf`/`nan`, zero recursion).
 fn scan_c_float(s: &str) -> Option<f64> {
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while i < bytes.len() && is_c_space(bytes[i]) {
-        i += 1;
+    let s = s.trim_start_matches(is_c_space);
+    let number = unsigned(s);
+    match number.get(..3).map(str::to_ascii_lowercase).as_deref() {
+        Some("inf") if s.starts_with('-') => return Some(f64::NEG_INFINITY),
+        Some("inf") => return Some(f64::INFINITY),
+        Some("nan") => return Some(f64::NAN),
+        _ => {}
     }
-    let start = i;
-    if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
-        i += 1;
-    }
-    let after_sign = i;
-    let rest = &bytes[after_sign..];
-    if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case(b"inf") {
-        let sign = if bytes.get(start) == Some(&b'-') {
-            -1.0
-        } else {
-            1.0
-        };
-        return Some(sign * f64::INFINITY);
-    }
-    if rest.len() >= 3 && rest[..3].eq_ignore_ascii_case(b"nan") {
-        return Some(f64::NAN);
-    }
-    let mut has_digits = false;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        has_digits = true;
-        i += 1;
-    }
-    if i < bytes.len() && bytes[i] == b'.' {
-        i += 1;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            has_digits = true;
-            i += 1;
-        }
-    }
-    if !has_digits {
+    let whole = digits(number);
+    let fraction = number[whole..].strip_prefix('.').map(digits);
+    if whole + fraction.unwrap_or(0) == 0 {
         return None;
     }
-    let before_exp = i;
-    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
-        i += 1;
-        if i < bytes.len() && matches!(bytes[i], b'+' | b'-') {
-            i += 1;
-        }
-        let exp_start = i;
-        while i < bytes.len() && bytes[i].is_ascii_digit() {
-            i += 1;
-        }
-        if i == exp_start {
-            i = before_exp;
+    let mut len = whole + fraction.map_or(0, |digits| 1 + digits);
+    if let Some(exponent) = number[len..].strip_prefix(['e', 'E']) {
+        let power = unsigned(exponent);
+        if digits(power) > 0 {
+            len += 1 + exponent.len() - power.len() + digits(power);
         }
     }
-    s[start..i].parse::<f64>().ok()
+    s[..s.len() - number.len() + len].parse().ok()
 }
 
 /// Parse one numeric bound matching ROOT's `TStreamerElement::GetRange`: exact `pi` substring
@@ -392,7 +316,7 @@ fn scan_c_float(s: &str) -> Option<f64> {
 fn parse_root_bound(raw: &str) -> f64 {
     let compact: String = raw
         .chars()
-        .filter(|&c| !(c.is_ascii() && is_c_space(c as u8)))
+        .filter(|&c| !is_c_space(c))
         .map(|c| c.to_ascii_lowercase())
         .collect();
     if compact.contains("pi") {

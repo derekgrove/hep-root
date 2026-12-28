@@ -207,17 +207,11 @@ impl StoredObject for Profile {
         let (entries, s) = self.statistics();
         let mut classes = Classes::new(key_len);
         let mut b = Buf::default();
-        let mode = match self.error_mode {
-            ProfileErrorMode::Mean => 0,
-            ProfileErrorMode::Spread => 1,
-            ProfileErrorMode::SpreadI => 2,
-            ProfileErrorMode::SpreadG => 3,
-        };
         let (sums, value_sums) = s.split_at(self.histogram.class.sums());
         b.versioned(self.version(), |b| {
             self.histogram.write(b, &mut classes, entries, sums);
             b.array_d(&self.bin_entries);
-            b.i32(mode).f64(self.min).f64(self.max);
+            b.i32(self.error_mode as i32).f64(self.min).f64(self.max);
             b.f64(value_sums[0]).f64(value_sums[1]);
             b.array_d(&self.bin_sumw2);
         });

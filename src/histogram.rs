@@ -768,7 +768,7 @@ fn poisson_bin_error(y: f64, level: f64) -> (f64, f64) {
     (low_err, up_err)
 }
 
-/// `TH1::fBinStatErrOpt`: how ROOT computes the error of an unweighted bin (`Normal` for `TH1` version 6, which has
+/// `TH1::fBinStatErrOpt`, in the order of its values: how ROOT computes the error of an unweighted bin (`Normal` for `TH1` version 6, which has
 /// no such member).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum BinErrorOption {

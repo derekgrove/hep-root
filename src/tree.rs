@@ -14,6 +14,7 @@ use crate::cursor::{Cursor, BYTE_COUNT_MASK, CLASS_MASK, MAP_OFFSET, NEW_CLASS_T
 use crate::decompress::decompress;
 use crate::error::{Error, Result};
 use crate::file::{parse_key, Key, RootFile};
+use crate::lru::Lru;
 use crate::source::ByteSource;
 
 /// A branch stored in a `TTree` whose class is not `TBranch` or `TBranchElement`
@@ -935,29 +936,12 @@ pub struct BasketCache {
 /// Inflated bytes the basket cache of one file may hold.
 pub const MAX_BASKET_CACHE_BYTES: usize = 64 << 20;
 
-/// The baskets by position with the tick of their last use, and the positions by that tick (oldest first): a hit and
-/// an eviction are O(log n), not a scan of the up to 2000 resident baskets.
+/// The baskets by position, with their inflated bytes for size.
 #[derive(Default)]
 struct BasketCacheInner {
-    order: BTreeMap<u64, u64>,
-    map: HashMap<u64, (Arc<Basket>, u64)>,
-    tick: u64,
-    bytes: usize,
+    baskets: Lru<Arc<Basket>>,
     hits: u64,
     misses: u64,
-}
-
-impl BasketCacheInner {
-    /// Mark `position` (resident) as used now.
-    fn touch(&mut self, position: u64) {
-        self.tick += 1;
-        let tick = self.tick;
-        if let Some((_, last)) = self.map.get_mut(&position) {
-            self.order.remove(last);
-            *last = tick;
-            self.order.insert(tick, position);
-        }
-    }
 }
 
 impl BasketCache {
@@ -971,49 +955,29 @@ impl BasketCache {
     /// The basket starting at `position` in the file.
     pub fn get(&self, position: u64) -> Option<Arc<Basket>> {
         let mut inner = self.inner.lock().expect("basket cache lock");
-        match inner.map.get(&position).map(|(b, _)| b.clone()) {
-            Some(found) => {
-                inner.hits += 1;
-                inner.touch(position);
-                Some(found)
-            }
-            None => {
-                inner.misses += 1;
-                None
-            }
-        }
+        let found = inner.baskets.get(position);
+        let count = if found.is_some() {
+            &mut inner.hits
+        } else {
+            &mut inner.misses
+        };
+        *count += 1;
+        found
     }
 
     /// Whether a basket is resident (without counting a hit or miss).
     pub fn contains(&self, position: u64) -> bool {
-        self.inner
-            .lock()
-            .expect("basket cache lock")
-            .map
-            .contains_key(&position)
+        let inner = self.inner.lock().expect("basket cache lock");
+        inner.baskets.contains(position)
     }
 
     pub fn insert(&self, position: u64, basket: Arc<Basket>) {
-        if basket.data.len() > MAX_BASKET_CACHE_BYTES {
-            return;
-        }
-        let mut inner = self.inner.lock().expect("basket cache lock");
-        inner.bytes += basket.data.len();
-        if let Some((old, last)) = inner.map.insert(position, (basket, 0)) {
-            inner.bytes -= old.data.len();
-            inner.order.remove(&last);
-        }
-        inner.touch(position);
+        let size = basket.data.len();
         let capacity = self.capacity.load(std::sync::atomic::Ordering::Relaxed);
-        while inner.order.len() > capacity
-            || (inner.bytes > MAX_BASKET_CACHE_BYTES && !inner.order.is_empty())
-        {
-            if let Some((_, old)) = inner.order.pop_first() {
-                if let Some((b, _)) = inner.map.remove(&old) {
-                    inner.bytes -= b.data.len();
-                }
-            }
-        }
+        let mut inner = self.inner.lock().expect("basket cache lock");
+        inner
+            .baskets
+            .insert(position, basket, size, capacity, MAX_BASKET_CACHE_BYTES);
     }
 
     pub fn set_capacity(&self, capacity: usize) {
@@ -1029,12 +993,13 @@ impl BasketCache {
 
     pub fn stats(&self) -> (u64, u64, usize) {
         let inner = self.inner.lock().expect("basket cache lock");
-        (inner.hits, inner.misses, inner.map.len())
+        (inner.hits, inner.misses, inner.baskets.len())
     }
 
     /// Inflated bytes of the resident baskets.
     pub fn bytes(&self) -> usize {
-        self.inner.lock().expect("basket cache lock").bytes
+        let inner = self.inner.lock().expect("basket cache lock");
+        inner.baskets.size()
     }
 }
 

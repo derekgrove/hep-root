@@ -43,7 +43,7 @@ use crate::streamed::{
     Pointer,
 };
 
-/// `TEfficiency::EStatOption`: how ROOT computes the confidence interval.
+/// `TEfficiency::EStatOption`, in its order: how ROOT computes the confidence interval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EfficiencyStatistic {
     /// `kFCP`: Clopper-Pearson (ROOT's default).
@@ -147,74 +147,58 @@ impl Efficiency {
         let pw2 = self.passed.sumw2().get(bin).copied().unwrap_or(0.0);
         let level = self.confidence_level;
         let (alpha, beta) = self.prior(bin);
-        let (efficiency, low, up) = if self.is_bayesian {
-            // The posterior's parameters, or None for weighted bins without squared weights.
-            let posterior = if !self.uses_weights {
-                Some((passed + alpha, total - passed + beta))
-            } else if tw2 <= 0.0 {
-                None
-            } else {
-                let norm = total / tw2;
-                Some((passed * norm + alpha, (total - passed) * norm + beta))
-            };
-            let Some((a, b)) = posterior else {
+        let interval = |efficiency: f64, (low, up): (f64, f64)| EfficiencyInterval {
+            efficiency,
+            error_low: efficiency - low,
+            error_up: up - efficiency,
+        };
+        if self.is_bayesian {
+            if self.uses_weights && tw2 <= 0.0 {
                 return Ok(EfficiencyInterval {
                     efficiency: passed / total,
                     error_low: 0.0,
                     error_up: 0.0,
                 });
-            };
+            }
+            let norm = if self.uses_weights { total / tw2 } else { 1.0 };
+            let (a, b) = (passed * norm + alpha, (total - passed) * norm + beta);
             let efficiency = if self.posterior_mode {
                 beta_mode(a, b)
             } else {
                 beta_mean(a, b)
             };
-            let (low, up) = if self.shortest_interval {
+            let edges = if self.shortest_interval {
                 beta_shortest_interval(level, a, b)
             } else {
                 beta_central_interval(level, a, b)
             };
-            (efficiency, low, up)
-        } else {
-            let efficiency = if total != 0.0 { passed / total } else { 0.0 };
-            if self.uses_weights {
-                let variance = (pw2 * (1.0 - 2.0 * efficiency) + tw2 * efficiency * efficiency)
-                    / (total * total);
-                let delta = normal_quantile_c(0.5 * (1.0 - level), variance.sqrt());
-                let error_low = if efficiency - delta < 0.0 {
-                    efficiency
-                } else {
-                    delta
-                };
-                let error_up = if efficiency + delta > 1.0 {
-                    1.0 - efficiency
-                } else {
-                    delta
-                };
-                return Ok(EfficiencyInterval {
-                    efficiency,
-                    error_low,
-                    error_up,
-                });
+            return Ok(interval(efficiency, edges));
+        }
+        let efficiency = if total != 0.0 { passed / total } else { 0.0 };
+        if self.uses_weights {
+            let variance =
+                (pw2 * (1.0 - 2.0 * efficiency) + tw2 * efficiency * efficiency) / (total * total);
+            let delta = normal_quantile_c(0.5 * (1.0 - level), variance.sqrt());
+            let below = efficiency - delta < 0.0;
+            let above = efficiency + delta > 1.0;
+            return Ok(EfficiencyInterval {
+                efficiency,
+                error_low: if below { efficiency } else { delta },
+                error_up: if above { 1.0 - efficiency } else { delta },
+            });
+        }
+        use EfficiencyStatistic::*;
+        let edges = match self.statistic {
+            Normal => normal(total, passed, level),
+            Wilson => wilson(total, passed, level),
+            AgrestiCoull => agresti_coull(total, passed, level),
+            FeldmanCousins => feldman_cousins(total, passed, level)?,
+            MidP => mid_p(total, passed, level),
+            ClopperPearson | BayesianJeffrey | BayesianUniform | Bayesian => {
+                clopper_pearson(total, passed, level)
             }
-            use EfficiencyStatistic::*;
-            let (low, up) = match self.statistic {
-                Normal => normal(total, passed, level),
-                Wilson => wilson(total, passed, level),
-                AgrestiCoull => agresti_coull(total, passed, level),
-                FeldmanCousins => feldman_cousins(total, passed, level)?,
-                MidP => mid_p(total, passed, level),
-                ClopperPearson | BayesianJeffrey | BayesianUniform | Bayesian => {
-                    clopper_pearson(total, passed, level)
-                }
-            };
-            (efficiency, low, up)
         };
-        Ok(EfficiencyInterval {
-            efficiency,
-            error_low: efficiency - low,
-            error_up: up - efficiency,
-        })
+        Ok(interval(efficiency, edges))
     }
 
     /// `interval` of every global bin, underflow and overflow included, in global-bin order.
@@ -245,6 +229,15 @@ pub fn clopper_pearson(total: f64, passed: f64, level: f64) -> (f64, f64) {
     (low, up)
 }
 
+/// `centre` minus and plus `delta`, clipped to [0, 1].
+fn clipped(centre: f64, delta: f64) -> (f64, f64) {
+    let (low, up) = (centre - delta, centre + delta);
+    (
+        if low < 0.0 { 0.0 } else { low },
+        if up > 1.0 { 1.0 } else { up },
+    )
+}
+
 /// `TEfficiency::Normal`: `passed / total` plus or minus the normal quantile of width `sqrt(eff (1 - eff) / total)`,
 /// clipped to [0, 1]; [0, 1] when `total` is 0.
 pub fn normal(total: f64, passed: f64, level: f64) -> (f64, f64) {
@@ -254,19 +247,7 @@ pub fn normal(total: f64, passed: f64, level: f64) -> (f64, f64) {
     }
     let average = passed / total;
     let sigma = (average * (1.0 - average) / total).sqrt();
-    let delta = normal_quantile(1.0 - alpha, sigma);
-    (
-        if average - delta < 0.0 {
-            0.0
-        } else {
-            average - delta
-        },
-        if average + delta > 1.0 {
-            1.0
-        } else {
-            average + delta
-        },
-    )
+    clipped(average, normal_quantile(1.0 - alpha, sigma))
 }
 
 /// `TEfficiency::Wilson`: the Wilson score interval, clipped to [0, 1]; [0, 1] when `total` is 0.
@@ -280,18 +261,7 @@ pub fn wilson(total: f64, passed: f64, level: f64) -> (f64, f64) {
     let mode = (passed + 0.5 * kappa * kappa) / (total + kappa * kappa);
     let delta = kappa / (total + kappa * kappa)
         * (total * average * (1.0 - average) + kappa * kappa / 4.0).sqrt();
-    (
-        if mode - delta < 0.0 {
-            0.0
-        } else {
-            mode - delta
-        },
-        if mode + delta > 1.0 {
-            1.0
-        } else {
-            mode + delta
-        },
-    )
+    clipped(mode, delta)
 }
 
 /// `TEfficiency::AgrestiCoull`: the Agresti-Coull interval, clipped to [0, 1].
@@ -300,18 +270,7 @@ pub fn agresti_coull(total: f64, passed: f64, level: f64) -> (f64, f64) {
     let kappa = normal_quantile(1.0 - alpha, 1.0);
     let mode = (passed + 0.5 * kappa * kappa) / (total + kappa * kappa);
     let delta = kappa * (mode * (1.0 - mode) / (total + kappa * kappa)).sqrt();
-    (
-        if mode - delta < 0.0 {
-            0.0
-        } else {
-            mode - delta
-        },
-        if mode + delta > 1.0 {
-            1.0
-        } else {
-            mode + delta
-        },
-    )
+    clipped(mode, delta)
 }
 
 /// The most total events `feldman_cousins` computes an interval for: ROOT's Neyman construction sorts the `total + 1`
@@ -362,6 +321,21 @@ fn acceptance(rho: f64, n: i32, alpha: f64) -> (i32, i32) {
     (low, high)
 }
 
+/// Halves [0, 1] until it is narrower than 1e-9, going on in the upper half where `edge_is_above` the middle; the edge
+/// is the last middle.
+fn halve(mut edge_is_above: impl FnMut(f64) -> bool) -> f64 {
+    let (mut low, mut high, mut middle) = (0.0, 1.0, 0.0);
+    while f64::abs(high - low) > 1e-9 {
+        middle = (low + high) / 2.0;
+        if edge_is_above(middle) {
+            low = middle;
+        } else {
+            high = middle;
+        }
+    }
+    middle
+}
+
 /// `TEfficiency::FeldmanCousinsInterval` (ROOT's `FeldmanCousinsBinomialInterval::Calculate`): the edges of the
 /// Neyman construction ordered by likelihood ratio, each found by halving [0, 1] until it is narrower than 1e-9
 /// (the edge is the last midpoint). `total` is truncated to an integer, as ROOT does. An error above
@@ -382,27 +356,9 @@ pub fn feldman_cousins(total: f64, passed: f64, level: f64) -> Result<(f64, f64)
     }
     let n = total as i32;
     let alpha = 1.0 - level;
-    let tol = 1e-9;
-    let (mut low, mut high, mut rho): (f64, f64, f64) = (0.0, 1.0, 0.0);
-    while (high - low).abs() > tol {
-        rho = (low + high) / 2.0;
-        if f64::from(acceptance(rho, n, alpha).1) < passed {
-            low = rho;
-        } else {
-            high = rho;
-        }
-    }
-    let lower = rho;
-    (low, high) = (0.0, 1.0);
-    while (high - low).abs() > tol {
-        rho = (low + high) / 2.0;
-        if f64::from(acceptance(rho, n, alpha).0) > passed {
-            high = rho;
-        } else {
-            low = rho;
-        }
-    }
-    Ok((lower, rho))
+    let lower = halve(|rho| f64::from(acceptance(rho, n, alpha).1) < passed);
+    let upper = halve(|rho| f64::from(acceptance(rho, n, alpha).0) <= passed);
+    Ok((lower, upper))
 }
 
 /// One edge of `TEfficiency::MidPInterval`: halving [0, 1] to 1e-9 for the efficiency at which the mid-P tail
@@ -417,24 +373,21 @@ fn mid_p_edge(total: f64, passed: f64, level: f64, upper: bool) -> f64 {
         let p1 = mid_p_edge(total, 1.0, level, upper);
         return (p1 - p0) * passed + p0;
     }
-    let (mut pmin, mut pmax, mut p): (f64, f64, f64) = (0.0, 1.0, 0.0);
-    while (pmax - pmin).abs() > 1e-9 {
-        p = (pmin + pmax) / 2.0;
+    let tail = if upper { alpha_min } else { 1.0 - alpha_min };
+    let mut undefined = false;
+    let edge = halve(|p| {
         let mut v = 0.5 * beta_pdf(p, passed + 1.0, total - passed + 1.0) / (total + 1.0);
         if passed - 1.0 >= 0.0 {
             v += beta_cdf_c(p, passed, total - passed + 1.0);
         }
-        if v.is_nan() {
-            return f64::NAN;
-        }
-        let vmin = if upper { alpha_min } else { 1.0 - alpha_min };
-        if v > vmin {
-            pmin = p;
-        } else {
-            pmax = p;
-        }
+        undefined |= v.is_nan();
+        v > tail
+    });
+    if undefined {
+        f64::NAN
+    } else {
+        edge
     }
-    p
 }
 
 /// `TEfficiency::MidPInterval`: the mid-P Lancaster interval (equal-tailed).
