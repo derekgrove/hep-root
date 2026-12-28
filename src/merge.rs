@@ -4787,22 +4787,19 @@ mod tests {
     #[ignore = "empirical test using local CMS NanoAOD v9/v15 reference files and optional dump dir"]
     fn f2_empirical_merge_local_nanoaod_v9_and_v15() {
         let cases = [
-            (
-                "/Users/derekgrove/Data/sagitta-data/reference/data-2016H-charmonium/NANOAOD-v9.root",
-                "nano_v9",
-            ),
-            (
-                "/Users/derekgrove/Data/sagitta-data/reference/data-2022D-muon-357538-51/NANOAOD-v15.root",
-                "nano_v15",
-            ),
+            ("data-2016H-charmonium/NANOAOD-v9.root", "nano_v9"),
+            ("data-2022D-muon-357538-51/NANOAOD-v15.root", "nano_v15"),
         ];
+        let home = std::env::var("HOME").unwrap_or_default();
+        let reference = Path::new(&home).join("Data/sagitta-data/reference");
         let dump_dir = std::env::var("HEP_F2_DUMP_DIR").ok();
-        for (path, tag) in cases {
-            if !Path::new(path).exists() {
+        for (name, tag) in cases {
+            let path = reference.join(name);
+            if !path.exists() {
                 continue;
             }
-            let f1 = RootFile::open(LocalFile::open(path).unwrap()).unwrap();
-            let f2 = RootFile::open(LocalFile::open(path).unwrap()).unwrap();
+            let f1 = RootFile::open(LocalFile::open(&path).unwrap()).unwrap();
+            let f2 = RootFile::open(LocalFile::open(&path).unwrap()).unwrap();
             let files = [f1, f2];
             let mut sink =
                 TestRawFileSink::new(&format!("{tag}_merged.root"), Compression::Zstd(1));
