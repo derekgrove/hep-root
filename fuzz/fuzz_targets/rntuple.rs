@@ -16,7 +16,9 @@ use libfuzzer_sys::fuzz_target;
 /// Re-computes the checksum at the end of the envelope at `offset` of `len` bytes, when it lies within `data`.
 fn seal(data: &mut [u8], offset: u64, len: u64) -> Option<u64> {
     let (start, len) = (usize::try_from(offset).ok()?, usize::try_from(len).ok()?);
-    let end = start.checked_add(len).filter(|&e| e <= data.len() && len >= 16)?;
+    let end = start
+        .checked_add(len)
+        .filter(|&e| e <= data.len() && len >= 16)?;
     let sum = xxh3(&data[start..end - 8]);
     data[end - 8..end].copy_from_slice(&sum.to_le_bytes());
     Some(sum)
@@ -25,9 +27,17 @@ fn seal(data: &mut [u8], offset: u64, len: u64) -> Option<u64> {
 fuzz_target!(|input: &[u8]| {
     let [selector, rest @ ..] = input else { return };
     if selector % 2 == 0 {
-        let [a, b, c, d, e, f, g, h, body @ ..] = rest else { return };
+        let [a, b, c, d, e, f, g, h, body @ ..] = rest else {
+            return;
+        };
         let elements = u32::from_le_bytes([*e, *f, *g, *h]) % (1 << 16);
-        let _ = decode_page(u16::from_le_bytes([*a, *b]), u16::from_le_bytes([*c, *d]), Some((-1.0, 1.0)), body, elements);
+        let _ = decode_page(
+            u16::from_le_bytes([*a, *b]),
+            u16::from_le_bytes([*c, *d]),
+            Some((-1.0, 1.0)),
+            body,
+            elements,
+        );
         return;
     }
     if rest.len() < 72 {
@@ -48,9 +58,14 @@ fuzz_target!(|input: &[u8]| {
     if anchor.nbytes_header == anchor.len_header {
         if let Some(header) = seal(&mut data, anchor.seek_header, anchor.len_header) {
             // The footer and the page list each repeat the header's checksum after their first 16 and 8 bytes.
-            for (offset, len, at) in [(anchor.seek_footer, anchor.len_footer, 16), (word(7), word(8), 8)] {
+            for (offset, len, at) in [
+                (anchor.seek_footer, anchor.len_footer, 16),
+                (word(7), word(8), 8),
+            ] {
                 if let Some(start) = usize::try_from(offset).ok().and_then(|o| o.checked_add(at)) {
-                    if start.checked_add(8).is_some_and(|end| end <= data.len()) && len >= at as u64 + 16 {
+                    if start.checked_add(8).is_some_and(|end| end <= data.len())
+                        && len >= at as u64 + 16
+                    {
                         data[start..start + 8].copy_from_slice(&header.to_le_bytes());
                     }
                 }
@@ -62,7 +77,9 @@ fuzz_target!(|input: &[u8]| {
     }
     seal(&mut data, word(7), word(8));
     let source = MemorySource(data);
-    let Ok(ntuple) = open_with_anchor(&source, anchor, "fuzz") else { return };
+    let Ok(ntuple) = open_with_anchor(&source, anchor, "fuzz") else {
+        return;
+    };
     let last = ntuple.entries.min(64);
     for field in ntuple.top_fields() {
         // Fields whose values hold many elements each (large arrays) are skipped: reading them is meant to take

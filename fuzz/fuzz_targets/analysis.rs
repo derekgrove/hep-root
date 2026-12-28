@@ -4,8 +4,8 @@
 #![no_main]
 
 use hep_root::analysis::{
-    parse_matrix, parse_named, parse_nd_histogram, parse_obj_string, parse_parameter, parse_sparse_histogram,
-    parse_vector,
+    parse_matrix, parse_named, parse_nd_histogram, parse_obj_string, parse_parameter,
+    parse_sparse_histogram, parse_vector,
 };
 use hep_root::graph::parse_graph2d;
 use hep_root::profile::parse_profile3d;
@@ -54,21 +54,47 @@ fuzz_target!(|input: &[u8]| {
             let _ = parse_nd_histogram("THnT<float>", data, 0);
         }
         _ => {
-            let Ok(file) = RootFile::open(MemorySource(data.to_vec())) else { return };
+            let Ok(file) = RootFile::open(MemorySource(data.to_vec())) else {
+                return;
+            };
             for key in file.keys().iter().take(16) {
                 match classify(&key.class_name) {
-                    ObjectKind::Parameter => { let _ = file.parameter(key); }
-                    ObjectKind::ObjString => { let _ = file.obj_string(key); }
-                    ObjectKind::Named => { let _ = file.named(key); }
-                    ObjectKind::Vector => { let _ = file.vector(key); }
-                    ObjectKind::Matrix => { let _ = file.matrix(key); }
-                    ObjectKind::Collection => { let _ = file.collection(key); }
-                    ObjectKind::Map => { let _ = file.map(key); }
-                    ObjectKind::SparseHistogram => { let _ = file.sparse_histogram(key); }
-                    ObjectKind::NdHistogram => { let _ = file.nd_histogram(key); }
-                    ObjectKind::Profile { dimension: 3 } => { let _ = file.profile3d(key); }
-                    ObjectKind::Graph2D => { let _ = file.graph2d(key); }
-                    _ => { let _ = file.read_streamed(key); }
+                    ObjectKind::Parameter => {
+                        let _ = file.parameter(key);
+                    }
+                    ObjectKind::ObjString => {
+                        let _ = file.obj_string(key);
+                    }
+                    ObjectKind::Named => {
+                        let _ = file.named(key);
+                    }
+                    ObjectKind::Vector => {
+                        let _ = file.vector(key);
+                    }
+                    ObjectKind::Matrix => {
+                        let _ = file.matrix(key);
+                    }
+                    ObjectKind::Collection => {
+                        let _ = file.collection(key);
+                    }
+                    ObjectKind::Map => {
+                        let _ = file.map(key);
+                    }
+                    ObjectKind::SparseHistogram => {
+                        let _ = file.sparse_histogram(key);
+                    }
+                    ObjectKind::NdHistogram => {
+                        let _ = file.nd_histogram(key);
+                    }
+                    ObjectKind::Profile { dimension: 3 } => {
+                        let _ = file.profile3d(key);
+                    }
+                    ObjectKind::Graph2D => {
+                        let _ = file.graph2d(key);
+                    }
+                    _ => {
+                        let _ = file.read_streamed(key);
+                    }
                 }
             }
         }

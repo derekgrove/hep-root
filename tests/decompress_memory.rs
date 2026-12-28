@@ -10,7 +10,9 @@ use std::io::Write;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use hep_root::decompress::{decompress, XZ_DICTIONARY_LIMIT};
-use hep_root::rntuple::{FieldData, FieldSpec, RNTupleFileWriter, RNTupleSchema, RNTupleWriteOptions};
+use hep_root::rntuple::{
+    FieldData, FieldSpec, RNTupleFileWriter, RNTupleSchema, RNTupleWriteOptions,
+};
 use hep_root::source::MemorySource;
 use hep_root::write::Compression;
 use hep_root::{columns::Kind, RootFile, Values};
@@ -95,14 +97,27 @@ fn make_zstd_block(data: &[u8]) -> Vec<u8> {
         .with_compression(Compression::Zstd(1))
         .with_page_size(data.len().max(64))
         .with_checksums(false);
-    let mut w = RNTupleFileWriter::new(std::io::Cursor::new(Vec::new()), "zs.root", "nt", schema, opts).unwrap();
-    let batch = vec![FieldData::Values(Values { kind: Kind::U8, bytes: data.to_vec(), counts: None })];
+    let mut w = RNTupleFileWriter::new(
+        std::io::Cursor::new(Vec::new()),
+        "zs.root",
+        "nt",
+        schema,
+        opts,
+    )
+    .unwrap();
+    let batch = vec![FieldData::Values(Values {
+        kind: Kind::U8,
+        bytes: data.to_vec(),
+        counts: None,
+    })];
     w.fill_batch(&batch).unwrap();
     let bytes = w.finish().unwrap().into_inner();
     let rf = RootFile::open(MemorySource(bytes.clone())).unwrap();
     let nt = rf.rntuple_at("nt").unwrap();
     let page = nt.clusters[0].pages(0)[0];
-    let body = bytes[page.locator.offset as usize..(page.locator.offset + page.locator.size) as usize].to_vec();
+    let body = bytes
+        [page.locator.offset as usize..(page.locator.offset + page.locator.size) as usize]
+        .to_vec();
     assert_eq!(&body[0..2], b"ZS", "expected Zstd compressed page");
     body
 }
@@ -124,8 +139,16 @@ fn memory_follows_the_blocks_and_not_the_lengths_claimed() {
         ("ZS", block_alg(b"ZS", zs_raw, 0xff_ffff)),
         ("XZ", block_alg(b"XZ", xz_raw, 0xff_ffff)),
     ] {
-        let held = most_held(|| assert!(decompress(&bomb, 100).is_err(), "{name} oversized block must fail"));
-        assert!(held < MIB, "{name} held {held} bytes for object_len=100 claiming 16 MiB block");
+        let held = most_held(|| {
+            assert!(
+                decompress(&bomb, 100).is_err(),
+                "{name} oversized block must fail"
+            )
+        });
+        assert!(
+            held < MIB,
+            "{name} held {held} bytes for object_len=100 claiming 16 MiB block"
+        );
     }
 
     // --- 2. Hostile object_len = 2 GiB over one small block across all 4 codecs ---
@@ -135,15 +158,25 @@ fn memory_follows_the_blocks_and_not_the_lengths_claimed() {
         ("ZS", &block_alg(b"ZS", zs_raw, plain.len()), MIB),
         ("XZ", &block(xz_raw, plain.len()), 8 * MIB + MIB),
     ] {
-        let held = most_held(|| assert!(decompress(one, i32::MAX as usize).is_err(), "{name} 2 GiB key must fail"));
-        assert!(held < limit, "{name} held {held} bytes for a key that claims 2 GiB (limit {limit})");
+        let held = most_held(|| {
+            assert!(
+                decompress(one, i32::MAX as usize).is_err(),
+                "{name} 2 GiB key must fail"
+            )
+        });
+        assert!(
+            held < limit,
+            "{name} held {held} bytes for a key that claims 2 GiB (limit {limit})"
+        );
     }
 
     // --- 3. Direct-decode peak memory (no 2x Vec doubling, no per-block temp copy) for ZL, L4, ZS ---
     // A 2 MiB payload must peak well under 2 MiB + 1 MiB for ZL, L4, and multi-block ZS (small window),
     // and under 6 MiB for a single 2 MiB ZS frame (which needs a 2 MiB zstd history window in ruzstd,
     // vs ~9 MiB if read_to_end doubled a per-block temp buffer).
-    let big: Vec<u8> = (0..(2 * MIB)).map(|i| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xff) as u8).collect();
+    let big: Vec<u8> = (0..(2 * MIB))
+        .map(|i| ((i.wrapping_mul(31) ^ (i >> 7)) & 0xff) as u8)
+        .collect();
     let big_zl = make_zlib_block(&big);
     let big_l4 = make_lz4_block(&big);
     let big_zs_single = make_zstd_block(&big);
@@ -175,16 +208,26 @@ fn memory_follows_the_blocks_and_not_the_lengths_claimed() {
     // In a block that says 100 bytes: the dictionary and little else.
     let small = block(zeros, 100);
     let held = most_held(|| assert!(decompress(&small, 100).is_err()));
-    assert!((dictionary..dictionary + MIB).contains(&held), "{held} bytes held for a block of 100 bytes");
+    assert!(
+        (dictionary..dictionary + MIB).contains(&held),
+        "{held} bytes held for a block of 100 bytes"
+    );
 
     // In a block that says the most a block can (16 MiB less one byte): direct decode into `out`
     // holds only ONE 16 MiB buffer plus the 8 MiB dictionary (not 2x 16 MiB!).
     let large = block(zeros, 0xff_ffff);
     let held = most_held(|| assert!(decompress(&large, 0xff_ffff).is_err()));
-    assert!(held < 16 * MIB + dictionary + MIB, "{held} bytes held for a block of 16 MiB");
+    assert!(
+        held < 16 * MIB + dictionary + MIB,
+        "{held} bytes held for a block of 16 MiB"
+    );
 
     // A real block: its content (once) and the dictionary its stream declares (64 MiB, the limit).
     let real = block(include_bytes!("vectors/block.xz"), plain.len());
     let held = most_held(|| assert_eq!(decompress(&real, plain.len()).unwrap(), plain));
-    assert!((XZ_DICTIONARY_LIMIT..XZ_DICTIONARY_LIMIT + MIB).contains(&held), "{held} bytes held for a block of {} bytes", plain.len());
+    assert!(
+        (XZ_DICTIONARY_LIMIT..XZ_DICTIONARY_LIMIT + MIB).contains(&held),
+        "{held} bytes held for a block of {} bytes",
+        plain.len()
+    );
 }

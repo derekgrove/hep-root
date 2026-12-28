@@ -50,7 +50,9 @@ struct ExtractBudget {
 
 impl ExtractBudget {
     fn for_buffer(len: usize) -> Self {
-        ExtractBudget { remaining: len.saturating_mul(64).saturating_add(1 << 20) }
+        ExtractBudget {
+            remaining: len.saturating_mul(64).saturating_add(1 << 20),
+        }
     }
 
     fn charge(&mut self, bytes: usize, what: &str) -> Result<()> {
@@ -290,9 +292,15 @@ impl DataHist {
     /// `sqrt(sumw2[i])` when `sumw2` is stored, else `sqrt(weights[i])` (standard Poisson `sqrt(N)` error).
     pub fn bin_errors(&self) -> Vec<f64> {
         if self.sumw2.len() == self.weights.len() {
-            self.sumw2.iter().map(|&w2| if w2 > 0.0 { w2.sqrt() } else { 0.0 }).collect()
+            self.sumw2
+                .iter()
+                .map(|&w2| if w2 > 0.0 { w2.sqrt() } else { 0.0 })
+                .collect()
         } else {
-            self.weights.iter().map(|&w| if w > 0.0 { w.sqrt() } else { 0.0 }).collect()
+            self.weights
+                .iter()
+                .map(|&w| if w > 0.0 { w.sqrt() } else { 0.0 })
+                .collect()
         }
     }
 }
@@ -363,7 +371,9 @@ impl DataSetData {
     #[allow(clippy::type_complexity)]
     pub fn category_column(&self, name: &str) -> Option<(&[(String, i32)], &[i32])> {
         match self.column(name)? {
-            DataColumn::Category { states, indices, .. } => Some((states.as_slice(), indices.as_slice())),
+            DataColumn::Category {
+                states, indices, ..
+            } => Some((states.as_slice(), indices.as_slice())),
             _ => None,
         }
     }
@@ -637,9 +647,20 @@ impl Workspace {
     /// The class of the object `name` in the workspace (a node, a dataset or a generic object), as
     /// `RooWorkspace::obj` finds it; `None` when it has none.
     pub fn class_of(&self, name: &str) -> Option<&str> {
-        let datasets = self.datasets.iter().chain(&self.embedded_datasets).map(|d| (&d.name, &d.class_name));
-        let nodes = self.nodes.iter().chain(&self.generic_objects).map(|n| (&n.name, &n.class_name));
-        nodes.chain(datasets).find(|(n, _)| *n == name).map(|(_, c)| c.as_str())
+        let datasets = self
+            .datasets
+            .iter()
+            .chain(&self.embedded_datasets)
+            .map(|d| (&d.name, &d.class_name));
+        let nodes = self
+            .nodes
+            .iter()
+            .chain(&self.generic_objects)
+            .map(|n| (&n.name, &n.class_name));
+        nodes
+            .chain(datasets)
+            .find(|(n, _)| *n == name)
+            .map(|(_, c)| c.as_str())
     }
 
     /// The variable `name`.
@@ -679,7 +700,9 @@ impl Workspace {
 
     /// The `RooStats::HypoTestInverterResult` `name`.
     pub fn hypo_test_inverter_result(&self, name: &str) -> Option<&HypoTestInverterResult> {
-        self.hypo_test_inverter_results.iter().find(|r| r.name == name)
+        self.hypo_test_inverter_results
+            .iter()
+            .find(|r| r.name == name)
     }
 
     /// Compare `self` (old/baseline) against `other` (new/modified) across variables, categories,
@@ -688,8 +711,16 @@ impl Workspace {
         let mut out = WorkspaceDiff::default();
 
         // Variables
-        let old_vars: HashMap<&str, &Variable> = self.variables.iter().map(|v| (v.name.as_str(), v)).collect();
-        let new_vars: HashMap<&str, &Variable> = other.variables.iter().map(|v| (v.name.as_str(), v)).collect();
+        let old_vars: HashMap<&str, &Variable> = self
+            .variables
+            .iter()
+            .map(|v| (v.name.as_str(), v))
+            .collect();
+        let new_vars: HashMap<&str, &Variable> = other
+            .variables
+            .iter()
+            .map(|v| (v.name.as_str(), v))
+            .collect();
         for v in &other.variables {
             if !old_vars.contains_key(v.name.as_str()) {
                 out.variables_added.push(v.clone());
@@ -707,8 +738,16 @@ impl Workspace {
         }
 
         // Categories
-        let old_cats: HashMap<&str, &Category> = self.categories.iter().map(|c| (c.name.as_str(), c)).collect();
-        let new_cats: HashMap<&str, &Category> = other.categories.iter().map(|c| (c.name.as_str(), c)).collect();
+        let old_cats: HashMap<&str, &Category> = self
+            .categories
+            .iter()
+            .map(|c| (c.name.as_str(), c))
+            .collect();
+        let new_cats: HashMap<&str, &Category> = other
+            .categories
+            .iter()
+            .map(|c| (c.name.as_str(), c))
+            .collect();
         for c in &other.categories {
             if !old_cats.contains_key(c.name.as_str()) {
                 out.categories_added.push(c.clone());
@@ -734,8 +773,10 @@ impl Workspace {
         }
 
         // Nodes
-        let old_nodes: HashMap<&str, &Node> = self.nodes.iter().map(|n| (n.name.as_str(), n)).collect();
-        let new_nodes: HashMap<&str, &Node> = other.nodes.iter().map(|n| (n.name.as_str(), n)).collect();
+        let old_nodes: HashMap<&str, &Node> =
+            self.nodes.iter().map(|n| (n.name.as_str(), n)).collect();
+        let new_nodes: HashMap<&str, &Node> =
+            other.nodes.iter().map(|n| (n.name.as_str(), n)).collect();
         for n in &other.nodes {
             if !old_nodes.contains_key(n.name.as_str()) {
                 out.nodes_added.push(n.clone());
@@ -756,8 +797,13 @@ impl Workspace {
         }
 
         // Datasets (compare both metadata and extracted DataHist / DataSetData payloads)
-        let old_ds: HashMap<&str, &Dataset> = self.datasets.iter().map(|d| (d.name.as_str(), d)).collect();
-        let new_ds: HashMap<&str, &Dataset> = other.datasets.iter().map(|d| (d.name.as_str(), d)).collect();
+        let old_ds: HashMap<&str, &Dataset> =
+            self.datasets.iter().map(|d| (d.name.as_str(), d)).collect();
+        let new_ds: HashMap<&str, &Dataset> = other
+            .datasets
+            .iter()
+            .map(|d| (d.name.as_str(), d))
+            .collect();
         for d in &other.datasets {
             if !old_ds.contains_key(d.name.as_str()) {
                 out.datasets_added.push(d.clone());
@@ -793,8 +839,16 @@ impl Workspace {
         }
 
         // Snapshots
-        let old_snaps: HashMap<&str, &NamedSet> = self.snapshots.iter().map(|s| (s.name.as_str(), s)).collect();
-        let new_snaps: HashMap<&str, &NamedSet> = other.snapshots.iter().map(|s| (s.name.as_str(), s)).collect();
+        let old_snaps: HashMap<&str, &NamedSet> = self
+            .snapshots
+            .iter()
+            .map(|s| (s.name.as_str(), s))
+            .collect();
+        let new_snaps: HashMap<&str, &NamedSet> = other
+            .snapshots
+            .iter()
+            .map(|s| (s.name.as_str(), s))
+            .collect();
         for s in &other.snapshots {
             if !old_snaps.contains_key(s.name.as_str()) {
                 out.snapshots_added.push(s.clone());
@@ -806,9 +860,20 @@ impl Workspace {
                 Some(ns) => {
                     let old_m: HashSet<&str> = s.members.iter().map(String::as_str).collect();
                     let new_m: HashSet<&str> = ns.members.iter().map(String::as_str).collect();
-                    let members_added: Vec<String> = ns.members.iter().filter(|m| !old_m.contains(m.as_str())).cloned().collect();
-                    let members_removed: Vec<String> = s.members.iter().filter(|m| !new_m.contains(m.as_str())).cloned().collect();
-                    let new_sv: HashMap<&str, &Variable> = ns.variables.iter().map(|v| (v.name.as_str(), v)).collect();
+                    let members_added: Vec<String> = ns
+                        .members
+                        .iter()
+                        .filter(|m| !old_m.contains(m.as_str()))
+                        .cloned()
+                        .collect();
+                    let members_removed: Vec<String> = s
+                        .members
+                        .iter()
+                        .filter(|m| !new_m.contains(m.as_str()))
+                        .cloned()
+                        .collect();
+                    let new_sv: HashMap<&str, &Variable> =
+                        ns.variables.iter().map(|v| (v.name.as_str(), v)).collect();
                     let mut variables_changed = Vec::new();
                     for v in &s.variables {
                         if let Some(nv) = new_sv.get(v.name.as_str()) {
@@ -817,7 +882,10 @@ impl Workspace {
                             }
                         }
                     }
-                    if !members_added.is_empty() || !members_removed.is_empty() || !variables_changed.is_empty() {
+                    if !members_added.is_empty()
+                        || !members_removed.is_empty()
+                        || !variables_changed.is_empty()
+                    {
                         out.snapshots_changed.push(SnapshotDiff {
                             name: s.name.clone(),
                             members_added,
@@ -862,12 +930,43 @@ fn data_hist_eq(a: &DataHist, b: &DataHist) -> bool {
         && a.axes.len() == b.axes.len()
         && a.axes.iter().zip(&b.axes).all(|(x, y)| match (x, y) {
             (
-                DataHistAxis::Real { name: n1, bins: b1, min: lo1, max: hi1, edges: e1, uniform: u1, .. },
-                DataHistAxis::Real { name: n2, bins: b2, min: lo2, max: hi2, edges: e2, uniform: u2, .. },
-            ) => n1 == n2 && b1 == b2 && float_eq(*lo1, *lo2) && float_eq(*hi1, *hi2) && slice_float_eq(e1, e2) && u1 == u2,
+                DataHistAxis::Real {
+                    name: n1,
+                    bins: b1,
+                    min: lo1,
+                    max: hi1,
+                    edges: e1,
+                    uniform: u1,
+                    ..
+                },
+                DataHistAxis::Real {
+                    name: n2,
+                    bins: b2,
+                    min: lo2,
+                    max: hi2,
+                    edges: e2,
+                    uniform: u2,
+                    ..
+                },
+            ) => {
+                n1 == n2
+                    && b1 == b2
+                    && float_eq(*lo1, *lo2)
+                    && float_eq(*hi1, *hi2)
+                    && slice_float_eq(e1, e2)
+                    && u1 == u2
+            }
             (
-                DataHistAxis::Category { name: n1, states: s1, .. },
-                DataHistAxis::Category { name: n2, states: s2, .. },
+                DataHistAxis::Category {
+                    name: n1,
+                    states: s1,
+                    ..
+                },
+                DataHistAxis::Category {
+                    name: n2,
+                    states: s2,
+                    ..
+                },
             ) => n1 == n2 && s1 == s2,
             _ => false,
         })
@@ -890,12 +989,31 @@ fn data_set_eq(a: &DataSetData, b: &DataSetData) -> bool {
         && opt_vec_float_eq(&a.weight_errors_high, &b.weight_errors_high)
         && a.columns.len() == b.columns.len()
         && a.columns.iter().zip(&b.columns).all(|(x, y)| match (x, y) {
-            (DataColumn::Real { name: n1, values: v1, .. }, DataColumn::Real { name: n2, values: v2, .. }) => {
-                n1 == n2 && slice_float_eq(v1, v2)
-            }
             (
-                DataColumn::Category { name: n1, states: s1, indices: i1, .. },
-                DataColumn::Category { name: n2, states: s2, indices: i2, .. },
+                DataColumn::Real {
+                    name: n1,
+                    values: v1,
+                    ..
+                },
+                DataColumn::Real {
+                    name: n2,
+                    values: v2,
+                    ..
+                },
+            ) => n1 == n2 && slice_float_eq(v1, v2),
+            (
+                DataColumn::Category {
+                    name: n1,
+                    states: s1,
+                    indices: i1,
+                    ..
+                },
+                DataColumn::Category {
+                    name: n2,
+                    states: s2,
+                    indices: i2,
+                    ..
+                },
             ) => n1 == n2 && s1 == s2 && i1 == i2,
             _ => false,
         })
@@ -930,7 +1048,12 @@ fn diff_variable(old: &Variable, new: &Variable) -> Option<VariableDiff> {
 // ===========================================================================
 
 /// The object of class `class` in a key's object bytes, and its reader.
-fn read_top<'i>(infos: &'i Infos, class: &str, object: &[u8], origin: u64) -> Result<(Reader<'i>, usize)> {
+fn read_top<'i>(
+    infos: &'i Infos,
+    class: &str,
+    object: &[u8],
+    origin: u64,
+) -> Result<(Reader<'i>, usize)> {
     let mut c = Cursor::new(object, origin);
     let mut reader = Reader::new(infos, object.len());
     let index = reader.top(&mut c, class)?;
@@ -955,11 +1078,21 @@ fn opt_str_ref<'a>(o: &'a Object, name: &str) -> Result<&'a str> {
     }
 }
 
-fn charged_string(o: &Object, name: &str, budget: &mut ExtractBudget, what: &str) -> Result<String> {
+fn charged_string(
+    o: &Object,
+    name: &str,
+    budget: &mut ExtractBudget,
+    what: &str,
+) -> Result<String> {
     budget.clone_str(str_ref(o, name)?, what)
 }
 
-fn charged_opt_string(o: &Object, name: &str, budget: &mut ExtractBudget, what: &str) -> Result<String> {
+fn charged_opt_string(
+    o: &Object,
+    name: &str,
+    budget: &mut ExtractBudget,
+    what: &str,
+) -> Result<String> {
     budget.clone_str(opt_str_ref(o, name)?, what)
 }
 
@@ -984,7 +1117,12 @@ fn boolean(o: &Object, name: &str) -> Result<bool> {
     }
 }
 
-fn charged_opt_doubles(o: &Object, name: &str, budget: &mut ExtractBudget, what: &str) -> Result<Vec<f64>> {
+fn charged_opt_doubles(
+    o: &Object,
+    name: &str,
+    budget: &mut ExtractBudget,
+    what: &str,
+) -> Result<Vec<f64>> {
     match o.get(name) {
         None | Some(Value::Null) => Ok(Vec::new()),
         Some(Value::Doubles(v)) => budget.clone_f64_slice(v, what),
@@ -995,7 +1133,12 @@ fn charged_opt_doubles(o: &Object, name: &str, budget: &mut ExtractBudget, what:
 fn missing(o: &Object, name: &str, found: Option<&Value>) -> Error {
     match found {
         None => Error::Unsupported(format!("{} version {} without {name}", o.class, o.version)),
-        Some(v) => Error::Unsupported(format!("{} version {}: {name} is {}", o.class, o.version, kind_of(v))),
+        Some(v) => Error::Unsupported(format!(
+            "{} version {}: {name} is {}",
+            o.class,
+            o.version,
+            kind_of(v)
+        )),
     }
 }
 
@@ -1017,7 +1160,10 @@ fn collection<'r>(r: &'r Reader, set: &'r Object) -> Result<Vec<&'r Object>> {
 fn linked<'r>(r: &'r Reader, items: &'r [Value], what: &str) -> Result<Vec<&'r Object>> {
     items
         .iter()
-        .map(|v| r.pointee(v, what)?.ok_or_else(|| Error::Unsupported(format!("{what} holds a null pointer"))))
+        .map(|v| {
+            r.pointee(v, what)?
+                .ok_or_else(|| Error::Unsupported(format!("{what} holds a null pointer")))
+        })
         .collect()
 }
 
@@ -1065,14 +1211,20 @@ fn variable_bounds(r: &Reader, v: &Object) -> Result<(f64, f64)> {
     match v.get("_binning") {
         None => Ok((float(v, "fitMin")?, float(v, "fitMax")?)),
         Some(binning) => match r.pointee(binning, "RooRealVar::_binning")? {
-            None => Err(Error::Unsupported(format!("RooRealVar {} without a binning", str_ref(v, "fName")?))),
+            None => Err(Error::Unsupported(format!(
+                "RooRealVar {} without a binning",
+                str_ref(v, "fName")?
+            ))),
             Some(b) => match b.class.as_str() {
                 "RooUniformBinning" | "RooBinning" => Ok((float(b, "_xlo")?, float(b, "_xhi")?)),
                 "RooRangeBinning" => match b.get("_range") {
                     Some(Value::Doubles(range)) if range.len() == 2 => Ok((range[0], range[1])),
                     other => Err(missing(b, "_range", other)),
                 },
-                other => Err(Error::Unsupported(format!("RooRealVar {} with a {other}", str_ref(v, "fName")?))),
+                other => Err(Error::Unsupported(format!(
+                    "RooRealVar {} with a {other}",
+                    str_ref(v, "fName")?
+                ))),
             },
         },
     }
@@ -1089,7 +1241,9 @@ fn variable(r: &Reader, v: &Object, budget: &mut ExtractBudget) -> Result<Variab
     }
     let (min, max) = variable_bounds(r, v)?;
     let constant = match v.get("_boolAttrib") {
-        Some(Value::Array(attributes)) => attributes.iter().any(|a| matches!(a, Value::Str(s) if s == "Constant")),
+        Some(Value::Array(attributes)) => attributes
+            .iter()
+            .any(|a| matches!(a, Value::Str(s) if s == "Constant")),
         other => return Err(missing(v, "_boolAttrib", other)),
     };
     let error = float(v, "_error")?;
@@ -1119,11 +1273,19 @@ fn variable(r: &Reader, v: &Object, budget: &mut ExtractBudget) -> Result<Variab
 }
 
 /// The variables of a `RooArgSet` or `RooArgList` pointer member (none for a null pointer).
-fn variables_of(r: &Reader, o: &Object, name: &str, budget: &mut ExtractBudget) -> Result<Vec<Variable>> {
+fn variables_of(
+    r: &Reader,
+    o: &Object,
+    name: &str,
+    budget: &mut ExtractBudget,
+) -> Result<Vec<Variable>> {
     match o.get(name) {
         Some(v) => match r.pointee(v, name)? {
             None => Ok(Vec::new()),
-            Some(set) => collection(r, set)?.into_iter().map(|v| variable(r, v, budget)).collect(),
+            Some(set) => collection(r, set)?
+                .into_iter()
+                .map(|v| variable(r, v, budget))
+                .collect(),
         },
         None => Err(missing(o, name, None)),
     }
@@ -1159,12 +1321,19 @@ fn read_fit_result(infos: &Infos, object: &[u8], origin: u64) -> Result<FitResul
     let mut budget = ExtractBudget::for_buffer(object.len());
     let o = r.object(top)?;
     if !(4..=5).contains(&o.version) {
-        return Err(Error::Unsupported(format!("RooFitResult version {}", o.version)));
+        return Err(Error::Unsupported(format!(
+            "RooFitResult version {}",
+            o.version
+        )));
     }
     let history = match o.get("_statusHistory") {
         None => Vec::new(),
         Some(Value::Array(steps)) => {
-            budget.charge_n(steps.len(), std::mem::size_of::<(String, i32)>(), "RooFitResult::_statusHistory")?;
+            budget.charge_n(
+                steps.len(),
+                std::mem::size_of::<(String, i32)>(),
+                "RooFitResult::_statusHistory",
+            )?;
             steps
                 .iter()
                 .map(|s| match s {
@@ -1172,7 +1341,10 @@ fn read_fit_result(infos: &Infos, object: &[u8], origin: u64) -> Result<FitResul
                         charged_string(p, "first", &mut budget, "RooFitResult::_statusHistory")?,
                         int(p, "second")? as i32,
                     )),
-                    other => Err(Error::Unsupported(format!("RooFitResult::_statusHistory holds {}", kind_of(other)))),
+                    other => Err(Error::Unsupported(format!(
+                        "RooFitResult::_statusHistory holds {}",
+                        kind_of(other)
+                    ))),
                 })
                 .collect::<Result<_>>()?
         }
@@ -1196,9 +1368,12 @@ fn read_fit_result(infos: &Infos, object: &[u8], origin: u64) -> Result<FitResul
         global_correlations: elements(&r, o, "_GC", &mut budget)?,
     };
     let n = fit.final_parameters.len();
-    let nn = n
-        .checked_mul(n)
-        .ok_or_else(|| Error::Unsupported(format!("RooFitResult {}: {n} parameters overflow matrix size", fit.name)))?;
+    let nn = n.checked_mul(n).ok_or_else(|| {
+        Error::Unsupported(format!(
+            "RooFitResult {}: {n} parameters overflow matrix size",
+            fit.name
+        ))
+    })?;
     for (what, values, len) in [
         ("correlation", &fit.correlation, nn),
         ("covariance", &fit.covariance, nn),
@@ -1216,28 +1391,45 @@ fn read_fit_result(infos: &Infos, object: &[u8], origin: u64) -> Result<FitResul
 }
 
 /// The `RooRealVar`s of the `RooArgSet` or `RooArgList` (`class`) in a key's object bytes, in its order.
-pub fn parse_variables(infos: &[StreamerInfo], class: &str, object: &[u8], origin: u64) -> Result<Vec<Variable>> {
+pub fn parse_variables(
+    infos: &[StreamerInfo],
+    class: &str,
+    object: &[u8],
+    origin: u64,
+) -> Result<Vec<Variable>> {
     let table = Infos::new(infos);
     parse_variables_with_table(&table, class, object, origin)
 }
 
-fn parse_variables_with_table(infos: &Infos, class: &str, object: &[u8], origin: u64) -> Result<Vec<Variable>> {
+fn parse_variables_with_table(
+    infos: &Infos,
+    class: &str,
+    object: &[u8],
+    origin: u64,
+) -> Result<Vec<Variable>> {
     read_variables(infos, class, object, origin)
 }
 
 fn read_variables(infos: &Infos, class: &str, object: &[u8], origin: u64) -> Result<Vec<Variable>> {
     if class != "RooArgSet" && class != "RooArgList" {
-        return Err(Error::Unsupported(format!("{class} is not a RooArgSet or RooArgList")));
+        return Err(Error::Unsupported(format!(
+            "{class} is not a RooArgSet or RooArgList"
+        )));
     }
     let (r, top) = read_top(infos, class, object, origin)?;
     let mut budget = ExtractBudget::for_buffer(object.len());
     let set = r.object(top)?;
-    collection(&r, set)?.into_iter().map(|v| variable(&r, v, &mut budget)).collect()
+    collection(&r, set)?
+        .into_iter()
+        .map(|v| variable(&r, v, &mut budget))
+        .collect()
 }
 
 /// Borrow an object's name (`fName` or `_name`) without allocating.
 fn node_name_str(o: &Object) -> &str {
-    o.get_str("fName").or_else(|| o.get_str("_name")).unwrap_or("")
+    o.get_str("fName")
+        .or_else(|| o.get_str("_name"))
+        .unwrap_or("")
 }
 
 /// An object's class, name and title: `fName` and `fTitle` of a `TNamed`, `_name` of a collection; an object of
@@ -1269,7 +1461,11 @@ fn category_state_count(r: &Reader, o: &Object) -> Result<usize> {
     let types = match o.get("_types") {
         Some(Value::Object(array)) => match array.get("objects") {
             Some(Value::Array(items)) => linked(r, items, "RooAbsCategory::_types")?,
-            _ => return Err(Error::Unsupported("RooAbsCategory::_types without objects".into())),
+            _ => {
+                return Err(Error::Unsupported(
+                    "RooAbsCategory::_types without objects".into(),
+                ))
+            }
         },
         Some(Value::Array(items)) => linked(r, items, "RooAbsCategory::_types")?,
         other => return Err(missing(o, "_types", other)),
@@ -1292,18 +1488,34 @@ fn category(r: &Reader, o: &Object, budget: &mut ExtractBudget) -> Result<Catego
     let name = raw_name.to_owned();
     let title = raw_title.to_owned();
     if let Some(Value::Array(pairs)) = o.get("_stateNames") {
-        budget.charge_n(pairs.len(), std::mem::size_of::<(String, i32)>(), "RooCategory")?;
+        budget.charge_n(
+            pairs.len(),
+            std::mem::size_of::<(String, i32)>(),
+            "RooCategory",
+        )?;
         let mut states = Vec::with_capacity(pairs.len());
         for p in pairs {
             let Value::Object(p) = p else {
-                return Err(Error::Unsupported(format!("RooAbsCategory {name}: a state is {}", kind_of(p))));
+                return Err(Error::Unsupported(format!(
+                    "RooAbsCategory {name}: a state is {}",
+                    kind_of(p)
+                )));
             };
-            states.push((charged_string(p, "first", budget, "RooCategory")?, int(p, "second")? as i32));
+            states.push((
+                charged_string(p, "first", budget, "RooCategory")?,
+                int(p, "second")? as i32,
+            ));
         }
         if let Some(Value::Array(order)) = o.get("_insertionOrder") {
             let order: Vec<&str> = order
                 .iter()
-                .filter_map(|v| if let Value::Str(s) = v { Some(s.as_str()) } else { None })
+                .filter_map(|v| {
+                    if let Value::Str(s) = v {
+                        Some(s.as_str())
+                    } else {
+                        None
+                    }
+                })
                 .collect();
             let mut place: HashMap<&str, usize> = HashMap::with_capacity(order.len());
             for (i, l) in order.iter().enumerate() {
@@ -1319,7 +1531,12 @@ fn category(r: &Reader, o: &Object, budget: &mut ExtractBudget) -> Result<Catego
                 states = sorted.into_iter().map(|(_, s)| s).collect();
             }
         }
-        return Ok(Category { name, title, states, index: int(o, "_currentIndex")? as i32 });
+        return Ok(Category {
+            name,
+            title,
+            states,
+            index: int(o, "_currentIndex")? as i32,
+        });
     }
     let cat_type = |t: &Object, budget: &mut ExtractBudget| -> Result<(String, i32)> {
         let label = match t.get("_label") {
@@ -1335,17 +1552,28 @@ fn category(r: &Reader, o: &Object, budget: &mut ExtractBudget) -> Result<Catego
             }
             other => return Err(missing(t, "_label", other)),
         };
-        Ok((String::from_utf8_lossy(&label).into_owned(), int(t, "_value")? as i32))
+        Ok((
+            String::from_utf8_lossy(&label).into_owned(),
+            int(t, "_value")? as i32,
+        ))
     };
     let types = match o.get("_types") {
         Some(Value::Object(array)) => match array.get("objects") {
             Some(Value::Array(items)) => linked(r, items, "RooAbsCategory::_types")?,
-            _ => return Err(Error::Unsupported("RooAbsCategory::_types without objects".into())),
+            _ => {
+                return Err(Error::Unsupported(
+                    "RooAbsCategory::_types without objects".into(),
+                ))
+            }
         },
         Some(Value::Array(items)) => linked(r, items, "RooAbsCategory::_types")?,
         other => return Err(missing(o, "_types", other)),
     };
-    budget.charge_n(types.len(), std::mem::size_of::<(String, i32)>(), "RooCategory")?;
+    budget.charge_n(
+        types.len(),
+        std::mem::size_of::<(String, i32)>(),
+        "RooCategory",
+    )?;
     let mut states = Vec::with_capacity(types.len());
     for t in types {
         states.push(cat_type(t, budget)?);
@@ -1354,7 +1582,12 @@ fn category(r: &Reader, o: &Object, budget: &mut ExtractBudget) -> Result<Catego
         Some(Value::Object(t)) => int(t, "_value")? as i32,
         other => return Err(missing(o, "_value", other)),
     };
-    Ok(Category { name, title, states, index })
+    Ok(Category {
+        name,
+        title,
+        states,
+        index,
+    })
 }
 
 // ===========================================================================
@@ -1363,7 +1596,12 @@ fn category(r: &Reader, o: &Object, budget: &mut ExtractBudget) -> Result<Catego
 
 /// Extract one `DataHistAxis` from a `RooRealVar` or `RooAbsCategory` in `RooDataHist::_vars`.
 /// `max_bins` bounds edge allocation against `_arrSize` so hostile files cannot OOM.
-fn data_hist_axis(r: &Reader, v: &Object, max_bins: usize, budget: &mut ExtractBudget) -> Result<DataHistAxis> {
+fn data_hist_axis(
+    r: &Reader,
+    v: &Object,
+    max_bins: usize,
+    budget: &mut ExtractBudget,
+) -> Result<DataHistAxis> {
     if v.class == "RooRealVar" {
         let name = charged_string(v, "fName", budget, "RooDataHist")?;
         let title = charged_string(v, "fTitle", budget, "RooDataHist")?;
@@ -1374,23 +1612,33 @@ fn data_hist_axis(r: &Reader, v: &Object, max_bins: usize, budget: &mut ExtractB
                 // RooRealVar v1: fitMin, fitMax, fitBins.
                 let min = float(v, "fitMin")?;
                 let max = float(v, "fitMax")?;
-                let n = usize::try_from(int(v, "fitBins")?)
-                    .map_err(|_| Error::Unsupported(format!("RooRealVar {name} with negative fitBins")))?;
+                let n = usize::try_from(int(v, "fitBins")?).map_err(|_| {
+                    Error::Unsupported(format!("RooRealVar {name} with negative fitBins"))
+                })?;
                 if n > cap {
-                    return Err(Error::Unsupported(format!("RooRealVar {name} has {n} bins exceeding bound {cap}")));
+                    return Err(Error::Unsupported(format!(
+                        "RooRealVar {name} has {n} bins exceeding bound {cap}"
+                    )));
                 }
                 budget.charge_n(n.saturating_add(1), 8, "RooDataHist")?;
                 let edges = uniform_edges(min, max, n, None);
                 (n, min, max, edges, true)
             }
             Some(binning) => match r.pointee(binning, "RooRealVar::_binning")? {
-                None => return Err(Error::Unsupported(format!("RooRealVar {name} without a binning"))),
+                None => {
+                    return Err(Error::Unsupported(format!(
+                        "RooRealVar {name} without a binning"
+                    )))
+                }
                 Some(b) => match b.class.as_str() {
                     "RooUniformBinning" => {
                         let min = float(b, "_xlo")?;
                         let max = float(b, "_xhi")?;
-                        let n = usize::try_from(int(b, "_nbins")?)
-                            .map_err(|_| Error::Unsupported(format!("RooUniformBinning on {name} with negative _nbins")))?;
+                        let n = usize::try_from(int(b, "_nbins")?).map_err(|_| {
+                            Error::Unsupported(format!(
+                                "RooUniformBinning on {name} with negative _nbins"
+                            ))
+                        })?;
                         if n > cap {
                             return Err(Error::Unsupported(format!(
                                 "RooUniformBinning on {name} has {n} bins exceeding bound {cap}"
@@ -1404,10 +1652,13 @@ fn data_hist_axis(r: &Reader, v: &Object, max_bins: usize, budget: &mut ExtractB
                     "RooBinning" => {
                         let min = float(b, "_xlo")?;
                         let max = float(b, "_xhi")?;
-                        let n = usize::try_from(int(b, "_nbins")?)
-                            .map_err(|_| Error::Unsupported(format!("RooBinning on {name} with negative _nbins")))?;
+                        let n = usize::try_from(int(b, "_nbins")?).map_err(|_| {
+                            Error::Unsupported(format!("RooBinning on {name} with negative _nbins"))
+                        })?;
                         if n > cap {
-                            return Err(Error::Unsupported(format!("RooBinning on {name} has {n} bins exceeding bound {cap}")));
+                            return Err(Error::Unsupported(format!(
+                                "RooBinning on {name} has {n} bins exceeding bound {cap}"
+                            )));
                         }
                         let edges = match b.get("_boundaries") {
                             Some(Value::Doubles(bounds)) => {
@@ -1417,7 +1668,11 @@ fn data_hist_axis(r: &Reader, v: &Object, max_bins: usize, budget: &mut ExtractB
                                         bounds.len()
                                     )));
                                 }
-                                budget.charge_n(bounds.len().saturating_add(2), 8, "RooDataHist")?;
+                                budget.charge_n(
+                                    bounds.len().saturating_add(2),
+                                    8,
+                                    "RooDataHist",
+                                )?;
                                 variable_edges(min, max, bounds)
                             }
                             Some(Value::Object(list)) if list.class == "TList" => {
@@ -1435,12 +1690,19 @@ fn data_hist_axis(r: &Reader, v: &Object, max_bins: usize, budget: &mut ExtractB
                                 budget.charge_n(items.len().saturating_add(2), 8, "RooDataHist")?;
                                 let mut vals = Vec::with_capacity(items.len());
                                 for item in items {
-                                    if let Some(dobj) = r.pointee(item, "RooBinning::_boundaries")? {
+                                    if let Some(dobj) =
+                                        r.pointee(item, "RooBinning::_boundaries")?
+                                    {
                                         let v = dobj
                                             .get("_value")
                                             .or_else(|| dobj.get("fVal"))
                                             .and_then(Value::as_f64)
-                                            .ok_or_else(|| Error::Unsupported(format!("RooBinning v1 boundary {}", dobj.class)))?;
+                                            .ok_or_else(|| {
+                                                Error::Unsupported(format!(
+                                                    "RooBinning v1 boundary {}",
+                                                    dobj.class
+                                                ))
+                                            })?;
                                         vals.push(v);
                                     }
                                 }
@@ -1448,7 +1710,11 @@ fn data_hist_axis(r: &Reader, v: &Object, max_bins: usize, budget: &mut ExtractB
                             }
                             other => return Err(missing(b, "_boundaries", other)),
                         };
-                        let bins = if n > 0 { n } else { edges.len().saturating_sub(1) };
+                        let bins = if n > 0 {
+                            n
+                        } else {
+                            edges.len().saturating_sub(1)
+                        };
                         if bins > cap || edges.len().saturating_sub(1) > cap {
                             return Err(Error::Unsupported(format!(
                                 "RooBinning on {name} has {bins} bins ({} edges) exceeding bound {cap}",
@@ -1465,17 +1731,37 @@ fn data_hist_axis(r: &Reader, v: &Object, max_bins: usize, budget: &mut ExtractB
                         }
                         other => return Err(missing(b, "_range", other)),
                     },
-                    other => return Err(Error::Unsupported(format!("RooRealVar {name} with binning {other}"))),
+                    other => {
+                        return Err(Error::Unsupported(format!(
+                            "RooRealVar {name} with binning {other}"
+                        )))
+                    }
                 },
             },
         };
-        Ok(DataHistAxis::Real { name, title, bins, min, max, edges, uniform })
+        Ok(DataHistAxis::Real {
+            name,
+            title,
+            bins,
+            min,
+            max,
+            edges,
+            uniform,
+        })
     } else if v.is("RooAbsCategory") {
         let c = category(r, v, budget)?;
         budget.charge(std::mem::size_of::<DataHistAxis>(), "RooDataHist")?;
-        Ok(DataHistAxis::Category { name: c.name, title: c.title, states: c.states })
+        Ok(DataHistAxis::Category {
+            name: c.name,
+            title: c.title,
+            states: c.states,
+        })
     } else {
-        Err(Error::Unsupported(format!("RooDataHist observable {} of class {}", node_name_str(v), v.class)))
+        Err(Error::Unsupported(format!(
+            "RooDataHist observable {} of class {}",
+            node_name_str(v),
+            v.class
+        )))
     }
 }
 
@@ -1484,7 +1770,9 @@ fn uniform_edges(min: f64, max: f64, nbins: usize, stored_binw: Option<f64>) -> 
     if nbins == 0 {
         return vec![min];
     }
-    let binw = stored_binw.filter(|w| w.is_finite() && *w != 0.0).unwrap_or_else(|| (max - min) / nbins as f64);
+    let binw = stored_binw
+        .filter(|w| w.is_finite() && *w != 0.0)
+        .unwrap_or_else(|| (max - min) / nbins as f64);
     let mut edges = Vec::with_capacity(nbins + 1);
     for i in 0..nbins {
         edges.push(min + (i as f64) * binw);
@@ -1495,7 +1783,11 @@ fn uniform_edges(min: f64, max: f64, nbins: usize, stored_binw: Option<f64>) -> 
 
 /// Variable bin edges matching `RooBinning::array()` restricted to `[min, max]`.
 fn variable_edges(min: f64, max: f64, boundaries: &[f64]) -> Vec<f64> {
-    let mut inner: Vec<f64> = boundaries.iter().copied().filter(|&b| b > min && b < max).collect();
+    let mut inner: Vec<f64> = boundaries
+        .iter()
+        .copied()
+        .filter(|&b| b > min && b < max)
+        .collect();
     inner.sort_by(f64::total_cmp);
     inner.dedup_by(|a, b| a.to_bits() == b.to_bits());
     let mut edges = Vec::with_capacity(inner.len() + 2);
@@ -1508,7 +1800,10 @@ fn variable_edges(min: f64, max: f64, boundaries: &[f64]) -> Vec<f64> {
 /// Extract a full `DataHist` from a streamed `RooDataHist` `Object`.
 fn extract_data_hist(r: &Reader, d: &Object, budget: &mut ExtractBudget) -> Result<DataHist> {
     if !d.is("RooDataHist") {
-        return Err(Error::Unsupported(format!("{} where a RooDataHist is expected", d.class)));
+        return Err(Error::Unsupported(format!(
+            "{} where a RooDataHist is expected",
+            d.class
+        )));
     }
     budget.charge(std::mem::size_of::<DataHist>(), "RooDataHist")?;
     let name = charged_string(d, "fName", budget, "RooDataHist")?;
@@ -1549,9 +1844,9 @@ fn extract_data_hist(r: &Reader, d: &Object, budget: &mut ExtractBudget) -> Resu
     let mut product: usize = 1;
     for v in collection(r, vars_obj)? {
         let ax = data_hist_axis(r, v, axis_cap, budget)?;
-        product = product
-            .checked_mul(ax.len())
-            .ok_or_else(|| Error::Unsupported(format!("RooDataHist {name}: axis bin product overflows")))?;
+        product = product.checked_mul(ax.len()).ok_or_else(|| {
+            Error::Unsupported(format!("RooDataHist {name}: axis bin product overflows"))
+        })?;
         axes.push(ax);
     }
     if !axes.is_empty() && arr_size > 0 && product != arr_size {
@@ -1633,12 +1928,20 @@ fn resolve_weight_errors(
 }
 
 /// Extract a scalar `f64` or `i32` column from an inline `TTree`'s `TBranch` via its embedded `TBasket`s.
-fn inline_branch_values(r: &Reader, branch: &Object, expected_entries: usize, budget: &mut ExtractBudget) -> Result<Vec<f64>> {
+fn inline_branch_values(
+    r: &Reader,
+    branch: &Object,
+    expected_entries: usize,
+    budget: &mut ExtractBudget,
+) -> Result<Vec<f64>> {
     let branch_name = str_ref(branch, "fName")?;
     let write_basket = int(branch, "fWriteBasket").unwrap_or(0);
     if write_basket > 0 {
         if let Some(Value::Array(seeks)) = branch.get("fBasketSeek") {
-            let has_on_disk = seeks.iter().take(write_basket as usize).any(|v| matches!(v, Value::Int(s) if *s > 0));
+            let has_on_disk = seeks
+                .iter()
+                .take(write_basket as usize)
+                .any(|v| matches!(v, Value::Int(s) if *s > 0));
             if has_on_disk {
                 return Err(Error::Unsupported(format!(
                     "inline TTree branch {branch_name} references on-disk baskets (fWriteBasket={write_basket})"
@@ -1647,11 +1950,9 @@ fn inline_branch_values(r: &Reader, branch: &Object, expected_entries: usize, bu
         }
     }
     let leaves = ptr_list(r, branch, "fLeaves")?;
-    let leaf = leaves
-        .into_iter()
-        .flatten()
-        .next()
-        .ok_or_else(|| Error::Unsupported(format!("inline TTree branch {branch_name} has no leaf")))?;
+    let leaf = leaves.into_iter().flatten().next().ok_or_else(|| {
+        Error::Unsupported(format!("inline TTree branch {branch_name} has no leaf"))
+    })?;
     let leaf_len = int(leaf, "fLen").unwrap_or(1);
     if leaf_len != 1 {
         return Err(Error::Unsupported(format!(
@@ -1659,21 +1960,31 @@ fn inline_branch_values(r: &Reader, branch: &Object, expected_entries: usize, bu
             leaf.class
         )));
     }
-    let unsigned = leaf.get("fIsUnsigned").and_then(Value::as_bool).unwrap_or(false);
+    let unsigned = leaf
+        .get("fIsUnsigned")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let width: usize = match leaf.class.as_str() {
         "TLeafD" | "TLeafL" | "TLeafG" => 8,
         "TLeafF" | "TLeafI" => 4,
         "TLeafS" => 2,
         "TLeafB" | "TLeafO" => 1,
-        other => return Err(Error::Unsupported(format!("inline TTree branch {branch_name} leaf class {other}"))),
+        other => {
+            return Err(Error::Unsupported(format!(
+                "inline TTree branch {branch_name} leaf class {other}"
+            )))
+        }
     };
 
     let baskets = ptr_list(r, branch, "fBaskets")?;
     let mut out = Vec::with_capacity(expected_entries.min(65_536));
     for basket_opt in baskets {
         let Some(basket) = basket_opt else { continue };
-        let nev = usize::try_from(int(basket, "fNevBuf")?)
-            .map_err(|_| Error::Unsupported(format!("inline TBasket of {branch_name} has negative fNevBuf")))?;
+        let nev = usize::try_from(int(basket, "fNevBuf")?).map_err(|_| {
+            Error::Unsupported(format!(
+                "inline TBasket of {branch_name} has negative fNevBuf"
+            ))
+        })?;
         if nev == 0 {
             continue;
         }
@@ -1683,13 +1994,19 @@ fn inline_branch_values(r: &Reader, branch: &Object, expected_entries: usize, bu
                 "inline TTree branch {branch_name}: basket entries exceed expected {expected_entries}"
             )));
         }
-        let key_len = usize::try_from(int(basket, "fKeylen")?)
-            .map_err(|_| Error::Unsupported(format!("inline TBasket of {branch_name} has negative fKeylen")))?;
-        let last = usize::try_from(int(basket, "fLast")?)
-            .map_err(|_| Error::Unsupported(format!("inline TBasket of {branch_name} has negative fLast")))?;
-        let buf = basket
-            .get_bytes("fBuffer")
-            .ok_or_else(|| Error::Unsupported(format!("inline TBasket of {branch_name} has no buffer")))?;
+        let key_len = usize::try_from(int(basket, "fKeylen")?).map_err(|_| {
+            Error::Unsupported(format!(
+                "inline TBasket of {branch_name} has negative fKeylen"
+            ))
+        })?;
+        let last = usize::try_from(int(basket, "fLast")?).map_err(|_| {
+            Error::Unsupported(format!(
+                "inline TBasket of {branch_name} has negative fLast"
+            ))
+        })?;
+        let buf = basket.get_bytes("fBuffer").ok_or_else(|| {
+            Error::Unsupported(format!("inline TBasket of {branch_name} has no buffer"))
+        })?;
         if key_len > last || last > buf.len() {
             return Err(Error::Unsupported(format!(
                 "inline TBasket of {branch_name}: invalid fKeylen {key_len} / fLast {last} for {} buffer bytes",
@@ -1697,22 +2014,32 @@ fn inline_branch_values(r: &Reader, branch: &Object, expected_entries: usize, bu
             )));
         }
         let data = &buf[key_len..last];
-        let need = nev
-            .checked_mul(width)
-            .ok_or_else(|| Error::Unsupported(format!("inline TBasket of {branch_name}: byte count overflows")))?;
+        let need = nev.checked_mul(width).ok_or_else(|| {
+            Error::Unsupported(format!(
+                "inline TBasket of {branch_name}: byte count overflows"
+            ))
+        })?;
         if let Some(off_bytes) = basket.get_bytes("fEntryOffset") {
             if off_bytes.len() < nev.saturating_mul(4) {
-                return Err(Error::Unsupported(format!("inline TBasket of {branch_name}: truncated fEntryOffset")));
+                return Err(Error::Unsupported(format!(
+                    "inline TBasket of {branch_name}: truncated fEntryOffset"
+                )));
             }
             for i in 0..nev {
                 let raw_off = i32::from_be_bytes(off_bytes[i * 4..i * 4 + 4].try_into().unwrap());
                 let start = usize::try_from(raw_off)
                     .ok()
                     .and_then(|o| o.checked_sub(key_len))
-                    .ok_or_else(|| Error::Unsupported(format!("inline TBasket of {branch_name}: entry offset before key")))?;
-                let slice = data
-                    .get(start..start + width)
-                    .ok_or_else(|| Error::Unsupported(format!("inline TBasket of {branch_name}: entry {i} out of bounds")))?;
+                    .ok_or_else(|| {
+                        Error::Unsupported(format!(
+                            "inline TBasket of {branch_name}: entry offset before key"
+                        ))
+                    })?;
+                let slice = data.get(start..start + width).ok_or_else(|| {
+                    Error::Unsupported(format!(
+                        "inline TBasket of {branch_name}: entry {i} out of bounds"
+                    ))
+                })?;
                 out.push(decode_be_scalar(&leaf.class, unsigned, slice)?);
             }
         } else {
@@ -1775,12 +2102,21 @@ fn decode_be_scalar(leaf_class: &str, unsigned: bool, bytes: &[u8]) -> Result<f6
                 0.0
             }
         }
-        other => return Err(Error::Unsupported(format!("unsupported inline TTree leaf class {other}"))),
+        other => {
+            return Err(Error::Unsupported(format!(
+                "unsupported inline TTree leaf class {other}"
+            )))
+        }
     })
 }
 
 /// Extract observable schema (excluding `weight_variable`) from a `RooDataSet`'s `_varsNoWgt` or `_vars`.
-fn dataset_schema(r: &Reader, d: &Object, weight_var: Option<&str>, budget: &mut ExtractBudget) -> Result<Vec<DataColumn>> {
+fn dataset_schema(
+    r: &Reader,
+    d: &Object,
+    weight_var: Option<&str>,
+    budget: &mut ExtractBudget,
+) -> Result<Vec<DataColumn>> {
     let vars_obj = match d.get("_varsNoWgt").or_else(|| d.get("_vars")) {
         Some(Value::Object(set)) => set,
         other => return Err(missing(d, "_vars", other)),
@@ -1819,9 +2155,16 @@ fn dataset_schema(r: &Reader, d: &Object, weight_var: Option<&str>, budget: &mut
 }
 
 /// Extract a `DataSetData` plus an optional pending `ExternalTreeRef` from a streamed `RooDataSet`.
-fn extract_data_set(r: &Reader, d: &Object, budget: &mut ExtractBudget) -> Result<(DataSetData, Option<ExternalTreeRef>)> {
+fn extract_data_set(
+    r: &Reader,
+    d: &Object,
+    budget: &mut ExtractBudget,
+) -> Result<(DataSetData, Option<ExternalTreeRef>)> {
     if !d.is("RooDataSet") {
-        return Err(Error::Unsupported(format!("{} where a RooDataSet is expected", d.class)));
+        return Err(Error::Unsupported(format!(
+            "{} where a RooDataSet is expected",
+            d.class
+        )));
     }
     budget.charge(std::mem::size_of::<DataSetData>(), "RooDataSet")?;
     let name = charged_string(d, "fName", budget, "RooDataSet")?;
@@ -1871,22 +2214,30 @@ fn extract_data_set(r: &Reader, d: &Object, budget: &mut ExtractBudget) -> Resul
             for list_name in ["_realStoreList", "_realfStoreList"] {
                 if let Some(Value::Array(items)) = store.get(list_name) {
                     for item in items {
-                        let col = r
-                            .pointee(item, list_name)?
-                            .ok_or_else(|| Error::Unsupported(format!("{list_name} holds a null pointer")))?;
+                        let col = r.pointee(item, list_name)?.ok_or_else(|| {
+                            Error::Unsupported(format!("{list_name} holds a null pointer"))
+                        })?;
                         let native = col
                             .get("_nativeReal")
                             .map(|v| r.pointee(v, "_nativeReal"))
                             .transpose()?
                             .flatten()
-                            .ok_or_else(|| Error::Unsupported(format!("{list_name} element without _nativeReal")))?;
+                            .ok_or_else(|| {
+                                Error::Unsupported(format!(
+                                    "{list_name} element without _nativeReal"
+                                ))
+                            })?;
                         let n = charged_node(native, budget, "RooVectorDataStore")?;
-                        let values = charged_opt_doubles(col, "_vec", budget, "RooVectorDataStore")?;
+                        let values =
+                            charged_opt_doubles(col, "_vec", budget, "RooVectorDataStore")?;
                         let ve = charged_opt_doubles(col, "_vecE", budget, "RooVectorDataStore")?;
                         let vel = charged_opt_doubles(col, "_vecEL", budget, "RooVectorDataStore")?;
                         let veh = charged_opt_doubles(col, "_vecEH", budget, "RooVectorDataStore")?;
                         if !reals.contains_key(&n.name) {
-                            budget.charge(n.name.len().saturating_add(std::mem::size_of::<String>()), "RooVectorDataStore")?;
+                            budget.charge(
+                                n.name.len().saturating_add(std::mem::size_of::<String>()),
+                                "RooVectorDataStore",
+                            )?;
                             real_order.push(n.name.clone());
                         }
                         reals.insert(n.name, (n.title, values, ve, vel, veh));
@@ -1900,9 +2251,9 @@ fn extract_data_set(r: &Reader, d: &Object, budget: &mut ExtractBudget) -> Resul
             let mut cat_order: Vec<String> = Vec::new();
             if let Some(Value::Array(items)) = store.get("_catStoreList") {
                 for item in items {
-                    let col = r
-                        .pointee(item, "_catStoreList")?
-                        .ok_or_else(|| Error::Unsupported("_catStoreList holds a null pointer".into()))?;
+                    let col = r.pointee(item, "_catStoreList")?.ok_or_else(|| {
+                        Error::Unsupported("_catStoreList holds a null pointer".into())
+                    })?;
                     let cat_obj = col
                         .get("_cat")
                         .map(|v| r.pointee(v, "CatVector::_cat"))
@@ -1917,14 +2268,23 @@ fn extract_data_set(r: &Reader, d: &Object, budget: &mut ExtractBudget) -> Resul
                                 .map(|v| match v {
                                     Value::Int(i) => Ok(*i as i32),
                                     Value::Object(ct) => Ok(int(ct, "_value")? as i32),
-                                    other => Err(Error::Unsupported(format!("CatVector::_vec element is {}", kind_of(other)))),
+                                    other => Err(Error::Unsupported(format!(
+                                        "CatVector::_vec element is {}",
+                                        kind_of(other)
+                                    ))),
                                 })
                                 .collect::<Result<Vec<i32>>>()?
                         }
                         other => return Err(missing(col, "_vec", other)),
                     };
                     if !cats.contains_key(&cat_info.name) {
-                        budget.charge(cat_info.name.len().saturating_add(std::mem::size_of::<String>()), "RooVectorDataStore")?;
+                        budget.charge(
+                            cat_info
+                                .name
+                                .len()
+                                .saturating_add(std::mem::size_of::<String>()),
+                            "RooVectorDataStore",
+                        )?;
                         cat_order.push(cat_info.name.clone());
                     }
                     cats.insert(cat_info.name, (cat_info.title, cat_info.states, indices));
@@ -1932,17 +2292,18 @@ fn extract_data_set(r: &Reader, d: &Object, budget: &mut ExtractBudget) -> Resul
             }
 
             let entries = store_entries(r, store, 0)?.unwrap_or(0);
-            let (weights, weight_errors_low, weight_errors_high) = if let Some(ref wname) = weight_variable {
-                if let Some((_, wvec, we, wel, weh)) = reals.remove(wname) {
-                    let n = wvec.len();
-                    let (lo, hi) = resolve_weight_errors(n, &we, &wel, &weh, Some(budget))?;
-                    (Some(wvec), lo, hi)
+            let (weights, weight_errors_low, weight_errors_high) =
+                if let Some(ref wname) = weight_variable {
+                    if let Some((_, wvec, we, wel, weh)) = reals.remove(wname) {
+                        let n = wvec.len();
+                        let (lo, hi) = resolve_weight_errors(n, &we, &wel, &weh, Some(budget))?;
+                        (Some(wvec), lo, hi)
+                    } else {
+                        (None, None, None)
+                    }
                 } else {
                     (None, None, None)
-                }
-            } else {
-                (None, None, None)
-            };
+                };
 
             // Build columns in canonical dataset observable order from `_varsNoWgt` / `_vars`.
             let schema = dataset_schema(r, d, weight_variable.as_deref(), budget)?;
@@ -1950,32 +2311,62 @@ fn extract_data_set(r: &Reader, d: &Object, budget: &mut ExtractBudget) -> Resul
             let mut used: HashSet<String> = HashSet::new();
             for col in schema {
                 match col {
-                    DataColumn::Real { name: cn, title: ct, .. } => {
-                        let values = reals.remove(&cn).map(|(_, v, _, _, _)| v).unwrap_or_default();
+                    DataColumn::Real {
+                        name: cn,
+                        title: ct,
+                        ..
+                    } => {
+                        let values = reals
+                            .remove(&cn)
+                            .map(|(_, v, _, _, _)| v)
+                            .unwrap_or_default();
                         used.insert(cn.clone());
-                        columns.push(DataColumn::Real { name: cn, title: ct, values });
+                        columns.push(DataColumn::Real {
+                            name: cn,
+                            title: ct,
+                            values,
+                        });
                     }
-                    DataColumn::Category { name: cn, title: ct, states, .. } => {
+                    DataColumn::Category {
+                        name: cn,
+                        title: ct,
+                        states,
+                        ..
+                    } => {
                         let (st, indices) = cats
                             .remove(&cn)
                             .map(|(_, s, idx)| (s, idx))
                             .unwrap_or((states, Vec::new()));
                         used.insert(cn.clone());
-                        columns.push(DataColumn::Category { name: cn, title: ct, states: st, indices });
+                        columns.push(DataColumn::Category {
+                            name: cn,
+                            title: ct,
+                            states: st,
+                            indices,
+                        });
                     }
                 }
             }
             for cn in real_order {
                 if !used.contains(&cn) && weight_variable.as_deref() != Some(cn.as_str()) {
                     if let Some((ct, values, _, _, _)) = reals.remove(&cn) {
-                        columns.push(DataColumn::Real { name: cn, title: ct, values });
+                        columns.push(DataColumn::Real {
+                            name: cn,
+                            title: ct,
+                            values,
+                        });
                     }
                 }
             }
             for cn in cat_order {
                 if !used.contains(&cn) {
                     if let Some((ct, states, indices)) = cats.remove(&cn) {
-                        columns.push(DataColumn::Category { name: cn, title: ct, states, indices });
+                        columns.push(DataColumn::Category {
+                            name: cn,
+                            title: ct,
+                            states,
+                            indices,
+                        });
                     }
                 }
             }
@@ -2024,10 +2415,16 @@ fn extract_data_set(r: &Reader, d: &Object, budget: &mut ExtractBudget) -> Resul
                     let sname = str_ref(store, "fName")?;
                     let stitle = str_ref(store, "fTitle")?;
                     budget.charge(
-                        "RooTreeDataStore__".len().saturating_add(sname.len()).saturating_add(stitle.len()),
+                        "RooTreeDataStore__"
+                            .len()
+                            .saturating_add(sname.len())
+                            .saturating_add(stitle.len()),
                         "RooTreeDataStore",
                     )?;
-                    let tree_key = format!("RooTreeDataStore_{sname}_{}", stitle.replace([' ', '-'], "_"));
+                    let tree_key = format!(
+                        "RooTreeDataStore_{sname}_{}",
+                        stitle.replace([' ', '-'], "_")
+                    );
                     Ok((
                         DataSetData {
                             name,
@@ -2041,13 +2438,19 @@ fn extract_data_set(r: &Reader, d: &Object, budget: &mut ExtractBudget) -> Resul
                             weight_errors_low: None,
                             weight_errors_high: None,
                         },
-                        Some(ExternalTreeRef { tree_key, weight_variable }),
+                        Some(ExternalTreeRef {
+                            tree_key,
+                            weight_variable,
+                        }),
                     ))
                 }
                 Some(tree_obj) => {
                     // Inline TTree streamed inside the RooTreeDataStore object!
-                    let entries = usize::try_from(int(tree_obj, "fEntries")?)
-                        .map_err(|_| Error::Unsupported(format!("RooDataSet {name}: negative inline TTree fEntries")))?;
+                    let entries = usize::try_from(int(tree_obj, "fEntries")?).map_err(|_| {
+                        Error::Unsupported(format!(
+                            "RooDataSet {name}: negative inline TTree fEntries"
+                        ))
+                    })?;
                     let branches: HashMap<&str, &Object> = ptr_list(r, tree_obj, "fBranches")?
                         .into_iter()
                         .flatten()
@@ -2056,13 +2459,19 @@ fn extract_data_set(r: &Reader, d: &Object, budget: &mut ExtractBudget) -> Resul
                     if entries > 0 {
                         for col in &mut columns {
                             match col {
-                                DataColumn::Real { name: cn, values, .. } => {
+                                DataColumn::Real {
+                                    name: cn, values, ..
+                                } => {
                                     let b = branches.get(cn.as_str()).ok_or_else(|| {
-                                        Error::Unsupported(format!("inline RooTreeDataStore {name} missing branch {cn}"))
+                                        Error::Unsupported(format!(
+                                            "inline RooTreeDataStore {name} missing branch {cn}"
+                                        ))
                                     })?;
                                     *values = inline_branch_values(r, b, entries, budget)?;
                                 }
-                                DataColumn::Category { name: cn, indices, .. } => {
+                                DataColumn::Category {
+                                    name: cn, indices, ..
+                                } => {
                                     let idx_name = format!("{cn}_idx");
                                     let b = branches.get(idx_name.as_str()).or_else(|| branches.get(cn.as_str())).ok_or_else(|| {
                                         Error::Unsupported(format!(
@@ -2092,14 +2501,22 @@ fn extract_data_set(r: &Reader, d: &Object, budget: &mut ExtractBudget) -> Resul
                             let mut read_opt = |suffix: &str| -> Result<Vec<f64>> {
                                 let bname = format!("{wname}{suffix}");
                                 match branches.get(bname.as_str()) {
-                                    Some(b) if entries > 0 => inline_branch_values(r, b, entries, budget),
+                                    Some(b) if entries > 0 => {
+                                        inline_branch_values(r, b, entries, budget)
+                                    }
                                     _ => Ok(Vec::new()),
                                 }
                             };
                             let sym = read_opt("_err")?;
                             let aerr_lo = read_opt("_aerr_lo")?;
                             let aerr_hi = read_opt("_aerr_hi")?;
-                            let (lo, hi) = resolve_weight_errors(entries, &sym, &aerr_lo, &aerr_hi, Some(budget))?;
+                            let (lo, hi) = resolve_weight_errors(
+                                entries,
+                                &sym,
+                                &aerr_lo,
+                                &aerr_hi,
+                                Some(budget),
+                            )?;
                             (Some(wvec), lo, hi, Some(sum))
                         } else {
                             (None, None, None, Some(entries as f64))
@@ -2122,30 +2539,51 @@ fn extract_data_set(r: &Reader, d: &Object, budget: &mut ExtractBudget) -> Resul
                 }
             }
         }
-        other => Err(Error::Unsupported(format!("RooDataSet {name}: unsupported data store {other}"))),
+        other => Err(Error::Unsupported(format!(
+            "RooDataSet {name}: unsupported data store {other}"
+        ))),
     }
 }
 
 /// Hydrate a `DataSetData` whose `RooTreeDataStore` kept its `TTree` in an external key of `file`.
-fn hydrate_tree_dataset<S: ByteSource>(file: &RootFile<S>, tree: &Tree, ds: &mut DataSetData, ext: &ExternalTreeRef) -> Result<()> {
-    let entries = u64::try_from(tree.entries)
-        .map_err(|_| Error::Unsupported(format!("tree {} of {} entries", tree.name, tree.entries)))?;
+fn hydrate_tree_dataset<S: ByteSource>(
+    file: &RootFile<S>,
+    tree: &Tree,
+    ds: &mut DataSetData,
+    ext: &ExternalTreeRef,
+) -> Result<()> {
+    let entries = u64::try_from(tree.entries).map_err(|_| {
+        Error::Unsupported(format!("tree {} of {} entries", tree.name, tree.entries))
+    })?;
     ds.entries = entries;
     let n = tree.entries;
     if n > 0 {
         for col in &mut ds.columns {
             match col {
-                DataColumn::Real { name: cn, values, .. } => {
+                DataColumn::Real {
+                    name: cn, values, ..
+                } => {
                     let b = tree.branch(cn).ok_or_else(|| {
-                        Error::Unsupported(format!("RooTreeDataStore tree {} missing branch {cn}", tree.name))
+                        Error::Unsupported(format!(
+                            "RooTreeDataStore tree {} missing branch {cn}",
+                            tree.name
+                        ))
                     })?;
                     *values = file.read_range(b, 0, n)?.to_f64_lossy();
                 }
-                DataColumn::Category { name: cn, indices, .. } => {
+                DataColumn::Category {
+                    name: cn, indices, ..
+                } => {
                     let idx_name = format!("{cn}_idx");
-                    let b = tree.branch(&idx_name).or_else(|| tree.branch(cn)).ok_or_else(|| {
-                        Error::Unsupported(format!("RooTreeDataStore tree {} missing branch {idx_name}", tree.name))
-                    })?;
+                    let b = tree
+                        .branch(&idx_name)
+                        .or_else(|| tree.branch(cn))
+                        .ok_or_else(|| {
+                            Error::Unsupported(format!(
+                                "RooTreeDataStore tree {} missing branch {idx_name}",
+                                tree.name
+                            ))
+                        })?;
                     let vals = file.read_range(b, 0, n)?;
                     *indices = match vals.to_i32_vec() {
                         Ok(v) => v,
@@ -2158,7 +2596,10 @@ fn hydrate_tree_dataset<S: ByteSource>(file: &RootFile<S>, tree: &Tree, ds: &mut
     if let Some(ref wname) = ext.weight_variable {
         let wvec = if n > 0 {
             let b = tree.branch(wname).ok_or_else(|| {
-                Error::Unsupported(format!("RooTreeDataStore tree {} missing weight branch {wname}", tree.name))
+                Error::Unsupported(format!(
+                    "RooTreeDataStore tree {} missing weight branch {wname}",
+                    tree.name
+                ))
             })?;
             file.read_range(b, 0, n)?.to_f64_lossy()
         } else {
@@ -2172,7 +2613,13 @@ fn hydrate_tree_dataset<S: ByteSource>(file: &RootFile<S>, tree: &Tree, ds: &mut
                 _ => Ok(Vec::new()),
             }
         };
-        let (lo, hi) = resolve_weight_errors(wvec.len(), &read_opt("_err")?, &read_opt("_aerr_lo")?, &read_opt("_aerr_hi")?, None)?;
+        let (lo, hi) = resolve_weight_errors(
+            wvec.len(),
+            &read_opt("_err")?,
+            &read_opt("_aerr_lo")?,
+            &read_opt("_aerr_hi")?,
+            None,
+        )?;
         ds.weights = Some(wvec);
         ds.weight_errors_low = lo;
         ds.weight_errors_high = hi;
@@ -2184,7 +2631,11 @@ fn hydrate_tree_dataset<S: ByteSource>(file: &RootFile<S>, tree: &Tree, ds: &mut
 }
 
 /// Parse a `RooDataSet` from raw object bytes, returning the dataset and any pending external tree reference.
-fn parse_data_set_with_ext_table(infos: &Infos, object: &[u8], origin: u64) -> Result<(DataSetData, Option<ExternalTreeRef>)> {
+fn parse_data_set_with_ext_table(
+    infos: &Infos,
+    object: &[u8],
+    origin: u64,
+) -> Result<(DataSetData, Option<ExternalTreeRef>)> {
     let (r, top) = read_top(infos, "RooDataSet", object, origin)?;
     let mut budget = ExtractBudget::for_buffer(object.len());
     extract_data_set(&r, r.object(top)?, &mut budget)
@@ -2212,7 +2663,10 @@ pub fn parse_data_set(infos: &[StreamerInfo], object: &[u8], origin: u64) -> Res
 
 fn extract_hist_pdf(r: &Reader, o: &Object, budget: &mut ExtractBudget) -> Result<HistPdf> {
     if !o.is("RooHistPdf") {
-        return Err(Error::Unsupported(format!("{} where a RooHistPdf is expected", o.class)));
+        return Err(Error::Unsupported(format!(
+            "{} where a RooHistPdf is expected",
+            o.class
+        )));
     }
     budget.charge(std::mem::size_of::<HistPdf>(), "RooHistPdf")?;
     let name = charged_string(o, "fName", budget, "RooHistPdf")?;
@@ -2274,10 +2728,12 @@ fn parse_hist_pdf_with_table(infos: &Infos, object: &[u8], origin: u64) -> Resul
 
 fn extract_servers(r: &Reader, o: &Object, budget: &mut ExtractBudget) -> Result<Vec<String>> {
     let items = match o.get("_serverList") {
-        Some(Value::Object(list)) if list.class.starts_with("RooSTLRefCountList") => match list.get("_storage") {
-            Some(Value::Array(items)) => linked(r, items, "_serverList")?,
-            other => return Err(missing(list, "_storage", other)),
-        },
+        Some(Value::Object(list)) if list.class.starts_with("RooSTLRefCountList") => {
+            match list.get("_storage") {
+                Some(Value::Array(items)) => linked(r, items, "_serverList")?,
+                other => return Err(missing(list, "_storage", other)),
+            }
+        }
         Some(Value::Object(list)) if list.class == "RooLinkedList" => match list.get("objects") {
             Some(Value::Array(items)) => linked(r, items, "_serverList")?,
             other => return Err(missing(list, "objects", other)),
@@ -2293,7 +2749,10 @@ fn extract_servers(r: &Reader, o: &Object, budget: &mut ExtractBudget) -> Result
 
 fn extract_formula_var(r: &Reader, o: &Object, budget: &mut ExtractBudget) -> Result<FormulaVar> {
     if !o.is("RooFormulaVar") {
-        return Err(Error::Unsupported(format!("{} where a RooFormulaVar is expected", o.class)));
+        return Err(Error::Unsupported(format!(
+            "{} where a RooFormulaVar is expected",
+            o.class
+        )));
     }
     budget.charge(std::mem::size_of::<FormulaVar>(), "RooFormulaVar")?;
     let name = charged_string(o, "fName", budget, "RooFormulaVar")?;
@@ -2308,13 +2767,23 @@ fn extract_formula_var(r: &Reader, o: &Object, budget: &mut ExtractBudget) -> Re
         Some(Value::Object(list)) => collection(r, list)?,
         other => return Err(missing(o, "_actualVars", other)),
     };
-    budget.charge_n(dep_objs.len(), std::mem::size_of::<String>(), "RooFormulaVar")?;
+    budget.charge_n(
+        dep_objs.len(),
+        std::mem::size_of::<String>(),
+        "RooFormulaVar",
+    )?;
     let dependents = dep_objs
         .into_iter()
         .map(|a| budget.clone_str(node_name_str(a), "RooFormulaVar"))
         .collect::<Result<Vec<_>>>()?;
     let servers = extract_servers(r, o, budget)?;
-    Ok(FormulaVar { name, title, expression, dependents, servers })
+    Ok(FormulaVar {
+        name,
+        title,
+        expression,
+        dependents,
+        servers,
+    })
 }
 
 /// The `RooFormulaVar` in a key's object bytes (`RootFile::read_object`), with the file's streamer infos.
@@ -2333,15 +2802,24 @@ fn parse_formula_var_with_table(infos: &Infos, object: &[u8], origin: u64) -> Re
 // RooStats: ModelConfig, SamplingDistribution, HypoTestResult, HypoTestInverterResult
 // ===========================================================================
 
-fn extract_model_config(o: &Object, named_sets: &[NamedSet], budget: &mut ExtractBudget) -> Result<ModelConfig> {
+fn extract_model_config(
+    o: &Object,
+    named_sets: &[NamedSet],
+    budget: &mut ExtractBudget,
+) -> Result<ModelConfig> {
     if !o.is("RooStats::ModelConfig") {
-        return Err(Error::Unsupported(format!("{} where a RooStats::ModelConfig is expected", o.class)));
+        return Err(Error::Unsupported(format!(
+            "{} where a RooStats::ModelConfig is expected",
+            o.class
+        )));
     }
     budget.charge(std::mem::size_of::<ModelConfig>(), "RooStats::ModelConfig")?;
     let poi_set = charged_opt_string(o, "fPOIName", budget, "RooStats::ModelConfig")?;
     let nuisance_set = charged_opt_string(o, "fNuisParamsName", budget, "RooStats::ModelConfig")?;
-    let observables_set = charged_opt_string(o, "fObservablesName", budget, "RooStats::ModelConfig")?;
-    let global_observables_set = charged_opt_string(o, "fGlobalObsName", budget, "RooStats::ModelConfig")?;
+    let observables_set =
+        charged_opt_string(o, "fObservablesName", budget, "RooStats::ModelConfig")?;
+    let global_observables_set =
+        charged_opt_string(o, "fGlobalObsName", budget, "RooStats::ModelConfig")?;
 
     let mut resolve = |set_name: &str| -> Result<Vec<String>> {
         if set_name.is_empty() {
@@ -2374,14 +2852,33 @@ fn extract_model_config(o: &Object, named_sets: &[NamedSet], budget: &mut Extrac
         nuisance_set,
         observables_set,
         global_observables_set,
-        conditional_observables_set: charged_opt_string(o, "fConditionalObsName", budget, "RooStats::ModelConfig")?,
-        constraint_parameters_set: charged_opt_string(o, "fConstrParamsName", budget, "RooStats::ModelConfig")?,
-        external_constraints_set: charged_opt_string(o, "fExtConstraintsName", budget, "RooStats::ModelConfig")?,
+        conditional_observables_set: charged_opt_string(
+            o,
+            "fConditionalObsName",
+            budget,
+            "RooStats::ModelConfig",
+        )?,
+        constraint_parameters_set: charged_opt_string(
+            o,
+            "fConstrParamsName",
+            budget,
+            "RooStats::ModelConfig",
+        )?,
+        external_constraints_set: charged_opt_string(
+            o,
+            "fExtConstraintsName",
+            budget,
+            "RooStats::ModelConfig",
+        )?,
     })
 }
 
 /// The `RooStats::ModelConfig` in a key's object bytes (`RootFile::read_object`), with the file's streamer infos.
-pub fn parse_model_config(infos: &[StreamerInfo], object: &[u8], origin: u64) -> Result<ModelConfig> {
+pub fn parse_model_config(
+    infos: &[StreamerInfo],
+    object: &[u8],
+    origin: u64,
+) -> Result<ModelConfig> {
     let table = Infos::new(infos);
     parse_model_config_with_table(&table, object, origin)
 }
@@ -2392,25 +2889,44 @@ fn parse_model_config_with_table(infos: &Infos, object: &[u8], origin: u64) -> R
     extract_model_config(r.object(top)?, &[], &mut budget)
 }
 
-fn extract_sampling_distribution(o: &Object, budget: &mut ExtractBudget) -> Result<SamplingDistribution> {
+fn extract_sampling_distribution(
+    o: &Object,
+    budget: &mut ExtractBudget,
+) -> Result<SamplingDistribution> {
     if !o.is("RooStats::SamplingDistribution") {
         return Err(Error::Unsupported(format!(
             "{} where a RooStats::SamplingDistribution is expected",
             o.class
         )));
     }
-    budget.charge(std::mem::size_of::<SamplingDistribution>(), "SamplingDistribution")?;
+    budget.charge(
+        std::mem::size_of::<SamplingDistribution>(),
+        "SamplingDistribution",
+    )?;
     let name = charged_string(o, "fName", budget, "SamplingDistribution")?;
     let title = charged_string(o, "fTitle", budget, "SamplingDistribution")?;
     let var_name = charged_opt_string(o, "fVarName", budget, "SamplingDistribution")?;
     let values = charged_opt_doubles(o, "fSamplingDist", budget, "SamplingDistribution")?;
     let weights = charged_opt_doubles(o, "fSampleWeights", budget, "SamplingDistribution")?;
-    Ok(SamplingDistribution { name, title, var_name, values, weights })
+    Ok(SamplingDistribution {
+        name,
+        title,
+        var_name,
+        values,
+        weights,
+    })
 }
 
-fn extract_hypo_test_result(r: &Reader, o: &Object, budget: &mut ExtractBudget) -> Result<HypoTestResult> {
+fn extract_hypo_test_result(
+    r: &Reader,
+    o: &Object,
+    budget: &mut ExtractBudget,
+) -> Result<HypoTestResult> {
     if !o.is("RooStats::HypoTestResult") {
-        return Err(Error::Unsupported(format!("{} where a RooStats::HypoTestResult is expected", o.class)));
+        return Err(Error::Unsupported(format!(
+            "{} where a RooStats::HypoTestResult is expected",
+            o.class
+        )));
     }
     budget.charge(std::mem::size_of::<HypoTestResult>(), "HypoTestResult")?;
     let name = charged_string(o, "fName", budget, "HypoTestResult")?;
@@ -2434,23 +2950,40 @@ fn extract_hypo_test_result(r: &Reader, o: &Object, budget: &mut ExtractBudget) 
         title,
         null_pvalue: float(o, "fNullPValue")?,
         alternate_pvalue: float(o, "fAlternatePValue")?,
-        null_pvalue_error: o.get("fNullPValueError").and_then(Value::as_f64).unwrap_or(0.0),
-        alternate_pvalue_error: o.get("fAlternatePValueError").and_then(Value::as_f64).unwrap_or(0.0),
+        null_pvalue_error: o
+            .get("fNullPValueError")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0),
+        alternate_pvalue_error: o
+            .get("fAlternatePValueError")
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0),
         test_statistic_data: float(o, "fTestStatisticData")?,
         pvalue_is_right_tail: boolean(o, "fPValueIsRightTail")?,
-        background_is_alt: o.get("fBackgroundIsAlt").and_then(Value::as_bool).unwrap_or(false),
+        background_is_alt: o
+            .get("fBackgroundIsAlt")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
         null_distribution,
         alt_distribution,
     })
 }
 
 /// The `RooStats::HypoTestResult` in a key's object bytes (`RootFile::read_object`), with the file's streamer infos.
-pub fn parse_hypo_test_result(infos: &[StreamerInfo], object: &[u8], origin: u64) -> Result<HypoTestResult> {
+pub fn parse_hypo_test_result(
+    infos: &[StreamerInfo],
+    object: &[u8],
+    origin: u64,
+) -> Result<HypoTestResult> {
     let table = Infos::new(infos);
     parse_hypo_test_result_with_table(&table, object, origin)
 }
 
-fn parse_hypo_test_result_with_table(infos: &Infos, object: &[u8], origin: u64) -> Result<HypoTestResult> {
+fn parse_hypo_test_result_with_table(
+    infos: &Infos,
+    object: &[u8],
+    origin: u64,
+) -> Result<HypoTestResult> {
     let (r, top) = read_top(infos, "RooStats::HypoTestResult", object, origin)?;
     let mut budget = ExtractBudget::for_buffer(object.len());
     extract_hypo_test_result(&r, r.object(top)?, &mut budget)
@@ -2585,8 +3118,20 @@ fn normal_cdf_c(x: f64) -> f64 {
 /// `AsymptoticCalculator::GetExpectedPValues`: solves `Phi_c(sq - B) + Phi_c(sq + B) = palt` for
 /// `B >= 0` (where `sq = Phi_c^{-1}(pnull / 2)`), then solves `Phi_c(x - B) + Phi_c(x + B) = Phi(nsigma)`
 /// for `x >= 0`, returning `2 * Phi_c(x)` (or `-1.0` when no root exists, e.g. `palt < pnull`).
-fn asymptotic_expected_pvalue(pnull: f64, palt: f64, nsigma: f64, use_cls: bool, one_sided: bool) -> f64 {
-    if !pnull.is_finite() || !palt.is_finite() || pnull < 0.0 || palt < 0.0 || pnull > 1.0 || palt > 1.0 {
+fn asymptotic_expected_pvalue(
+    pnull: f64,
+    palt: f64,
+    nsigma: f64,
+    use_cls: bool,
+    one_sided: bool,
+) -> f64 {
+    if !pnull.is_finite()
+        || !palt.is_finite()
+        || pnull < 0.0
+        || palt < 0.0
+        || pnull > 1.0
+        || palt > 1.0
+    {
         return -1.0;
     }
     if one_sided {
@@ -2597,7 +3142,11 @@ fn asymptotic_expected_pvalue(pnull: f64, palt: f64, nsigma: f64, use_cls: bool,
         let clsb = normal_cdf_c(d - nsigma);
         if use_cls {
             let clb = normal_cdf(nsig_clamped(nsigma));
-            if clb == 0.0 { 0.0 } else { clsb / clb }
+            if clb == 0.0 {
+                0.0
+            } else {
+                clsb / clb
+            }
         } else {
             clsb
         }
@@ -2695,7 +3244,11 @@ fn sampling_dist_tail(sd: &SamplingDistribution, x: f64, right_tail: bool) -> f6
             sum += w;
         }
     }
-    if total == 0.0 { 0.0 } else { sum / total }
+    if total == 0.0 {
+        0.0
+    } else {
+        sum / total
+    }
 }
 
 /// Pre-sorted prefix/suffix weight index for `O(log N)` tail queries on large `SamplingDistribution`s.
@@ -2735,7 +3288,12 @@ impl TailIndex {
             racc += pairs[i].1;
             suffix[i] = racc;
         }
-        TailIndex { vals, prefix, suffix, total }
+        TailIndex {
+            vals,
+            prefix,
+            suffix,
+            total,
+        }
     }
 
     fn tail(&self, x: f64, right_tail: bool) -> f64 {
@@ -2840,7 +3398,10 @@ impl<'a> NaturalSpline<'a> {
             b[j] = (ys[j + 1] - ys[j]) / h[j] - h[j] * (c[j + 1] + 2.0 * c[j]) / 3.0;
             d[j] = (c[j + 1] - c[j]) / (3.0 * h[j]);
         }
-        if !b.iter().all(|v| v.is_finite()) || !c.iter().all(|v| v.is_finite()) || !d.iter().all(|v| v.is_finite()) {
+        if !b.iter().all(|v| v.is_finite())
+            || !c.iter().all(|v| v.is_finite())
+            || !d.iter().all(|v| v.is_finite())
+        {
             return None;
         }
         Some(NaturalSpline { xs, ys, b, c, d })
@@ -2848,7 +3409,11 @@ impl<'a> NaturalSpline<'a> {
 
     fn eval(&self, x: f64) -> f64 {
         let n = self.xs.len();
-        let i = self.xs.partition_point(|&xi| xi <= x).saturating_sub(1).min(n - 2);
+        let i = self
+            .xs
+            .partition_point(|&xi| xi <= x)
+            .saturating_sub(1)
+            .min(n - 2);
         let dx = x - self.xs[i];
         self.ys[i] + self.b[i] * dx + self.c[i] * dx * dx + self.d[i] * dx * dx * dx
     }
@@ -2908,9 +3473,13 @@ fn find_graph_crossing(
     // - `low_search = true`: rising crossing in `0..imax`; if none (e.g. falling curve), return `poi_min`.
     // - `low_search = false`: falling crossing in `imax..n - 1`; if none (e.g. rising curve), return `poi_max`.
     let seg = if low_search {
-        (0..imax).rev().find(|&i| ys[i] <= target && ys[i + 1] >= target)
+        (0..imax)
+            .rev()
+            .find(|&i| ys[i] <= target && ys[i + 1] >= target)
     } else {
-        (imax..n - 1).rev().find(|&i| ys[i] >= target && ys[i + 1] <= target)
+        (imax..n - 1)
+            .rev()
+            .find(|&i| ys[i] >= target && ys[i + 1] <= target)
     };
     let Some(i) = seg else {
         return if low_search { poi_min } else { poi_max };
@@ -2983,9 +3552,15 @@ fn compute_expected_limits(
 
     let has_bg_dist = points.iter().any(|p| {
         if p.result.background_is_alt {
-            p.result.alt_distribution.as_ref().is_some_and(|d| !d.values.is_empty())
+            p.result
+                .alt_distribution
+                .as_ref()
+                .is_some_and(|d| !d.values.is_empty())
         } else {
-            p.result.null_distribution.as_ref().is_some_and(|d| !d.values.is_empty())
+            p.result
+                .null_distribution
+                .as_ref()
+                .is_some_and(|d| !d.values.is_empty())
         }
     });
     let is_asymptotic = !has_bg_dist;
@@ -2997,7 +3572,9 @@ fn compute_expected_limits(
         let p = &points[idx];
         let mut vals = if let Some(ref sd) = p.expected_pvalues {
             sd.values.clone()
-        } else if let (Some(ref nd), Some(ref ad)) = (&p.result.null_distribution, &p.result.alt_distribution) {
+        } else if let (Some(ref nd), Some(ref ad)) =
+            (&p.result.null_distribution, &p.result.alt_distribution)
+        {
             let bg = if p.result.background_is_alt { ad } else { nd };
             let mut v = Vec::with_capacity(bg.values.len());
             let use_index = nd.values.len() > 64 || ad.values.len() > 64;
@@ -3012,8 +3589,16 @@ fn compute_expected_limits(
                     Some(idx) => idx.tail(t, p.result.pvalue_is_right_tail),
                     None => sampling_dist_tail(ad, t, p.result.pvalue_is_right_tail),
                 };
-                let clsb = if p.result.background_is_alt { p_null } else { p_alt };
-                let clb = if p.result.background_is_alt { p_alt } else { p_null };
+                let clsb = if p.result.background_is_alt {
+                    p_null
+                } else {
+                    p_alt
+                };
+                let clb = if p.result.background_is_alt {
+                    p_alt
+                } else {
+                    p_null
+                };
                 if use_cls {
                     if clb > 0.0 {
                         v.push(clsb / clb);
@@ -3074,7 +3659,9 @@ fn compute_expected_limits(
                 dist[k]
             };
         }
-        limit_dist.push(find_graph_crossing(&xs, &ys, target, false, use_spline, poi_bounds));
+        limit_dist.push(find_graph_crossing(
+            &xs, &ys, target, false, use_spline, poi_bounds,
+        ));
     }
 
     let sigmas = [-2.0f64, -1.0, 0.0, 1.0, 2.0];
@@ -3101,24 +3688,41 @@ fn compute_expected_limits(
     out
 }
 
-fn extract_hypo_test_inverter_result(r: &Reader, o: &Object, budget: &mut ExtractBudget) -> Result<HypoTestInverterResult> {
+fn extract_hypo_test_inverter_result(
+    r: &Reader,
+    o: &Object,
+    budget: &mut ExtractBudget,
+) -> Result<HypoTestInverterResult> {
     if !o.is("RooStats::HypoTestInverterResult") {
         return Err(Error::Unsupported(format!(
             "{} where a RooStats::HypoTestInverterResult is expected",
             o.class
         )));
     }
-    budget.charge(std::mem::size_of::<HypoTestInverterResult>(), "HypoTestInverterResult")?;
+    budget.charge(
+        std::mem::size_of::<HypoTestInverterResult>(),
+        "HypoTestInverterResult",
+    )?;
     let name = charged_string(o, "fName", budget, "HypoTestInverterResult")?;
     let title = charged_string(o, "fTitle", budget, "HypoTestInverterResult")?;
     let confidence_level = float(o, "fConfidenceLevel")?;
     let use_cls = boolean(o, "fUseCLs")?;
     let is_two_sided = boolean(o, "fIsTwoSided")?;
-    let use_spline = o.get("fInterpolOption").and_then(Value::as_i64).unwrap_or(0) == 1;
+    let use_spline = o
+        .get("fInterpolOption")
+        .and_then(Value::as_i64)
+        .unwrap_or(0)
+        == 1;
     let raw_upper = float(o, "fUpperLimit")?;
     let raw_lower = float(o, "fLowerLimit")?;
-    let upper_limit_error = o.get("fUpperLimitError").and_then(Value::as_f64).unwrap_or(0.0);
-    let lower_limit_error = o.get("fLowerLimitError").and_then(Value::as_f64).unwrap_or(0.0);
+    let upper_limit_error = o
+        .get("fUpperLimitError")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+    let lower_limit_error = o
+        .get("fLowerLimitError")
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
 
     // Optional POI range from SimpleInterval::fParameters.
     let poi_bounds = match o.get("fParameters") {
@@ -3145,11 +3749,18 @@ fn extract_hypo_test_inverter_result(r: &Reader, o: &Object, budget: &mut Extrac
         Vec::new()
     };
 
-    budget.charge_n(xs.len(), std::mem::size_of::<HypoTestInverterPoint>(), "HypoTestInverterResult")?;
+    budget.charge_n(
+        xs.len(),
+        std::mem::size_of::<HypoTestInverterPoint>(),
+        "HypoTestInverterResult",
+    )?;
     let mut points = Vec::with_capacity(xs.len());
     for i in 0..xs.len() {
-        let htr_obj = y_objs[i]
-            .ok_or_else(|| Error::Unsupported(format!("HypoTestInverterResult {name}: null HypoTestResult at index {i}")))?;
+        let htr_obj = y_objs[i].ok_or_else(|| {
+            Error::Unsupported(format!(
+                "HypoTestInverterResult {name}: null HypoTestResult at index {i}"
+            ))
+        })?;
         let result = extract_hypo_test_result(r, htr_obj, budget)?;
         let expected_pvalues = match exp_objs.get(i).and_then(|opt| *opt) {
             Some(sd_obj) => Some(extract_sampling_distribution(sd_obj, budget)?),
@@ -3163,36 +3774,49 @@ fn extract_hypo_test_inverter_result(r: &Reader, o: &Object, budget: &mut Extrac
     }
 
     // Compute observed limits if SimpleInterval stored NaN (i.e. UpperLimit()/LowerLimit() not called before Write).
-    let (upper_limit, lower_limit) = if (raw_upper.is_nan() || raw_lower.is_nan()) && !points.is_empty() {
-        let mut order: Vec<usize> = (0..points.len()).collect();
-        order.sort_by(|&a, &b| points[a].x.total_cmp(&points[b].x));
-        let sxs: Vec<f64> = order.iter().map(|&i| points[i].x).collect();
-        let sys: Vec<f64> = order
-            .iter()
-            .map(|&i| if use_cls { points[i].result.cl_s() } else { points[i].result.cls_b() })
-            .collect();
-        let target = 1.0 - confidence_level;
-        let ul = if raw_upper.is_nan() {
-            find_graph_crossing(&sxs, &sys, target, false, use_spline, poi_bounds)
-        } else {
-            raw_upper
-        };
-        let ll = if raw_lower.is_nan() {
-            if is_two_sided {
-                find_graph_crossing(&sxs, &sys, target, true, use_spline, poi_bounds)
+    let (upper_limit, lower_limit) =
+        if (raw_upper.is_nan() || raw_lower.is_nan()) && !points.is_empty() {
+            let mut order: Vec<usize> = (0..points.len()).collect();
+            order.sort_by(|&a, &b| points[a].x.total_cmp(&points[b].x));
+            let sxs: Vec<f64> = order.iter().map(|&i| points[i].x).collect();
+            let sys: Vec<f64> = order
+                .iter()
+                .map(|&i| {
+                    if use_cls {
+                        points[i].result.cl_s()
+                    } else {
+                        points[i].result.cls_b()
+                    }
+                })
+                .collect();
+            let target = 1.0 - confidence_level;
+            let ul = if raw_upper.is_nan() {
+                find_graph_crossing(&sxs, &sys, target, false, use_spline, poi_bounds)
             } else {
-                poi_bounds.map_or(0.0, |(lo, _)| lo)
-            }
+                raw_upper
+            };
+            let ll = if raw_lower.is_nan() {
+                if is_two_sided {
+                    find_graph_crossing(&sxs, &sys, target, true, use_spline, poi_bounds)
+                } else {
+                    poi_bounds.map_or(0.0, |(lo, _)| lo)
+                }
+            } else {
+                raw_lower
+            };
+            (ul, ll)
         } else {
-            raw_lower
+            (raw_upper, raw_lower)
         };
-        (ul, ll)
-    } else {
-        (raw_upper, raw_lower)
-    };
 
-    let [exp_m2, exp_m1, exp_0, exp_p1, exp_p2] =
-        compute_expected_limits(&points, confidence_level, use_cls, is_two_sided, use_spline, poi_bounds);
+    let [exp_m2, exp_m1, exp_0, exp_p1, exp_p2] = compute_expected_limits(
+        &points,
+        confidence_level,
+        use_cls,
+        is_two_sided,
+        use_spline,
+        poi_bounds,
+    );
 
     Ok(HypoTestInverterResult {
         name,
@@ -3215,7 +3839,11 @@ fn extract_hypo_test_inverter_result(r: &Reader, o: &Object, budget: &mut Extrac
 
 /// The `RooStats::HypoTestInverterResult` in a key's object bytes (`RootFile::read_object`), with the file's
 /// streamer infos.
-pub fn parse_hypo_test_inverter_result(infos: &[StreamerInfo], object: &[u8], origin: u64) -> Result<HypoTestInverterResult> {
+pub fn parse_hypo_test_inverter_result(
+    infos: &[StreamerInfo],
+    object: &[u8],
+    origin: u64,
+) -> Result<HypoTestInverterResult> {
     let table = Infos::new(infos);
     parse_hypo_test_inverter_result_with_table(&table, object, origin)
 }
@@ -3237,7 +3865,10 @@ fn parse_hypo_test_inverter_result_with_table(
 /// The entries of a data store: a `RooVectorDataStore`'s `_nEntries` (ROOT 5) or the length of its first column, a
 /// `RooTreeDataStore`'s tree's `fEntries`, the sum over a `RooCompositeDataStore`'s components.
 fn store_entries(r: &Reader, store: &Object, depth: usize) -> Result<Option<u64>> {
-    let unsigned = |n: i64| u64::try_from(n).map_err(|_| Error::Unsupported(format!("{} with {n} entries", store.class)));
+    let unsigned = |n: i64| {
+        u64::try_from(n)
+            .map_err(|_| Error::Unsupported(format!("{} with {n} entries", store.class)))
+    };
     match store.class.as_str() {
         "RooVectorDataStore" => {
             if let Some(Value::Int(n)) = store.get("_nEntries") {
@@ -3246,9 +3877,9 @@ fn store_entries(r: &Reader, store: &Object, depth: usize) -> Result<Option<u64>
             for list in ["_realStoreList", "_realfStoreList", "_catStoreList"] {
                 if let Some(Value::Array(columns)) = store.get(list) {
                     if let Some(first) = columns.first() {
-                        let column = r
-                            .pointee(first, list)?
-                            .ok_or_else(|| Error::Unsupported(format!("{list} holds a null pointer")))?;
+                        let column = r.pointee(first, list)?.ok_or_else(|| {
+                            Error::Unsupported(format!("{list} holds a null pointer"))
+                        })?;
                         return match column.get("_vec") {
                             Some(Value::Doubles(v)) => Ok(Some(v.len() as u64)),
                             Some(Value::Array(v)) => Ok(Some(v.len() as u64)),
@@ -3281,13 +3912,15 @@ fn store_entries(r: &Reader, store: &Object, depth: usize) -> Result<Option<u64>
                     .transpose()?
                     .flatten();
                 let Some(component) = component else {
-                    return Err(Error::Unsupported("RooCompositeDataStore with a null component".into()));
+                    return Err(Error::Unsupported(
+                        "RooCompositeDataStore with a null component".into(),
+                    ));
                 };
                 match store_entries(r, component, depth + 1)? {
                     Some(n) => {
-                        total = total
-                            .checked_add(n)
-                            .ok_or_else(|| Error::Unsupported("RooCompositeDataStore entry count overflows".into()))?;
+                        total = total.checked_add(n).ok_or_else(|| {
+                            Error::Unsupported("RooCompositeDataStore entry count overflows".into())
+                        })?;
                     }
                     None => return Ok(None),
                 }
@@ -3300,9 +3933,15 @@ fn store_entries(r: &Reader, store: &Object, depth: usize) -> Result<Option<u64>
 
 fn dataset(r: &Reader, d: &Object, budget: &mut ExtractBudget) -> Result<Dataset> {
     budget.charge(std::mem::size_of::<Dataset>(), "RooWorkspace dataset")?;
-    let Node { class_name, name, title } = charged_node(d, budget, "RooWorkspace dataset")?;
+    let Node {
+        class_name,
+        name,
+        title,
+    } = charged_node(d, budget, "RooWorkspace dataset")?;
     if !d.is("RooAbsData") {
-        return Err(Error::Unsupported(format!("{class_name} {name} in a workspace's data list")));
+        return Err(Error::Unsupported(format!(
+            "{class_name} {name} in a workspace's data list"
+        )));
     }
     let store = match d.get("_dstore") {
         Some(store) => r.pointee(store, "RooAbsData::_dstore")?,
@@ -3318,16 +3957,30 @@ fn dataset(r: &Reader, d: &Object, budget: &mut ExtractBudget) -> Result<Dataset
             let sname = str_ref(store, "fName")?;
             let stitle = str_ref(store, "fTitle")?;
             budget.charge(
-                "RooTreeDataStore__".len().saturating_add(sname.len()).saturating_add(stitle.len()),
+                "RooTreeDataStore__"
+                    .len()
+                    .saturating_add(sname.len())
+                    .saturating_add(stitle.len()),
                 "RooWorkspace dataset",
             )?;
-            Some(format!("RooTreeDataStore_{sname}_{}", stitle.replace([' ', '-'], "_")))
+            Some(format!(
+                "RooTreeDataStore_{sname}_{}",
+                stitle.replace([' ', '-'], "_")
+            ))
         }
         _ => None,
     };
     let weight_variable = match store {
-        Some(store) if d.class == "RooDataSet" && (store.class == "RooVectorDataStore" || store.class == "RooTreeDataStore") => {
-            match store.get("_wgtVar").map(|v| r.pointee(v, "_wgtVar")).transpose()?.flatten() {
+        Some(store)
+            if d.class == "RooDataSet"
+                && (store.class == "RooVectorDataStore" || store.class == "RooTreeDataStore") =>
+        {
+            match store
+                .get("_wgtVar")
+                .map(|v| r.pointee(v, "_wgtVar"))
+                .transpose()?
+                .flatten()
+            {
                 Some(v) => Some(budget.clone_str(node_name_str(v), "RooWorkspace dataset")?),
                 None => None,
             }
@@ -3336,32 +3989,57 @@ fn dataset(r: &Reader, d: &Object, budget: &mut ExtractBudget) -> Result<Dataset
     };
     let sum_entries = match (d.class.as_str(), store) {
         ("RooDataHist", _) => hist_sum(r, d)?,
-        ("RooDataSet", Some(store)) if store.class == "RooVectorDataStore" => match store.get("_sumWeight") {
-            Some(Value::Float(sum)) => Some(*sum),
-            _ => None,
-        },
-        ("RooDataSet", Some(store)) if store.class == "RooTreeDataStore" && weight_variable.is_none() => entries.map(|n| n as f64),
+        ("RooDataSet", Some(store)) if store.class == "RooVectorDataStore" => {
+            match store.get("_sumWeight") {
+                Some(Value::Float(sum)) => Some(*sum),
+                _ => None,
+            }
+        }
+        ("RooDataSet", Some(store))
+            if store.class == "RooTreeDataStore" && weight_variable.is_none() =>
+        {
+            entries.map(|n| n as f64)
+        }
         _ => None,
     };
-    Ok(Dataset { class_name, name, title, entries, tree, sum_entries, weight_variable })
+    Ok(Dataset {
+        class_name,
+        name,
+        title,
+        entries,
+        tree,
+        sum_entries,
+        weight_variable,
+    })
 }
 
 /// `RooDataHist::sumEntries()`: `ROOT::Math::KahanSum<double>::Accumulate(_wgt, _wgt + _arrSize).Sum()`, where
 /// `_arrSize` is what `RooDataHist::initialize` recomputes on reading, the product of its variables' bin counts.
 /// `None` when those cannot be counted here or do not match the weights in the file.
 fn hist_sum(r: &Reader, d: &Object) -> Result<Option<f64>> {
-    let (Some(Value::Doubles(weights)), Some(Value::Int(size))) = (d.get("_wgt"), d.get("_arrSize")) else {
+    let (Some(Value::Doubles(weights)), Some(Value::Int(size))) =
+        (d.get("_wgt"), d.get("_arrSize"))
+    else {
         return Ok(None);
     };
-    let Some(Value::Object(vars)) = d.get("_vars") else { return Ok(None) };
+    let Some(Value::Object(vars)) = d.get("_vars") else {
+        return Ok(None);
+    };
     let mut bins: u64 = 1;
     for v in collection(r, vars)? {
         let n = match v.class.as_str() {
-            "RooRealVar" => match v.get("_binning").map(|b| r.pointee(b, "RooRealVar::_binning")).transpose()?.flatten() {
-                Some(b) if b.class == "RooUniformBinning" || b.class == "RooBinning" => match b.get("_nbins") {
-                    Some(Value::Int(n)) if *n >= 0 => *n as u64,
-                    _ => return Ok(None),
-                },
+            "RooRealVar" => match v
+                .get("_binning")
+                .map(|b| r.pointee(b, "RooRealVar::_binning"))
+                .transpose()?
+                .flatten()
+            {
+                Some(b) if b.class == "RooUniformBinning" || b.class == "RooBinning" => {
+                    match b.get("_nbins") {
+                        Some(Value::Int(n)) if *n >= 0 => *n as u64,
+                        _ => return Ok(None),
+                    }
+                }
                 Some(b) if b.class == "RooRangeBinning" => 1,
                 _ => return Ok(None),
             },
@@ -3383,7 +4061,10 @@ fn unwrap_generic<'r>(r: &'r Reader, o: &'r Object) -> Result<&'r Object> {
     }
     match linked_list(r, o, "_list")?.first() {
         Some(payload) => Ok(payload),
-        None => Err(Error::Unsupported(format!("RooTObjWrap {} wrapping nothing", node_name_str(o)))),
+        None => Err(Error::Unsupported(format!(
+            "RooTObjWrap {} wrapping nothing",
+            node_name_str(o)
+        ))),
     }
 }
 
@@ -3393,7 +4074,11 @@ pub fn parse_workspace(infos: &[StreamerInfo], object: &[u8], origin: u64) -> Re
     read_workspace_with_ext(&table, object, origin).map(|(w, _)| w)
 }
 
-fn read_workspace_with_ext(infos: &Infos, object: &[u8], origin: u64) -> Result<(Workspace, Vec<(usize, ExternalTreeRef)>)> {
+fn read_workspace_with_ext(
+    infos: &Infos,
+    object: &[u8],
+    origin: u64,
+) -> Result<(Workspace, Vec<(usize, ExternalTreeRef)>)> {
     let (r, top) = read_top(infos, "RooWorkspace", object, origin)?;
     let mut budget = ExtractBudget::for_buffer(object.len());
     let w = r.object(top)?;
@@ -3407,7 +4092,11 @@ fn read_workspace_with_ext(infos: &Infos, object: &[u8], origin: u64) -> Result<
     let mut hist_pdfs = Vec::new();
     let mut formulas = Vec::new();
     for o in owned {
-        nodes.push(charged_node(o, &mut budget, "RooWorkspace::_allOwnedNodes")?);
+        nodes.push(charged_node(
+            o,
+            &mut budget,
+            "RooWorkspace::_allOwnedNodes",
+        )?);
         match o.class.as_str() {
             "RooRealVar" => variables.push(variable(&r, o, &mut budget)?),
             "RooCategory" => categories.push(category(&r, o, &mut budget)?),
@@ -3418,7 +4107,13 @@ fn read_workspace_with_ext(infos: &Infos, object: &[u8], origin: u64) -> Result<
     }
     // A list that the workspace's class version does not have (its streamer info has no such member: embedded data
     // and snapshots came with version 8 of ROOT 5.26 and later) is empty.
-    let list = |name| if w.get(name).is_none() { Ok(Vec::new()) } else { linked_list(&r, w, name) };
+    let list = |name| {
+        if w.get(name).is_none() {
+            Ok(Vec::new())
+        } else {
+            linked_list(&r, w, name)
+        }
+    };
 
     let raw_data = list("_dataList")?;
     let mut datasets = Vec::with_capacity(raw_data.len());
@@ -3434,7 +4129,9 @@ fn read_workspace_with_ext(infos: &Infos, object: &[u8], origin: u64) -> Result<
             let is_extractable = d
                 .get("_dstore")
                 .and_then(|s| r.pointee(s, "RooAbsData::_dstore").ok().flatten())
-                .is_none_or(|s| matches!(s.class.as_str(), "RooVectorDataStore" | "RooTreeDataStore"));
+                .is_none_or(|s| {
+                    matches!(s.class.as_str(), "RooVectorDataStore" | "RooTreeDataStore")
+                });
             if is_extractable {
                 let (ds, ext) = extract_data_set(&r, d, &mut budget)?;
                 let idx = data_sets.len();
@@ -3462,12 +4159,20 @@ fn read_workspace_with_ext(infos: &Infos, object: &[u8], origin: u64) -> Result<
                 .filter(|v| v.class == "RooRealVar")
                 .map(|v| variable(&r, v, &mut budget))
                 .collect::<Result<Vec<_>>>()?;
-            budget.charge_n(items.len(), std::mem::size_of::<String>(), "RooWorkspace::_snapshots")?;
+            budget.charge_n(
+                items.len(),
+                std::mem::size_of::<String>(),
+                "RooWorkspace::_snapshots",
+            )?;
             let members = items
                 .iter()
                 .map(|o| budget.clone_str(node_name_str(o), "RooWorkspace::_snapshots"))
                 .collect::<Result<Vec<_>>>()?;
-            Ok(NamedSet { name: snap_name, members, variables })
+            Ok(NamedSet {
+                name: snap_name,
+                members,
+                variables,
+            })
         })
         .collect::<Result<Vec<_>>>()?;
     let named_sets = match w.get("_namedSets") {
@@ -3477,18 +4182,31 @@ fn read_workspace_with_ext(infos: &Infos, object: &[u8], origin: u64) -> Result<
                 Value::Object(p) => match p.get("second") {
                     Some(Value::Object(set)) => {
                         let items = collection(&r, set)?;
-                        budget.charge(std::mem::size_of::<NamedSet>(), "RooWorkspace::_namedSets")?;
-                        let set_name = charged_string(p, "first", &mut budget, "RooWorkspace::_namedSets")?;
-                        budget.charge_n(items.len(), std::mem::size_of::<String>(), "RooWorkspace::_namedSets")?;
+                        budget
+                            .charge(std::mem::size_of::<NamedSet>(), "RooWorkspace::_namedSets")?;
+                        let set_name =
+                            charged_string(p, "first", &mut budget, "RooWorkspace::_namedSets")?;
+                        budget.charge_n(
+                            items.len(),
+                            std::mem::size_of::<String>(),
+                            "RooWorkspace::_namedSets",
+                        )?;
                         let members = items
                             .iter()
                             .map(|o| budget.clone_str(node_name_str(o), "RooWorkspace::_namedSets"))
                             .collect::<Result<Vec<_>>>()?;
-                        Ok(NamedSet { name: set_name, members, variables: Vec::new() })
+                        Ok(NamedSet {
+                            name: set_name,
+                            members,
+                            variables: Vec::new(),
+                        })
                     }
                     other => Err(missing(p, "second", other)),
                 },
-                other => Err(Error::Unsupported(format!("RooWorkspace::_namedSets holds {}", kind_of(other)))),
+                other => Err(Error::Unsupported(format!(
+                    "RooWorkspace::_namedSets holds {}",
+                    kind_of(other)
+                ))),
             })
             .collect::<Result<Vec<_>>>()?,
         None => Vec::new(),
@@ -3501,12 +4219,24 @@ fn read_workspace_with_ext(infos: &Infos, object: &[u8], origin: u64) -> Result<
     let mut hypo_test_inverter_results = Vec::new();
     for raw in list("_genObjects")? {
         let payload = unwrap_generic(&r, raw)?;
-        generic_objects.push(charged_node(payload, &mut budget, "RooWorkspace::_genObjects")?);
+        generic_objects.push(charged_node(
+            payload,
+            &mut budget,
+            "RooWorkspace::_genObjects",
+        )?);
         match payload.class.as_str() {
-            "RooStats::ModelConfig" => model_configs.push(extract_model_config(payload, &named_sets, &mut budget)?),
-            "RooStats::HypoTestResult" => hypo_test_results.push(extract_hypo_test_result(&r, payload, &mut budget)?),
+            "RooStats::ModelConfig" => {
+                model_configs.push(extract_model_config(payload, &named_sets, &mut budget)?)
+            }
+            "RooStats::HypoTestResult" => {
+                hypo_test_results.push(extract_hypo_test_result(&r, payload, &mut budget)?)
+            }
             "RooStats::HypoTestInverterResult" => {
-                hypo_test_inverter_results.push(extract_hypo_test_inverter_result(&r, payload, &mut budget)?);
+                hypo_test_inverter_results.push(extract_hypo_test_inverter_result(
+                    &r,
+                    payload,
+                    &mut budget,
+                )?);
             }
             _ => {}
         }
@@ -3542,7 +4272,12 @@ fn read_workspace_with_ext(infos: &Infos, object: &[u8], origin: u64) -> Result<
 
 impl<S: ByteSource> RootFile<S> {
     /// The object behind `key`, of one of `classes`, read by `parse`; an error names the key.
-    fn roofit<T>(&self, key: &Key, classes: &[&str], parse: impl FnOnce(&Infos, &[u8], u64) -> Result<T>) -> Result<T> {
+    fn roofit<T>(
+        &self,
+        key: &Key,
+        classes: &[&str],
+        parse: impl FnOnce(&Infos, &[u8], u64) -> Result<T>,
+    ) -> Result<T> {
         if !classes.contains(&key.class_name.as_str()) {
             return Err(Error::KeyNotFound(format!(
                 "{} is a {} not a {}",
@@ -3554,8 +4289,13 @@ impl<S: ByteSource> RootFile<S> {
         let table = self.streamer_table()?;
         let (object, origin) = self.read_object(key)?;
         parse(&table, &object, origin).map_err(|e| match e {
-            Error::Format { offset, message } => Error::format(offset, format!("{} {}: {message}", key.class_name, key.name)),
-            Error::Unsupported(message) => Error::Unsupported(format!("{} {}: {message}", key.class_name, key.name)),
+            Error::Format { offset, message } => Error::format(
+                offset,
+                format!("{} {}: {message}", key.class_name, key.name),
+            ),
+            Error::Unsupported(message) => {
+                Error::Unsupported(format!("{} {}: {message}", key.class_name, key.name))
+            }
             other => other,
         })
     }
@@ -3574,9 +4314,11 @@ impl<S: ByteSource> RootFile<S> {
     /// is refused.
     pub fn variables(&self, key: &Key) -> Result<Vec<Variable>> {
         let class = key.class_name.clone();
-        self.roofit(key, &["RooArgSet", "RooArgList"], |table, object, origin| {
-            parse_variables_with_table(table, &class, object, origin)
-        })
+        self.roofit(
+            key,
+            &["RooArgSet", "RooArgList"],
+            |table, object, origin| parse_variables_with_table(table, &class, object, origin),
+        )
     }
 
     /// The variables of the `RooArgSet` or `RooArgList` at `path` (`nuisances_prefit`, `norm_fit_s`), found as
@@ -3604,7 +4346,10 @@ impl<S: ByteSource> RootFile<S> {
     /// The `RooDataSet` at `path`, found as `key_at` finds it.
     pub fn data_set_at(&self, path: &str) -> Result<DataSetData> {
         let path = path.trim_matches('/');
-        self.data_set_in(&self.key_at(path)?, path.rsplit_once('/').map_or("", |(dir, _)| dir))
+        self.data_set_in(
+            &self.key_at(path)?,
+            path.rsplit_once('/').map_or("", |(dir, _)| dir),
+        )
     }
 
     fn data_set_in(&self, key: &Key, dir: &str) -> Result<DataSetData> {
@@ -3643,7 +4388,11 @@ impl<S: ByteSource> RootFile<S> {
 
     /// The `RooStats::ModelConfig` behind `key`.
     pub fn model_config(&self, key: &Key) -> Result<ModelConfig> {
-        self.roofit(key, &["RooStats::ModelConfig"], parse_model_config_with_table)
+        self.roofit(
+            key,
+            &["RooStats::ModelConfig"],
+            parse_model_config_with_table,
+        )
     }
 
     /// The `RooStats::ModelConfig` at `path`, found as `key_at` finds it.
@@ -3653,7 +4402,11 @@ impl<S: ByteSource> RootFile<S> {
 
     /// The `RooStats::HypoTestResult` behind `key`.
     pub fn hypo_test_result(&self, key: &Key) -> Result<HypoTestResult> {
-        self.roofit(key, &["RooStats::HypoTestResult"], parse_hypo_test_result_with_table)
+        self.roofit(
+            key,
+            &["RooStats::HypoTestResult"],
+            parse_hypo_test_result_with_table,
+        )
     }
 
     /// The `RooStats::HypoTestResult` at `path`, found as `key_at` finds it.
@@ -3663,7 +4416,11 @@ impl<S: ByteSource> RootFile<S> {
 
     /// The `RooStats::HypoTestInverterResult` behind `key`.
     pub fn hypo_test_inverter_result(&self, key: &Key) -> Result<HypoTestInverterResult> {
-        self.roofit(key, &["RooStats::HypoTestInverterResult"], parse_hypo_test_inverter_result_with_table)
+        self.roofit(
+            key,
+            &["RooStats::HypoTestInverterResult"],
+            parse_hypo_test_inverter_result_with_table,
+        )
     }
 
     /// The `RooStats::HypoTestInverterResult` at `path`, found as `key_at` finds it.
@@ -3687,18 +4444,29 @@ impl<S: ByteSource> RootFile<S> {
     /// The `RooWorkspace` at `path` (`w`, `dir/w`), found as `key_at` finds it.
     pub fn workspace_at(&self, path: &str) -> Result<Workspace> {
         let path = path.trim_matches('/');
-        self.workspace_in(&self.key_at(path)?, path.rsplit_once('/').map_or("", |(dir, _)| dir))
+        self.workspace_in(
+            &self.key_at(path)?,
+            path.rsplit_once('/').map_or("", |(dir, _)| dir),
+        )
     }
 
     /// The workspace behind `key`, with the entries and columns of its datasets' trees in the directory at `dir`.
     fn workspace_in(&self, key: &Key, dir: &str) -> Result<Workspace> {
-        let (mut w, pending_trees) = self.roofit(key, &["RooWorkspace"], read_workspace_with_ext)?;
+        let (mut w, pending_trees) =
+            self.roofit(key, &["RooWorkspace"], read_workspace_with_ext)?;
         for d in w.datasets.iter_mut().chain(w.embedded_datasets.iter_mut()) {
-            let Some(tree) = d.tree.as_ref().filter(|_| d.entries.is_none()) else { continue };
-            let path = if dir.is_empty() { tree.clone() } else { format!("{dir}/{tree}") };
+            let Some(tree) = d.tree.as_ref().filter(|_| d.entries.is_none()) else {
+                continue;
+            };
+            let path = if dir.is_empty() {
+                tree.clone()
+            } else {
+                format!("{dir}/{tree}")
+            };
             match self.tree_entries(&path) {
                 Ok(n) => {
-                    let n = u64::try_from(n).map_err(|_| Error::Unsupported(format!("tree {path} of {n} entries")))?;
+                    let n = u64::try_from(n)
+                        .map_err(|_| Error::Unsupported(format!("tree {path} of {n} entries")))?;
                     d.entries = Some(n);
                     // A tree store without a weight variable (see `Dataset::sum_entries`).
                     if d.class_name == "RooDataSet" && d.weight_variable.is_none() {

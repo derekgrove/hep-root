@@ -13,8 +13,9 @@ use std::path::{Path, PathBuf};
 use hep_root::columns::Kind;
 use hep_root::source::MemorySource;
 use hep_root::write::{
-    Axis, BranchKind, BranchSpec, Column, Compression, CycleSpec, Directory, Efficiency, FileUpdater, FileWriter,
-    Graph, Histogram, HistogramClass, Named, ObjString, Options, Parameter, Profile, Tree, WriteError,
+    Axis, BranchKind, BranchSpec, Column, Compression, CycleSpec, Directory, Efficiency,
+    FileUpdater, FileWriter, Graph, Histogram, HistogramClass, Named, ObjString, Options,
+    Parameter, Profile, Tree, WriteError,
 };
 use hep_root::{EfficiencyStatistic, LocalFile, RootFile, Value};
 
@@ -54,11 +55,35 @@ fn build_rich_specs() -> Vec<BranchSpec> {
         BranchSpec::new("s_u64", BranchKind::Scalar(Kind::U64)),
         BranchSpec::new("s_f32", BranchKind::Scalar(Kind::F32)),
         BranchSpec::new("s_f64", BranchKind::Scalar(Kind::F64)),
-        BranchSpec::new("fix_d", BranchKind::FixedArray { kind: Kind::F64, len: 3 }),
-        BranchSpec::new("fix_b", BranchKind::FixedArray { kind: Kind::Bool, len: 2 }),
+        BranchSpec::new(
+            "fix_d",
+            BranchKind::FixedArray {
+                kind: Kind::F64,
+                len: 3,
+            },
+        ),
+        BranchSpec::new(
+            "fix_b",
+            BranchKind::FixedArray {
+                kind: Kind::Bool,
+                len: 2,
+            },
+        ),
         BranchSpec::new("nJet", BranchKind::Scalar(Kind::I32)),
-        BranchSpec::new("Jet_pt", BranchKind::CountedArray { kind: Kind::F32, counter: "nJet".into() }),
-        BranchSpec::new("Jet_id", BranchKind::CountedArray { kind: Kind::I32, counter: "nJet".into() }),
+        BranchSpec::new(
+            "Jet_pt",
+            BranchKind::CountedArray {
+                kind: Kind::F32,
+                counter: "nJet".into(),
+            },
+        ),
+        BranchSpec::new(
+            "Jet_id",
+            BranchKind::CountedArray {
+                kind: Kind::I32,
+                counter: "nJet".into(),
+            },
+        ),
         BranchSpec::new("v_bool", BranchKind::Vector(Kind::Bool)),
         BranchSpec::new("v_i8", BranchKind::Vector(Kind::I8)),
         BranchSpec::new("v_u8", BranchKind::Vector(Kind::U8)),
@@ -79,14 +104,20 @@ fn build_rich_specs() -> Vec<BranchSpec> {
 fn build_rich_batch(start: usize, count: usize) -> Vec<Column> {
     let idx: Vec<usize> = (start..start + count).collect();
     let s_bool: Vec<bool> = idx.iter().map(|&i| i % 2 == 0).collect();
-    let s_i8: Vec<i8> = idx.iter().map(|&i| ((i % 200) as i32 - 100) as i8).collect();
+    let s_i8: Vec<i8> = idx
+        .iter()
+        .map(|&i| ((i % 200) as i32 - 100) as i8)
+        .collect();
     let s_u8: Vec<u8> = idx.iter().map(|&i| (i % 251) as u8).collect();
     let s_i16: Vec<i16> = idx.iter().map(|&i| (i as i16).wrapping_mul(-17)).collect();
     let s_u16: Vec<u16> = idx.iter().map(|&i| (i as u16).wrapping_mul(31)).collect();
     let s_i32: Vec<i32> = idx.iter().map(|&i| (i as i32) * 100 - 5000).collect();
     let s_u32: Vec<u32> = idx.iter().map(|&i| (i as u32) * 1000).collect();
     let s_i64: Vec<i64> = idx.iter().map(|&i| (i as i64) * -1_000_000_000).collect();
-    let s_u64: Vec<u64> = idx.iter().map(|&i| (i as u64) * 1_000_000_000_000).collect();
+    let s_u64: Vec<u64> = idx
+        .iter()
+        .map(|&i| (i as u64) * 1_000_000_000_000)
+        .collect();
     let s_f32: Vec<f32> = idx.iter().map(|&i| i as f32 * 0.25 - 10.0).collect();
     let s_f64: Vec<f64> = idx.iter().map(|&i| i as f64 * 1.125 + 0.5).collect();
 
@@ -101,20 +132,87 @@ fn build_rich_batch(start: usize, count: usize) -> Vec<Column> {
     }
 
     let njet: Vec<i32> = idx.iter().map(|&i| (i % 5) as i32).collect();
-    let jet_pt: Vec<Vec<f32>> = idx.iter().map(|&i| (0..(i % 5)).map(|j| 20.0 + i as f32 + j as f32 * 0.5).collect()).collect();
-    let jet_id: Vec<Vec<i32>> = idx.iter().map(|&i| (0..(i % 5)).map(|j| (i * 10 + j) as i32).collect()).collect();
+    let jet_pt: Vec<Vec<f32>> = idx
+        .iter()
+        .map(|&i| {
+            (0..(i % 5))
+                .map(|j| 20.0 + i as f32 + j as f32 * 0.5)
+                .collect()
+        })
+        .collect();
+    let jet_id: Vec<Vec<i32>> = idx
+        .iter()
+        .map(|&i| (0..(i % 5)).map(|j| (i * 10 + j) as i32).collect())
+        .collect();
 
-    let v_bool: Vec<Vec<bool>> = idx.iter().map(|&i| (0..(i % 4)).map(|j| (i + j) % 2 == 1).collect()).collect();
-    let v_i8: Vec<Vec<i8>> = idx.iter().map(|&i| (0..(i % 4)).map(|j| (j as i8) - 2).collect()).collect();
-    let v_u8: Vec<Vec<u8>> = idx.iter().map(|&i| (0..(i % 4)).map(|j| ((i + j) % 255) as u8).collect()).collect();
-    let v_i16: Vec<Vec<i16>> = idx.iter().map(|&i| (0..(i % 4)).map(|j| -100 * (j as i16) + i as i16).collect()).collect();
-    let v_u16: Vec<Vec<u16>> = idx.iter().map(|&i| (0..(i % 4)).map(|j| 500 + (i + j) as u16).collect()).collect();
-    let v_i32: Vec<Vec<i32>> = idx.iter().map(|&i| (0..(i % 4)).map(|j| -1000 * (i as i32) + j as i32).collect()).collect();
-    let v_u32: Vec<Vec<u32>> = idx.iter().map(|&i| (0..(i % 4)).map(|j| 10_000 * (i as u32) + j as u32).collect()).collect();
-    let v_i64: Vec<Vec<i64>> = idx.iter().map(|&i| (0..(i % 4)).map(|j| -1_000_000_000 * (i as i64) + j as i64).collect()).collect();
-    let v_u64: Vec<Vec<u64>> = idx.iter().map(|&i| (0..(i % 4)).map(|j| 1_000_000_000_000 * (i as u64) + j as u64).collect()).collect();
-    let v_f32: Vec<Vec<f32>> = idx.iter().map(|&i| (0..(i % 4)).map(|j| 1.5 * i as f32 + 0.25 * j as f32).collect()).collect();
-    let v_f64: Vec<Vec<f64>> = idx.iter().map(|&i| (0..(i % 4)).map(|j| 2.5 * i as f64 - 0.125 * j as f64).collect()).collect();
+    let v_bool: Vec<Vec<bool>> = idx
+        .iter()
+        .map(|&i| (0..(i % 4)).map(|j| (i + j) % 2 == 1).collect())
+        .collect();
+    let v_i8: Vec<Vec<i8>> = idx
+        .iter()
+        .map(|&i| (0..(i % 4)).map(|j| (j as i8) - 2).collect())
+        .collect();
+    let v_u8: Vec<Vec<u8>> = idx
+        .iter()
+        .map(|&i| (0..(i % 4)).map(|j| ((i + j) % 255) as u8).collect())
+        .collect();
+    let v_i16: Vec<Vec<i16>> = idx
+        .iter()
+        .map(|&i| (0..(i % 4)).map(|j| -100 * (j as i16) + i as i16).collect())
+        .collect();
+    let v_u16: Vec<Vec<u16>> = idx
+        .iter()
+        .map(|&i| (0..(i % 4)).map(|j| 500 + (i + j) as u16).collect())
+        .collect();
+    let v_i32: Vec<Vec<i32>> = idx
+        .iter()
+        .map(|&i| {
+            (0..(i % 4))
+                .map(|j| -1000 * (i as i32) + j as i32)
+                .collect()
+        })
+        .collect();
+    let v_u32: Vec<Vec<u32>> = idx
+        .iter()
+        .map(|&i| {
+            (0..(i % 4))
+                .map(|j| 10_000 * (i as u32) + j as u32)
+                .collect()
+        })
+        .collect();
+    let v_i64: Vec<Vec<i64>> = idx
+        .iter()
+        .map(|&i| {
+            (0..(i % 4))
+                .map(|j| -1_000_000_000 * (i as i64) + j as i64)
+                .collect()
+        })
+        .collect();
+    let v_u64: Vec<Vec<u64>> = idx
+        .iter()
+        .map(|&i| {
+            (0..(i % 4))
+                .map(|j| 1_000_000_000_000 * (i as u64) + j as u64)
+                .collect()
+        })
+        .collect();
+    let v_f32: Vec<Vec<f32>> = idx
+        .iter()
+        .map(|&i| {
+            (0..(i % 4))
+                .map(|j| 1.5 * i as f32 + 0.25 * j as f32)
+                .collect()
+        })
+        .collect();
+    let v_f64: Vec<Vec<f64>> = idx
+        .iter()
+        .map(|&i| {
+            (0..(i % 4))
+                .map(|j| 2.5 * i as f64 - 0.125 * j as f64)
+                .collect()
+        })
+        .collect();
 
     let s_std: Vec<String> = idx
         .iter()
@@ -127,7 +225,13 @@ fn build_rich_batch(start: usize, count: usize) -> Vec<Column> {
         .collect();
     let s_tstr: Vec<String> = idx
         .iter()
-        .map(|&i| if i % 5 == 0 { "T".repeat(300) } else { format!("tstr_{i}") })
+        .map(|&i| {
+            if i % 5 == 0 {
+                "T".repeat(300)
+            } else {
+                format!("tstr_{i}")
+            }
+        })
         .collect();
     let v_str: Vec<Vec<String>> = idx
         .iter()
@@ -173,48 +277,101 @@ fn build_rich_batch(start: usize, count: usize) -> Vec<Column> {
     ]
 }
 
-fn verify_rich_tree<S: hep_root::ByteSource>(file: &RootFile<S>, path: &str, total: usize, expect_scalar_multi_basket: bool) {
+fn verify_rich_tree<S: hep_root::ByteSource>(
+    file: &RootFile<S>,
+    path: &str,
+    total: usize,
+    expect_scalar_multi_basket: bool,
+) {
     let tree = file.tree_at(path).unwrap();
     assert_eq!(tree.entries as usize, total);
     assert_eq!(tree.branches.len(), 30);
     if expect_scalar_multi_basket {
-        assert!(tree.branch("s_f64").unwrap().write_basket > 1, "expected multi-basket s_f64");
-        assert!(tree.branch("v_f64").unwrap().write_basket > 1, "expected multi-basket v_f64");
-        assert!(tree.branch("Jet_pt").unwrap().write_basket > 1, "expected multi-basket Jet_pt");
+        assert!(
+            tree.branch("s_f64").unwrap().write_basket > 1,
+            "expected multi-basket s_f64"
+        );
+        assert!(
+            tree.branch("v_f64").unwrap().write_basket > 1,
+            "expected multi-basket v_f64"
+        );
+        assert!(
+            tree.branch("Jet_pt").unwrap().write_basket > 1,
+            "expected multi-basket Jet_pt"
+        );
     }
-    assert!(tree.branch("s_std").unwrap().write_basket > 1, "expected multi-basket s_std");
-    assert!(tree.branch("v_str").unwrap().write_basket > 1, "expected multi-basket v_str");
+    assert!(
+        tree.branch("s_std").unwrap().write_basket > 1,
+        "expected multi-basket s_std"
+    );
+    assert!(
+        tree.branch("v_str").unwrap().write_basket > 1,
+        "expected multi-basket v_str"
+    );
 
     // Check scalar f64 across all rows
-    let vals = file.read_range(tree.branch("s_f64").unwrap(), 0, total as i64).unwrap();
+    let vals = file
+        .read_range(tree.branch("s_f64").unwrap(), 0, total as i64)
+        .unwrap();
     assert_eq!(vals.counts, None);
-    let got_f64: Vec<f64> = vals.bytes.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect();
+    let got_f64: Vec<f64> = vals
+        .bytes
+        .chunks_exact(8)
+        .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+        .collect();
     let want_f64: Vec<f64> = (0..total).map(|i| i as f64 * 1.125 + 0.5).collect();
     assert_eq!(got_f64, want_f64);
 
     // Check fixed array fix_d[3]/D
-    let fd = file.read_range(tree.branch("fix_d").unwrap(), 0, total as i64).unwrap();
+    let fd = file
+        .read_range(tree.branch("fix_d").unwrap(), 0, total as i64)
+        .unwrap();
     assert_eq!(fd.counts, Some(vec![3; total]));
-    let got_fd: Vec<f64> = fd.bytes.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect();
+    let got_fd: Vec<f64> = fd
+        .bytes
+        .chunks_exact(8)
+        .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+        .collect();
     assert_eq!(got_fd[0..6], [0.0, 0.5, 0.0, 1.0, 1.5, 2.0]);
 
     // Check counted jagged array Jet_pt[nJet]/F
-    let jp = file.read_range(tree.branch("Jet_pt").unwrap(), 0, total as i64).unwrap();
+    let jp = file
+        .read_range(tree.branch("Jet_pt").unwrap(), 0, total as i64)
+        .unwrap();
     let want_counts: Vec<usize> = (0..total).map(|i| i % 5).collect();
     assert_eq!(jp.counts, Some(want_counts));
-    let got_jp: Vec<f32> = jp.bytes.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
-    let want_jp: Vec<f32> = (0..total).flat_map(|i| (0..(i % 5)).map(move |j| 20.0 + i as f32 + j as f32 * 0.5)).collect();
+    let got_jp: Vec<f32> = jp
+        .bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let want_jp: Vec<f32> = (0..total)
+        .flat_map(|i| (0..(i % 5)).map(move |j| 20.0 + i as f32 + j as f32 * 0.5))
+        .collect();
     assert_eq!(got_jp, want_jp);
 
     // Check all 11 std::vector<T> branches via read_range
-    for bname in ["v_bool", "v_i8", "v_u8", "v_i16", "v_u16", "v_i32", "v_u32", "v_i64", "v_u64", "v_f32", "v_f64"] {
-        let v = file.read_range(tree.branch(bname).unwrap(), 0, total as i64).unwrap();
+    for bname in [
+        "v_bool", "v_i8", "v_u8", "v_i16", "v_u16", "v_i32", "v_u32", "v_i64", "v_u64", "v_f32",
+        "v_f64",
+    ] {
+        let v = file
+            .read_range(tree.branch(bname).unwrap(), 0, total as i64)
+            .unwrap();
         let expected_counts: Vec<usize> = (0..total).map(|i| i % 4).collect();
         assert_eq!(v.counts, Some(expected_counts), "{bname} counts");
     }
-    let vf32 = file.read_range(tree.branch("v_f32").unwrap(), 0, total as i64).unwrap();
-    let got_vf32: Vec<f32> = vf32.bytes.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
-    let want_vf32: Vec<f32> = (0..total).flat_map(|i| (0..(i % 4)).map(move |j| 1.5 * i as f32 + 0.25 * j as f32)).collect();
+    let vf32 = file
+        .read_range(tree.branch("v_f32").unwrap(), 0, total as i64)
+        .unwrap();
+    let got_vf32: Vec<f32> = vf32
+        .bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
+    let want_vf32: Vec<f32> = (0..total)
+        .flat_map(|i| (0..(i % 4)).map(move |j| 1.5 * i as f32 + 0.25 * j as f32))
+        .collect();
     assert_eq!(got_vf32, want_vf32);
 
     // Check scalar std::string and TString via read_string
@@ -227,9 +384,21 @@ fn verify_rich_tree<S: hep_root::ByteSource>(file: &RootFile<S>, path: &str, tot
             2 => format!("utf8_μ_{i}"),
             _ => "x".repeat(260 + (i % 20)),
         };
-        assert_eq!(file.read_string(b_std, i as i64).unwrap(), want_std, "s_std[{i}]");
-        let want_tstr = if i % 5 == 0 { "T".repeat(300) } else { format!("tstr_{i}") };
-        assert_eq!(file.read_string(b_tstr, i as i64).unwrap(), want_tstr, "s_tstr[{i}]");
+        assert_eq!(
+            file.read_string(b_std, i as i64).unwrap(),
+            want_std,
+            "s_std[{i}]"
+        );
+        let want_tstr = if i % 5 == 0 {
+            "T".repeat(300)
+        } else {
+            format!("tstr_{i}")
+        };
+        assert_eq!(
+            file.read_string(b_tstr, i as i64).unwrap(),
+            want_tstr,
+            "s_tstr[{i}]"
+        );
     }
 }
 
@@ -243,7 +412,9 @@ fn multi_basket_streaming_rich_tree_and_new_objects() {
 
     // Streaming multi-basket rich tree (250 rows across 4 batches, including an empty batch)
     {
-        let mut tw = fw.create_tree("trees", "rich", "all v0.5 branch types", build_rich_specs()).unwrap();
+        let mut tw = fw
+            .create_tree("trees", "rich", "all v0.5 branch types", build_rich_specs())
+            .unwrap();
         tw.fill_batch(&build_rich_batch(0, 0)).unwrap();
         tw.fill_batch(&build_rich_batch(0, 70)).unwrap();
         tw.fill_batch(&build_rich_batch(70, 90)).unwrap();
@@ -253,7 +424,9 @@ fn multi_basket_streaming_rich_tree_and_new_objects() {
 
     // Empty rich tree (0 entries)
     {
-        let tw = fw.create_tree("trees", "empty_rich", "empty rich", build_rich_specs()).unwrap();
+        let tw = fw
+            .create_tree("trees", "empty_rich", "empty rich", build_rich_specs())
+            .unwrap();
         tw.finish().unwrap();
     }
 
@@ -263,23 +436,47 @@ fn multi_basket_streaming_rich_tree_and_new_objects() {
         .zip(build_rich_batch(0, 60))
         .map(|(s, c)| (s.name, c))
         .collect();
-    fw.add_tree("trees", &Tree::new("rich_batch", cols_batch)).unwrap();
+    fw.add_tree("trees", &Tree::new("rich_batch", cols_batch))
+        .unwrap();
 
     // Parameters (all 5 types)
-    fw.add_parameter("objects/params", &Parameter::bool("p_bool", true)).unwrap();
-    fw.add_parameter("objects/params", &Parameter::i32("p_int", -42)).unwrap();
-    fw.add_parameter("objects/params", &Parameter::i64("p_i64", 1_234_567_890_123)).unwrap();
-    fw.add_parameter("objects/params", &Parameter::f32("p_f32", 3.5)).unwrap();
-    fw.add_parameter("objects/params", &Parameter::f64("p_f64", std::f64::consts::PI)).unwrap();
+    fw.add_parameter("objects/params", &Parameter::bool("p_bool", true))
+        .unwrap();
+    fw.add_parameter("objects/params", &Parameter::i32("p_int", -42))
+        .unwrap();
+    fw.add_parameter(
+        "objects/params",
+        &Parameter::i64("p_i64", 1_234_567_890_123),
+    )
+    .unwrap();
+    fw.add_parameter("objects/params", &Parameter::f32("p_f32", 3.5))
+        .unwrap();
+    fw.add_parameter(
+        "objects/params",
+        &Parameter::f64("p_f64", std::f64::consts::PI),
+    )
+    .unwrap();
 
     // ObjStrings (short, empty, >255 bytes, custom unique_id)
-    fw.add_obj_string("objects", "os_short", &ObjString::new("hello world")).unwrap();
-    fw.add_obj_string("objects", "os_uid", &ObjString::with_unique_id("long ".repeat(80), 42)).unwrap();
+    fw.add_obj_string("objects", "os_short", &ObjString::new("hello world"))
+        .unwrap();
+    fw.add_obj_string(
+        "objects",
+        "os_uid",
+        &ObjString::with_unique_id("long ".repeat(80), 42),
+    )
+    .unwrap();
 
     // TEfficiency (1D Bayesian with per-bin priors + 2D frequentist)
-    let ax = Axis::Fixed { bins: 3, min: 0.0, max: 3.0 };
-    let hp = Histogram::new(HistogramClass::TH1D, "hp", "passed", ax.clone()).with_values(&[2.0, 5.0, 8.0]);
-    let ht = Histogram::new(HistogramClass::TH1D, "ht", "total", ax).with_values(&[10.0, 10.0, 10.0]);
+    let ax = Axis::Fixed {
+        bins: 3,
+        min: 0.0,
+        max: 3.0,
+    };
+    let hp = Histogram::new(HistogramClass::TH1D, "hp", "passed", ax.clone())
+        .with_values(&[2.0, 5.0, 8.0]);
+    let ht =
+        Histogram::new(HistogramClass::TH1D, "ht", "total", ax).with_values(&[10.0, 10.0, 10.0]);
     let mut eff = Efficiency::new("eff1d", "Bayesian 1D", hp, ht);
     eff.statistic = EfficiencyStatistic::BayesianUniform;
     eff.confidence_level = 0.95;
@@ -292,9 +489,39 @@ fn multi_basket_streaming_rich_tree_and_new_objects() {
     fw.add_efficiency("objects", &eff).unwrap();
 
     // Histogram, Profile, Graph alongside
-    fw.add_histogram("objects", &Histogram::new(HistogramClass::TH1F, "h1", "h1", Axis::Fixed { bins: 2, min: 0.0, max: 2.0 }).with_values(&[3.0, 7.0])).unwrap();
-    fw.add_profile("objects", &Profile::new("prof", "prof", Axis::Fixed { bins: 2, min: 0.0, max: 2.0 })).unwrap();
-    fw.add_graph("objects", &Graph::new("g", "g", vec![1.0, 2.0], vec![4.0, 9.0])).unwrap();
+    fw.add_histogram(
+        "objects",
+        &Histogram::new(
+            HistogramClass::TH1F,
+            "h1",
+            "h1",
+            Axis::Fixed {
+                bins: 2,
+                min: 0.0,
+                max: 2.0,
+            },
+        )
+        .with_values(&[3.0, 7.0]),
+    )
+    .unwrap();
+    fw.add_profile(
+        "objects",
+        &Profile::new(
+            "prof",
+            "prof",
+            Axis::Fixed {
+                bins: 2,
+                min: 0.0,
+                max: 2.0,
+            },
+        ),
+    )
+    .unwrap();
+    fw.add_graph(
+        "objects",
+        &Graph::new("g", "g", vec![1.0, 2.0], vec![4.0, 9.0]),
+    )
+    .unwrap();
 
     let bytes = fw.finish().unwrap().into_inner();
     maybe_dump("rich_v05.root", &bytes);
@@ -303,14 +530,22 @@ fn multi_basket_streaming_rich_tree_and_new_objects() {
     verify_rich_tree(&rf, "trees/rich", 250, true);
     verify_rich_tree(&rf, "trees/rich_batch", 60, false);
     assert_eq!(rf.tree_at("trees/empty_rich").unwrap().entries, 0);
-    assert!(rf.directory_keys_at("deep/nested/empty").unwrap().is_empty());
+    assert!(rf
+        .directory_keys_at("deep/nested/empty")
+        .unwrap()
+        .is_empty());
 
     let back_eff = rf.efficiency_at("objects/eff1d").unwrap();
     assert_eq!(back_eff.name, "eff1d");
     assert_eq!(back_eff.statistic, EfficiencyStatistic::BayesianUniform);
     assert_eq!(back_eff.confidence_level, 0.95);
     assert_eq!(back_eff.weight, 1.5);
-    assert!(back_eff.is_bayesian && back_eff.posterior_mode && back_eff.shortest_interval && back_eff.uses_bin_prior);
+    assert!(
+        back_eff.is_bayesian
+            && back_eff.posterior_mode
+            && back_eff.shortest_interval
+            && back_eff.uses_bin_prior
+    );
     assert_eq!(back_eff.beta_bin_parameters, eff.beta_bin_parameters);
     assert_eq!(back_eff.passed.contents(), &[0.0, 2.0, 5.0, 8.0, 0.0]);
     assert_eq!(back_eff.total.contents(), &[0.0, 10.0, 10.0, 10.0, 0.0]);
@@ -331,21 +566,57 @@ fn multi_basket_streaming_rich_tree_and_new_objects() {
     }
     let field = |path: &str, name: &str| {
         let s = rf.read_streamed_at(path).unwrap();
-        s.root().members.iter().find(|(k, _)| k.as_str() == name).map(|(_, v)| v.clone())
+        s.root()
+            .members
+            .iter()
+            .find(|(k, _)| k.as_str() == name)
+            .map(|(_, v)| v.clone())
     };
-    assert_eq!(field("objects/params/p_bool", "fVal"), Some(Value::Bool(true)));
+    assert_eq!(
+        field("objects/params/p_bool", "fVal"),
+        Some(Value::Bool(true))
+    );
     assert_eq!(field("objects/params/p_int", "fVal"), Some(Value::Int(-42)));
-    assert_eq!(field("objects/params/p_i64", "fVal"), Some(Value::Int(1_234_567_890_123)));
-    assert_eq!(field("objects/params/p_f32", "fVal"), Some(Value::Float(3.5)));
-    assert_eq!(field("objects/params/p_f64", "fVal"), Some(Value::Float(std::f64::consts::PI)));
-    assert_eq!(field("objects/os_short", "fString"), Some(Value::Str("hello world".into())));
-    assert_eq!(field("objects/os_uid", "fString"), Some(Value::Str("long ".repeat(80))));
+    assert_eq!(
+        field("objects/params/p_i64", "fVal"),
+        Some(Value::Int(1_234_567_890_123))
+    );
+    assert_eq!(
+        field("objects/params/p_f32", "fVal"),
+        Some(Value::Float(3.5))
+    );
+    assert_eq!(
+        field("objects/params/p_f64", "fVal"),
+        Some(Value::Float(std::f64::consts::PI))
+    );
+    assert_eq!(
+        field("objects/os_short", "fString"),
+        Some(Value::Str("hello world".into()))
+    );
+    assert_eq!(
+        field("objects/os_uid", "fString"),
+        Some(Value::Str("long ".repeat(80)))
+    );
 }
 
 #[test]
 fn efficiency_roundtrips_all_six_from_objects_root() {
-    let fixture = RootFile::open(LocalFile::open(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/objects.root")).unwrap()).unwrap();
-    let paths = ["eff/e1", "eff/e1w", "eff/e2", "eff/e2w", "eff/e3", "deep/a/b/e"];
+    let fixture = RootFile::open(
+        LocalFile::open(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/vectors/objects.root"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
+    let paths = [
+        "eff/e1",
+        "eff/e1w",
+        "eff/e2",
+        "eff/e2w",
+        "eff/e3",
+        "deep/a/b/e",
+    ];
     let mut fw = FileWriter::new(Cursor::new(Vec::new()), "eff_copy.root", &fixed_opts()).unwrap();
     for path in paths {
         let orig = fixture.efficiency_at(path).unwrap();
@@ -362,7 +633,11 @@ fn efficiency_roundtrips_all_six_from_objects_root() {
         assert_eq!(format!("{back:?}"), format!("{orig:?}"), "{path}");
         let orig_iv = orig.intervals().unwrap();
         let back_iv = back.intervals().unwrap();
-        assert_eq!(format!("{back_iv:?}"), format!("{orig_iv:?}"), "{path} intervals");
+        assert_eq!(
+            format!("{back_iv:?}"),
+            format!("{orig_iv:?}"),
+            "{path} intervals"
+        );
     }
 }
 
@@ -380,17 +655,56 @@ fn modern_codecs_lz4_zstd_zlib_roundtrip() {
         let mut opts = fixed_opts();
         opts.compression = codec;
         opts.basket_size = 2048;
-        let mut fw = FileWriter::new(Cursor::new(Vec::new()), &format!("codec_{label}.root"), &opts).unwrap();
-        let h = Histogram::new(HistogramClass::TH1D, "h", "compressible", Axis::Fixed { bins: 500, min: 0.0, max: 500.0 })
-            .with_values(&(0..500).map(|i| (i % 7) as f64).collect::<Vec<_>>());
+        let mut fw = FileWriter::new(
+            Cursor::new(Vec::new()),
+            &format!("codec_{label}.root"),
+            &opts,
+        )
+        .unwrap();
+        let h = Histogram::new(
+            HistogramClass::TH1D,
+            "h",
+            "compressible",
+            Axis::Fixed {
+                bins: 500,
+                min: 0.0,
+                max: 500.0,
+            },
+        )
+        .with_values(&(0..500).map(|i| (i % 7) as f64).collect::<Vec<_>>());
         fw.add_histogram("", &h).unwrap();
-        let hp = Histogram::new(HistogramClass::TH1D, "p", "p", Axis::Fixed { bins: 100, min: 0.0, max: 100.0 }).with_values(&vec![5.0; 100]);
-        let ht = Histogram::new(HistogramClass::TH1D, "t", "t", Axis::Fixed { bins: 100, min: 0.0, max: 100.0 }).with_values(&vec![10.0; 100]);
-        fw.add_efficiency("", &Efficiency::new("eff", "eff", hp, ht)).unwrap();
-        fw.add_parameter("", &Parameter::f64("param", 42.5)).unwrap();
-        fw.add_obj_string("", "note", &ObjString::new("abc ".repeat(200))).unwrap();
+        let hp = Histogram::new(
+            HistogramClass::TH1D,
+            "p",
+            "p",
+            Axis::Fixed {
+                bins: 100,
+                min: 0.0,
+                max: 100.0,
+            },
+        )
+        .with_values(&vec![5.0; 100]);
+        let ht = Histogram::new(
+            HistogramClass::TH1D,
+            "t",
+            "t",
+            Axis::Fixed {
+                bins: 100,
+                min: 0.0,
+                max: 100.0,
+            },
+        )
+        .with_values(&vec![10.0; 100]);
+        fw.add_efficiency("", &Efficiency::new("eff", "eff", hp, ht))
+            .unwrap();
+        fw.add_parameter("", &Parameter::f64("param", 42.5))
+            .unwrap();
+        fw.add_obj_string("", "note", &ObjString::new("abc ".repeat(200)))
+            .unwrap();
         {
-            let mut tw = fw.create_tree("data", "rich", "codec test", build_rich_specs()).unwrap();
+            let mut tw = fw
+                .create_tree("data", "rich", "codec test", build_rich_specs())
+                .unwrap();
             tw.fill_batch(&build_rich_batch(0, 400)).unwrap();
             tw.finish().unwrap();
         }
@@ -400,11 +714,18 @@ fn modern_codecs_lz4_zstd_zlib_roundtrip() {
         if label == "none" {
             uncompressed_size = bytes.len();
         } else {
-            assert!(bytes.len() < uncompressed_size / 2, "{label}: {} not shrunk vs {uncompressed_size}", bytes.len());
+            assert!(
+                bytes.len() < uncompressed_size / 2,
+                "{label}: {} not shrunk vs {uncompressed_size}",
+                bytes.len()
+            );
         }
         let rf = open_mem(bytes);
         assert_eq!(rf.header().compress, setting, "{label}");
-        assert_eq!(rf.histogram_at("h").unwrap().values()[..10], [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 0.0, 1.0, 2.0]);
+        assert_eq!(
+            rf.histogram_at("h").unwrap().values()[..10],
+            [0.0, 1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 0.0, 1.0, 2.0]
+        );
         assert_eq!(rf.efficiency_at("eff").unwrap().passed.contents()[1], 5.0);
         verify_rich_tree(&rf, "data/rich", 400, true);
     }
@@ -417,11 +738,42 @@ fn large_64bit_file_low_threshold_and_directory_streaming() {
     opts.large_file_threshold = 400;
     opts.basket_size = 256;
     let mut fw = FileWriter::new(Cursor::new(Vec::new()), "big64_low.root", &opts).unwrap();
-    fw.add_histogram("", &Histogram::new(HistogramClass::TH1D, "before", "before threshold", Axis::Fixed { bins: 2, min: 0.0, max: 2.0 }).with_values(&[1.0, 2.0])).unwrap();
-    fw.add_histogram("sub/nested", &Histogram::new(HistogramClass::TH1D, "after", "after threshold", Axis::Fixed { bins: 3, min: 0.0, max: 3.0 }).with_values(&[10.0, 20.0, 30.0])).unwrap();
-    fw.add_parameter("sub", &Parameter::i64("big_p", 987_654_321)).unwrap();
+    fw.add_histogram(
+        "",
+        &Histogram::new(
+            HistogramClass::TH1D,
+            "before",
+            "before threshold",
+            Axis::Fixed {
+                bins: 2,
+                min: 0.0,
+                max: 2.0,
+            },
+        )
+        .with_values(&[1.0, 2.0]),
+    )
+    .unwrap();
+    fw.add_histogram(
+        "sub/nested",
+        &Histogram::new(
+            HistogramClass::TH1D,
+            "after",
+            "after threshold",
+            Axis::Fixed {
+                bins: 3,
+                min: 0.0,
+                max: 3.0,
+            },
+        )
+        .with_values(&[10.0, 20.0, 30.0]),
+    )
+    .unwrap();
+    fw.add_parameter("sub", &Parameter::i64("big_p", 987_654_321))
+        .unwrap();
     {
-        let mut tw = fw.create_tree("sub", "t", "64-bit tree", build_rich_specs()).unwrap();
+        let mut tw = fw
+            .create_tree("sub", "t", "64-bit tree", build_rich_specs())
+            .unwrap();
         tw.fill_batch(&build_rich_batch(0, 80)).unwrap();
         tw.finish().unwrap();
     }
@@ -429,16 +781,32 @@ fn large_64bit_file_low_threshold_and_directory_streaming() {
     maybe_dump("big64_low.root", &bytes);
 
     let rf = open_mem(bytes);
-    assert!(rf.header().large(), "expected 64-bit header (version >= 1_000_000)");
+    assert!(
+        rf.header().large(),
+        "expected 64-bit header (version >= 1_000_000)"
+    );
     assert_eq!(rf.header().units, 8);
     assert_eq!(rf.header().version, 1_063_804);
     assert_eq!(rf.directory().version, 1005);
-    assert!(rf.key_at("before").unwrap().version == 4, "first object before threshold should be v4");
-    assert!(rf.key_at("sub/nested/after").unwrap().version == 1004, "later object should be v1004");
+    assert!(
+        rf.key_at("before").unwrap().version == 4,
+        "first object before threshold should be v4"
+    );
+    assert!(
+        rf.key_at("sub/nested/after").unwrap().version == 1004,
+        "later object should be v1004"
+    );
     assert_eq!(rf.histogram_at("before").unwrap().values(), [1.0, 2.0]);
-    assert_eq!(rf.histogram_at("sub/nested/after").unwrap().values(), [10.0, 20.0, 30.0]);
+    assert_eq!(
+        rf.histogram_at("sub/nested/after").unwrap().values(),
+        [10.0, 20.0, 30.0]
+    );
     verify_rich_tree(&rf, "sub/t", 80, true);
-    assert!(rf.streamer_infos().unwrap().iter().any(|si| si.class == "TBranchElement"));
+    assert!(rf
+        .streamer_infos()
+        .unwrap()
+        .iter()
+        .any(|si| si.class == "TBranchElement"));
 }
 
 #[test]
@@ -451,7 +819,21 @@ fn large_64bit_sparse_file_past_2gib() {
     let _ = std::fs::remove_file(&path);
     {
         let mut fw = FileWriter::create(&path, &fixed_opts()).unwrap();
-        fw.add_histogram("", &Histogram::new(HistogramClass::TH1D, "before_2g", "before 2 GiB", Axis::Fixed { bins: 2, min: 0.0, max: 2.0 }).with_values(&[11.0, 22.0])).unwrap();
+        fw.add_histogram(
+            "",
+            &Histogram::new(
+                HistogramClass::TH1D,
+                "before_2g",
+                "before 2 GiB",
+                Axis::Fixed {
+                    bins: 2,
+                    min: 0.0,
+                    max: 2.0,
+                },
+            )
+            .with_values(&[11.0, 22.0]),
+        )
+        .unwrap();
         fw.finish().unwrap();
     }
     // Insert 3 valid 750_000_000-byte sparse RBlob records starting at old_seek_free so fEND reaches ~2.25 GiB
@@ -462,7 +844,11 @@ fn large_64bit_sparse_file_past_2gib() {
         let dir = rf.directory().clone();
         drop(rf);
 
-        let mut f = std::fs::OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let mut f = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
         let blob_payload: u64 = 750_000_000;
         let blob_kl: u64 = 42;
         let blob_nbytes: u64 = blob_kl + blob_payload;
@@ -545,11 +931,42 @@ fn large_64bit_sparse_file_past_2gib() {
         let mut opts = fixed_opts();
         opts.basket_size = 256;
         let mut up = FileUpdater::open(&path, &opts).unwrap();
-        up.add_histogram("", &Histogram::new(HistogramClass::TH1D, "after_2g", "after 2.25 GiB", Axis::Fixed { bins: 2, min: 0.0, max: 2.0 }).with_values(&[33.0, 44.0])).unwrap();
-        up.add_histogram("sub64", &Histogram::new(HistogramClass::TH1F, "in_sub64", "sub64 hist", Axis::Fixed { bins: 2, min: 0.0, max: 2.0 }).with_values(&[5.0, 6.0])).unwrap();
-        up.add_parameter("sub64", &Parameter::i64("p64", 42_000_000_000)).unwrap();
+        up.add_histogram(
+            "",
+            &Histogram::new(
+                HistogramClass::TH1D,
+                "after_2g",
+                "after 2.25 GiB",
+                Axis::Fixed {
+                    bins: 2,
+                    min: 0.0,
+                    max: 2.0,
+                },
+            )
+            .with_values(&[33.0, 44.0]),
+        )
+        .unwrap();
+        up.add_histogram(
+            "sub64",
+            &Histogram::new(
+                HistogramClass::TH1F,
+                "in_sub64",
+                "sub64 hist",
+                Axis::Fixed {
+                    bins: 2,
+                    min: 0.0,
+                    max: 2.0,
+                },
+            )
+            .with_values(&[5.0, 6.0]),
+        )
+        .unwrap();
+        up.add_parameter("sub64", &Parameter::i64("p64", 42_000_000_000))
+            .unwrap();
         {
-            let mut tw = up.create_tree("sub64", "tree64", "past 2 GiB", build_rich_specs()).unwrap();
+            let mut tw = up
+                .create_tree("sub64", "tree64", "past 2 GiB", build_rich_specs())
+                .unwrap();
             tw.fill_batch(&build_rich_batch(0, 40)).unwrap();
             tw.finish().unwrap();
         }
@@ -558,13 +975,20 @@ fn large_64bit_sparse_file_past_2gib() {
 
     let rf = RootFile::open(LocalFile::open(&path).unwrap()).unwrap();
     assert!(rf.header().large());
-    assert!(rf.header().end > 2_250_000_000, "fEND = {}", rf.header().end);
+    assert!(
+        rf.header().end > 2_250_000_000,
+        "fEND = {}",
+        rf.header().end
+    );
     assert!(rf.key_at("before_2g").unwrap().seek_key < 100_000);
     assert!(rf.key_at("after_2g").unwrap().seek_key > 2_250_000_000);
     assert!(rf.key_at("sub64/in_sub64").unwrap().seek_key > 2_250_000_000);
     assert_eq!(rf.histogram_at("before_2g").unwrap().values(), [11.0, 22.0]);
     assert_eq!(rf.histogram_at("after_2g").unwrap().values(), [33.0, 44.0]);
-    assert_eq!(rf.histogram_at("sub64/in_sub64").unwrap().values(), [5.0, 6.0]);
+    assert_eq!(
+        rf.histogram_at("sub64/in_sub64").unwrap().values(),
+        [5.0, 6.0]
+    );
     verify_rich_tree(&rf, "sub64/tree64", 40, true);
 
     if let Ok(dir) = std::env::var("HEP_ROOT_V05_DUMP_DIR") {
@@ -580,18 +1004,29 @@ fn large_64bit_sparse_file_past_2gib() {
 #[test]
 fn safe_update_mode_on_root_fixtures_and_hep_root_files() {
     // 1. Update copy of real ROOT 6.38 write_reference.root (uncompressed)
-    let orig_ref = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/write_reference.root")).unwrap();
+    let orig_ref = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/vectors/write_reference.root"
+    ))
+    .unwrap();
     let orig_rf = open_mem(orig_ref.clone());
     let orig_th1f_key = orig_rf.key_at("th1f").unwrap();
-    let orig_th1f_raw = orig_ref[orig_th1f_key.seek_key as usize..orig_th1f_key.seek_key as usize + orig_th1f_key.nbytes as usize].to_vec();
+    let orig_th1f_raw = orig_ref[orig_th1f_key.seek_key as usize
+        ..orig_th1f_key.seek_key as usize + orig_th1f_key.nbytes as usize]
+        .to_vec();
     let orig_total_key = orig_rf.key_at("shapes_fit_b/A/total").unwrap();
-    let orig_total_raw = orig_ref[orig_total_key.seek_key as usize..orig_total_key.seek_key as usize + orig_total_key.nbytes as usize].to_vec();
+    let orig_total_raw = orig_ref[orig_total_key.seek_key as usize
+        ..orig_total_key.seek_key as usize + orig_total_key.nbytes as usize]
+        .to_vec();
 
     // No-op update leaves every single byte untouched!
     {
         let up = FileUpdater::new(Cursor::new(orig_ref.clone()), &fixed_opts()).unwrap();
         let after_noop = up.finish().unwrap().into_inner();
-        assert_eq!(after_noop, orig_ref, "no-op FileUpdater must not mutate any byte");
+        assert_eq!(
+            after_noop, orig_ref,
+            "no-op FileUpdater must not mutate any byte"
+        );
     }
 
     // Real update: cycle bump on "th1f", new object in existing subdir "shapes_fit_b/A", new nested dir,
@@ -601,18 +1036,71 @@ fn safe_update_mode_on_root_fixtures_and_hep_root_files() {
         opts.basket_size = 256;
         let mut up = FileUpdater::new(Cursor::new(orig_ref.clone()), &opts).unwrap();
         // Same name as existing "th1f" -> cycle 2!
-        up.add_histogram("", &Histogram::new(HistogramClass::TH1F, "th1f", "cycle 2", Axis::Fixed { bins: 2, min: 0.0, max: 2.0 }).with_values(&[99.0, 88.0])).unwrap();
+        up.add_histogram(
+            "",
+            &Histogram::new(
+                HistogramClass::TH1F,
+                "th1f",
+                "cycle 2",
+                Axis::Fixed {
+                    bins: 2,
+                    min: 0.0,
+                    max: 2.0,
+                },
+            )
+            .with_values(&[99.0, 88.0]),
+        )
+        .unwrap();
         // Existing nested directory
-        up.add_histogram("shapes_fit_b/A", &Histogram::new(HistogramClass::TH1D, "added_in_A", "added", Axis::Fixed { bins: 2, min: 0.0, max: 2.0 }).with_values(&[7.0, 8.0])).unwrap();
+        up.add_histogram(
+            "shapes_fit_b/A",
+            &Histogram::new(
+                HistogramClass::TH1D,
+                "added_in_A",
+                "added",
+                Axis::Fixed {
+                    bins: 2,
+                    min: 0.0,
+                    max: 2.0,
+                },
+            )
+            .with_values(&[7.0, 8.0]),
+        )
+        .unwrap();
         // Brand-new nested directory + new classes (triggers StreamerInfo merge!)
         up.mkdir("v05/sub").unwrap();
-        let hp = Histogram::new(HistogramClass::TH1D, "p", "p", Axis::Fixed { bins: 2, min: 0.0, max: 2.0 }).with_values(&[1.0, 3.0]);
-        let ht = Histogram::new(HistogramClass::TH1D, "t", "t", Axis::Fixed { bins: 2, min: 0.0, max: 2.0 }).with_values(&[4.0, 5.0]);
-        up.add_efficiency("v05/sub", &Efficiency::new("eff", "added eff", hp, ht)).unwrap();
-        up.add_parameter("v05/sub", &Parameter::f64("scale", 2.5)).unwrap();
-        up.add_obj_string("v05/sub", "tag", &ObjString::new("updated-v05")).unwrap();
+        let hp = Histogram::new(
+            HistogramClass::TH1D,
+            "p",
+            "p",
+            Axis::Fixed {
+                bins: 2,
+                min: 0.0,
+                max: 2.0,
+            },
+        )
+        .with_values(&[1.0, 3.0]);
+        let ht = Histogram::new(
+            HistogramClass::TH1D,
+            "t",
+            "t",
+            Axis::Fixed {
+                bins: 2,
+                min: 0.0,
+                max: 2.0,
+            },
+        )
+        .with_values(&[4.0, 5.0]);
+        up.add_efficiency("v05/sub", &Efficiency::new("eff", "added eff", hp, ht))
+            .unwrap();
+        up.add_parameter("v05/sub", &Parameter::f64("scale", 2.5))
+            .unwrap();
+        up.add_obj_string("v05/sub", "tag", &ObjString::new("updated-v05"))
+            .unwrap();
         {
-            let mut tw = up.create_tree("v05", "rich", "added tree", build_rich_specs()).unwrap();
+            let mut tw = up
+                .create_tree("v05", "rich", "added tree", build_rich_specs())
+                .unwrap();
             tw.fill_batch(&build_rich_batch(0, 50)).unwrap();
             tw.finish().unwrap();
         }
@@ -621,12 +1109,14 @@ fn safe_update_mode_on_root_fixtures_and_hep_root_files() {
 
     // Verify existing untouched object bytes are 100% immutable!
     assert_eq!(
-        &updated_ref[orig_th1f_key.seek_key as usize..orig_th1f_key.seek_key as usize + orig_th1f_key.nbytes as usize],
+        &updated_ref[orig_th1f_key.seek_key as usize
+            ..orig_th1f_key.seek_key as usize + orig_th1f_key.nbytes as usize],
         orig_th1f_raw.as_slice(),
         "existing th1f cycle 1 record must not be modified"
     );
     assert_eq!(
-        &updated_ref[orig_total_key.seek_key as usize..orig_total_key.seek_key as usize + orig_total_key.nbytes as usize],
+        &updated_ref[orig_total_key.seek_key as usize
+            ..orig_total_key.seek_key as usize + orig_total_key.nbytes as usize],
         orig_total_raw.as_slice(),
         "existing shapes_fit_b/A/total record must not be modified"
     );
@@ -634,64 +1124,174 @@ fn safe_update_mode_on_root_fixtures_and_hep_root_files() {
     // Second consecutive update session on the already-updated file -> th1f cycle 3!
     let updated_ref2 = {
         let mut up = FileUpdater::new(Cursor::new(updated_ref), &fixed_opts()).unwrap();
-        up.add_histogram("", &Histogram::new(HistogramClass::TH1F, "th1f", "cycle 3", Axis::Fixed { bins: 2, min: 0.0, max: 2.0 }).with_values(&[123.0, 456.0])).unwrap();
+        up.add_histogram(
+            "",
+            &Histogram::new(
+                HistogramClass::TH1F,
+                "th1f",
+                "cycle 3",
+                Axis::Fixed {
+                    bins: 2,
+                    min: 0.0,
+                    max: 2.0,
+                },
+            )
+            .with_values(&[123.0, 456.0]),
+        )
+        .unwrap();
         up.finish().unwrap().into_inner()
     };
     maybe_dump("updated_write_reference.root", &updated_ref2);
 
     let rf = open_mem(updated_ref2);
-    let cycles: Vec<u16> = rf.keys().iter().filter(|k| k.name == "th1f").map(|k| k.cycle).collect();
+    let cycles: Vec<u16> = rf
+        .keys()
+        .iter()
+        .filter(|k| k.name == "th1f")
+        .map(|k| k.cycle)
+        .collect();
     assert_eq!(cycles, [3, 2, 1]);
     assert_eq!(rf.histogram_at("th1f").unwrap().values(), [123.0, 456.0]);
-    assert_eq!(rf.histogram_at("shapes_fit_b/A/total").unwrap().values(), [1.0, 2.5]);
-    assert_eq!(rf.histogram_at("shapes_fit_b/A/added_in_A").unwrap().values(), [7.0, 8.0]);
-    assert_eq!(rf.efficiency_at("v05/sub/eff").unwrap().passed.contents(), &[0.0, 1.0, 3.0, 0.0]);
+    assert_eq!(
+        rf.histogram_at("shapes_fit_b/A/total").unwrap().values(),
+        [1.0, 2.5]
+    );
+    assert_eq!(
+        rf.histogram_at("shapes_fit_b/A/added_in_A")
+            .unwrap()
+            .values(),
+        [7.0, 8.0]
+    );
+    assert_eq!(
+        rf.efficiency_at("v05/sub/eff").unwrap().passed.contents(),
+        &[0.0, 1.0, 3.0, 0.0]
+    );
     verify_rich_tree(&rf, "v05/rich", 50, true);
     let si = rf.streamer_infos().unwrap();
-    assert!(si.iter().any(|s| s.class == "TEfficiency" && s.version == 2));
-    assert!(si.iter().any(|s| s.class == "TParameter<double>" && s.version == 2));
-    assert!(si.iter().any(|s| s.class == "TBranchElement" && s.version == 10));
+    assert!(si
+        .iter()
+        .any(|s| s.class == "TEfficiency" && s.version == 2));
+    assert!(si
+        .iter()
+        .any(|s| s.class == "TParameter<double>" && s.version == 2));
+    assert!(si
+        .iter()
+        .any(|s| s.class == "TBranchElement" && s.version == 10));
     assert!(si.iter().any(|s| s.class == "TH3L"));
 
     // 2. Update copy of real ROOT 6.38 objects.root (zlib-compressed StreamerInfo & objects)
-    let orig_obj = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/objects.root")).unwrap();
+    let orig_obj = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/vectors/objects.root"
+    ))
+    .unwrap();
     let updated_obj = {
         let mut opts = fixed_opts();
         opts.compression = Compression::Zstd(3);
         let mut up = FileUpdater::new(Cursor::new(orig_obj), &opts).unwrap();
-        up.add_parameter("eff", &Parameter::i32("updated_flag", 7)).unwrap();
-        up.add_histogram("h1", &Histogram::new(HistogramClass::TH1D, "extra", "extra", Axis::Fixed { bins: 2, min: 0.0, max: 2.0 }).with_values(&[5.0, 6.0])).unwrap();
+        up.add_parameter("eff", &Parameter::i32("updated_flag", 7))
+            .unwrap();
+        up.add_histogram(
+            "h1",
+            &Histogram::new(
+                HistogramClass::TH1D,
+                "extra",
+                "extra",
+                Axis::Fixed {
+                    bins: 2,
+                    min: 0.0,
+                    max: 2.0,
+                },
+            )
+            .with_values(&[5.0, 6.0]),
+        )
+        .unwrap();
         up.finish().unwrap().into_inner()
     };
     maybe_dump("updated_objects.root", &updated_obj);
     let rf_obj = open_mem(updated_obj);
-    assert_eq!(rf_obj.histogram_at("h1/extra").unwrap().values(), [5.0, 6.0]);
+    assert_eq!(
+        rf_obj.histogram_at("h1/extra").unwrap().values(),
+        [5.0, 6.0]
+    );
     assert_eq!(rf_obj.efficiency_at("eff/e1").unwrap().name, "e1");
-    assert_eq!(rf_obj.key_at("eff/updated_flag").unwrap().class_name, "TParameter<int>");
+    assert_eq!(
+        rf_obj.key_at("eff/updated_flag").unwrap().class_name,
+        "TParameter<int>"
+    );
 
     // 3. Update copy of codecs-zstd.root (which already has existing GAPs and Zstd compression)
-    let orig_zstd = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/codecs-zstd.root")).unwrap();
+    let orig_zstd = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/vectors/codecs-zstd.root"
+    ))
+    .unwrap();
     let updated_zstd = {
         let mut opts = fixed_opts();
         opts.compression = Compression::Lz4(4);
         let mut up = FileUpdater::new(Cursor::new(orig_zstd), &opts).unwrap();
-        up.add_histogram("", &Histogram::new(HistogramClass::TH1D, "added_lz4", "added", Axis::Fixed { bins: 4, min: 0.0, max: 4.0 }).with_values(&[1.0, 2.0, 3.0, 4.0])).unwrap();
+        up.add_histogram(
+            "",
+            &Histogram::new(
+                HistogramClass::TH1D,
+                "added_lz4",
+                "added",
+                Axis::Fixed {
+                    bins: 4,
+                    min: 0.0,
+                    max: 4.0,
+                },
+            )
+            .with_values(&[1.0, 2.0, 3.0, 4.0]),
+        )
+        .unwrap();
         up.finish().unwrap().into_inner()
     };
     maybe_dump("updated_codecs_zstd.root", &updated_zstd);
     let rf_zstd = open_mem(updated_zstd);
-    assert_eq!(rf_zstd.histogram_at("added_lz4").unwrap().values(), [1.0, 2.0, 3.0, 4.0]);
+    assert_eq!(
+        rf_zstd.histogram_at("added_lz4").unwrap().values(),
+        [1.0, 2.0, 3.0, 4.0]
+    );
 
     // 4. Update upgrading a small 32-bit file to 64-bit via low large_file_threshold!
     let mut small = Directory::new();
-    small.add_histogram(Histogram::new(HistogramClass::TH1D, "h0", "h0", Axis::Fixed { bins: 2, min: 0.0, max: 2.0 }).with_values(&[1.0, 2.0])).unwrap();
+    small
+        .add_histogram(
+            Histogram::new(
+                HistogramClass::TH1D,
+                "h0",
+                "h0",
+                Axis::Fixed {
+                    bins: 2,
+                    min: 0.0,
+                    max: 2.0,
+                },
+            )
+            .with_values(&[1.0, 2.0]),
+        )
+        .unwrap();
     let small_bytes = small.to_bytes("upgrade.root", &fixed_opts()).unwrap();
     assert!(!open_mem(small_bytes.clone()).header().large());
     let upgraded = {
         let mut opts = fixed_opts();
         opts.large_file_threshold = 1000;
         let mut up = FileUpdater::new(Cursor::new(small_bytes), &opts).unwrap();
-        up.add_histogram("dir64", &Histogram::new(HistogramClass::TH1D, "h1", "h1", Axis::Fixed { bins: 2, min: 0.0, max: 2.0 }).with_values(&[3.0, 4.0])).unwrap();
+        up.add_histogram(
+            "dir64",
+            &Histogram::new(
+                HistogramClass::TH1D,
+                "h1",
+                "h1",
+                Axis::Fixed {
+                    bins: 2,
+                    min: 0.0,
+                    max: 2.0,
+                },
+            )
+            .with_values(&[3.0, 4.0]),
+        )
+        .unwrap();
         up.finish().unwrap().into_inner()
     };
     maybe_dump("updated_upgraded64.root", &upgraded);
@@ -704,18 +1304,38 @@ fn safe_update_mode_on_root_fixtures_and_hep_root_files() {
 #[test]
 fn validation_and_corruption_refusal() {
     // Corrupted / truncated files are refused by FileUpdater before mutating anything.
-    assert!(matches!(FileUpdater::new(Cursor::new(b"not a root file".to_vec()), &fixed_opts()), Err(WriteError::Invalid(_))));
+    assert!(matches!(
+        FileUpdater::new(Cursor::new(b"not a root file".to_vec()), &fixed_opts()),
+        Err(WriteError::Invalid(_))
+    ));
     let valid = {
         let mut d = Directory::new();
-        d.add_histogram(Histogram::new(HistogramClass::TH1D, "h", "h", Axis::Fixed { bins: 2, min: 0.0, max: 2.0 })).unwrap();
+        d.add_histogram(Histogram::new(
+            HistogramClass::TH1D,
+            "h",
+            "h",
+            Axis::Fixed {
+                bins: 2,
+                min: 0.0,
+                max: 2.0,
+            },
+        ))
+        .unwrap();
         d.to_bytes("v.root", &fixed_opts()).unwrap()
     };
     let mut truncated = valid.clone();
     truncated.truncate(valid.len() - 10);
     let snapshot = truncated.clone();
     let mut cur = Cursor::new(truncated);
-    assert!(matches!(FileUpdater::new(&mut cur, &fixed_opts()), Err(WriteError::Invalid(_))));
-    assert_eq!(cur.into_inner(), snapshot, "refused file must not be mutated");
+    assert!(matches!(
+        FileUpdater::new(&mut cur, &fixed_opts()),
+        Err(WriteError::Invalid(_))
+    ));
+    assert_eq!(
+        cur.into_inner(),
+        snapshot,
+        "refused file must not be mutated"
+    );
 
     // Cannot overwrite an existing TDirectory with a histogram in FileUpdater
     {
@@ -723,7 +1343,21 @@ fn validation_and_corruption_refusal() {
         d.add_directory("sub", Directory::new()).unwrap();
         let bytes = d.to_bytes("d.root", &fixed_opts()).unwrap();
         let mut up = FileUpdater::new(Cursor::new(bytes), &fixed_opts()).unwrap();
-        let err = up.add_histogram("", &Histogram::new(HistogramClass::TH1D, "sub", "", Axis::Fixed { bins: 1, min: 0.0, max: 1.0 })).unwrap_err();
+        let err = up
+            .add_histogram(
+                "",
+                &Histogram::new(
+                    HistogramClass::TH1D,
+                    "sub",
+                    "",
+                    Axis::Fixed {
+                        bins: 1,
+                        min: 0.0,
+                        max: 1.0,
+                    },
+                ),
+            )
+            .unwrap_err();
         assert!(matches!(err, WriteError::Invalid(_)));
     }
 
@@ -731,7 +1365,18 @@ fn validation_and_corruption_refusal() {
     let mut fw = FileWriter::new(Cursor::new(Vec::new()), "err.root", &fixed_opts()).unwrap();
     // Counter missing
     assert!(matches!(
-        fw.create_tree("", "t1", "", vec![BranchSpec::new("pt", BranchKind::CountedArray { kind: Kind::F32, counter: "n".into() })]),
+        fw.create_tree(
+            "",
+            "t1",
+            "",
+            vec![BranchSpec::new(
+                "pt",
+                BranchKind::CountedArray {
+                    kind: Kind::F32,
+                    counter: "n".into()
+                }
+            )]
+        ),
         Err(WriteError::Invalid(_))
     ));
     // Counter appears AFTER counted branch
@@ -741,7 +1386,13 @@ fn validation_and_corruption_refusal() {
             "t2",
             "",
             vec![
-                BranchSpec::new("pt", BranchKind::CountedArray { kind: Kind::F32, counter: "n".into() }),
+                BranchSpec::new(
+                    "pt",
+                    BranchKind::CountedArray {
+                        kind: Kind::F32,
+                        counter: "n".into()
+                    }
+                ),
                 BranchSpec::new("n", BranchKind::Scalar(Kind::I32)),
             ]
         ),
@@ -755,7 +1406,13 @@ fn validation_and_corruption_refusal() {
             "",
             vec![
                 BranchSpec::new("n", BranchKind::Scalar(Kind::F64)),
-                BranchSpec::new("pt", BranchKind::CountedArray { kind: Kind::F32, counter: "n".into() }),
+                BranchSpec::new(
+                    "pt",
+                    BranchKind::CountedArray {
+                        kind: Kind::F32,
+                        counter: "n".into()
+                    }
+                ),
             ]
         ),
         Err(WriteError::Invalid(_))
@@ -769,48 +1426,114 @@ fn validation_and_corruption_refusal() {
                 "",
                 vec![
                     BranchSpec::new("n", BranchKind::Scalar(Kind::I32)),
-                    BranchSpec::new("pt", BranchKind::CountedArray { kind: Kind::F32, counter: "n".into() }),
+                    BranchSpec::new(
+                        "pt",
+                        BranchKind::CountedArray {
+                            kind: Kind::F32,
+                            counter: "n".into(),
+                        },
+                    ),
                 ],
             )
             .unwrap();
         assert!(matches!(
-            tw.fill_batch(&[Column::I32(vec![1, 2]), Column::counted_f32("n", vec![vec![1.0], vec![2.0]])]),
+            tw.fill_batch(&[
+                Column::I32(vec![1, 2]),
+                Column::counted_f32("n", vec![vec![1.0], vec![2.0]])
+            ]),
             Err(WriteError::Invalid(_))
         ));
         assert!(matches!(
-            tw.fill_batch(&[Column::I32(vec![-1]), Column::counted_f32("n", vec![vec![]])]),
+            tw.fill_batch(&[
+                Column::I32(vec![-1]),
+                Column::counted_f32("n", vec![vec![]])
+            ]),
             Err(WriteError::Invalid(_))
         ));
     }
     // FixedArray len 0
     assert!(matches!(
-        fw.create_tree("", "t5", "", vec![BranchSpec::new("a", BranchKind::FixedArray { kind: Kind::F64, len: 0 })]),
+        fw.create_tree(
+            "",
+            "t5",
+            "",
+            vec![BranchSpec::new(
+                "a",
+                BranchKind::FixedArray {
+                    kind: Kind::F64,
+                    len: 0
+                }
+            )]
+        ),
         Err(WriteError::Invalid(_))
     ));
 
     // Invalid Efficiency (different binning / bad confidence level)
-    let h1 = Histogram::new(HistogramClass::TH1D, "p", "", Axis::Fixed { bins: 2, min: 0.0, max: 2.0 });
-    let h2 = Histogram::new(HistogramClass::TH1D, "t", "", Axis::Fixed { bins: 3, min: 0.0, max: 3.0 });
-    assert!(matches!(fw.add_efficiency("", &Efficiency::new("e_bad_bin", "", h1.clone(), h2)), Err(WriteError::Invalid(_))));
+    let h1 = Histogram::new(
+        HistogramClass::TH1D,
+        "p",
+        "",
+        Axis::Fixed {
+            bins: 2,
+            min: 0.0,
+            max: 2.0,
+        },
+    );
+    let h2 = Histogram::new(
+        HistogramClass::TH1D,
+        "t",
+        "",
+        Axis::Fixed {
+            bins: 3,
+            min: 0.0,
+            max: 3.0,
+        },
+    );
+    assert!(matches!(
+        fw.add_efficiency("", &Efficiency::new("e_bad_bin", "", h1.clone(), h2)),
+        Err(WriteError::Invalid(_))
+    ));
     let mut e_bad_cl = Efficiency::new("e_bad_cl", "", h1.clone(), h1);
     e_bad_cl.confidence_level = 1.0;
-    assert!(matches!(fw.add_efficiency("", &e_bad_cl), Err(WriteError::Invalid(_))));
+    assert!(matches!(
+        fw.add_efficiency("", &e_bad_cl),
+        Err(WriteError::Invalid(_))
+    ));
 
     // Invalid Parameter / ObjString names
-    assert!(matches!(fw.add_parameter("", &Parameter::i32("a/b", 1)), Err(WriteError::Invalid(_))));
-    assert!(matches!(fw.add_obj_string("", "", &ObjString::new("x")), Err(WriteError::Invalid(_))));
+    assert!(matches!(
+        fw.add_parameter("", &Parameter::i32("a/b", 1)),
+        Err(WriteError::Invalid(_))
+    ));
+    assert!(matches!(
+        fw.add_obj_string("", "", &ObjString::new("x")),
+        Err(WriteError::Invalid(_))
+    ));
 }
 
 #[test]
 fn directory_supports_new_objects_custom_basket_size_and_64bit_upgrade() {
     let mut top = Directory::new();
-    let ax = Axis::Fixed { bins: 2, min: 0.0, max: 2.0 };
+    let ax = Axis::Fixed {
+        bins: 2,
+        min: 0.0,
+        max: 2.0,
+    };
     let hp = Histogram::new(HistogramClass::TH1D, "p", "p", ax.clone()).with_values(&[1.0, 2.0]);
     let ht = Histogram::new(HistogramClass::TH1D, "t", "t", ax).with_values(&[4.0, 5.0]);
-    top.add_efficiency(Efficiency::new("eff", "dir eff", hp, ht)).unwrap();
+    top.add_efficiency(Efficiency::new("eff", "dir eff", hp, ht))
+        .unwrap();
     top.add_parameter(Parameter::bool("flag", false)).unwrap();
-    top.add_obj_string("label", ObjString::with_unique_id("via directory", 9)).unwrap();
-    top.add_tree(Tree::new("multi", vec![("x".into(), Column::F64((0..300).map(|i| i as f64).collect()))])).unwrap();
+    top.add_obj_string("label", ObjString::with_unique_id("via directory", 9))
+        .unwrap();
+    top.add_tree(Tree::new(
+        "multi",
+        vec![(
+            "x".into(),
+            Column::F64((0..300).map(|i| i as f64).collect()),
+        )],
+    ))
+    .unwrap();
 
     let mut opts = fixed_opts();
     opts.basket_size = 512;
@@ -820,13 +1543,23 @@ fn directory_supports_new_objects_custom_basket_size_and_64bit_upgrade() {
     let rf = open_mem(bytes);
     assert!(rf.header().large());
     assert_eq!(rf.header().compress, 501);
-    assert_eq!(rf.efficiency_at("eff").unwrap().passed.contents(), &[0.0, 1.0, 2.0, 0.0]);
+    assert_eq!(
+        rf.efficiency_at("eff").unwrap().passed.contents(),
+        &[0.0, 1.0, 2.0, 0.0]
+    );
     assert_eq!(rf.key_at("flag").unwrap().class_name, "TParameter<bool>");
     assert_eq!(rf.key_at("label").unwrap().class_name, "TObjString");
     let tree = rf.tree("multi").unwrap();
-    assert!(tree.branches[0].write_basket > 1, "explicit basket_size splits Directory tree");
+    assert!(
+        tree.branches[0].write_basket > 1,
+        "explicit basket_size splits Directory tree"
+    );
     let x = rf.read_range(&tree.branches[0], 0, 300).unwrap();
-    let got: Vec<f64> = x.bytes.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect();
+    let got: Vec<f64> = x
+        .bytes
+        .chunks_exact(8)
+        .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+        .collect();
     assert_eq!(got, (0..300).map(|i| i as f64).collect::<Vec<_>>());
 }
 
@@ -848,7 +1581,9 @@ fn c1_file_writer_create_validates_upfront_without_truncating_existing() {
     bad_thresh.large_file_threshold = hep_root::write::MAX_FILE_SIZE + 1;
 
     for bad in [bad_time, bad_zstd, bad_lz4, bad_thresh] {
-        let err = FileWriter::create(&path, &bad).err().expect("expected upfront validation error");
+        let err = FileWriter::create(&path, &bad)
+            .err()
+            .expect("expected upfront validation error");
         assert!(matches!(err, WriteError::Invalid(_)));
         assert_eq!(std::fs::read(&path).unwrap(), b"do-not-truncate-me");
     }
@@ -859,9 +1594,12 @@ fn c1_file_writer_create_validates_upfront_without_truncating_existing() {
 #[test]
 fn c5_parameter_preserves_custom_fbits_and_defaults_to_is_const() {
     let custom_bits: u32 = (1 << 20) | (1 << 14);
-    let mut fw = FileWriter::new(Cursor::new(Vec::new()), "param_bits.root", &fixed_opts()).unwrap();
-    fw.add_parameter("", &Parameter::i32("default_p", 11)).unwrap();
-    fw.add_parameter("", &Parameter::f64("custom_p", 2.5).with_bits(custom_bits)).unwrap();
+    let mut fw =
+        FileWriter::new(Cursor::new(Vec::new()), "param_bits.root", &fixed_opts()).unwrap();
+    fw.add_parameter("", &Parameter::i32("default_p", 11))
+        .unwrap();
+    fw.add_parameter("", &Parameter::f64("custom_p", 2.5).with_bits(custom_bits))
+        .unwrap();
     let bytes = fw.finish().unwrap().into_inner();
     let rf = open_mem(bytes);
 
@@ -873,15 +1611,31 @@ fn c5_parameter_preserves_custom_fbits_and_defaults_to_is_const() {
     };
     assert_eq!(read_bits("default_p"), 1 << 21);
     assert_eq!(read_bits("custom_p"), custom_bits);
-    assert_eq!(rf.parameter_at("default_p").unwrap().value.as_i64(), Some(11));
-    assert_eq!(rf.parameter_at("custom_p").unwrap().value.as_f64(), Some(2.5));
+    assert_eq!(
+        rf.parameter_at("default_p").unwrap().value.as_i64(),
+        Some(11)
+    );
+    assert_eq!(
+        rf.parameter_at("custom_p").unwrap().value.as_f64(),
+        Some(2.5)
+    );
 }
 
 #[test]
 fn c8_file_updater_refuses_unclosed_and_corrupt_files_without_mutation() {
     let mut dir = Directory::new();
     dir.add_histogram(
-        Histogram::new(HistogramClass::TH1D, "h", "h", Axis::Fixed { bins: 2, min: 0.0, max: 2.0 }).with_values(&[1.0, 2.0]),
+        Histogram::new(
+            HistogramClass::TH1D,
+            "h",
+            "h",
+            Axis::Fixed {
+                bins: 2,
+                min: 0.0,
+                max: 2.0,
+            },
+        )
+        .with_values(&[1.0, 2.0]),
     )
     .unwrap();
     let valid = dir.to_bytes("closed.root", &fixed_opts()).unwrap();
@@ -892,9 +1646,18 @@ fn c8_file_updater_refuses_unclosed_and_corrupt_files_without_mutation() {
     let check_refused = |label: &str, bytes: Vec<u8>| {
         let snapshot = bytes.clone();
         let mut cur = Cursor::new(bytes);
-        let err = FileUpdater::new(&mut cur, &fixed_opts()).err().unwrap_or_else(|| panic!("{label}: expected Err"));
-        assert!(matches!(err, WriteError::Invalid(_)), "{label}: unexpected error {err:?}");
-        assert_eq!(cur.into_inner(), snapshot, "{label}: refused file must not be mutated");
+        let err = FileUpdater::new(&mut cur, &fixed_opts())
+            .err()
+            .unwrap_or_else(|| panic!("{label}: expected Err"));
+        assert!(
+            matches!(err, WriteError::Invalid(_)),
+            "{label}: unexpected error {err:?}"
+        );
+        assert_eq!(
+            cur.into_inner(),
+            snapshot,
+            "{label}: refused file must not be mutated"
+        );
     };
 
     // 1. Trailing bytes past fEND (file_len != fEND, e.g., unclosed/crashed append)
@@ -915,7 +1678,10 @@ fn c8_file_updater_refuses_unclosed_and_corrupt_files_without_mutation() {
     // 4. Mismatched fSeekInfo / fNbytesInfo (small header: fSeekInfo at 37..41, fNbytesInfo at 41..45)
     let mut mismatch_info_seek = valid.clone();
     mismatch_info_seek[37..41].copy_from_slice(&0i32.to_be_bytes());
-    check_refused("zero fSeekInfo with nonzero fNbytesInfo", mismatch_info_seek);
+    check_refused(
+        "zero fSeekInfo with nonzero fNbytesInfo",
+        mismatch_info_seek,
+    );
 
     let mut mismatch_info_len = valid.clone();
     mismatch_info_len[41..45].copy_from_slice(&0i32.to_be_bytes());
@@ -924,11 +1690,17 @@ fn c8_file_updater_refuses_unclosed_and_corrupt_files_without_mutation() {
     // 5. Mismatched top TDirectory seek_keys / nbytes_keys (v5: nbytes_keys at +10..+14, seek_keys at +26..+30)
     let mut mismatch_dir_seek = valid.clone();
     mismatch_dir_seek[top_dir_off + 26..top_dir_off + 30].copy_from_slice(&0i32.to_be_bytes());
-    check_refused("zero top seek_keys with nonzero nbytes_keys", mismatch_dir_seek);
+    check_refused(
+        "zero top seek_keys with nonzero nbytes_keys",
+        mismatch_dir_seek,
+    );
 
     let mut mismatch_dir_len = valid.clone();
     mismatch_dir_len[top_dir_off + 10..top_dir_off + 14].copy_from_slice(&0i32.to_be_bytes());
-    check_refused("nonzero top seek_keys with zero nbytes_keys", mismatch_dir_len);
+    check_refused(
+        "nonzero top seek_keys with zero nbytes_keys",
+        mismatch_dir_len,
+    );
 
     // 6. Negative / zero fVersion (offset 4..8)
     let mut neg_ver = valid.clone();
@@ -946,12 +1718,32 @@ fn c8_file_updater_crash_injection_every_write_and_phase_bytes_stays_readable() 
 
     let mut dir = Directory::new();
     dir.add_histogram(
-        Histogram::new(HistogramClass::TH1D, "h0", "cycle 1", Axis::Fixed { bins: 2, min: 0.0, max: 2.0 }).with_values(&[1.0, 2.0]),
+        Histogram::new(
+            HistogramClass::TH1D,
+            "h0",
+            "cycle 1",
+            Axis::Fixed {
+                bins: 2,
+                min: 0.0,
+                max: 2.0,
+            },
+        )
+        .with_values(&[1.0, 2.0]),
     )
     .unwrap();
     let sub = dir.add_directory("sub", Directory::new()).unwrap();
     sub.add_histogram(
-        Histogram::new(HistogramClass::TH1F, "h_sub", "sub hist", Axis::Fixed { bins: 2, min: 0.0, max: 2.0 }).with_values(&[10.0, 20.0]),
+        Histogram::new(
+            HistogramClass::TH1F,
+            "h_sub",
+            "sub hist",
+            Axis::Fixed {
+                bins: 2,
+                min: 0.0,
+                max: 2.0,
+            },
+        )
+        .with_values(&[10.0, 20.0]),
     )
     .unwrap();
     let base_bytes = dir.to_bytes("crash_test.root", &fixed_opts()).unwrap();
@@ -966,8 +1758,19 @@ fn c8_file_updater_crash_injection_every_write_and_phase_bytes_stays_readable() 
         write_log: Vec<(u64, usize)>,
     }
     impl CrashIo {
-        fn new(bytes: Vec<u8>, fail_on_write: Option<usize>, fail_after_bytes: Option<usize>) -> Self {
-            CrashIo { inner: Cursor::new(bytes), writes_seen: 0, fail_on_write, bytes_written: 0, fail_after_bytes, write_log: Vec::new() }
+        fn new(
+            bytes: Vec<u8>,
+            fail_on_write: Option<usize>,
+            fail_after_bytes: Option<usize>,
+        ) -> Self {
+            CrashIo {
+                inner: Cursor::new(bytes),
+                writes_seen: 0,
+                fail_on_write,
+                bytes_written: 0,
+                fail_after_bytes,
+                write_log: Vec::new(),
+            }
         }
     }
     impl Read for CrashIo {
@@ -1013,11 +1816,31 @@ fn c8_file_updater_crash_injection_every_write_and_phase_bytes_stays_readable() 
         let mut up = FileUpdater::new(&mut *io, &fixed_opts())?;
         up.add_histogram(
             "",
-            &Histogram::new(HistogramClass::TH1D, "h0", "cycle 2", Axis::Fixed { bins: 2, min: 0.0, max: 2.0 }).with_values(&[99.0, 88.0]),
+            &Histogram::new(
+                HistogramClass::TH1D,
+                "h0",
+                "cycle 2",
+                Axis::Fixed {
+                    bins: 2,
+                    min: 0.0,
+                    max: 2.0,
+                },
+            )
+            .with_values(&[99.0, 88.0]),
         )?;
         up.add_histogram(
             "sub",
-            &Histogram::new(HistogramClass::TH1D, "h_sub2", "added in sub", Axis::Fixed { bins: 2, min: 0.0, max: 2.0 }).with_values(&[30.0, 40.0]),
+            &Histogram::new(
+                HistogramClass::TH1D,
+                "h_sub2",
+                "added in sub",
+                Axis::Fixed {
+                    bins: 2,
+                    min: 0.0,
+                    max: 2.0,
+                },
+            )
+            .with_values(&[30.0, 40.0]),
         )?;
         up.add_parameter("fresh", &Parameter::i32("flag", 42))?;
         let _ = up.finish()?;
@@ -1046,21 +1869,38 @@ fn c8_file_updater_crash_injection_every_write_and_phase_bytes_stays_readable() 
             after_header_byte = acc;
         }
     }
-    assert!(first_patch_byte > 0 && after_header_byte > first_patch_byte && after_header_byte < total_bytes);
+    assert!(
+        first_patch_byte > 0
+            && after_header_byte > first_patch_byte
+            && after_header_byte < total_bytes
+    );
 
     let assert_valid_snapshot = |label: &str, snapshot: Vec<u8>| {
-        let rf = RootFile::open(MemorySource(snapshot)).unwrap_or_else(|e| panic!("{label}: RootFile::open failed: {e}"));
-        let h0 = rf.histogram_at("h0").unwrap_or_else(|e| panic!("{label}: h0 unreadable: {e}"));
+        let rf = RootFile::open(MemorySource(snapshot))
+            .unwrap_or_else(|e| panic!("{label}: RootFile::open failed: {e}"));
+        let h0 = rf
+            .histogram_at("h0")
+            .unwrap_or_else(|e| panic!("{label}: h0 unreadable: {e}"));
         assert!(
             h0.values() == [1.0, 2.0] || h0.values() == [99.0, 88.0],
             "{label}: unexpected h0 values {:?}",
             h0.values()
         );
-        let h_sub = rf.histogram_at("sub/h_sub").unwrap_or_else(|e| panic!("{label}: sub/h_sub unreadable: {e}"));
+        let h_sub = rf
+            .histogram_at("sub/h_sub")
+            .unwrap_or_else(|e| panic!("{label}: sub/h_sub unreadable: {e}"));
         assert_eq!(h_sub.values(), [10.0, 20.0], "{label}");
         if h0.values() == [99.0, 88.0] {
-            assert_eq!(rf.histogram_at("sub/h_sub2").unwrap().values(), [30.0, 40.0], "{label}");
-            assert_eq!(rf.parameter_at("fresh/flag").unwrap().value.as_i64(), Some(42), "{label}");
+            assert_eq!(
+                rf.histogram_at("sub/h_sub2").unwrap().values(),
+                [30.0, 40.0],
+                "{label}"
+            );
+            assert_eq!(
+                rf.parameter_at("fresh/flag").unwrap().value.as_i64(),
+                Some(42),
+                "{label}"
+            );
         }
     };
 
@@ -1082,11 +1922,31 @@ fn c8_file_updater_crash_injection_every_write_and_phase_bytes_stays_readable() 
         let mut up = FileUpdater::new(&mut *io, &fixed_opts())?;
         up.add_histogram(
             "",
-            &Histogram::new(HistogramClass::TH1D, "h0", "cycle 2", Axis::Fixed { bins: 2, min: 0.0, max: 2.0 }).with_values(&[99.0, 88.0]),
+            &Histogram::new(
+                HistogramClass::TH1D,
+                "h0",
+                "cycle 2",
+                Axis::Fixed {
+                    bins: 2,
+                    min: 0.0,
+                    max: 2.0,
+                },
+            )
+            .with_values(&[99.0, 88.0]),
         )?;
         up.add_histogram(
             "sub",
-            &Histogram::new(HistogramClass::TH1D, "h_sub2", "added in sub", Axis::Fixed { bins: 2, min: 0.0, max: 2.0 }).with_values(&[30.0, 40.0]),
+            &Histogram::new(
+                HistogramClass::TH1D,
+                "h_sub2",
+                "added in sub",
+                Axis::Fixed {
+                    bins: 2,
+                    min: 0.0,
+                    max: 2.0,
+                },
+            )
+            .with_values(&[30.0, 40.0]),
         )?;
         let _ = up.finish()?;
         Ok(())
@@ -1108,7 +1968,11 @@ fn c8_file_updater_crash_injection_every_write_and_phase_bytes_stays_readable() 
             after_header_byte2 = acc2;
         }
     }
-    assert!(first_patch_byte2 > 0 && after_header_byte2 > first_patch_byte2 && after_header_byte2 < total_bytes2);
+    assert!(
+        first_patch_byte2 > 0
+            && after_header_byte2 > first_patch_byte2
+            && after_header_byte2 < total_bytes2
+    );
 
     for n in 0..=first_patch_byte2 {
         let mut io = CrashIo::new(base_bytes.clone(), None, Some(n));
@@ -1130,7 +1994,10 @@ fn c8_file_updater_crash_injection_every_write_and_phase_bytes_stays_readable() 
             .unwrap_or_else(|e| panic!("Phase 3 fail_after_byte={n}: {e}"));
         assert_eq!(rf.histogram_at("h0").unwrap().values(), [99.0, 88.0]);
         assert_eq!(rf.histogram_at("sub/h_sub").unwrap().values(), [10.0, 20.0]);
-        assert_eq!(rf.histogram_at("sub/h_sub2").unwrap().values(), [30.0, 40.0]);
+        assert_eq!(
+            rf.histogram_at("sub/h_sub2").unwrap().values(),
+            [30.0, 40.0]
+        );
     }
 }
 
@@ -1140,21 +2007,29 @@ fn c9_large_file_threshold_above_max_file_size_is_refused_everywhere() {
     bad_opts.large_file_threshold = hep_root::write::MAX_FILE_SIZE + 1;
 
     let d = Directory::new();
-    assert!(matches!(d.to_bytes("bad.root", &bad_opts), Err(WriteError::Invalid(_))));
+    assert!(matches!(
+        d.to_bytes("bad.root", &bad_opts),
+        Err(WriteError::Invalid(_))
+    ));
     assert!(matches!(
         FileWriter::new(Cursor::new(Vec::new()), "bad.root", &bad_opts),
         Err(WriteError::Invalid(_))
     ));
 
     let valid = d.to_bytes("ok.root", &fixed_opts()).unwrap();
-    assert!(matches!(FileUpdater::new(Cursor::new(valid), &bad_opts), Err(WriteError::Invalid(_))));
+    assert!(matches!(
+        FileUpdater::new(Cursor::new(valid), &bad_opts),
+        Err(WriteError::Invalid(_))
+    ));
 }
 
 #[test]
 fn r1b_file_updater_rejects_hostile_streamer_info_counts_without_oom() {
     // Build a valid minimal ROOT file, then replace its StreamerInfo record with a hostile uncompressed TList
     // claiming an = i32::MAX inside TObjArray (and a second variant claiming rn = i32::MAX in listOfRules).
-    let valid = Directory::new().to_bytes("hostile_si.root", &fixed_opts()).unwrap();
+    let valid = Directory::new()
+        .to_bytes("hostile_si.root", &fixed_opts())
+        .unwrap();
 
     let patch_streamer_info = |base: &[u8], bad_si_obj: &[u8]| -> Vec<u8> {
         let rf = open_mem(base.to_vec());
@@ -1239,7 +2114,10 @@ fn r1b_file_updater_rejects_hostile_streamer_info_counts_without_oom() {
     list_body.extend_from_slice(&si_obj);
     list_body.push(0); // option
     let evil_an = patch_streamer_info(&valid, &build_versioned(5, &list_body));
-    assert!(matches!(FileUpdater::new(Cursor::new(evil_an), &fixed_opts()), Err(WriteError::Invalid(_))));
+    assert!(matches!(
+        FileUpdater::new(Cursor::new(evil_an), &fixed_opts()),
+        Err(WriteError::Invalid(_))
+    ));
 
     // Variant 2: listOfRules TList with rn = i32::MAX
     let mut rl_body = Vec::new();
@@ -1256,7 +2134,10 @@ fn r1b_file_updater_rejects_hostile_streamer_info_counts_without_oom() {
     list_body2.extend_from_slice(&rl_obj);
     list_body2.push(0);
     let evil_rn = patch_streamer_info(&valid, &build_versioned(5, &list_body2));
-    assert!(matches!(FileUpdater::new(Cursor::new(evil_rn), &fixed_opts()), Err(WriteError::Invalid(_))));
+    assert!(matches!(
+        FileUpdater::new(Cursor::new(evil_rn), &fixed_opts()),
+        Err(WriteError::Invalid(_))
+    ));
 }
 
 #[test]
@@ -1288,7 +2169,11 @@ fn r13_tree_writer_poisoned_on_mid_batch_io_failure_and_validates_upfront() {
     // 1. Mid-batch I/O failure on branch 1 (after branch 0 flushed) poisons the TreeWriter.
     let mut opts = fixed_opts();
     opts.basket_size = 64;
-    let sink = FailAfterBytes { inner: Cursor::new(Vec::new()), written: 0, limit: 350 };
+    let sink = FailAfterBytes {
+        inner: Cursor::new(Vec::new()),
+        written: 0,
+        limit: 350,
+    };
     let mut fw = FileWriter::new(sink, "poison.root", &opts).unwrap();
     let specs = vec![
         BranchSpec::new("a", BranchKind::Scalar(Kind::F64)),
@@ -1299,25 +2184,46 @@ fn r13_tree_writer_poisoned_on_mid_batch_io_failure_and_validates_upfront() {
     // First branch flushes (~200 B total with header), second branch exceeds 350 B limit -> Io error!
     assert!(matches!(tw.fill_batch(&batch), Err(WriteError::Io(_))));
     // Subsequent fill_batch and finish MUST return Invalid("...poisoned..."), never writing a misaligned TTree.
-    let err2 = tw.fill_batch(&[Column::F64(vec![3.0]), Column::F64(vec![4.0])]).unwrap_err();
-    assert!(matches!(err2, WriteError::Invalid(ref m) if m.contains("poisoned")), "{err2:?}");
+    let err2 = tw
+        .fill_batch(&[Column::F64(vec![3.0]), Column::F64(vec![4.0])])
+        .unwrap_err();
+    assert!(
+        matches!(err2, WriteError::Invalid(ref m) if m.contains("poisoned")),
+        "{err2:?}"
+    );
     let err3 = tw.finish().unwrap_err();
-    assert!(matches!(err3, WriteError::Invalid(ref m) if m.contains("poisoned")), "{err3:?}");
+    assert!(
+        matches!(err3, WriteError::Invalid(ref m) if m.contains("poisoned")),
+        "{err3:?}"
+    );
 
     // 2. Upfront validation failure does NOT mutate branch state or poison the writer.
     let mut fw2 = FileWriter::new(Cursor::new(Vec::new()), "upfront.root", &opts).unwrap();
     let specs2 = vec![
         BranchSpec::new("n", BranchKind::Scalar(Kind::I32)),
-        BranchSpec::new("x", BranchKind::CountedArray { kind: Kind::F32, counter: "n".into() }),
+        BranchSpec::new(
+            "x",
+            BranchKind::CountedArray {
+                kind: Kind::F32,
+                counter: "n".into(),
+            },
+        ),
     ];
     let mut tw2 = fw2.create_tree("", "t", "t", specs2).unwrap();
     // Fails upfront validation (mismatched count on branch 1) before mutating branch 0.
     assert!(matches!(
-        tw2.fill_batch(&[Column::I32(vec![1, 2]), Column::counted_f32("n", vec![vec![1.0], vec![2.0]])]),
+        tw2.fill_batch(&[
+            Column::I32(vec![1, 2]),
+            Column::counted_f32("n", vec![vec![1.0], vec![2.0]])
+        ]),
         Err(WriteError::Invalid(_))
     ));
     // Writer is still clean and accepts a valid batch!
-    tw2.fill_batch(&[Column::I32(vec![2, 1]), Column::counted_f32("n", vec![vec![1.5, 2.5], vec![3.5]])]).unwrap();
+    tw2.fill_batch(&[
+        Column::I32(vec![2, 1]),
+        Column::counted_f32("n", vec![vec![1.5, 2.5], vec![3.5]]),
+    ])
+    .unwrap();
     tw2.finish().unwrap();
     let rf = open_mem(fw2.finish().unwrap().into_inner());
     let tr = rf.tree("t").unwrap();
@@ -1333,21 +2239,65 @@ fn w1_counted_array_supports_all_integer_counter_kinds_including_uint() {
     let mut fw = FileWriter::new(Cursor::new(Vec::new()), "counters.root", &fixed_opts()).unwrap();
     let specs = vec![
         BranchSpec::new("n_i8", BranchKind::Scalar(Kind::I8)),
-        BranchSpec::new("a_i8", BranchKind::CountedArray { kind: Kind::F32, counter: "n_i8".into() }),
+        BranchSpec::new(
+            "a_i8",
+            BranchKind::CountedArray {
+                kind: Kind::F32,
+                counter: "n_i8".into(),
+            },
+        ),
         BranchSpec::new("n_u8", BranchKind::Scalar(Kind::U8)),
-        BranchSpec::new("a_u8", BranchKind::CountedArray { kind: Kind::I32, counter: "n_u8".into() }),
+        BranchSpec::new(
+            "a_u8",
+            BranchKind::CountedArray {
+                kind: Kind::I32,
+                counter: "n_u8".into(),
+            },
+        ),
         BranchSpec::new("n_i16", BranchKind::Scalar(Kind::I16)),
-        BranchSpec::new("a_i16", BranchKind::CountedArray { kind: Kind::F64, counter: "n_i16".into() }),
+        BranchSpec::new(
+            "a_i16",
+            BranchKind::CountedArray {
+                kind: Kind::F64,
+                counter: "n_i16".into(),
+            },
+        ),
         BranchSpec::new("n_u16", BranchKind::Scalar(Kind::U16)),
-        BranchSpec::new("a_u16", BranchKind::CountedArray { kind: Kind::F32, counter: "n_u16".into() }),
+        BranchSpec::new(
+            "a_u16",
+            BranchKind::CountedArray {
+                kind: Kind::F32,
+                counter: "n_u16".into(),
+            },
+        ),
         BranchSpec::new("nJet", BranchKind::Scalar(Kind::U32)),
-        BranchSpec::new("Jet_pt", BranchKind::CountedArray { kind: Kind::F32, counter: "nJet".into() }),
+        BranchSpec::new(
+            "Jet_pt",
+            BranchKind::CountedArray {
+                kind: Kind::F32,
+                counter: "nJet".into(),
+            },
+        ),
         BranchSpec::new("n_i64", BranchKind::Scalar(Kind::I64)),
-        BranchSpec::new("a_i64", BranchKind::CountedArray { kind: Kind::F64, counter: "n_i64".into() }),
+        BranchSpec::new(
+            "a_i64",
+            BranchKind::CountedArray {
+                kind: Kind::F64,
+                counter: "n_i64".into(),
+            },
+        ),
         BranchSpec::new("n_u64", BranchKind::Scalar(Kind::U64)),
-        BranchSpec::new("a_u64", BranchKind::CountedArray { kind: Kind::I32, counter: "n_u64".into() }),
+        BranchSpec::new(
+            "a_u64",
+            BranchKind::CountedArray {
+                kind: Kind::I32,
+                counter: "n_u64".into(),
+            },
+        ),
     ];
-    let mut tw = fw.create_tree("", "events", "NanoAOD-style uint counters", specs).unwrap();
+    let mut tw = fw
+        .create_tree("", "events", "NanoAOD-style uint counters", specs)
+        .unwrap();
     tw.fill_batch(&[
         Column::I8(vec![0, 2, 1]),
         Column::counted_f32("n_i8", vec![vec![], vec![1.0, 2.0], vec![3.0]]),
@@ -1358,7 +2308,10 @@ fn w1_counted_array_supports_all_integer_counter_kinds_including_uint() {
         Column::U16(vec![1, 2, 1]),
         Column::counted_f32("n_u16", vec![vec![4.0], vec![5.0, 6.0], vec![7.0]]),
         Column::U32(vec![3, 0, 2]),
-        Column::counted_f32("nJet", vec![vec![25.0, 40.0, 60.0], vec![], vec![15.0, 30.0]]),
+        Column::counted_f32(
+            "nJet",
+            vec![vec![25.0, 40.0, 60.0], vec![], vec![15.0, 30.0]],
+        ),
         Column::I64(vec![1, 1, 2]),
         Column::counted_f64("n_i64", vec![vec![9.0], vec![8.0], vec![7.0, 6.0]]),
         Column::U64(vec![0, 3, 1]),
@@ -1375,7 +2328,13 @@ fn w1_counted_array_supports_all_integer_counter_kinds_including_uint() {
             "",
             vec![
                 BranchSpec::new("b", BranchKind::Scalar(Kind::Bool)),
-                BranchSpec::new("v", BranchKind::CountedArray { kind: Kind::F32, counter: "b".into() }),
+                BranchSpec::new(
+                    "v",
+                    BranchKind::CountedArray {
+                        kind: Kind::F32,
+                        counter: "b".into()
+                    }
+                ),
             ]
         ),
         Err(WriteError::Invalid(_))
@@ -1398,15 +2357,24 @@ fn w1_counted_array_supports_all_integer_counter_kinds_including_uint() {
         "nano",
         vec![
             ("nJet".into(), Column::U32(vec![2, 1])),
-            ("Jet_pt".into(), Column::counted_f32("nJet", vec![vec![50.0, 30.0], vec![80.0]])),
+            (
+                "Jet_pt".into(),
+                Column::counted_f32("nJet", vec![vec![50.0, 30.0], vec![80.0]]),
+            ),
         ],
     ))
     .unwrap();
     let rf_dir = open_mem(dir.to_bytes("nano.root", &fixed_opts()).unwrap());
     let t_dir = rf_dir.tree("nano").unwrap();
-    let jp_dir = rf_dir.read_range(t_dir.branch("Jet_pt").unwrap(), 0, 2).unwrap();
+    let jp_dir = rf_dir
+        .read_range(t_dir.branch("Jet_pt").unwrap(), 0, 2)
+        .unwrap();
     assert_eq!(jp_dir.counts, Some(vec![2, 1]));
-    let got_dir: Vec<f32> = jp_dir.bytes.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+    let got_dir: Vec<f32> = jp_dir
+        .bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
     assert_eq!(got_dir, [50.0, 30.0, 80.0]);
 
     let bytes = fw.finish().unwrap().into_inner();
@@ -1416,11 +2384,19 @@ fn w1_counted_array_supports_all_integer_counter_kinds_including_uint() {
     assert_eq!(tree.entries, 3);
     let jp = rf.read_range(tree.branch("Jet_pt").unwrap(), 0, 3).unwrap();
     assert_eq!(jp.counts, Some(vec![3, 0, 2]));
-    let got_jp: Vec<f32> = jp.bytes.chunks_exact(4).map(|c| f32::from_le_bytes(c.try_into().unwrap())).collect();
+    let got_jp: Vec<f32> = jp
+        .bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
     assert_eq!(got_jp, [25.0, 40.0, 60.0, 15.0, 30.0]);
     let u64_arr = rf.read_range(tree.branch("a_u64").unwrap(), 0, 3).unwrap();
     assert_eq!(u64_arr.counts, Some(vec![0, 3, 1]));
-    let got_u64: Vec<i32> = u64_arr.bytes.chunks_exact(4).map(|c| i32::from_le_bytes(c.try_into().unwrap())).collect();
+    let got_u64: Vec<i32> = u64_arr
+        .bytes
+        .chunks_exact(4)
+        .map(|c| i32::from_le_bytes(c.try_into().unwrap()))
+        .collect();
     assert_eq!(got_u64, [-1, -2, -3, 42]);
 }
 
@@ -1428,7 +2404,11 @@ fn w1_counted_array_supports_all_integer_counter_kinds_including_uint() {
 fn w8_repeated_updates_reuse_preexisting_free_space_and_scale_linearly() {
     // 1. Start from write_reference.root, trigger StreamerInfo rewrite in session 1 (freeing the old ~7 KB
     //    StreamerInfo record as a pre-existing free gap for session 2+).
-    let orig = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/write_reference.root")).unwrap();
+    let orig = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/vectors/write_reference.root"
+    ))
+    .unwrap();
     let after_s1 = {
         let mut up = FileUpdater::new(Cursor::new(orig), &fixed_opts()).unwrap();
         up.add_parameter("", &Parameter::i32("p0", 0)).unwrap();
@@ -1443,7 +2423,8 @@ fn w8_repeated_updates_reuse_preexisting_free_space_and_scale_linearly() {
     for i in 1..=15 {
         let prev_len = buf.len();
         let mut up = FileUpdater::new(Cursor::new(buf), &fixed_opts()).unwrap();
-        up.add_parameter("", &Parameter::i32(format!("p{i}"), i)).unwrap();
+        up.add_parameter("", &Parameter::i32(format!("p{i}"), i))
+            .unwrap();
         buf = up.finish().unwrap().into_inner();
         if buf.len() == prev_len {
             reused_without_growth += 1;
@@ -1459,20 +2440,29 @@ fn w8_repeated_updates_reuse_preexisting_free_space_and_scale_linearly() {
     maybe_dump("w8_reused_updates.root", &buf);
     let rf = open_mem(buf);
     for i in 0..=15 {
-        assert_eq!(rf.parameter_at(&format!("p{i}")).unwrap().value.as_i64(), Some(i as i64));
+        assert_eq!(
+            rf.parameter_at(&format!("p{i}")).unwrap().value.as_i64(),
+            Some(i as i64)
+        );
     }
     assert_eq!(rf.histogram_at("th1f").unwrap().values(), [1.0, 2.5]);
 
     // 2. O(1) next_cycle / bulk insert into FileUpdater: adding 2,000 unique parameters completes fast.
-    let base = Directory::new().to_bytes("bulk_update.root", &fixed_opts()).unwrap();
+    let base = Directory::new()
+        .to_bytes("bulk_update.root", &fixed_opts())
+        .unwrap();
     let mut up = FileUpdater::new(Cursor::new(base), &fixed_opts()).unwrap();
     for i in 0..2_000 {
-        up.add_parameter("", &Parameter::i32(format!("k{i}"), i)).unwrap();
+        up.add_parameter("", &Parameter::i32(format!("k{i}"), i))
+            .unwrap();
     }
     let bulk_bytes = up.finish().unwrap().into_inner();
     let rf_bulk = open_mem(bulk_bytes);
     assert_eq!(rf_bulk.keys().len(), 2_000);
-    assert_eq!(rf_bulk.parameter_at("k1999").unwrap().value.as_i64(), Some(1999));
+    assert_eq!(
+        rf_bulk.parameter_at("k1999").unwrap().value.as_i64(),
+        Some(1999)
+    );
 }
 
 #[test]
@@ -1483,7 +2473,11 @@ fn p6_parallel_tree_compression_is_byte_identical_across_threads_and_codecs() {
     let batch1 = build_rich_batch(0, 900);
     let batch2 = build_rich_batch(900, 700);
 
-    for codec in [Compression::Zlib(1), Compression::Lz4(1), Compression::Zstd(1)] {
+    for codec in [
+        Compression::Zlib(1),
+        Compression::Lz4(1),
+        Compression::Zstd(1),
+    ] {
         for auto_flush in [0i64, 500] {
             let build_bytes = |threads: usize| -> Vec<u8> {
                 let mut opts = fixed_opts()
@@ -1491,9 +2485,12 @@ fn p6_parallel_tree_compression_is_byte_identical_across_threads_and_codecs() {
                     .with_auto_flush(auto_flush);
                 opts.compression = codec;
                 opts.basket_size = 8_000;
-                let mut fw = FileWriter::new(Cursor::new(Vec::new()), "p6_tree.root", &opts).unwrap();
+                let mut fw =
+                    FileWriter::new(Cursor::new(Vec::new()), "p6_tree.root", &opts).unwrap();
                 {
-                    let mut tw = fw.create_tree("data", "events", "parallel tree", build_rich_specs()).unwrap();
+                    let mut tw = fw
+                        .create_tree("data", "events", "parallel tree", build_rich_specs())
+                        .unwrap();
                     tw.fill_batch(&batch1).unwrap();
                     tw.fill_batch(&batch2).unwrap();
                     tw.finish().unwrap();
@@ -1504,8 +2501,14 @@ fn p6_parallel_tree_compression_is_byte_identical_across_threads_and_codecs() {
             let seq = build_bytes(1);
             let par4 = build_bytes(4);
             let par_auto = build_bytes(0);
-            assert_eq!(seq, par4, "codec={codec:?} auto_flush={auto_flush}: threads=1 vs 4 must be byte-identical");
-            assert_eq!(seq, par_auto, "codec={codec:?} auto_flush={auto_flush}: threads=1 vs 0 must be byte-identical");
+            assert_eq!(
+                seq, par4,
+                "codec={codec:?} auto_flush={auto_flush}: threads=1 vs 4 must be byte-identical"
+            );
+            assert_eq!(
+                seq, par_auto,
+                "codec={codec:?} auto_flush={auto_flush}: threads=1 vs 0 must be byte-identical"
+            );
 
             let rf = open_mem(par4);
             verify_rich_tree(&rf, "data/events", 1_600, true);
@@ -1513,14 +2516,20 @@ fn p6_parallel_tree_compression_is_byte_identical_across_threads_and_codecs() {
     }
 
     // Also verify FileUpdater::create_tree produces byte-identical output for threads = 1 vs 4.
-    let base = Directory::new().to_bytes("p6_upd.root", &fixed_opts()).unwrap();
+    let base = Directory::new()
+        .to_bytes("p6_upd.root", &fixed_opts())
+        .unwrap();
     let run_upd = |threads: usize| -> Vec<u8> {
-        let mut opts = fixed_opts().with_compression_threads(threads).with_auto_flush(500);
+        let mut opts = fixed_opts()
+            .with_compression_threads(threads)
+            .with_auto_flush(500);
         opts.compression = Compression::Zlib(1);
         opts.basket_size = 8_000;
         let mut up = FileUpdater::new(Cursor::new(base.clone()), &opts).unwrap();
         {
-            let mut tw = up.create_tree("", "events", "updated parallel tree", build_rich_specs()).unwrap();
+            let mut tw = up
+                .create_tree("", "events", "updated parallel tree", build_rich_specs())
+                .unwrap();
             tw.fill_batch(&batch1).unwrap();
             tw.fill_batch(&batch2).unwrap();
             tw.finish().unwrap();
@@ -1529,14 +2538,19 @@ fn p6_parallel_tree_compression_is_byte_identical_across_threads_and_codecs() {
     };
     let u1 = run_upd(1);
     let u4 = run_upd(4);
-    assert_eq!(u1, u4, "FileUpdater TreeWriter compression_threads=1 vs 4 must be byte-identical");
+    assert_eq!(
+        u1, u4,
+        "FileUpdater TreeWriter compression_threads=1 vs 4 must be byte-identical"
+    );
     verify_rich_tree(&open_mem(u4), "events", 1_600, true);
 }
 
 #[test]
 fn f1_step5_auto_flush_cluster_alignment_and_per_branch_basket_size() {
     // 1. Irregular batches (300 + 400 + 1500 + 1300 = 3500) with auto_flush = 1000 and default 32 KiB baskets.
-    let mut opts = fixed_opts().with_auto_flush(1000).with_compression_threads(4);
+    let mut opts = fixed_opts()
+        .with_auto_flush(1000)
+        .with_compression_threads(4);
     opts.compression = Compression::Zlib(1);
 
     let mut fw = FileWriter::new(Cursor::new(Vec::new()), "auto_flush.root", &opts).unwrap();
@@ -1545,19 +2559,33 @@ fn f1_step5_auto_flush_cluster_alignment_and_per_branch_basket_size() {
             BranchSpec::new("id", BranchKind::Scalar(Kind::I32)),
             BranchSpec::new("pt", BranchKind::Scalar(Kind::F64)),
             BranchSpec::new("nJet", BranchKind::Scalar(Kind::U8)),
-            BranchSpec::new("Jet_pt", BranchKind::CountedArray { kind: Kind::F32, counter: "nJet".into() }),
+            BranchSpec::new(
+                "Jet_pt",
+                BranchKind::CountedArray {
+                    kind: Kind::F32,
+                    counter: "nJet".into(),
+                },
+            ),
             BranchSpec::new("v_i32", BranchKind::Vector(Kind::I32)),
             BranchSpec::new("label", BranchKind::StdString),
         ];
-        let mut tw = fw.create_tree("", "aligned", "aligned clusters", specs).unwrap();
+        let mut tw = fw
+            .create_tree("", "aligned", "aligned clusters", specs)
+            .unwrap();
 
         let make_batch = |start: usize, count: usize| -> Vec<Column> {
             let idx: Vec<usize> = (start..start + count).collect();
             let id: Vec<i32> = idx.iter().map(|&i| i as i32).collect();
             let pt: Vec<f64> = idx.iter().map(|&i| i as f64 * 1.5).collect();
             let njet: Vec<u8> = idx.iter().map(|&i| (i % 4) as u8).collect();
-            let jpt: Vec<Vec<f32>> = idx.iter().map(|&i| (0..(i % 4)).map(|j| (i + j) as f32).collect()).collect();
-            let vi: Vec<Vec<i32>> = idx.iter().map(|&i| (0..(i % 3)).map(|j| (i * 10 + j) as i32).collect()).collect();
+            let jpt: Vec<Vec<f32>> = idx
+                .iter()
+                .map(|&i| (0..(i % 4)).map(|j| (i + j) as f32).collect())
+                .collect();
+            let vi: Vec<Vec<i32>> = idx
+                .iter()
+                .map(|&i| (0..(i % 3)).map(|j| (i * 10 + j) as i32).collect())
+                .collect();
             let lbl: Vec<String> = idx.iter().map(|&i| format!("row_{i}")).collect();
             vec![
                 Column::I32(id),
@@ -1583,8 +2611,13 @@ fn f1_step5_auto_flush_cluster_alignment_and_per_branch_basket_size() {
             BranchSpec::new("heavy", BranchKind::Scalar(Kind::F64)),
             BranchSpec::new("light", BranchKind::Scalar(Kind::I32)),
         ];
-        let mut tw = fw.create_tree("", "per_branch", "per-branch basket sizes", specs).unwrap();
-        assert!(matches!(tw.set_branch_basket_size("missing", 4096), Err(WriteError::Invalid(_))));
+        let mut tw = fw
+            .create_tree("", "per_branch", "per-branch basket sizes", specs)
+            .unwrap();
+        assert!(matches!(
+            tw.set_branch_basket_size("missing", 4096),
+            Err(WriteError::Invalid(_))
+        ));
         tw.set_branch_basket_size("heavy", 2_000).unwrap();
         tw.set_branch_basket_size("light", 64_000).unwrap();
         let n = 2_500usize;
@@ -1606,24 +2639,48 @@ fn f1_step5_auto_flush_cluster_alignment_and_per_branch_basket_size() {
     let ranges: Vec<_> = t.cluster_ranges(1).collect();
     assert_eq!(ranges, vec![0..1000, 1000..2000, 2000..3000, 3000..3500]);
     for br in &t.branches {
-        assert_eq!(br.write_basket, 4, "branch {} should have 4 cluster-aligned baskets", br.name);
-        assert_eq!(&br.basket_entry[..=4], &[0, 1000, 2000, 3000, 3500], "branch {}", br.name);
+        assert_eq!(
+            br.write_basket, 4,
+            "branch {} should have 4 cluster-aligned baskets",
+            br.name
+        );
+        assert_eq!(
+            &br.basket_entry[..=4],
+            &[0, 1000, 2000, 3000, 3500],
+            "branch {}",
+            br.name
+        );
     }
     // Verify values across cluster boundaries
     let pt_vals = rf.read_range(t.branch("pt").unwrap(), 0, 3500).unwrap();
-    let got_pt: Vec<f64> = pt_vals.bytes.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect();
+    let got_pt: Vec<f64> = pt_vals
+        .bytes
+        .chunks_exact(8)
+        .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+        .collect();
     assert_eq!(got_pt[0], 0.0);
     assert_eq!(got_pt[999], 999.0 * 1.5);
     assert_eq!(got_pt[1000], 1000.0 * 1.5);
     assert_eq!(got_pt[3499], 3499.0 * 1.5);
-    let jp = rf.read_range(t.branch("Jet_pt").unwrap(), 998, 1003).unwrap();
+    let jp = rf
+        .read_range(t.branch("Jet_pt").unwrap(), 998, 1003)
+        .unwrap();
     assert_eq!(jp.counts, Some(vec![2, 3, 0, 1, 2]));
-    assert_eq!(rf.read_string(t.branch("label").unwrap(), 1000).unwrap(), "row_1000");
-    assert_eq!(rf.read_string(t.branch("label").unwrap(), 3499).unwrap(), "row_3499");
+    assert_eq!(
+        rf.read_string(t.branch("label").unwrap(), 1000).unwrap(),
+        "row_1000"
+    );
+    assert_eq!(
+        rf.read_string(t.branch("label").unwrap(), 3499).unwrap(),
+        "row_3499"
+    );
 
     let tp = rf.tree("per_branch").unwrap();
     assert_eq!(tp.auto_flush, 1000);
-    assert_eq!(tp.cluster_ranges(1).collect::<Vec<_>>(), vec![0..1000, 1000..2000, 2000..2500]);
+    assert_eq!(
+        tp.cluster_ranges(1).collect::<Vec<_>>(),
+        vec![0..1000, 1000..2000, 2000..2500]
+    );
     let b_heavy = tp.branch("heavy").unwrap();
     let b_light = tp.branch("light").unwrap();
     assert_eq!(b_heavy.basket_size, 2_000);
@@ -1634,34 +2691,79 @@ fn f1_step5_auto_flush_cluster_alignment_and_per_branch_basket_size() {
     // with exact boundaries at 0, 1000, 2000, 2500!
     assert_eq!(b_heavy.write_basket, 10);
     let heavy_bounds = &b_heavy.basket_entry[..=10];
-    assert!(heavy_bounds.contains(&0) && heavy_bounds.contains(&1000) && heavy_bounds.contains(&2000) && heavy_bounds.contains(&2500));
+    assert!(
+        heavy_bounds.contains(&0)
+            && heavy_bounds.contains(&1000)
+            && heavy_bounds.contains(&2000)
+            && heavy_bounds.contains(&2500)
+    );
     let got_heavy = rf.read_range(b_heavy, 0, 2500).unwrap();
-    let vals_heavy: Vec<f64> = got_heavy.bytes.chunks_exact(8).map(|c| f64::from_le_bytes(c.try_into().unwrap())).collect();
+    let vals_heavy: Vec<f64> = got_heavy
+        .bytes
+        .chunks_exact(8)
+        .map(|c| f64::from_le_bytes(c.try_into().unwrap()))
+        .collect();
     assert_eq!(vals_heavy[2499], 2499.0 * 0.5);
 
     // Negative auto_flush is refused everywhere.
     let bad = fixed_opts().with_auto_flush(-5);
-    assert!(matches!(FileWriter::new(Cursor::new(Vec::new()), "bad.root", &bad), Err(WriteError::Invalid(_))));
+    assert!(matches!(
+        FileWriter::new(Cursor::new(Vec::new()), "bad.root", &bad),
+        Err(WriteError::Invalid(_))
+    ));
     let base = Directory::new().to_bytes("ok.root", &fixed_opts()).unwrap();
-    assert!(matches!(FileUpdater::new(Cursor::new(base), &bad), Err(WriteError::Invalid(_))));
+    assert!(matches!(
+        FileUpdater::new(Cursor::new(base), &bad),
+        Err(WriteError::Invalid(_))
+    ));
 }
 
 #[test]
 fn f7_file_updater_delete_cycles_and_directories() {
-    let ax = Axis::Fixed { bins: 2, min: 0.0, max: 2.0 };
+    let ax = Axis::Fixed {
+        bins: 2,
+        min: 0.0,
+        max: 2.0,
+    };
     let mut fw = FileWriter::new(Cursor::new(Vec::new()), "del_base.root", &fixed_opts()).unwrap();
-    fw.add_histogram("", &Histogram::new(HistogramClass::TH1D, "h", "v1", ax.clone()).with_values(&[1.0, 2.0])).unwrap();
-    fw.add_histogram("", &Histogram::new(HistogramClass::TH1D, "keep", "keep", ax.clone()).with_values(&[5.0, 6.0])).unwrap();
-    fw.add_histogram("sub", &Histogram::new(HistogramClass::TH1D, "child", "child", ax.clone()).with_values(&[7.0, 8.0])).unwrap();
+    fw.add_histogram(
+        "",
+        &Histogram::new(HistogramClass::TH1D, "h", "v1", ax.clone()).with_values(&[1.0, 2.0]),
+    )
+    .unwrap();
+    fw.add_histogram(
+        "",
+        &Histogram::new(HistogramClass::TH1D, "keep", "keep", ax.clone()).with_values(&[5.0, 6.0]),
+    )
+    .unwrap();
+    fw.add_histogram(
+        "sub",
+        &Histogram::new(HistogramClass::TH1D, "child", "child", ax.clone())
+            .with_values(&[7.0, 8.0]),
+    )
+    .unwrap();
     fw.mkdir("empty_dir").unwrap();
-    fw.add_tree("", &Tree::new("t", vec![("x".into(), Column::F64(vec![1.0, 2.0]))])).unwrap();
+    fw.add_tree(
+        "",
+        &Tree::new("t", vec![("x".into(), Column::F64(vec![1.0, 2.0]))]),
+    )
+    .unwrap();
     let base = fw.finish().unwrap().into_inner();
 
     // Add cycles 2 and 3 of "h" in session 1.
     let with_cycles = {
         let mut up = FileUpdater::from_vec(base, &fixed_opts()).unwrap();
-        up.add_histogram("", &Histogram::new(HistogramClass::TH1D, "h", "v2", ax.clone()).with_values(&[10.0, 20.0])).unwrap();
-        up.add_histogram("", &Histogram::new(HistogramClass::TH1D, "h", "v3", ax.clone()).with_values(&[100.0, 200.0])).unwrap();
+        up.add_histogram(
+            "",
+            &Histogram::new(HistogramClass::TH1D, "h", "v2", ax.clone()).with_values(&[10.0, 20.0]),
+        )
+        .unwrap();
+        up.add_histogram(
+            "",
+            &Histogram::new(HistogramClass::TH1D, "h", "v3", ax.clone())
+                .with_values(&[100.0, 200.0]),
+        )
+        .unwrap();
         up.finish().unwrap().into_inner()
     };
 
@@ -1671,11 +2773,23 @@ fn f7_file_updater_delete_cycles_and_directories() {
         assert_eq!(up.delete("", "nope", CycleSpec::All).unwrap(), 0);
         assert_eq!(up.delete("", "h", CycleSpec::Exact(99)).unwrap(), 0);
         assert_eq!(up.delete("no_such_dir", "h", CycleSpec::All).unwrap(), 0);
-        assert!(matches!(up.delete("", "", CycleSpec::All), Err(WriteError::Invalid(_))));
-        assert!(matches!(up.delete("", "a/b", CycleSpec::All), Err(WriteError::Invalid(_))));
-        assert!(matches!(up.delete("keep", "x", CycleSpec::All), Err(WriteError::Invalid(_))));
+        assert!(matches!(
+            up.delete("", "", CycleSpec::All),
+            Err(WriteError::Invalid(_))
+        ));
+        assert!(matches!(
+            up.delete("", "a/b", CycleSpec::All),
+            Err(WriteError::Invalid(_))
+        ));
+        assert!(matches!(
+            up.delete("keep", "x", CycleSpec::All),
+            Err(WriteError::Invalid(_))
+        ));
         let unchanged = up.finish().unwrap().into_inner();
-        assert_eq!(unchanged, with_cycles, "no-op delete must not mutate a single byte");
+        assert_eq!(
+            unchanged, with_cycles,
+            "no-op delete must not mutate a single byte"
+        );
     }
 
     // Delete Exact(2) -> cycles 1 and 3 remain.
@@ -1686,7 +2800,12 @@ fn f7_file_updater_delete_cycles_and_directories() {
     };
     {
         let rf = open_mem(after_exact.clone());
-        let cycles: Vec<u16> = rf.keys().iter().filter(|k| k.name == "h").map(|k| k.cycle).collect();
+        let cycles: Vec<u16> = rf
+            .keys()
+            .iter()
+            .filter(|k| k.name == "h")
+            .map(|k| k.cycle)
+            .collect();
         assert_eq!(cycles, vec![3, 1]);
         assert_eq!(rf.histogram_at("h").unwrap().values(), [100.0, 200.0]);
     }
@@ -1699,7 +2818,12 @@ fn f7_file_updater_delete_cycles_and_directories() {
     };
     {
         let rf = open_mem(after_latest.clone());
-        let cycles: Vec<u16> = rf.keys().iter().filter(|k| k.name == "h").map(|k| k.cycle).collect();
+        let cycles: Vec<u16> = rf
+            .keys()
+            .iter()
+            .filter(|k| k.name == "h")
+            .map(|k| k.cycle)
+            .collect();
         assert_eq!(cycles, vec![1]);
         assert_eq!(rf.histogram_at("h").unwrap().values(), [1.0, 2.0]);
     }
@@ -1708,7 +2832,10 @@ fn f7_file_updater_delete_cycles_and_directories() {
     let after_all = {
         let mut up = FileUpdater::from_vec(after_latest, &fixed_opts()).unwrap();
         let err = up.delete("", "sub", CycleSpec::All).unwrap_err();
-        assert!(matches!(err, WriteError::Invalid(ref m) if m.contains("non-empty") && m.contains("sub")), "{err:?}");
+        assert!(
+            matches!(err, WriteError::Invalid(ref m) if m.contains("non-empty") && m.contains("sub")),
+            "{err:?}"
+        );
         // Deleting pre-existing empty_dir succeeds.
         assert_eq!(up.delete("", "empty_dir", CycleSpec::All).unwrap(), 1);
         // Deleting child inside sub makes sub empty, so deleting sub in the same session now succeeds!
@@ -1728,11 +2855,16 @@ fn f7_file_updater_delete_cycles_and_directories() {
 
 #[test]
 fn f7_file_updater_replace_all_types_and_bounded_size_across_20_iterations() {
-    let ax = Axis::Fixed { bins: 4, min: 0.0, max: 4.0 };
-    let make_hist = |v: f64| {
-        Histogram::new(HistogramClass::TH1D, "h", format!("iter_{v}"), ax.clone())
-            .with_values(&[v, v + 1.0, v + 2.0, v + 3.0])
+    let ax = Axis::Fixed {
+        bins: 4,
+        min: 0.0,
+        max: 4.0,
     };
+    let make_hist =
+        |v: f64| {
+            Histogram::new(HistogramClass::TH1D, "h", format!("iter_{v}"), ax.clone())
+                .with_values(&[v, v + 1.0, v + 2.0, v + 3.0])
+        };
     let make_prof = |v: f64| {
         let mut p = Profile::new("prof", format!("p_{v}"), ax.clone());
         p.histogram.contents[1] = v;
@@ -1741,21 +2873,26 @@ fn f7_file_updater_replace_all_types_and_bounded_size_across_20_iterations() {
         p
     };
     let make_eff = |pass: f64| {
-        let hp = Histogram::new(HistogramClass::TH1D, "hp", "p", ax.clone()).with_values(&[pass, 1.0, 1.0, 1.0]);
-        let ht = Histogram::new(HistogramClass::TH1D, "ht", "t", ax.clone()).with_values(&[10.0, 10.0, 10.0, 10.0]);
+        let hp = Histogram::new(HistogramClass::TH1D, "hp", "p", ax.clone())
+            .with_values(&[pass, 1.0, 1.0, 1.0]);
+        let ht = Histogram::new(HistogramClass::TH1D, "ht", "t", ax.clone())
+            .with_values(&[10.0, 10.0, 10.0, 10.0]);
         Efficiency::new("eff", format!("e_{pass}"), hp, ht)
     };
 
     // 1. Verify all 7 replace_* helpers work both on brand-new keys and replacing existing multi-cycle keys,
     //    and refuse overwriting an existing TDirectory.
-    let mut fw = FileWriter::new(Cursor::new(Vec::new()), "replace_all.root", &fixed_opts()).unwrap();
+    let mut fw =
+        FileWriter::new(Cursor::new(Vec::new()), "replace_all.root", &fixed_opts()).unwrap();
     fw.mkdir("a_dir").unwrap();
     fw.add_histogram("", &make_hist(1.0)).unwrap();
     fw.add_profile("", &make_prof(2.0)).unwrap();
-    fw.add_graph("", &Graph::new("g", "g1", vec![1.0, 2.0], vec![3.0, 4.0])).unwrap();
+    fw.add_graph("", &Graph::new("g", "g1", vec![1.0, 2.0], vec![3.0, 4.0]))
+        .unwrap();
     fw.add_efficiency("", &make_eff(2.0)).unwrap();
     fw.add_parameter("", &Parameter::i32("p", 10)).unwrap();
-    fw.add_obj_string("", "os", &ObjString::new("old string")).unwrap();
+    fw.add_obj_string("", "os", &ObjString::new("old string"))
+        .unwrap();
     fw.add_named("", &Named::new("nm", "old title")).unwrap();
     let initial = fw.finish().unwrap().into_inner();
 
@@ -1769,12 +2906,16 @@ fn f7_file_updater_replace_all_types_and_bounded_size_across_20_iterations() {
         ));
         up.replace_histogram("", &make_hist(99.0)).unwrap();
         up.replace_profile("", &make_prof(7.0)).unwrap();
-        up.replace_graph("", &Graph::new("g", "g2", vec![1.0, 2.0], vec![30.0, 40.0])).unwrap();
+        up.replace_graph("", &Graph::new("g", "g2", vec![1.0, 2.0], vec![30.0, 40.0]))
+            .unwrap();
         up.replace_efficiency("", &make_eff(8.0)).unwrap();
         up.replace_parameter("", &Parameter::i32("p", 42)).unwrap();
-        up.replace_obj_string("", "os", &ObjString::new("new string")).unwrap();
-        up.replace_named("", &Named::new("nm", "new title")).unwrap();
-        up.replace_parameter("", &Parameter::i32("fresh_p", 77)).unwrap();
+        up.replace_obj_string("", "os", &ObjString::new("new string"))
+            .unwrap();
+        up.replace_named("", &Named::new("nm", "new title"))
+            .unwrap();
+        up.replace_parameter("", &Parameter::i32("fresh_p", 77))
+            .unwrap();
         up.finish().unwrap().into_inner()
     };
     maybe_dump("f7_replaced.root", &replaced);
@@ -1785,7 +2926,10 @@ fn f7_file_updater_replace_all_types_and_bounded_size_across_20_iterations() {
             let count = rf.keys().iter().filter(|k| k.name == name).count();
             assert_eq!(count, 1, "expected 1 cycle for {name}, got {count}");
         }
-        assert_eq!(rf.histogram_at("h").unwrap().values(), [99.0, 100.0, 101.0, 102.0]);
+        assert_eq!(
+            rf.histogram_at("h").unwrap().values(),
+            [99.0, 100.0, 101.0, 102.0]
+        );
         assert_eq!(rf.profile_at("prof").unwrap().histogram.contents[1], 7.0);
         assert_eq!(rf.graph_at("g").unwrap().y, [30.0, 40.0]);
         match rf.efficiency_at("eff").unwrap().passed {
@@ -1800,10 +2944,15 @@ fn f7_file_updater_replace_all_types_and_bounded_size_across_20_iterations() {
 
     // 2. Replace a large (~8 KiB) histogram 20 times in consecutive sessions (both in-memory and on-disk):
     //    file size MUST stabilize instead of growing unboundedly by 20 * 8 KiB!
-    let big_ax = Axis::Fixed { bins: 1000, min: 0.0, max: 1000.0 };
+    let big_ax = Axis::Fixed {
+        bins: 1000,
+        min: 0.0,
+        max: 1000.0,
+    };
     let make_big = |iter: usize| {
         let vals: Vec<f64> = (0..1000).map(|i| (iter * 1000 + i) as f64).collect();
-        Histogram::new(HistogramClass::TH1D, "big_h", "fixed_title", big_ax.clone()).with_values(&vals)
+        Histogram::new(HistogramClass::TH1D, "big_h", "fixed_title", big_ax.clone())
+            .with_values(&vals)
     };
     let mut dir = Directory::new();
     dir.add_histogram(make_big(0)).unwrap();
@@ -1826,8 +2975,14 @@ fn f7_file_updater_replace_all_types_and_bounded_size_across_20_iterations() {
     );
     // Size after initial warm-up alternates between at most 2 fixed sizes (ping-pong slot + trailing truncation),
     // proving zero monotonic growth across 20 consecutive replacements!
-    assert_eq!(sizes[19], sizes[17], "even iterations should stabilize identically: {sizes:?}");
-    assert_eq!(sizes[18], sizes[16], "odd iterations should stabilize identically: {sizes:?}");
+    assert_eq!(
+        sizes[19], sizes[17],
+        "even iterations should stabilize identically: {sizes:?}"
+    );
+    assert_eq!(
+        sizes[18], sizes[16],
+        "odd iterations should stabilize identically: {sizes:?}"
+    );
     let rf20 = open_mem(mem_buf);
     assert_eq!(rf20.keys().iter().filter(|k| k.name == "big_h").count(), 1);
     assert_eq!(rf20.histogram_at("big_h").unwrap().values()[0], 20_000.0);
@@ -1836,8 +2991,16 @@ fn f7_file_updater_replace_all_types_and_bounded_size_across_20_iterations() {
 
 #[test]
 fn f7_file_updater_trailing_truncation_shrinks_file_on_disk_and_in_memory() {
-    let small_ax = Axis::Fixed { bins: 2, min: 0.0, max: 2.0 };
-    let big_ax = Axis::Fixed { bins: 20_000, min: 0.0, max: 20_000.0 }; // ~160 KiB uncompressed
+    let small_ax = Axis::Fixed {
+        bins: 2,
+        min: 0.0,
+        max: 2.0,
+    };
+    let big_ax = Axis::Fixed {
+        bins: 20_000,
+        min: 0.0,
+        max: 20_000.0,
+    }; // ~160 KiB uncompressed
     let big_hist = Histogram::new(HistogramClass::TH1D, "huge", "huge", big_ax)
         .with_values(&(0..20_000).map(|i| i as f64).collect::<Vec<_>>());
 
@@ -1846,7 +3009,11 @@ fn f7_file_updater_trailing_truncation_shrinks_file_on_disk_and_in_memory() {
     let _ = std::fs::remove_file(&path);
     {
         let mut dir = Directory::new();
-        dir.add_histogram(Histogram::new(HistogramClass::TH1D, "small", "small", small_ax.clone()).with_values(&[3.0, 4.0])).unwrap();
+        dir.add_histogram(
+            Histogram::new(HistogramClass::TH1D, "small", "small", small_ax.clone())
+                .with_values(&[3.0, 4.0]),
+        )
+        .unwrap();
         dir.write_file(&path, &fixed_opts()).unwrap();
     }
     let size_initial = std::fs::metadata(&path).unwrap().len();
@@ -1856,7 +3023,10 @@ fn f7_file_updater_trailing_truncation_shrinks_file_on_disk_and_in_memory() {
         let _ = up.finish().unwrap();
     }
     let size_grown = std::fs::metadata(&path).unwrap().len();
-    assert!(size_grown > size_initial + 150_000, "expected growth: initial={size_initial}, grown={size_grown}");
+    assert!(
+        size_grown > size_initial + 150_000,
+        "expected growth: initial={size_initial}, grown={size_grown}"
+    );
 
     {
         let mut up = FileUpdater::open(&path, &fixed_opts()).unwrap();
@@ -1879,14 +3049,18 @@ fn f7_file_updater_trailing_truncation_shrinks_file_on_disk_and_in_memory() {
     // Re-opening the truncated file in FileUpdater for another update must succeed cleanly!
     {
         let mut up = FileUpdater::open(&path, &fixed_opts()).unwrap();
-        up.add_parameter("", &Parameter::i32("after_trunc", 123)).unwrap();
+        up.add_parameter("", &Parameter::i32("after_trunc", 123))
+            .unwrap();
         let _ = up.finish().unwrap();
     }
     {
         let rf = RootFile::open(LocalFile::open(&path).unwrap()).unwrap();
         assert_eq!(rf.header().end, std::fs::metadata(&path).unwrap().len());
         assert_eq!(rf.histogram_at("small").unwrap().values(), [3.0, 4.0]);
-        assert_eq!(rf.parameter_at("after_trunc").unwrap().value.as_i64(), Some(123));
+        assert_eq!(
+            rf.parameter_at("after_trunc").unwrap().value.as_i64(),
+            Some(123)
+        );
     }
     std::fs::remove_file(&path).unwrap();
 
@@ -1895,10 +3069,15 @@ fn f7_file_updater_trailing_truncation_shrinks_file_on_disk_and_in_memory() {
     //    Session 2 appends `huge` (~160 KiB) at the tail (past the rewritten StreamerInfo!).
     //    Session 3 deletes `huge` -> NEW KeysList & NEW TFree land in the interior gap while `huge` sits at the
     //    tail -> !tail_has_tfree compaction relocates TFree to trim_base, stamps old interior TFree as GAP, and truncates!
-    let orig_ref = std::fs::read(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/write_reference.root")).unwrap();
+    let orig_ref = std::fs::read(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/tests/vectors/write_reference.root"
+    ))
+    .unwrap();
     let with_interior_gap = {
         let mut up = FileUpdater::from_vec(orig_ref, &fixed_opts()).unwrap();
-        up.add_parameter("", &Parameter::i32("trigger_si", 1)).unwrap();
+        up.add_parameter("", &Parameter::i32("trigger_si", 1))
+            .unwrap();
         up.finish().unwrap().into_inner()
     };
     let with_gap_and_huge = {
@@ -1920,15 +3099,26 @@ fn f7_file_updater_trailing_truncation_shrinks_file_on_disk_and_in_memory() {
     maybe_dump("f7_truncated_interior_tfree.root", &shrunk_mem_bytes);
     let rf_mem = open_mem(shrunk_mem_bytes.clone());
     assert_eq!(rf_mem.header().end as usize, shrunk_mem_bytes.len());
-    assert_eq!(rf_mem.parameter_at("trigger_si").unwrap().value.as_i64(), Some(1));
+    assert_eq!(
+        rf_mem.parameter_at("trigger_si").unwrap().value.as_i64(),
+        Some(1)
+    );
     assert_eq!(rf_mem.histogram_at("th1f").unwrap().values(), [1.0, 2.5]);
     assert!(rf_mem.key("huge").is_err());
 }
 
 #[test]
 fn f7_file_updater_crash_injection_across_delete_replace_and_truncation() {
-    let ax = Axis::Fixed { bins: 2, min: 0.0, max: 2.0 };
-    let big_ax = Axis::Fixed { bins: 1000, min: 0.0, max: 1000.0 };
+    let ax = Axis::Fixed {
+        bins: 2,
+        min: 0.0,
+        max: 2.0,
+    };
+    let big_ax = Axis::Fixed {
+        bins: 1000,
+        min: 0.0,
+        max: 1000.0,
+    };
     let big_h = Histogram::new(HistogramClass::TH1D, "big_del", "big", big_ax)
         .with_values(&(0..1000).map(|i| i as f64).collect::<Vec<_>>());
 
@@ -1936,14 +3126,31 @@ fn f7_file_updater_crash_injection_across_delete_replace_and_truncation() {
     // followed by `big_del` at the tail — so in the crash-tested update, the replacement histograms reuse the
     // interior gap while deleting `big_del` genuinely triggers trailing compaction & truncation!
     let mut fw = FileWriter::new(Cursor::new(Vec::new()), "f7_crash.root", &fixed_opts()).unwrap();
-    fw.add_histogram("", &Histogram::new(HistogramClass::TH1D, "h0", "orig", ax.clone()).with_values(&[1.0, 2.0])).unwrap();
     fw.add_histogram(
         "",
-        &Histogram::new(HistogramClass::TH1D, "scratch_gap", "temp", Axis::Fixed { bins: 400, min: 0.0, max: 400.0 })
-            .with_values(&[0.0; 400]),
+        &Histogram::new(HistogramClass::TH1D, "h0", "orig", ax.clone()).with_values(&[1.0, 2.0]),
     )
     .unwrap();
-    fw.add_histogram("sub", &Histogram::new(HistogramClass::TH1D, "hs", "orig", ax.clone()).with_values(&[5.0, 6.0])).unwrap();
+    fw.add_histogram(
+        "",
+        &Histogram::new(
+            HistogramClass::TH1D,
+            "scratch_gap",
+            "temp",
+            Axis::Fixed {
+                bins: 400,
+                min: 0.0,
+                max: 400.0,
+            },
+        )
+        .with_values(&[0.0; 400]),
+    )
+    .unwrap();
+    fw.add_histogram(
+        "sub",
+        &Histogram::new(HistogramClass::TH1D, "hs", "orig", ax.clone()).with_values(&[5.0, 6.0]),
+    )
+    .unwrap();
     let base0 = fw.finish().unwrap().into_inner();
     let base_bytes = {
         let mut up = FileUpdater::from_vec(base0, &fixed_opts()).unwrap();
@@ -1962,7 +3169,11 @@ fn f7_file_updater_crash_injection_across_delete_replace_and_truncation() {
         write_log: Vec<(u64, usize)>,
     }
     impl CrashTruncIo {
-        fn new(bytes: Vec<u8>, fail_on_write: Option<usize>, fail_after_bytes: Option<usize>) -> Self {
+        fn new(
+            bytes: Vec<u8>,
+            fail_on_write: Option<usize>,
+            fail_after_bytes: Option<usize>,
+        ) -> Self {
             CrashTruncIo {
                 inner: Cursor::new(bytes),
                 writes_seen: 0,
@@ -2026,30 +3237,47 @@ fn f7_file_updater_crash_injection_across_delete_replace_and_truncation() {
         }
         up.replace_histogram(
             "",
-            &Histogram::new(HistogramClass::TH1D, "h0", "replaced", ax.clone()).with_values(&[77.0, 88.0]),
+            &Histogram::new(HistogramClass::TH1D, "h0", "replaced", ax.clone())
+                .with_values(&[77.0, 88.0]),
         )?;
         assert_eq!(up.delete("", "big_del", CycleSpec::All)?, 1);
         up.replace_histogram(
             "sub",
-            &Histogram::new(HistogramClass::TH1D, "hs", "replaced_sub", ax.clone()).with_values(&[55.0, 66.0]),
+            &Histogram::new(HistogramClass::TH1D, "hs", "replaced_sub", ax.clone())
+                .with_values(&[55.0, 66.0]),
         )?;
         let _ = up.finish()?;
         Ok(())
     };
 
     let assert_valid = |label: &str, snapshot: Vec<u8>| {
-        let rf = RootFile::open(MemorySource(snapshot)).unwrap_or_else(|e| panic!("{label}: open failed: {e}"));
-        let h0 = rf.histogram_at("h0").unwrap_or_else(|e| panic!("{label}: h0 unreadable: {e}"));
-        let hs = rf.histogram_at("sub/hs").unwrap_or_else(|e| panic!("{label}: sub/hs unreadable: {e}"));
+        let rf = RootFile::open(MemorySource(snapshot))
+            .unwrap_or_else(|e| panic!("{label}: open failed: {e}"));
+        let h0 = rf
+            .histogram_at("h0")
+            .unwrap_or_else(|e| panic!("{label}: h0 unreadable: {e}"));
+        let hs = rf
+            .histogram_at("sub/hs")
+            .unwrap_or_else(|e| panic!("{label}: sub/hs unreadable: {e}"));
         if h0.values() == [1.0, 2.0] {
             // Old committed state (or mid-Phase-2 where sub updated first while top header still sees old h0).
-            assert!(hs.values() == [5.0, 6.0] || hs.values() == [55.0, 66.0], "{label}: hs={:?}", hs.values());
-            assert!(rf.histogram_at("big_del").is_ok(), "{label}: old big_del must still be readable");
+            assert!(
+                hs.values() == [5.0, 6.0] || hs.values() == [55.0, 66.0],
+                "{label}: hs={:?}",
+                hs.values()
+            );
+            assert!(
+                rf.histogram_at("big_del").is_ok(),
+                "{label}: old big_del must still be readable"
+            );
         } else {
             // New committed state.
             assert_eq!(h0.values(), [77.0, 88.0], "{label}");
             assert_eq!(hs.values(), [55.0, 66.0], "{label}");
-            assert!(rf.key("big_del").is_err(), "{label}: big_del must be deleted in new state");
+            assert!(
+                rf.key("big_del").is_err(),
+                "{label}: big_del must be deleted in new state"
+            );
         }
     };
 
@@ -2070,11 +3298,17 @@ fn f7_file_updater_crash_injection_across_delete_replace_and_truncation() {
             let mut io = CrashTruncIo::new(base_bytes.clone(), Some(k), None);
             let res = run_update(&mut io, enable_trunc);
             if k < total_writes {
-                assert!(res.is_err(), "trunc={enable_trunc} fail_on_write={k}: expected Err");
+                assert!(
+                    res.is_err(),
+                    "trunc={enable_trunc} fail_on_write={k}: expected Err"
+                );
             } else {
                 res.unwrap();
             }
-            assert_valid(&format!("trunc={enable_trunc} fail_on_write={k}"), io.inner.into_inner());
+            assert_valid(
+                &format!("trunc={enable_trunc} fail_on_write={k}"),
+                io.inner.into_inner(),
+            );
         }
 
         // 2. Crash at EVERY single byte in Phase 1 (before first 60-byte TDirectory / 100-byte header patch)
@@ -2115,7 +3349,10 @@ fn f7_file_updater_crash_injection_across_delete_replace_and_truncation() {
             let mut io = CrashTruncIo::new(base_bytes.clone(), None, Some(n));
             let res = run_update(&mut io, enable_trunc);
             if n < total_bytes {
-                assert!(res.is_err(), "trunc={enable_trunc} Phase3 byte={n}: expected Err");
+                assert!(
+                    res.is_err(),
+                    "trunc={enable_trunc} Phase3 byte={n}: expected Err"
+                );
             } else {
                 res.unwrap();
             }
@@ -2127,4 +3364,3 @@ fn f7_file_updater_crash_injection_across_delete_replace_and_truncation() {
         }
     }
 }
-

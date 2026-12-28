@@ -6,7 +6,9 @@ use std::io::Cursor;
 
 use hep_root::bulk::Values;
 use hep_root::columns::Kind;
-use hep_root::rntuple::{FieldData, FieldSpec, RNTupleFileWriter, RNTupleSchema, RNTupleWriteOptions};
+use hep_root::rntuple::{
+    FieldData, FieldSpec, RNTupleFileWriter, RNTupleSchema, RNTupleWriteOptions,
+};
 use hep_root::source::{LocalFile, MemorySource};
 use hep_root::write::{Column, Compression, Directory, Options, Tree};
 use hep_root::{Error, RNTupleChain, RootFile, TreeChain};
@@ -118,7 +120,12 @@ fn build_large_tree_bytes(compression: Compression, seed: u64, entries: usize) -
 }
 
 /// Build a multi-page, multi-cluster Format 1.0 `ROOT::RNTuple` (>256 KiB compressed).
-fn build_large_rntuple_bytes(compression: Compression, checksums: bool, seed: u64, entries: usize) -> Vec<u8> {
+fn build_large_rntuple_bytes(
+    compression: Compression,
+    checksums: bool,
+    seed: u64,
+    entries: usize,
+) -> Vec<u8> {
     let mut rng = Rng::new(seed);
     let schema = RNTupleSchema::new()
         .with_description("parallel decompression test")
@@ -184,34 +191,79 @@ fn build_large_rntuple_bytes(compression: Compression, checksums: bool, seed: u6
 
     let n_jets = jet_pt_bytes.len() / 4;
     let batch = vec![
-        FieldData::Values(Values { kind: Kind::F64, bytes: x_bytes, counts: None }),
-        FieldData::Values(Values { kind: Kind::I64, bytes: k_bytes, counts: None }),
-        FieldData::Values(Values { kind: Kind::Bool, bytes: flag_bytes, counts: None }),
-        FieldData::Strings { offsets: str_offsets, bytes: str_bytes },
+        FieldData::Values(Values {
+            kind: Kind::F64,
+            bytes: x_bytes,
+            counts: None,
+        }),
+        FieldData::Values(Values {
+            kind: Kind::I64,
+            bytes: k_bytes,
+            counts: None,
+        }),
+        FieldData::Values(Values {
+            kind: Kind::Bool,
+            bytes: flag_bytes,
+            counts: None,
+        }),
+        FieldData::Strings {
+            offsets: str_offsets,
+            bytes: str_bytes,
+        },
         FieldData::Collection {
             offsets: jet_offsets,
             items: Box::new(FieldData::Record {
                 len: n_jets,
                 fields: vec![
-                    ("pt".into(), FieldData::Values(Values { kind: Kind::F32, bytes: jet_pt_bytes, counts: None })),
-                    ("eta".into(), FieldData::Values(Values { kind: Kind::F32, bytes: jet_eta_bytes, counts: None })),
+                    (
+                        "pt".into(),
+                        FieldData::Values(Values {
+                            kind: Kind::F32,
+                            bytes: jet_pt_bytes,
+                            counts: None,
+                        }),
+                    ),
+                    (
+                        "eta".into(),
+                        FieldData::Values(Values {
+                            kind: Kind::F32,
+                            bytes: jet_eta_bytes,
+                            counts: None,
+                        }),
+                    ),
                 ],
             }),
         },
         FieldData::Optional {
             valid: opt_valid,
-            items: Box::new(FieldData::Values(Values { kind: Kind::I32, bytes: opt_bytes, counts: None })),
+            items: Box::new(FieldData::Values(Values {
+                kind: Kind::I32,
+                bytes: opt_bytes,
+                counts: None,
+            })),
         },
     ];
 
-    let mut writer = RNTupleFileWriter::new(Cursor::new(Vec::new()), "parallel_ntuple.root", "events", schema, opts).unwrap();
+    let mut writer = RNTupleFileWriter::new(
+        Cursor::new(Vec::new()),
+        "parallel_ntuple.root",
+        "events",
+        schema,
+        opts,
+    )
+    .unwrap();
     writer.fill_batch(&batch).unwrap();
     writer.finish().unwrap().into_inner()
 }
 
 fn on_disk_basket_bytes(branch: &hep_root::Branch) -> usize {
     let n = branch.write_basket.max(0) as usize;
-    branch.basket_bytes.iter().take(n).map(|&b| b.max(0) as usize).sum()
+    branch
+        .basket_bytes
+        .iter()
+        .take(n)
+        .map(|&b| b.max(0) as usize)
+        .sum()
 }
 
 fn on_disk_column_bytes(nt: &hep_root::RNTuple, col_id: usize) -> usize {
@@ -249,7 +301,11 @@ fn ttree_parallel_decompression_matches_single_threaded_across_all_codecs() {
         let b_tags = tree.branch("tags").unwrap();
 
         // Confirm every tested codec genuinely has many baskets totaling >256 KiB so the parallel pool engages.
-        assert!(b_x.write_basket >= 16, "{label}: expected >= 16 baskets for x, got {}", b_x.write_basket);
+        assert!(
+            b_x.write_basket >= 16,
+            "{label}: expected >= 16 baskets for x, got {}",
+            b_x.write_basket
+        );
         assert!(
             on_disk_basket_bytes(b_x) >= 256 * 1024,
             "{label}: expected >= 256 KiB compressed on-disk baskets for x, got {}",
@@ -276,10 +332,17 @@ fn ttree_parallel_decompression_matches_single_threaded_across_all_codecs() {
             .iter()
             .map(|b| file.read_range(b, 0, tree.entries).unwrap())
             .collect();
-        let ref_bulk = file.read_branches(&numeric_branches, 0, tree.entries).unwrap();
-        assert_eq!(ref_bulk, ref_single, "{label}: read_branches must equal per-branch read_range");
+        let ref_bulk = file
+            .read_branches(&numeric_branches, 0, tree.entries)
+            .unwrap();
+        assert_eq!(
+            ref_bulk, ref_single,
+            "{label}: read_branches must equal per-branch read_range"
+        );
 
-        let ref_partial = file.read_branches(&numeric_branches, 1_337, 29_999).unwrap();
+        let ref_partial = file
+            .read_branches(&numeric_branches, 1_337, 29_999)
+            .unwrap();
         let ref_strings = file.read_strings(b_label, 0, tree.entries).unwrap();
         let ref_str_vecs = file.read_string_vectors(b_tags, 0, tree.entries).unwrap();
 
@@ -290,19 +353,39 @@ fn ttree_parallel_decompression_matches_single_threaded_across_all_codecs() {
 
             for (i, b) in numeric_branches.iter().enumerate() {
                 let got = file.read_range(b, 0, tree.entries).unwrap();
-                assert_eq!(got, ref_single[i], "{label} threads={threads} branch={}", b.name);
+                assert_eq!(
+                    got, ref_single[i],
+                    "{label} threads={threads} branch={}",
+                    b.name
+                );
             }
-            let got_bulk = file.read_branches(&numeric_branches, 0, tree.entries).unwrap();
-            assert_eq!(got_bulk, ref_bulk, "{label} threads={threads} read_branches full");
+            let got_bulk = file
+                .read_branches(&numeric_branches, 0, tree.entries)
+                .unwrap();
+            assert_eq!(
+                got_bulk, ref_bulk,
+                "{label} threads={threads} read_branches full"
+            );
 
-            let got_partial = file.read_branches(&numeric_branches, 1_337, 29_999).unwrap();
-            assert_eq!(got_partial, ref_partial, "{label} threads={threads} read_branches partial");
+            let got_partial = file
+                .read_branches(&numeric_branches, 1_337, 29_999)
+                .unwrap();
+            assert_eq!(
+                got_partial, ref_partial,
+                "{label} threads={threads} read_branches partial"
+            );
 
             let got_strings = file.read_strings(b_label, 0, tree.entries).unwrap();
-            assert_eq!(got_strings, ref_strings, "{label} threads={threads} read_strings");
+            assert_eq!(
+                got_strings, ref_strings,
+                "{label} threads={threads} read_strings"
+            );
 
             let got_str_vecs = file.read_string_vectors(b_tags, 0, tree.entries).unwrap();
-            assert_eq!(got_str_vecs, ref_str_vecs, "{label} threads={threads} read_string_vectors");
+            assert_eq!(
+                got_str_vecs, ref_str_vecs,
+                "{label} threads={threads} read_string_vectors"
+            );
         }
     }
 }
@@ -320,7 +403,9 @@ fn read_branches_coalesces_deduplicates_handles_embedded_and_edge_cases() {
     let t_m = f_multi.tree("Events").unwrap();
 
     let before_s = f_single.stats();
-    let one = f_single.read_branches(&[t_s.branch("x").unwrap()], 0, t_s.entries).unwrap();
+    let one = f_single
+        .read_branches(&[t_s.branch("x").unwrap()], 0, t_s.entries)
+        .unwrap();
     let delta_s = f_single.stats().bytes - before_s.bytes;
 
     let before_d = f_dup.stats();
@@ -330,7 +415,10 @@ fn read_branches_coalesces_deduplicates_handles_embedded_and_edge_cases() {
     assert_eq!(two.len(), 2);
     assert_eq!(two[0], one[0]);
     assert_eq!(two[1], one[0]);
-    assert_eq!(delta_d, delta_s, "duplicate branch in read_branches should read on-disk baskets only once");
+    assert_eq!(
+        delta_d, delta_s,
+        "duplicate branch in read_branches should read on-disk baskets only once"
+    );
 
     // Empty branch slice and empty entry ranges.
     assert!(f_multi.read_branches(&[], 0, 0).unwrap().is_empty());
@@ -339,7 +427,11 @@ fn read_branches_coalesces_deduplicates_handles_embedded_and_edge_cases() {
     assert!(f_multi.read_branches(&[], -1, 0).is_err());
 
     let empty_vals = f_multi
-        .read_branches(&[t_m.branch("x").unwrap(), t_m.branch("Jet_pt").unwrap()], 100, 100)
+        .read_branches(
+            &[t_m.branch("x").unwrap(), t_m.branch("Jet_pt").unwrap()],
+            100,
+            100,
+        )
         .unwrap();
     assert_eq!(empty_vals.len(), 2);
     assert!(empty_vals[0].is_empty() && empty_vals[0].counts.is_none());
@@ -355,12 +447,17 @@ fn read_branches_coalesces_deduplicates_handles_embedded_and_edge_cases() {
         Err(Error::EntryOutOfRange { .. })
     ));
     assert!(matches!(
-        f_multi.read_branches(&[t_m.branch("x").unwrap(), t_m.branch("label").unwrap()], 0, 10),
+        f_multi.read_branches(
+            &[t_m.branch("x").unwrap(), t_m.branch("label").unwrap()],
+            0,
+            10
+        ),
         Err(Error::Unsupported(_))
     ));
 
     // 2. Embedded baskets + on-disk baskets mixed (`embedded_basket.root`).
-    let emb_file = RootFile::open(LocalFile::open(fixture_path("embedded_basket.root")).unwrap()).unwrap();
+    let emb_file =
+        RootFile::open(LocalFile::open(fixture_path("embedded_basket.root")).unwrap()).unwrap();
     let emb_tree = emb_file.tree("Events").unwrap();
     let emb_branches: Vec<&hep_root::Branch> = emb_tree.branches.iter().collect();
     assert!(!emb_branches.is_empty());
@@ -371,7 +468,9 @@ fn read_branches_coalesces_deduplicates_handles_embedded_and_edge_cases() {
         .collect();
     for threads in [1, 2, 4, 0] {
         emb_file.set_decompression_threads(threads);
-        let got = emb_file.read_branches(&emb_branches, 0, emb_tree.entries).unwrap();
+        let got = emb_file
+            .read_branches(&emb_branches, 0, emb_tree.entries)
+            .unwrap();
         assert_eq!(got, expected, "embedded_basket.root threads={threads}");
     }
 }
@@ -426,7 +525,10 @@ fn nested_vectors_parallel_matches_single_threaded() {
     for threads in [2, 4, 0] {
         file.set_decompression_threads(threads);
         let got = file.read_nested_range(&scaled, 0, scaled.entries).unwrap();
-        assert_eq!(got, expected_scaled, "scaled nested vector threads={threads}");
+        assert_eq!(
+            got, expected_scaled,
+            "scaled nested vector threads={threads}"
+        );
     }
 }
 
@@ -444,7 +546,11 @@ fn rntuple_parallel_decompression_and_read_fields_match_single_threaded() {
         let file = RootFile::open(MemorySource(bytes)).unwrap();
         let nt = file.rntuple_at("events").unwrap();
         assert_eq!(nt.entries, entries as u64);
-        assert!(nt.clusters.len() >= 3, "{label}: expected multi-cluster RNTuple, got {}", nt.clusters.len());
+        assert!(
+            nt.clusters.len() >= 3,
+            "{label}: expected multi-cluster RNTuple, got {}",
+            nt.clusters.len()
+        );
 
         let x_col = nt.field("x").unwrap().columns[0];
         let x_bytes = on_disk_column_bytes(&nt, x_col);
@@ -458,7 +564,16 @@ fn rntuple_parallel_decompression_and_read_fields_match_single_threaded() {
             "{label}: expected RNTuple pages of x to be compressed on disk"
         );
 
-        let paths = ["x", "k", "flag", "label", "jets", "jets._0.pt", "jets._0.eta", "opt"];
+        let paths = [
+            "x",
+            "k",
+            "flag",
+            "label",
+            "jets",
+            "jets._0.pt",
+            "jets._0.eta",
+            "opt",
+        ];
 
         file.set_decompression_threads(1);
         let ref_individual: Vec<FieldData> = paths
@@ -466,7 +581,10 @@ fn rntuple_parallel_decompression_and_read_fields_match_single_threaded() {
             .map(|p| file.read_field(&nt, p, 0, nt.entries).unwrap())
             .collect();
         let ref_multi = file.read_fields(&nt, &paths, 0, nt.entries).unwrap();
-        assert_eq!(ref_multi, ref_individual, "{label}: read_fields must match per-field read_field");
+        assert_eq!(
+            ref_multi, ref_individual,
+            "{label}: read_fields must match per-field read_field"
+        );
 
         let ref_partial = file.read_fields(&nt, &paths, 11_500, 25_250).unwrap();
 
@@ -474,13 +592,22 @@ fn rntuple_parallel_decompression_and_read_fields_match_single_threaded() {
             file.set_decompression_threads(threads);
             for (i, p) in paths.iter().enumerate() {
                 let got = file.read_field(&nt, p, 0, nt.entries).unwrap();
-                assert_eq!(got, ref_individual[i], "{label} threads={threads} field={p}");
+                assert_eq!(
+                    got, ref_individual[i],
+                    "{label} threads={threads} field={p}"
+                );
             }
             let got_multi = file.read_fields(&nt, &paths, 0, nt.entries).unwrap();
-            assert_eq!(got_multi, ref_multi, "{label} threads={threads} read_fields full");
+            assert_eq!(
+                got_multi, ref_multi,
+                "{label} threads={threads} read_fields full"
+            );
 
             let got_partial = file.read_fields(&nt, &paths, 11_500, 25_250).unwrap();
-            assert_eq!(got_partial, ref_partial, "{label} threads={threads} read_fields partial");
+            assert_eq!(
+                got_partial, ref_partial,
+                "{label} threads={threads} read_fields partial"
+            );
         }
     }
 
@@ -500,15 +627,30 @@ fn rntuple_parallel_decompression_and_read_fields_match_single_threaded() {
     let d2 = f2.stats().bytes - b2;
     assert_eq!(dup[0], single[0]);
     assert_eq!(dup[1], single[0]);
-    assert_eq!(d2, d1, "duplicate field path in read_fields should fetch pages only once");
+    assert_eq!(
+        d2, d1,
+        "duplicate field path in read_fields should fetch pages only once"
+    );
 
-    assert!(f1.read_fields(&nt1, &[], 0, nt1.entries).unwrap().is_empty());
+    assert!(f1
+        .read_fields(&nt1, &[], 0, nt1.entries)
+        .unwrap()
+        .is_empty());
     let empty = f1.read_fields(&nt1, &["x", "jets._0.pt"], 5, 5).unwrap();
     assert_eq!(empty.len(), 2);
     assert!(empty[0].is_empty() && empty[1].is_empty());
-    assert!(matches!(f1.read_fields(&nt1, &["no_such_field"], 0, 1), Err(Error::KeyNotFound(_))));
-    assert!(matches!(f1.read_fields(&nt1, &["x"], 10, 5), Err(Error::EntryOutOfRange { .. })));
-    assert!(matches!(f1.read_fields(&nt1, &[], 0, nt1.entries + 1), Err(Error::EntryOutOfRange { .. })));
+    assert!(matches!(
+        f1.read_fields(&nt1, &["no_such_field"], 0, 1),
+        Err(Error::KeyNotFound(_))
+    ));
+    assert!(matches!(
+        f1.read_fields(&nt1, &["x"], 10, 5),
+        Err(Error::EntryOutOfRange { .. })
+    ));
+    assert!(matches!(
+        f1.read_fields(&nt1, &[], 0, nt1.entries + 1),
+        Err(Error::EntryOutOfRange { .. })
+    ));
 }
 
 #[test]
@@ -534,11 +676,17 @@ fn tree_chain_and_rntuple_chain_parallel_and_thread_propagation() {
     for threads in [2usize, 4, 0] {
         chain.set_decompression_threads(threads);
         assert_eq!(chain.decompression_threads(), threads);
-        assert!(chain.files().iter().all(|f| f.decompression_threads() == threads));
+        assert!(chain
+            .files()
+            .iter()
+            .all(|f| f.decompression_threads() == threads));
 
         assert_eq!(chain.read_range("x", 0, chain.entries()).unwrap(), ref_x);
         assert_eq!(chain.read_range("Jet_pt", 5_000, 48_000).unwrap(), ref_jpt);
-        assert_eq!(chain.read_strings("label", 0, chain.entries()).unwrap(), ref_lbl);
+        assert_eq!(
+            chain.read_strings("label", 0, chain.entries()).unwrap(),
+            ref_lbl
+        );
     }
 
     // Empty TreeChain thread propagation.
@@ -549,17 +697,38 @@ fn tree_chain_and_rntuple_chain_parallel_and_thread_propagation() {
 
     // --- RNTupleChain ---
     let n_sources = vec![
-        MemorySource(build_large_rntuple_bytes(Compression::Zlib(1), true, 404, 15_000)),
-        MemorySource(build_large_rntuple_bytes(Compression::Lz4(1), true, 505, 15_000)),
-        MemorySource(build_large_rntuple_bytes(Compression::Zstd(1), true, 606, 15_000)),
+        MemorySource(build_large_rntuple_bytes(
+            Compression::Zlib(1),
+            true,
+            404,
+            15_000,
+        )),
+        MemorySource(build_large_rntuple_bytes(
+            Compression::Lz4(1),
+            true,
+            505,
+            15_000,
+        )),
+        MemorySource(build_large_rntuple_bytes(
+            Compression::Zstd(1),
+            true,
+            606,
+            15_000,
+        )),
     ];
     let nt_chain = RNTupleChain::open(n_sources, "events").unwrap();
     assert_eq!(nt_chain.decompression_threads(), 0);
-    assert!(nt_chain.files().iter().all(|f| f.decompression_threads() == 0));
+    assert!(nt_chain
+        .files()
+        .iter()
+        .all(|f| f.decompression_threads() == 0));
 
     nt_chain.set_decompression_threads(1);
     assert_eq!(nt_chain.decompression_threads(), 1);
-    assert!(nt_chain.files().iter().all(|f| f.decompression_threads() == 1));
+    assert!(nt_chain
+        .files()
+        .iter()
+        .all(|f| f.decompression_threads() == 1));
 
     let ref_nt_x = nt_chain.read_field("x", 0, nt_chain.entries()).unwrap();
     let ref_nt_jets = nt_chain.read_field("jets._0.pt", 4_000, 41_000).unwrap();
@@ -568,11 +737,23 @@ fn tree_chain_and_rntuple_chain_parallel_and_thread_propagation() {
     for threads in [2usize, 4, 0] {
         nt_chain.set_decompression_threads(threads);
         assert_eq!(nt_chain.decompression_threads(), threads);
-        assert!(nt_chain.files().iter().all(|f| f.decompression_threads() == threads));
+        assert!(nt_chain
+            .files()
+            .iter()
+            .all(|f| f.decompression_threads() == threads));
 
-        assert_eq!(nt_chain.read_field("x", 0, nt_chain.entries()).unwrap(), ref_nt_x);
-        assert_eq!(nt_chain.read_field("jets._0.pt", 4_000, 41_000).unwrap(), ref_nt_jets);
-        assert_eq!(nt_chain.read_field("label", 0, nt_chain.entries()).unwrap(), ref_nt_lbl);
+        assert_eq!(
+            nt_chain.read_field("x", 0, nt_chain.entries()).unwrap(),
+            ref_nt_x
+        );
+        assert_eq!(
+            nt_chain.read_field("jets._0.pt", 4_000, 41_000).unwrap(),
+            ref_nt_jets
+        );
+        assert_eq!(
+            nt_chain.read_field("label", 0, nt_chain.entries()).unwrap(),
+            ref_nt_lbl
+        );
     }
 
     // Empty RNTupleChain thread propagation.
@@ -609,23 +790,41 @@ fn corrupt_basket_returns_deterministic_first_error_under_multithreading() {
     let bk = tree.branch("k").unwrap();
 
     file.set_decompression_threads(1);
-    let seq_err = file.read_range(bx, 0, tree.entries).unwrap_err().to_string();
+    let seq_err = file
+        .read_range(bx, 0, tree.entries)
+        .unwrap_err()
+        .to_string();
     assert!(
         seq_err.contains("basket 3"),
         "expected error in basket 3, got: {seq_err}"
     );
-    let seq_bulk_err = file.read_branches(&[bx, bk], 0, tree.entries).unwrap_err().to_string();
+    let seq_bulk_err = file
+        .read_branches(&[bx, bk], 0, tree.entries)
+        .unwrap_err()
+        .to_string();
     assert_eq!(seq_bulk_err, seq_err);
 
     // Repeat across thread counts and iterations to catch any non-determinism.
     for threads in [2usize, 4, 8, 0] {
         file.set_decompression_threads(threads);
         for _ in 0..8 {
-            let par_err = file.read_range(bx, 0, tree.entries).unwrap_err().to_string();
-            assert_eq!(par_err, seq_err, "non-deterministic error for threads={threads}");
+            let par_err = file
+                .read_range(bx, 0, tree.entries)
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                par_err, seq_err,
+                "non-deterministic error for threads={threads}"
+            );
 
-            let par_bulk_err = file.read_branches(&[bx, bk], 0, tree.entries).unwrap_err().to_string();
-            assert_eq!(par_bulk_err, seq_bulk_err, "non-deterministic bulk error for threads={threads}");
+            let par_bulk_err = file
+                .read_branches(&[bx, bk], 0, tree.entries)
+                .unwrap_err()
+                .to_string();
+            assert_eq!(
+                par_bulk_err, seq_bulk_err,
+                "non-deterministic bulk error for threads={threads}"
+            );
         }
     }
 }
@@ -639,7 +838,11 @@ fn corrupt_rntuple_page_returns_deterministic_first_error_under_multithreading()
         let nt = probe.rntuple_at("events").unwrap();
         let x_col = nt.field("x").unwrap().columns[0];
         let pages = nt.clusters[0].pages(x_col);
-        assert!(pages.len() >= 6, "expected >= 6 pages in cluster 0, got {}", pages.len());
+        assert!(
+            pages.len() >= 6,
+            "expected >= 6 pages in cluster 0, got {}",
+            pages.len()
+        );
         assert!(on_disk_column_bytes(&nt, x_col) >= 256 * 1024);
 
         // Corrupt page 2 in cluster 0 AND page 1 in cluster 1.
@@ -654,22 +857,40 @@ fn corrupt_rntuple_page_returns_deterministic_first_error_under_multithreading()
         let nt = file.rntuple_at("events").unwrap();
 
         file.set_decompression_threads(1);
-        let seq_err = file.read_field(&nt, "x", 0, nt.entries).unwrap_err().to_string();
+        let seq_err = file
+            .read_field(&nt, "x", 0, nt.entries)
+            .unwrap_err()
+            .to_string();
         assert!(
             seq_err.contains("page 2") && seq_err.contains("cluster 0"),
             "expected checksum error on page 2 in cluster 0, got: {seq_err}"
         );
-        let seq_multi_err = file.read_fields(&nt, &["x", "k"], 0, nt.entries).unwrap_err().to_string();
+        let seq_multi_err = file
+            .read_fields(&nt, &["x", "k"], 0, nt.entries)
+            .unwrap_err()
+            .to_string();
         assert_eq!(seq_multi_err, seq_err);
 
         for threads in [2usize, 4, 8, 0] {
             file.set_decompression_threads(threads);
             for _ in 0..8 {
-                let par_err = file.read_field(&nt, "x", 0, nt.entries).unwrap_err().to_string();
-                assert_eq!(par_err, seq_err, "non-deterministic checksum error for threads={threads}");
+                let par_err = file
+                    .read_field(&nt, "x", 0, nt.entries)
+                    .unwrap_err()
+                    .to_string();
+                assert_eq!(
+                    par_err, seq_err,
+                    "non-deterministic checksum error for threads={threads}"
+                );
 
-                let par_multi_err = file.read_fields(&nt, &["x", "k"], 0, nt.entries).unwrap_err().to_string();
-                assert_eq!(par_multi_err, seq_multi_err, "non-deterministic multi-field error for threads={threads}");
+                let par_multi_err = file
+                    .read_fields(&nt, &["x", "k"], 0, nt.entries)
+                    .unwrap_err()
+                    .to_string();
+                assert_eq!(
+                    par_multi_err, seq_multi_err,
+                    "non-deterministic multi-field error for threads={threads}"
+                );
             }
         }
     }
@@ -698,7 +919,10 @@ fn corrupt_rntuple_page_returns_deterministic_first_error_under_multithreading()
         let nt = file.rntuple_at("events").unwrap();
 
         file.set_decompression_threads(1);
-        let seq_err = file.read_field(&nt, "x", 0, nt.entries).unwrap_err().to_string();
+        let seq_err = file
+            .read_field(&nt, "x", 0, nt.entries)
+            .unwrap_err()
+            .to_string();
         assert!(
             seq_err.contains("page 3") && seq_err.contains("cluster 0"),
             "expected decompression error on page 3 in cluster 0, got: {seq_err}"
@@ -707,8 +931,14 @@ fn corrupt_rntuple_page_returns_deterministic_first_error_under_multithreading()
         for threads in [2usize, 4, 8, 0] {
             file.set_decompression_threads(threads);
             for _ in 0..8 {
-                let par_err = file.read_field(&nt, "x", 0, nt.entries).unwrap_err().to_string();
-                assert_eq!(par_err, seq_err, "non-deterministic decompression error for threads={threads}");
+                let par_err = file
+                    .read_field(&nt, "x", 0, nt.entries)
+                    .unwrap_err()
+                    .to_string();
+                assert_eq!(
+                    par_err, seq_err,
+                    "non-deterministic decompression error for threads={threads}"
+                );
             }
         }
     }

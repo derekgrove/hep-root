@@ -30,7 +30,11 @@ pub struct Version {
 
 impl<'a> Cursor<'a> {
     pub fn new(data: &'a [u8], origin: u64) -> Self {
-        Cursor { data, pos: 0, origin }
+        Cursor {
+            data,
+            pos: 0,
+            origin,
+        }
     }
 
     pub fn pos(&self) -> usize {
@@ -52,14 +56,19 @@ impl<'a> Cursor<'a> {
 
     pub fn seek(&mut self, pos: usize) -> Result<()> {
         if pos > self.data.len() {
-            return Err(self.error(format!("seek to {pos} past end of {} bytes", self.data.len())));
+            return Err(self.error(format!(
+                "seek to {pos} past end of {} bytes",
+                self.data.len()
+            )));
         }
         self.pos = pos;
         Ok(())
     }
 
     pub fn skip(&mut self, n: usize) -> Result<()> {
-        let pos = self.pos.checked_add(n).ok_or_else(|| self.error(format!("skip of {n} bytes overflows position {}", self.pos)))?;
+        let pos = self.pos.checked_add(n).ok_or_else(|| {
+            self.error(format!("skip of {n} bytes overflows position {}", self.pos))
+        })?;
         self.seek(pos)
     }
 
@@ -144,11 +153,16 @@ impl<'a> Cursor<'a> {
         if first & BYTE_COUNT_MASK != 0 && first != NEW_CLASS_TAG {
             self.skip(4)?;
             let count = (first & !BYTE_COUNT_MASK) as usize;
-            let end = self.pos.checked_add(count).filter(|&end| end <= self.data.len()).ok_or_else(|| {
-                self.error(format!("byte count {count} runs past buffer end"))
-            })?;
+            let end = self
+                .pos
+                .checked_add(count)
+                .filter(|&end| end <= self.data.len())
+                .ok_or_else(|| self.error(format!("byte count {count} runs past buffer end")))?;
             let version = self.u16()?;
-            Ok(Version { version, end: Some(end) })
+            Ok(Version {
+                version,
+                end: Some(end),
+            })
         } else {
             let version = self.u16()?;
             Ok(Version { version, end: None })
@@ -194,7 +208,10 @@ impl<'a> Cursor<'a> {
 
     pub fn i32_array(&mut self, n: usize) -> Result<Vec<i32>> {
         if n.checked_mul(4).is_none_or(|need| need > self.remaining()) {
-            return Err(self.error(format!("need {n} i32 values, {} bytes remain", self.remaining())));
+            return Err(self.error(format!(
+                "need {n} i32 values, {} bytes remain",
+                self.remaining()
+            )));
         }
         let mut out = Vec::with_capacity(n);
         for _ in 0..n {
@@ -205,7 +222,10 @@ impl<'a> Cursor<'a> {
 
     pub fn i64_array(&mut self, n: usize) -> Result<Vec<i64>> {
         if n.checked_mul(8).is_none_or(|need| need > self.remaining()) {
-            return Err(self.error(format!("need {n} i64 values, {} bytes remain", self.remaining())));
+            return Err(self.error(format!(
+                "need {n} i64 values, {} bytes remain",
+                self.remaining()
+            )));
         }
         let mut out = Vec::with_capacity(n);
         for _ in 0..n {

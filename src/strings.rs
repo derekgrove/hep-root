@@ -15,20 +15,31 @@ pub(crate) fn is_tleafc(branch: &Branch) -> bool {
     if !branch.branches.is_empty() {
         return false;
     }
-    let [leaf] = branch.leaves.as_slice() else { return false };
+    let [leaf] = branch.leaves.as_slice() else {
+        return false;
+    };
     leaf.class == "TLeafC" && leaf.count.is_none()
 }
 
 /// Whether `branch` is a single `std::string` or `TString` `TBranchElement` (top-level or scalar split member).
 pub(crate) fn is_scalar_string_object(branch: &Branch) -> bool {
-    if branch.kind != "TBranchElement" || !matches!(branch.element_type, -1 | 0) || !branch.branches.is_empty() {
+    if branch.kind != "TBranchElement"
+        || !matches!(branch.element_type, -1 | 0)
+        || !branch.branches.is_empty()
+    {
         return false;
     }
-    let [leaf] = branch.leaves.as_slice() else { return false };
+    let [leaf] = branch.leaves.as_slice() else {
+        return false;
+    };
     if leaf.class != "TLeafElement" || leaf.len != 1 || leaf.count.is_some() {
         return false;
     }
-    let class = branch.class_name.trim().strip_prefix("std::").unwrap_or(branch.class_name.trim());
+    let class = branch
+        .class_name
+        .trim()
+        .strip_prefix("std::")
+        .unwrap_or(branch.class_name.trim());
     (branch.streamer_type == -1 && matches!(class, "string" | "TString"))
         || (matches!(leaf.element_type, 65 | 365) && branch.streamer_type == leaf.element_type)
 }
@@ -51,10 +62,16 @@ pub fn is_string_with_infos(branch: &Branch, infos: &[StreamerInfo]) -> bool {
 
 /// Whether this branch is an unsplit `std::vector<std::string>` or `std::vector<TString>`.
 pub fn is_string_vector(branch: &Branch) -> bool {
-    if branch.kind != "TBranchElement" || !matches!(branch.element_type, -1 | 0) || branch.streamer_type != -1 || !branch.branches.is_empty() {
+    if branch.kind != "TBranchElement"
+        || !matches!(branch.element_type, -1 | 0)
+        || branch.streamer_type != -1
+        || !branch.branches.is_empty()
+    {
         return false;
     }
-    let [leaf] = branch.leaves.as_slice() else { return false };
+    let [leaf] = branch.leaves.as_slice() else {
+        return false;
+    };
     if leaf.class != "TLeafElement" || leaf.len != 1 || leaf.count.is_some() {
         return false;
     }
@@ -74,13 +91,21 @@ pub fn is_string_vector_with_infos(branch: &Branch, infos: &[StreamerInfo]) -> b
 fn read_length_prefixed_utf8(cursor: &mut Cursor, branch_name: &str) -> Result<String> {
     let short = cursor.u8()?;
     let length = if short == 255 {
-        usize::try_from(cursor.u32()?).map_err(|_| cursor.error(format!("branch {branch_name}: string length overflows usize")))?
+        usize::try_from(cursor.u32()?).map_err(|_| {
+            cursor.error(format!(
+                "branch {branch_name}: string length overflows usize"
+            ))
+        })?
     } else {
         short as usize
     };
     let raw = cursor.bytes(length)?;
-    let text = std::str::from_utf8(raw)
-        .map_err(|e| Error::format(cursor.pos() as u64 - length as u64, format!("branch {branch_name}: string is not UTF-8: {e}")))?;
+    let text = std::str::from_utf8(raw).map_err(|e| {
+        Error::format(
+            cursor.pos() as u64 - length as u64,
+            format!("branch {branch_name}: string is not UTF-8: {e}"),
+        )
+    })?;
     Ok(text.to_owned())
 }
 
@@ -92,8 +117,12 @@ pub fn value(branch: &Branch, bytes: &[u8]) -> Result<String> {
         if branch.entry_offset_len <= 0 {
             // Fixed-length NUL-terminated TLeafC buffer.
             let end = bytes.iter().position(|&b| b == 0).unwrap_or(bytes.len());
-            let text = std::str::from_utf8(&bytes[..end])
-                .map_err(|e| Error::format(0, format!("branch {}: string is not UTF-8: {e}", branch.name)))?;
+            let text = std::str::from_utf8(&bytes[..end]).map_err(|e| {
+                Error::format(
+                    0,
+                    format!("branch {}: string is not UTF-8: {e}", branch.name),
+                )
+            })?;
             return Ok(text.to_owned());
         }
         // ROOT's TLeafC::FillBasket writes 0 bytes for an empty string.
@@ -104,7 +133,11 @@ pub fn value(branch: &Branch, bytes: &[u8]) -> Result<String> {
     let mut cursor = Cursor::new(bytes, 0);
     let text = read_length_prefixed_utf8(&mut cursor, &branch.name)?;
     if !cursor.at_end() {
-        return Err(cursor.error(format!("branch {}: {} bytes after scalar string", branch.name, cursor.remaining())));
+        return Err(cursor.error(format!(
+            "branch {}: {} bytes after scalar string",
+            branch.name,
+            cursor.remaining()
+        )));
     }
     Ok(text)
 }
@@ -116,7 +149,10 @@ pub fn split_stl_string_value(branch: &Branch, bytes: &[u8]) -> Result<String> {
     let mut cursor = Cursor::new(bytes, 0);
     let count = cursor.u32()?;
     if count & BYTE_COUNT_MASK == 0 {
-        return Err(cursor.error(format!("branch {}: split std::string entry without a byte count", branch.name)));
+        return Err(cursor.error(format!(
+            "branch {}: split std::string entry without a byte count",
+            branch.name
+        )));
     }
     let byte_count = (count & !BYTE_COUNT_MASK) as usize;
     if 4usize.checked_add(byte_count) != Some(bytes.len()) {
@@ -156,7 +192,10 @@ fn decode_string_vector(branch: &Branch, bytes: &[u8]) -> Result<Vec<String>> {
     let mut cursor = Cursor::new(bytes, 0);
     let count = cursor.u32()?;
     if count & BYTE_COUNT_MASK == 0 {
-        return Err(cursor.error(format!("branch {}: string vector entry without a byte count", branch.name)));
+        return Err(cursor.error(format!(
+            "branch {}: string vector entry without a byte count",
+            branch.name
+        )));
     }
     let byte_count = (count & !BYTE_COUNT_MASK) as usize;
     if 4usize.checked_add(byte_count) != Some(bytes.len()) {
@@ -174,7 +213,12 @@ fn decode_string_vector(branch: &Branch, bytes: &[u8]) -> Result<Vec<String>> {
         )));
     }
     let n = cursor.i32()?;
-    let n = usize::try_from(n).map_err(|_| cursor.error(format!("branch {}: negative string vector count {n}", branch.name)))?;
+    let n = usize::try_from(n).map_err(|_| {
+        cursor.error(format!(
+            "branch {}: negative string vector count {n}",
+            branch.name
+        ))
+    })?;
     // Each string takes at least 1 length byte; check before allocating.
     if n > cursor.remaining() {
         return Err(cursor.error(format!(
@@ -268,7 +312,11 @@ impl<S: ByteSource> RootFile<S> {
         let split_stl = self.resolve_scalar_string_kind(branch)?;
         let mut out = Vec::new();
         crate::bulk::for_each_entry_in_range(self, branch, first, last, |bytes| {
-            out.push(if split_stl { split_stl_string_value(branch, bytes)? } else { value(branch, bytes)? });
+            out.push(if split_stl {
+                split_stl_string_value(branch, bytes)?
+            } else {
+                value(branch, bytes)?
+            });
             Ok(())
         })?;
         Ok(out)
@@ -282,7 +330,12 @@ impl<S: ByteSource> RootFile<S> {
 
     /// Entries `first..last` of an unsplit or split-struct-member `std::vector<std::string>` or
     /// `std::vector<TString>` branch, reading baskets in one coalesced pass.
-    pub fn read_string_vectors(&self, branch: &Branch, first: i64, last: i64) -> Result<Vec<Vec<String>>> {
+    pub fn read_string_vectors(
+        &self,
+        branch: &Branch,
+        first: i64,
+        last: i64,
+    ) -> Result<Vec<Vec<String>>> {
         self.require_string_vector_in_file(branch)?;
         let mut out = Vec::new();
         crate::bulk::for_each_entry_in_range(self, branch, first, last, |bytes| {

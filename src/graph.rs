@@ -53,7 +53,9 @@ fn points(c: &mut Cursor, n: usize, what: &str) -> Result<Vec<f64>> {
 fn tgraph(c: &mut Cursor, class: &str) -> Result<Graph> {
     let (version, end) = counted_version(c, "TGraph")?;
     if !(4..=5).contains(&version) {
-        return Err(Error::Unsupported(format!("TGraph class version {version}")));
+        return Err(Error::Unsupported(format!(
+            "TGraph class version {version}"
+        )));
     }
     let (name, title, _) = tnamed(c)?;
     c.skip_versioned("TAttLine")?;
@@ -71,21 +73,37 @@ fn tgraph(c: &mut Cursor, class: &str) -> Result<Graph> {
     }
     exact(c, end, "TGraph", version)?;
     let none = Vec::new;
-    Ok(Graph { class_name: class.to_string(), name, title, x, y, ex_low: none(), ex_high: none(), ey_low: none(), ey_high: none(), minimum, maximum })
+    Ok(Graph {
+        class_name: class.to_string(),
+        name,
+        title,
+        x,
+        y,
+        ex_low: none(),
+        ex_high: none(),
+        ey_low: none(),
+        ey_high: none(),
+        minimum,
+        maximum,
+    })
 }
 
 /// The graph in a key's object bytes (`RootFile::read_object`); `class` is the key's class name.
 pub fn parse_graph(class: &str, object: &[u8], origin: u64) -> Result<Graph> {
     let mut c = Cursor::new(object, origin);
     if !is_graph(class) {
-        return Err(c.error(format!("{class} is not a TGraph, TGraphErrors or TGraphAsymmErrors")));
+        return Err(c.error(format!(
+            "{class} is not a TGraph, TGraphErrors or TGraphAsymmErrors"
+        )));
     }
     let outer = if class == "TGraph" {
         None
     } else {
         let (version, end) = counted_version(&mut c, class)?;
         if version != 3 {
-            return Err(Error::Unsupported(format!("{class} class version {version}")));
+            return Err(Error::Unsupported(format!(
+                "{class} class version {version}"
+            )));
         }
         Some((version, end))
     };
@@ -146,7 +164,9 @@ pub fn is_graph2d(class: &str) -> bool {
 fn tgraph2d(c: &mut Cursor, class: &str) -> Result<Graph2D> {
     let (version, end) = counted_version(c, "TGraph2D")?;
     if version != 1 {
-        return Err(Error::Unsupported(format!("TGraph2D class version {version}")));
+        return Err(Error::Unsupported(format!(
+            "TGraph2D class version {version}"
+        )));
     }
     let (name, title, _) = tnamed(c)?;
     c.skip_versioned("TAttLine")?;
@@ -190,14 +210,18 @@ fn tgraph2d(c: &mut Cursor, class: &str) -> Result<Graph2D> {
 pub fn parse_graph2d(class: &str, object: &[u8], origin: u64) -> Result<Graph2D> {
     let mut c = Cursor::new(object, origin);
     if !is_graph2d(class) {
-        return Err(c.error(format!("{class} is not a TGraph2D, TGraph2DErrors or TGraph2DAsymmErrors")));
+        return Err(c.error(format!(
+            "{class} is not a TGraph2D, TGraph2DErrors or TGraph2DAsymmErrors"
+        )));
     }
     let outer = if class == "TGraph2D" {
         None
     } else {
         let (version, end) = counted_version(&mut c, class)?;
         if version != 1 {
-            return Err(Error::Unsupported(format!("{class} class version {version}")));
+            return Err(Error::Unsupported(format!(
+                "{class} class version {version}"
+            )));
         }
         Some((version, end))
     };

@@ -102,7 +102,11 @@ fn expand_glob(pattern: &str) -> Result<Vec<PathBuf>> {
                 let match_hidden = pat.starts_with('.');
                 let mut next = Vec::new();
                 for dir in candidates {
-                    let read_path = if dir.as_os_str().is_empty() { Path::new(".") } else { dir.as_path() };
+                    let read_path = if dir.as_os_str().is_empty() {
+                        Path::new(".")
+                    } else {
+                        dir.as_path()
+                    };
                     let Ok(entries) = std::fs::read_dir(read_path) else {
                         continue;
                     };
@@ -211,7 +215,10 @@ fn aggregate_stats<S: ByteSource>(files: &[RootFile<S>]) -> ReadStats {
 
 /// Per-file [`ReadStats`] paired with each source's description.
 fn per_file_stats<S: ByteSource>(files: &[RootFile<S>]) -> Vec<(String, ReadStats)> {
-    files.iter().map(|f| (f.source().describe(), f.stats())).collect()
+    files
+        .iter()
+        .map(|f| (f.source().describe(), f.stats()))
+        .collect()
 }
 
 // ---------------------------------------------------------------------------
@@ -252,7 +259,10 @@ impl TreeChain<LocalFile> {
     /// order and open the matched local ROOT files as a [`TreeChain`] for `tree_path`.
     pub fn glob(pattern: &str, tree_path: impl Into<String>) -> Result<Self> {
         let paths = expand_glob(pattern)?;
-        let sources = paths.into_iter().map(LocalFile::open).collect::<Result<Vec<_>>>()?;
+        let sources = paths
+            .into_iter()
+            .map(LocalFile::open)
+            .collect::<Result<Vec<_>>>()?;
         Self::open(sources, tree_path)
     }
 }
@@ -260,7 +270,10 @@ impl TreeChain<LocalFile> {
 impl<S: ByteSource> TreeChain<S> {
     /// Open `sources` in order as a chain of trees at `tree_path` (top-level name or `dir/sub/name`).
     pub fn open(sources: Vec<S>, tree_path: impl Into<String>) -> Result<Self> {
-        let files = sources.into_iter().map(RootFile::open).collect::<Result<Vec<_>>>()?;
+        let files = sources
+            .into_iter()
+            .map(RootFile::open)
+            .collect::<Result<Vec<_>>>()?;
         Self::from_files(files, tree_path)
     }
 
@@ -274,17 +287,34 @@ impl<S: ByteSource> TreeChain<S> {
         for file in &files {
             let n = file.tree_entries(&tree_path)?;
             if n < 0 {
-                return Err(Error::format(0, format!("tree {tree_path} in {} reports negative entries {n}", file.source().describe())));
+                return Err(Error::format(
+                    0,
+                    format!(
+                        "tree {tree_path} in {} reports negative entries {n}",
+                        file.source().describe()
+                    ),
+                ));
             }
-            total = total
-                .checked_add(n)
-                .ok_or_else(|| Error::format(0, format!("chain total entries overflow for tree {tree_path}")))?;
+            total = total.checked_add(n).ok_or_else(|| {
+                Error::format(
+                    0,
+                    format!("chain total entries overflow for tree {tree_path}"),
+                )
+            })?;
             file_entries.push(n);
             starts.push(total);
         }
         let trees = (0..files.len()).map(|_| OnceLock::new()).collect();
-        let decompression_threads = AtomicUsize::new(files.first().map_or(0, RootFile::decompression_threads));
-        Ok(TreeChain { tree_path, files, trees, file_entries, starts, decompression_threads })
+        let decompression_threads =
+            AtomicUsize::new(files.first().map_or(0, RootFile::decompression_threads));
+        Ok(TreeChain {
+            tree_path,
+            files,
+            trees,
+            file_entries,
+            starts,
+            decompression_threads,
+        })
     }
 
     /// The tree path read from every file in the chain.
@@ -313,13 +343,19 @@ impl<S: ByteSource> TreeChain<S> {
             return None;
         }
         // Largest i such that starts[i] <= entry and starts[i] < starts[i + 1] (skips 0-entry files).
-        let idx = self.starts.partition_point(|&s| s <= entry).checked_sub(1)?;
+        let idx = self
+            .starts
+            .partition_point(|&s| s <= entry)
+            .checked_sub(1)?;
         Some((idx, entry - self.starts[idx]))
     }
 
     /// Lazily parse and return the [`Tree`] metadata of file `index`.
     pub fn tree(&self, index: usize) -> Result<&Tree> {
-        let file = self.files.get(index).ok_or_else(|| Error::KeyNotFound(format!("chain has no file index {index}")))?;
+        let file = self
+            .files
+            .get(index)
+            .ok_or_else(|| Error::KeyNotFound(format!("chain has no file index {index}")))?;
         if let Some(tree) = self.trees[index].get() {
             return Ok(tree);
         }
@@ -359,13 +395,23 @@ impl<S: ByteSource> TreeChain<S> {
     fn slices(&self, first: i64, last: i64) -> Result<Vec<(usize, i64, i64)>> {
         let total = self.entries();
         if first < 0 || first > last || last > total {
-            let entry = if first < 0 || first > last { first } else { last };
-            return Err(Error::EntryOutOfRange { entry, entries: total });
+            let entry = if first < 0 || first > last {
+                first
+            } else {
+                last
+            };
+            return Err(Error::EntryOutOfRange {
+                entry,
+                entries: total,
+            });
         }
         if first == last {
             return Ok(Vec::new());
         }
-        let start_idx = self.starts.partition_point(|&s| s <= first).saturating_sub(1);
+        let start_idx = self
+            .starts
+            .partition_point(|&s| s <= first)
+            .saturating_sub(1);
         let mut out = Vec::new();
         for i in start_idx..self.files.len() {
             let f_start = self.starts[i];
@@ -388,7 +434,9 @@ impl<S: ByteSource> TreeChain<S> {
             // Return an empty Values of the branch's Kind from the first file if available.
             if !self.files.is_empty() {
                 let tree = self.tree(0)?;
-                let branch = tree.branch(branch_path).ok_or_else(|| Error::BranchNotFound(branch_path.to_string()))?;
+                let branch = tree
+                    .branch(branch_path)
+                    .ok_or_else(|| Error::BranchNotFound(branch_path.to_string()))?;
                 return self.files[0].read_range(branch, 0, 0);
             }
             return Err(Error::BranchNotFound(branch_path.to_string()));
@@ -396,7 +444,9 @@ impl<S: ByteSource> TreeChain<S> {
         let mut acc: Option<Values> = None;
         for (idx, lo, hi) in slices {
             let tree = self.tree(idx)?;
-            let branch = tree.branch(branch_path).ok_or_else(|| Error::BranchNotFound(branch_path.to_string()))?;
+            let branch = tree
+                .branch(branch_path)
+                .ok_or_else(|| Error::BranchNotFound(branch_path.to_string()))?;
             let chunk = self.files[idx].read_range(branch, lo, hi)?;
             match &mut acc {
                 Some(dst) => extend_values(dst, chunk, branch_path)?,
@@ -408,7 +458,12 @@ impl<S: ByteSource> TreeChain<S> {
 
     /// Read multiple numeric branches across global entries `first..last`, coalescing I/O and
     /// decompressing baskets in parallel across all requested branches within each file.
-    pub fn read_branches(&self, branch_paths: &[&str], first: i64, last: i64) -> Result<Vec<Values>> {
+    pub fn read_branches(
+        &self,
+        branch_paths: &[&str],
+        first: i64,
+        last: i64,
+    ) -> Result<Vec<Values>> {
         let slices = self.slices(first, last)?;
         if branch_paths.is_empty() {
             return Ok(Vec::new());
@@ -418,7 +473,10 @@ impl<S: ByteSource> TreeChain<S> {
                 let tree = self.tree(0)?;
                 let branches = branch_paths
                     .iter()
-                    .map(|&p| tree.branch(p).ok_or_else(|| Error::BranchNotFound(p.to_string())))
+                    .map(|&p| {
+                        tree.branch(p)
+                            .ok_or_else(|| Error::BranchNotFound(p.to_string()))
+                    })
                     .collect::<Result<Vec<_>>>()?;
                 return self.files[0].read_branches(&branches, 0, 0);
             }
@@ -429,7 +487,10 @@ impl<S: ByteSource> TreeChain<S> {
             let tree = self.tree(idx)?;
             let branches = branch_paths
                 .iter()
-                .map(|&p| tree.branch(p).ok_or_else(|| Error::BranchNotFound(p.to_string())))
+                .map(|&p| {
+                    tree.branch(p)
+                        .ok_or_else(|| Error::BranchNotFound(p.to_string()))
+                })
                 .collect::<Result<Vec<_>>>()?;
             let chunks = self.files[idx].read_branches(&branches, lo, hi)?;
             match &mut acc {
@@ -445,12 +506,19 @@ impl<S: ByteSource> TreeChain<S> {
     }
 
     /// Read nested numeric vector branch `branch_path` across global entries `first..last`.
-    pub fn read_nested_range(&self, branch_path: &str, first: i64, last: i64) -> Result<NestedValues> {
+    pub fn read_nested_range(
+        &self,
+        branch_path: &str,
+        first: i64,
+        last: i64,
+    ) -> Result<NestedValues> {
         let slices = self.slices(first, last)?;
         if slices.is_empty() {
             if !self.files.is_empty() {
                 let tree = self.tree(0)?;
-                let branch = tree.branch(branch_path).ok_or_else(|| Error::BranchNotFound(branch_path.to_string()))?;
+                let branch = tree
+                    .branch(branch_path)
+                    .ok_or_else(|| Error::BranchNotFound(branch_path.to_string()))?;
                 return self.files[0].read_nested_range(branch, 0, 0);
             }
             return Err(Error::BranchNotFound(branch_path.to_string()));
@@ -458,7 +526,9 @@ impl<S: ByteSource> TreeChain<S> {
         let mut acc: Option<NestedValues> = None;
         for (idx, lo, hi) in slices {
             let tree = self.tree(idx)?;
-            let branch = tree.branch(branch_path).ok_or_else(|| Error::BranchNotFound(branch_path.to_string()))?;
+            let branch = tree
+                .branch(branch_path)
+                .ok_or_else(|| Error::BranchNotFound(branch_path.to_string()))?;
             let chunk = self.files[idx].read_nested_range(branch, lo, hi)?;
             match &mut acc {
                 Some(dst) => extend_nested(dst, chunk, branch_path)?,
@@ -474,31 +544,47 @@ impl<S: ByteSource> TreeChain<S> {
         let mut out = Vec::new();
         for (idx, lo, hi) in slices {
             let tree = self.tree(idx)?;
-            let branch = tree.branch(branch_path).ok_or_else(|| Error::BranchNotFound(branch_path.to_string()))?;
+            let branch = tree
+                .branch(branch_path)
+                .ok_or_else(|| Error::BranchNotFound(branch_path.to_string()))?;
             out.extend(self.files[idx].read_strings(branch, lo, hi)?);
         }
         Ok(out)
     }
 
     /// Read string-vector branch (`std::vector<std::string>` or `std::vector<TString>`) across `first..last`.
-    pub fn read_string_vectors(&self, branch_path: &str, first: i64, last: i64) -> Result<Vec<Vec<String>>> {
+    pub fn read_string_vectors(
+        &self,
+        branch_path: &str,
+        first: i64,
+        last: i64,
+    ) -> Result<Vec<Vec<String>>> {
         let slices = self.slices(first, last)?;
         let mut out = Vec::new();
         for (idx, lo, hi) in slices {
             let tree = self.tree(idx)?;
-            let branch = tree.branch(branch_path).ok_or_else(|| Error::BranchNotFound(branch_path.to_string()))?;
+            let branch = tree
+                .branch(branch_path)
+                .ok_or_else(|| Error::BranchNotFound(branch_path.to_string()))?;
             out.extend(self.files[idx].read_string_vectors(branch, lo, hi)?);
         }
         Ok(out)
     }
 
     /// Read unsplit object or `std::vector<Object>` branch across global entries `first..last`.
-    pub fn read_object_range(&self, branch_path: &str, first: i64, last: i64) -> Result<Vec<StreamedObject>> {
+    pub fn read_object_range(
+        &self,
+        branch_path: &str,
+        first: i64,
+        last: i64,
+    ) -> Result<Vec<StreamedObject>> {
         let slices = self.slices(first, last)?;
         let mut out = Vec::new();
         for (idx, lo, hi) in slices {
             let tree = self.tree(idx)?;
-            let branch = tree.branch(branch_path).ok_or_else(|| Error::BranchNotFound(branch_path.to_string()))?;
+            let branch = tree
+                .branch(branch_path)
+                .ok_or_else(|| Error::BranchNotFound(branch_path.to_string()))?;
             out.extend(self.files[idx].read_object_range(branch, lo, hi)?);
         }
         Ok(out)
@@ -518,7 +604,11 @@ impl<S: ByteSource> TreeChain<S> {
     /// Iterate multiple numeric branches across the chain, stepping file-by-file with cluster-aligned
     /// [`BranchBatches`] (at least `min_entries` entries per batch within each file, reading and
     /// decompressing every basket at most once).
-    pub fn iter_branches<'a>(&'a self, branch_paths: &[&str], min_entries: i64) -> TreeChainBatches<'a, S> {
+    pub fn iter_branches<'a>(
+        &'a self,
+        branch_paths: &[&str],
+        min_entries: i64,
+    ) -> TreeChainBatches<'a, S> {
         TreeChainBatches {
             chain: self,
             branch_paths: branch_paths.iter().map(|&s| s.to_string()).collect(),
@@ -595,7 +685,8 @@ impl<S: ByteSource> Iterator for TreeChainBatches<'_, S> {
             }
             match &self.expected_kinds {
                 Some(expected) => {
-                    for ((&exp, &got), path) in expected.iter().zip(&kinds).zip(&self.branch_paths) {
+                    for ((&exp, &got), path) in expected.iter().zip(&kinds).zip(&self.branch_paths)
+                    {
                         if exp != got {
                             self.done = true;
                             return Some(Err(Error::Unsupported(format!(
@@ -692,7 +783,10 @@ impl TreeSchema {
     fn from_tree(tree: &Tree) -> Self {
         let mut branches = BTreeMap::new();
         for info in inventory(tree) {
-            branches.insert(info.path, (info.type_name, BranchSigShape::from(info.shape)));
+            branches.insert(
+                info.path,
+                (info.type_name, BranchSigShape::from(info.shape)),
+            );
         }
         TreeSchema { branches }
     }
@@ -740,7 +834,11 @@ struct OpenCache<S: ByteSource> {
 impl<S: ByteSource> OpenCache<S> {
     fn new(max_open: usize) -> Self {
         OpenCache {
-            max_open: if max_open == 0 { DEFAULT_MAX_OPEN_FILES } else { max_open },
+            max_open: if max_open == 0 {
+                DEFAULT_MAX_OPEN_FILES
+            } else {
+                max_open
+            },
             map: HashMap::new(),
             order: BTreeMap::new(),
             tick: 0,
@@ -859,7 +957,11 @@ impl<S: ByteSource> LazyTreeChain<S> {
         max_open: usize,
     ) -> Self {
         let n = openers.len();
-        let max_open = if max_open == 0 { DEFAULT_MAX_OPEN_FILES } else { max_open };
+        let max_open = if max_open == 0 {
+            DEFAULT_MAX_OPEN_FILES
+        } else {
+            max_open
+        };
         LazyTreeChain {
             tree_path: tree_path.into(),
             openers,
@@ -893,11 +995,17 @@ impl<S: ByteSource> LazyTreeChain<S> {
         starts.push(0);
         for (i, n) in counts.into_iter().enumerate() {
             if n < 0 {
-                return Err(Error::format(0, format!("entries hint for file {i} is negative ({n})")));
+                return Err(Error::format(
+                    0,
+                    format!("entries hint for file {i} is negative ({n})"),
+                ));
             }
-            total = total
-                .checked_add(n)
-                .ok_or_else(|| Error::format(0, format!("chain total entries overflow for tree {}", self.tree_path)))?;
+            total = total.checked_add(n).ok_or_else(|| {
+                Error::format(
+                    0,
+                    format!("chain total entries overflow for tree {}", self.tree_path),
+                )
+            })?;
             let _ = self.file_entries[i].set(n);
             starts.push(total);
         }
@@ -958,7 +1066,9 @@ impl<S: ByteSource> LazyTreeChain<S> {
     /// while respecting `max_open`.
     pub fn file_entries(&self, index: usize) -> Result<i64> {
         if index >= self.openers.len() {
-            return Err(Error::KeyNotFound(format!("chain has no file index {index}")));
+            return Err(Error::KeyNotFound(format!(
+                "chain has no file index {index}"
+            )));
         }
         if let Some(&n) = self.file_entries[index].get() {
             return Ok(n);
@@ -973,7 +1083,10 @@ impl<S: ByteSource> LazyTreeChain<S> {
             if n < 0 {
                 return Err(Error::format(
                     0,
-                    format!("tree {} in file {index} reports negative entries {n}", self.tree_path),
+                    format!(
+                        "tree {} in file {index} reports negative entries {n}",
+                        self.tree_path
+                    ),
                 ));
             }
             let _ = self.file_entries[index].set(n);
@@ -991,13 +1104,23 @@ impl<S: ByteSource> LazyTreeChain<S> {
         let res = file.tree_entries(&self.tree_path);
         let stats = file.stats();
         drop(file);
-        add_stats(&mut self.cache.lock().expect("lazy chain cache lock").retired_stats, stats);
+        add_stats(
+            &mut self
+                .cache
+                .lock()
+                .expect("lazy chain cache lock")
+                .retired_stats,
+            stats,
+        );
 
         let n = res?;
         if n < 0 {
             return Err(Error::format(
                 0,
-                format!("tree {} in file {index} reports negative entries {n}", self.tree_path),
+                format!(
+                    "tree {} in file {index} reports negative entries {n}",
+                    self.tree_path
+                ),
             ));
         }
         let _ = self.file_entries[index].set(n);
@@ -1013,9 +1136,12 @@ impl<S: ByteSource> LazyTreeChain<S> {
         starts.push(0);
         for i in 0..self.openers.len() {
             let n = self.file_entries(i)?;
-            total = total
-                .checked_add(n)
-                .ok_or_else(|| Error::format(0, format!("chain total entries overflow for tree {}", self.tree_path)))?;
+            total = total.checked_add(n).ok_or_else(|| {
+                Error::format(
+                    0,
+                    format!("chain total entries overflow for tree {}", self.tree_path),
+                )
+            })?;
             starts.push(total);
         }
         let _ = self.starts.set(starts);
@@ -1031,7 +1157,9 @@ impl<S: ByteSource> LazyTreeChain<S> {
     /// Open (or retrieve from LRU) file `index` without running cross-file schema validation.
     fn open_file_raw(&self, index: usize) -> Result<Arc<(RootFile<S>, Tree)>> {
         if index >= self.openers.len() {
-            return Err(Error::KeyNotFound(format!("chain has no file index {index}")));
+            return Err(Error::KeyNotFound(format!(
+                "chain has no file index {index}"
+            )));
         }
         if let Some(hit) = self.cache.lock().expect("lazy chain cache lock").get(index) {
             return Ok(hit);
@@ -1056,7 +1184,14 @@ impl<S: ByteSource> LazyTreeChain<S> {
             Err(e) => {
                 let stats = file.stats();
                 drop(file);
-                add_stats(&mut self.cache.lock().expect("lazy chain cache lock").retired_stats, stats);
+                add_stats(
+                    &mut self
+                        .cache
+                        .lock()
+                        .expect("lazy chain cache lock")
+                        .retired_stats,
+                    stats,
+                );
                 return Err(e);
             }
         };
@@ -1064,10 +1199,20 @@ impl<S: ByteSource> LazyTreeChain<S> {
             let entries = tree.entries;
             let stats = file.stats();
             drop(file);
-            add_stats(&mut self.cache.lock().expect("lazy chain cache lock").retired_stats, stats);
+            add_stats(
+                &mut self
+                    .cache
+                    .lock()
+                    .expect("lazy chain cache lock")
+                    .retired_stats,
+                stats,
+            );
             return Err(Error::format(
                 0,
-                format!("tree {} in file {index} reports negative entries {entries}", self.tree_path),
+                format!(
+                    "tree {} in file {index} reports negative entries {entries}",
+                    self.tree_path
+                ),
             ));
         }
         if let Some(&cached) = self.file_entries[index].get() {
@@ -1075,7 +1220,14 @@ impl<S: ByteSource> LazyTreeChain<S> {
                 let actual = tree.entries;
                 let stats = file.stats();
                 drop(file);
-                add_stats(&mut self.cache.lock().expect("lazy chain cache lock").retired_stats, stats);
+                add_stats(
+                    &mut self
+                        .cache
+                        .lock()
+                        .expect("lazy chain cache lock")
+                        .retired_stats,
+                    stats,
+                );
                 return Err(Error::SourceChanged(format!(
                     "tree {} in file {index}: expected {cached} entries, found {actual}",
                     self.tree_path
@@ -1112,7 +1264,9 @@ impl<S: ByteSource> LazyTreeChain<S> {
     /// first open.
     fn open_file(&self, index: usize) -> Result<Arc<(RootFile<S>, Tree)>> {
         if index >= self.openers.len() {
-            return Err(Error::KeyNotFound(format!("chain has no file index {index}")));
+            return Err(Error::KeyNotFound(format!(
+                "chain has no file index {index}"
+            )));
         }
         if index == 0 {
             let h0 = self.open_file_raw(0)?;
@@ -1128,7 +1282,11 @@ impl<S: ByteSource> LazyTreeChain<S> {
         let handle = self.open_file_raw(index)?;
         if self.validated[index].get().is_none() {
             if let Err(e) = ref_schema.validate(&self.tree_path, index, &handle.1) {
-                let removed = self.cache.lock().expect("lazy chain cache lock").remove(index);
+                let removed = self
+                    .cache
+                    .lock()
+                    .expect("lazy chain cache lock")
+                    .remove(index);
                 drop(removed);
                 drop(handle);
                 return Err(e);
@@ -1142,8 +1300,15 @@ impl<S: ByteSource> LazyTreeChain<S> {
         let starts = self.ensure_starts()?;
         let total = *starts.last().unwrap_or(&0);
         if first < 0 || first > last || last > total {
-            let entry = if first < 0 || first > last { first } else { last };
-            return Err(Error::EntryOutOfRange { entry, entries: total });
+            let entry = if first < 0 || first > last {
+                first
+            } else {
+                last
+            };
+            return Err(Error::EntryOutOfRange {
+                entry,
+                entries: total,
+            });
         }
         if first == last {
             return Ok(Vec::new());
@@ -1199,7 +1364,12 @@ impl<S: ByteSource> LazyTreeChain<S> {
 
     /// Read multiple numeric branches across global entries `first..last`, coalescing I/O and
     /// decompressing baskets in parallel per file while keeping at most `max_open` files open.
-    pub fn read_branches(&self, branch_paths: &[&str], first: i64, last: i64) -> Result<Vec<Values>> {
+    pub fn read_branches(
+        &self,
+        branch_paths: &[&str],
+        first: i64,
+        last: i64,
+    ) -> Result<Vec<Values>> {
         let slices = self.slices(first, last)?;
         if branch_paths.is_empty() {
             return Ok(Vec::new());
@@ -1209,7 +1379,12 @@ impl<S: ByteSource> LazyTreeChain<S> {
                 let handle = self.open_file(0)?;
                 let branches = branch_paths
                     .iter()
-                    .map(|&p| handle.1.branch(p).ok_or_else(|| Error::BranchNotFound(p.to_string())))
+                    .map(|&p| {
+                        handle
+                            .1
+                            .branch(p)
+                            .ok_or_else(|| Error::BranchNotFound(p.to_string()))
+                    })
                     .collect::<Result<Vec<_>>>()?;
                 return handle.0.read_branches(&branches, 0, 0);
             }
@@ -1221,7 +1396,12 @@ impl<S: ByteSource> LazyTreeChain<S> {
                 let handle = self.open_file(idx)?;
                 let branches = branch_paths
                     .iter()
-                    .map(|&p| handle.1.branch(p).ok_or_else(|| Error::BranchNotFound(p.to_string())))
+                    .map(|&p| {
+                        handle
+                            .1
+                            .branch(p)
+                            .ok_or_else(|| Error::BranchNotFound(p.to_string()))
+                    })
                     .collect::<Result<Vec<_>>>()?;
                 handle.0.read_branches(&branches, lo, hi)?
             };
@@ -1240,7 +1420,11 @@ impl<S: ByteSource> LazyTreeChain<S> {
     /// Lazily stream multiple numeric branches file-by-file using the [`BranchBatches`] engine
     /// (cluster-aligned batches of at least `min_entries` entries per file, tail-basket reuse, and
     /// bounded `max_open` handles without scanning all files upfront).
-    pub fn iter_branches<'a>(&'a self, branch_paths: &[&str], min_entries: i64) -> LazyTreeChainBatches<'a, S> {
+    pub fn iter_branches<'a>(
+        &'a self,
+        branch_paths: &[&str],
+        min_entries: i64,
+    ) -> LazyTreeChainBatches<'a, S> {
         LazyTreeChainBatches {
             chain: self,
             branch_paths: branch_paths.iter().map(|&s| s.to_string()).collect(),
@@ -1280,7 +1464,10 @@ impl<S: ByteSource> Iterator for LazyTreeChainBatches<'_, S> {
                 let branches: Vec<&Branch> = match self
                     .branch_paths
                     .iter()
-                    .map(|p| tree.branch(p).ok_or_else(|| Error::BranchNotFound(p.clone())))
+                    .map(|p| {
+                        tree.branch(p)
+                            .ok_or_else(|| Error::BranchNotFound(p.clone()))
+                    })
                     .collect()
                 {
                     Ok(b) => b,
@@ -1325,7 +1512,10 @@ impl<S: ByteSource> Iterator for LazyTreeChainBatches<'_, S> {
                 let branches: Vec<&Branch> = match self
                     .branch_paths
                     .iter()
-                    .map(|p| tree.branch(p).ok_or_else(|| Error::BranchNotFound(p.clone())))
+                    .map(|p| {
+                        tree.branch(p)
+                            .ok_or_else(|| Error::BranchNotFound(p.clone()))
+                    })
                     .collect()
                 {
                     Ok(b) => b,
@@ -1335,7 +1525,14 @@ impl<S: ByteSource> Iterator for LazyTreeChainBatches<'_, S> {
                         return Some(Err(e));
                     }
                 };
-                match BatchState::new_cluster(file, tree, &branches, 0, tree.entries, self.min_entries) {
+                match BatchState::new_cluster(
+                    file,
+                    tree,
+                    &branches,
+                    0,
+                    tree.entries,
+                    self.min_entries,
+                ) {
                     Ok(s) => s,
                     Err(e) => {
                         drop(handle);
@@ -1381,7 +1578,10 @@ impl RNTupleChain<crate::remote::AnySource> {
 impl<S: ByteSource> RNTupleChain<S> {
     /// Open `sources` in order as a chain of RNTuples at `ntuple_path`.
     pub fn open(sources: Vec<S>, ntuple_path: impl Into<String>) -> Result<Self> {
-        let files = sources.into_iter().map(RootFile::open).collect::<Result<Vec<_>>>()?;
+        let files = sources
+            .into_iter()
+            .map(RootFile::open)
+            .collect::<Result<Vec<_>>>()?;
         Self::from_files(files, ntuple_path)
     }
 
@@ -1395,15 +1595,26 @@ impl<S: ByteSource> RNTupleChain<S> {
         starts.push(0);
         for file in &files {
             let nt = file.rntuple_at(&ntuple_path)?;
-            total = total
-                .checked_add(nt.entries)
-                .ok_or_else(|| Error::format(0, format!("chain total entries overflow for RNTuple {ntuple_path}")))?;
+            total = total.checked_add(nt.entries).ok_or_else(|| {
+                Error::format(
+                    0,
+                    format!("chain total entries overflow for RNTuple {ntuple_path}"),
+                )
+            })?;
             file_entries.push(nt.entries);
             starts.push(total);
             ntuples.push(nt);
         }
-        let decompression_threads = AtomicUsize::new(files.first().map_or(0, RootFile::decompression_threads));
-        Ok(RNTupleChain { ntuple_path, files, ntuples, file_entries, starts, decompression_threads })
+        let decompression_threads =
+            AtomicUsize::new(files.first().map_or(0, RootFile::decompression_threads));
+        Ok(RNTupleChain {
+            ntuple_path,
+            files,
+            ntuples,
+            file_entries,
+            starts,
+            decompression_threads,
+        })
     }
 
     /// The RNTuple path read from every file in the chain.
@@ -1436,7 +1647,10 @@ impl<S: ByteSource> RNTupleChain<S> {
         if entry >= self.entries() {
             return None;
         }
-        let idx = self.starts.partition_point(|&s| s <= entry).checked_sub(1)?;
+        let idx = self
+            .starts
+            .partition_point(|&s| s <= entry)
+            .checked_sub(1)?;
         Some((idx, entry - self.starts[idx]))
     }
 
@@ -1479,7 +1693,10 @@ impl<S: ByteSource> RNTupleChain<S> {
         if first == last {
             return Ok(Vec::new());
         }
-        let start_idx = self.starts.partition_point(|&s| s <= first).saturating_sub(1);
+        let start_idx = self
+            .starts
+            .partition_point(|&s| s <= first)
+            .saturating_sub(1);
         let mut out = Vec::new();
         for i in start_idx..self.files.len() {
             let f_start = self.starts[i];
@@ -1502,7 +1719,9 @@ impl<S: ByteSource> RNTupleChain<S> {
             if !self.files.is_empty() {
                 return self.files[0].read_field(&self.ntuples[0], field_path, 0, 0);
             }
-            return Err(Error::KeyNotFound(format!("empty RNTupleChain has no field {field_path}")));
+            return Err(Error::KeyNotFound(format!(
+                "empty RNTupleChain has no field {field_path}"
+            )));
         }
         let mut acc: Option<FieldData> = None;
         for (idx, lo, hi) in slices {
@@ -1517,7 +1736,12 @@ impl<S: ByteSource> RNTupleChain<S> {
 
     /// Read multiple fields across global entries `first..last`, coalescing page I/O and
     /// decompressing pages in parallel across all requested fields within each file.
-    pub fn read_fields(&self, field_paths: &[&str], first: u64, last: u64) -> Result<Vec<FieldData>> {
+    pub fn read_fields(
+        &self,
+        field_paths: &[&str],
+        first: u64,
+        last: u64,
+    ) -> Result<Vec<FieldData>> {
         let slices = self.slices(first, last)?;
         if field_paths.is_empty() {
             return Ok(Vec::new());
@@ -1526,7 +1750,10 @@ impl<S: ByteSource> RNTupleChain<S> {
             if !self.files.is_empty() {
                 return self.files[0].read_fields(&self.ntuples[0], field_paths, 0, 0);
             }
-            return Err(Error::KeyNotFound(format!("empty RNTupleChain has no field {}", field_paths[0])));
+            return Err(Error::KeyNotFound(format!(
+                "empty RNTupleChain has no field {}",
+                field_paths[0]
+            )));
         }
         let mut acc: Option<Vec<FieldData>> = None;
         for (idx, lo, hi) in slices {
@@ -1544,7 +1771,11 @@ impl<S: ByteSource> RNTupleChain<S> {
     }
 
     /// Iterate field `field_path` across the entire chain in chunks of `batch_size` entries.
-    pub fn iter_field<'a>(&'a self, field_path: &'a str, batch_size: u64) -> RNTupleBatchIter<'a, S> {
+    pub fn iter_field<'a>(
+        &'a self,
+        field_path: &'a str,
+        batch_size: u64,
+    ) -> RNTupleBatchIter<'a, S> {
         RNTupleBatchIter {
             chain: self,
             field: field_path,

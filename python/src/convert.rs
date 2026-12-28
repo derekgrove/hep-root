@@ -8,16 +8,21 @@ use hep_root::columns::Kind;
 use hep_root::convert::{ConvertReport, JaggedContainer, UnsupportedBranchPolicy};
 use hep_root::efficiency::{Efficiency, EfficiencyStatistic};
 use hep_root::graph::{Graph, Graph2D};
-use hep_root::histogram::{AnyHistogram, Axis, BinErrorOption, Histogram1D, Histogram2D, Histogram3D};
+use hep_root::histogram::{
+    AnyHistogram, Axis, BinErrorOption, Histogram1D, Histogram2D, Histogram3D,
+};
 use hep_root::members::{Object, StreamedObject, Value};
 use hep_root::merge::{MergeReport, MetadataConflictPolicy, UnsupportedObjectPolicy};
 use hep_root::objects::ObjectKind;
 use hep_root::profile::{Profile, Profile2D, Profile3D, ProfileBins, ProfileErrorMode};
-use hep_root::rntuple::{ColumnEncoding, ColumnType, EntryValue, FieldData, FieldSpec, RNTupleSchema};
+use hep_root::rntuple::{
+    ColumnEncoding, ColumnType, EntryValue, FieldData, FieldSpec, RNTupleSchema,
+};
 use hep_root::roofit::{
-    Category, CategoryDiff, DataColumn, DataHist, DataHistAxis, DataSetData, Dataset, DatasetDiff, FitResult,
-    FormulaVar, HistPdf, HypoTestInverterPoint, HypoTestInverterResult, HypoTestResult, ModelConfig, NamedSet, Node,
-    NodeDiff, SamplingDistribution, SnapshotDiff, Variable, VariableDiff, Workspace, WorkspaceDiff,
+    Category, CategoryDiff, DataColumn, DataHist, DataHistAxis, DataSetData, Dataset, DatasetDiff,
+    FitResult, FormulaVar, HistPdf, HypoTestInverterPoint, HypoTestInverterResult, HypoTestResult,
+    ModelConfig, NamedSet, Node, NodeDiff, SamplingDistribution, SnapshotDiff, Variable,
+    VariableDiff, Workspace, WorkspaceDiff,
 };
 use hep_root::write::{self, BranchKind, BranchSpec, Column, Compression, HistogramClass, Options};
 use numpy::{IntoPyArray, PyArrayMethods, PyReadonlyArray1, PyUntypedArray, PyUntypedArrayMethods};
@@ -117,7 +122,10 @@ impl DecodedFlat {
 /// Pre-decoded `Values` (flat or jagged with `i64` offsets computed off-GIL).
 pub enum DecodedValues {
     Flat(DecodedFlat),
-    Jagged { offsets: Vec<i64>, values: DecodedFlat },
+    Jagged {
+        offsets: Vec<i64>,
+        values: DecodedFlat,
+    },
 }
 
 impl DecodedValues {
@@ -136,7 +144,10 @@ impl DecodedValues {
                     .ok_or_else(|| hep_root::Error::format(0, "jagged offset overflow"))?;
                 offsets.push(acc);
             }
-            Ok(DecodedValues::Jagged { offsets, values: flat })
+            Ok(DecodedValues::Jagged {
+                offsets,
+                values: flat,
+            })
         } else {
             Ok(DecodedValues::Flat(flat))
         }
@@ -167,19 +178,40 @@ impl DecodedNested {
                 .collect::<hep_root::Result<_>>()?;
             offsets.push(v);
         }
-        Ok(DecodedNested { offsets, values: flat })
+        Ok(DecodedNested {
+            offsets,
+            values: flat,
+        })
     }
 }
 
 /// Pre-decoded RNTuple `FieldData` ready for zero-copy transfer into Python / NumPy.
 pub enum DecodedFieldData {
     Values(DecodedFlat),
-    Strings { offsets: Vec<i64>, bytes: Vec<u8> },
-    Collection { offsets: Vec<i64>, items: Box<DecodedFieldData> },
-    Array { size: usize, items: Box<DecodedFieldData> },
-    Optional { valid: Vec<bool>, items: Box<DecodedFieldData> },
-    Record { len: usize, fields: Vec<(String, DecodedFieldData)> },
-    Variant { tags: Vec<i64>, alternatives: Vec<DecodedFieldData> },
+    Strings {
+        offsets: Vec<i64>,
+        bytes: Vec<u8>,
+    },
+    Collection {
+        offsets: Vec<i64>,
+        items: Box<DecodedFieldData>,
+    },
+    Array {
+        size: usize,
+        items: Box<DecodedFieldData>,
+    },
+    Optional {
+        valid: Vec<bool>,
+        items: Box<DecodedFieldData>,
+    },
+    Record {
+        len: usize,
+        fields: Vec<(String, DecodedFieldData)>,
+    },
+    Variant {
+        tags: Vec<i64>,
+        alternatives: Vec<DecodedFieldData>,
+    },
     Streamed(Vec<StreamedObject>),
 }
 
@@ -195,7 +227,10 @@ impl DecodedFieldData {
                             .map_err(|_| hep_root::Error::format(0, "string offset overflow"))
                     })
                     .collect::<hep_root::Result<Vec<_>>>()?;
-                Ok(DecodedFieldData::Strings { offsets: offs, bytes })
+                Ok(DecodedFieldData::Strings {
+                    offsets: offs,
+                    bytes,
+                })
             }
             FieldData::Collection { offsets, items } => {
                 let offs = offsets
@@ -241,7 +276,9 @@ impl DecodedFieldData {
                 })
             }
             FieldData::Streamed(objs) => Ok(DecodedFieldData::Streamed(objs)),
-            _ => Err(hep_root::Error::Unsupported("unsupported FieldData variant".into())),
+            _ => Err(hep_root::Error::Unsupported(
+                "unsupported FieldData variant".into(),
+            )),
         }
     }
 }
@@ -252,17 +289,22 @@ pub fn decoded_values_to_py<'py>(py: Python<'py>, decoded: DecodedValues) -> PyR
     match decoded {
         DecodedValues::Flat(flat) => {
             let arr = flat.into_pyarray_any(py);
-            Ok(PyTuple::new(py, &["flat".into_pyobject(py)?.into_any().unbind(), arr])?
-                .into_any()
-                .unbind())
+            Ok(
+                PyTuple::new(py, &["flat".into_pyobject(py)?.into_any().unbind(), arr])?
+                    .into_any()
+                    .unbind(),
+            )
         }
         DecodedValues::Jagged { offsets, values } => {
             let off_arr = offsets.into_pyarray(py).into_any().unbind();
             let val_arr = values.into_pyarray_any(py);
             let inner = PyTuple::new(py, &[off_arr, val_arr])?.into_any().unbind();
-            Ok(PyTuple::new(py, &["jagged".into_pyobject(py)?.into_any().unbind(), inner])?
-                .into_any()
-                .unbind())
+            Ok(PyTuple::new(
+                py,
+                &["jagged".into_pyobject(py)?.into_any().unbind(), inner],
+            )?
+            .into_any()
+            .unbind())
         }
     }
 }
@@ -278,9 +320,12 @@ pub fn decoded_nested_to_py<'py>(py: Python<'py>, decoded: DecodedNested) -> PyR
         .collect();
     let offs_list = PyList::new(py, py_offs)?.into_any().unbind();
     let inner = PyTuple::new(py, &[offs_list, flat])?.into_any().unbind();
-    Ok(PyTuple::new(py, &["nested".into_pyobject(py)?.into_any().unbind(), inner])?
-        .into_any()
-        .unbind())
+    Ok(PyTuple::new(
+        py,
+        &["nested".into_pyobject(py)?.into_any().unbind(), inner],
+    )?
+    .into_any()
+    .unbind())
 }
 
 /// Convert a `StreamedObject` (from `read_streamed`, unsplit tree branches, or RNTuple `Structure::Streamer`)
@@ -348,55 +393,75 @@ fn value_to_py<'py>(
 }
 
 /// Convert pre-decoded RNTuple `DecodedFieldData` into a tagged Python structure with zero-copy NumPy buffers.
-pub fn decoded_field_data_to_py<'py>(py: Python<'py>, data: DecodedFieldData) -> PyResult<Py<PyAny>> {
+pub fn decoded_field_data_to_py<'py>(
+    py: Python<'py>,
+    data: DecodedFieldData,
+) -> PyResult<Py<PyAny>> {
     match data {
         DecodedFieldData::Values(flat) => {
             let arr = flat.into_pyarray_any(py);
-            Ok(PyTuple::new(py, &["values".into_pyobject(py)?.into_any().unbind(), arr])?
-                .into_any()
-                .unbind())
+            Ok(
+                PyTuple::new(py, &["values".into_pyobject(py)?.into_any().unbind(), arr])?
+                    .into_any()
+                    .unbind(),
+            )
         }
         DecodedFieldData::Strings { offsets, bytes } => {
             let off_arr = offsets.into_pyarray(py).into_any().unbind();
             let raw = PyBytes::new(py, &bytes).into_any().unbind();
             let inner = PyTuple::new(py, &[off_arr, raw])?.into_any().unbind();
-            Ok(PyTuple::new(py, &["strings".into_pyobject(py)?.into_any().unbind(), inner])?
-                .into_any()
-                .unbind())
+            Ok(PyTuple::new(
+                py,
+                &["strings".into_pyobject(py)?.into_any().unbind(), inner],
+            )?
+            .into_any()
+            .unbind())
         }
         DecodedFieldData::Collection { offsets, items } => {
             let off_arr = offsets.into_pyarray(py).into_any().unbind();
             let inner_py = decoded_field_data_to_py(py, *items)?;
             let inner = PyTuple::new(py, &[off_arr, inner_py])?.into_any().unbind();
-            Ok(PyTuple::new(py, &["collection".into_pyobject(py)?.into_any().unbind(), inner])?
-                .into_any()
-                .unbind())
+            Ok(PyTuple::new(
+                py,
+                &["collection".into_pyobject(py)?.into_any().unbind(), inner],
+            )?
+            .into_any()
+            .unbind())
         }
         DecodedFieldData::Array { size, items } => {
             let inner_py = decoded_field_data_to_py(py, *items)?;
             let inner = PyTuple::new(py, &[size.into_pyobject(py)?.into_any().unbind(), inner_py])?
                 .into_any()
                 .unbind();
-            Ok(PyTuple::new(py, &["array".into_pyobject(py)?.into_any().unbind(), inner])?
-                .into_any()
-                .unbind())
+            Ok(
+                PyTuple::new(py, &["array".into_pyobject(py)?.into_any().unbind(), inner])?
+                    .into_any()
+                    .unbind(),
+            )
         }
         DecodedFieldData::Optional { valid, items } => {
             let valid_arr = valid.into_pyarray(py).into_any().unbind();
             let inner_py = decoded_field_data_to_py(py, *items)?;
-            let inner = PyTuple::new(py, &[valid_arr, inner_py])?.into_any().unbind();
-            Ok(PyTuple::new(py, &["optional".into_pyobject(py)?.into_any().unbind(), inner])?
+            let inner = PyTuple::new(py, &[valid_arr, inner_py])?
                 .into_any()
-                .unbind())
+                .unbind();
+            Ok(PyTuple::new(
+                py,
+                &["optional".into_pyobject(py)?.into_any().unbind(), inner],
+            )?
+            .into_any()
+            .unbind())
         }
         DecodedFieldData::Record { fields, len } => {
             let py_fields: Vec<Py<PyAny>> = fields
                 .into_iter()
                 .map(|(n, fd)| {
                     let val = decoded_field_data_to_py(py, fd)?;
-                    Ok(PyTuple::new(py, &[n.into_pyobject(py)?.into_any().unbind(), val])?
-                        .into_any()
-                        .unbind())
+                    Ok(
+                        PyTuple::new(py, &[n.into_pyobject(py)?.into_any().unbind(), val])?
+                            .into_any()
+                            .unbind(),
+                    )
                 })
                 .collect::<PyResult<_>>()?;
             let inner = PyTuple::new(
@@ -408,9 +473,12 @@ pub fn decoded_field_data_to_py<'py>(py: Python<'py>, data: DecodedFieldData) ->
             )?
             .into_any()
             .unbind();
-            Ok(PyTuple::new(py, &["record".into_pyobject(py)?.into_any().unbind(), inner])?
-                .into_any()
-                .unbind())
+            Ok(PyTuple::new(
+                py,
+                &["record".into_pyobject(py)?.into_any().unbind(), inner],
+            )?
+            .into_any()
+            .unbind())
         }
         DecodedFieldData::Variant { tags, alternatives } => {
             let tags_arr = tags.into_pyarray(py).into_any().unbind();
@@ -421,12 +489,18 @@ pub fn decoded_field_data_to_py<'py>(py: Python<'py>, data: DecodedFieldData) ->
             let inner = PyTuple::new(py, &[tags_arr, PyList::new(py, alts)?.into_any().unbind()])?
                 .into_any()
                 .unbind();
-            Ok(PyTuple::new(py, &["variant".into_pyobject(py)?.into_any().unbind(), inner])?
-                .into_any()
-                .unbind())
+            Ok(PyTuple::new(
+                py,
+                &["variant".into_pyobject(py)?.into_any().unbind(), inner],
+            )?
+            .into_any()
+            .unbind())
         }
         DecodedFieldData::Streamed(objs) => {
-            let list: Vec<Py<PyAny>> = objs.iter().map(|o| streamed_to_py(py, o)).collect::<PyResult<_>>()?;
+            let list: Vec<Py<PyAny>> = objs
+                .iter()
+                .map(|o| streamed_to_py(py, o))
+                .collect::<PyResult<_>>()?;
             Ok(PyTuple::new(
                 py,
                 &[
@@ -595,7 +669,9 @@ pub fn any_histogram_from_py(obj: &Bound<'_, PyAny>) -> PyResult<AnyHistogram> {
             tsumwyz: stat(10),
             bin_error_option,
         })),
-        d => Err(PyValueError::new_err(format!("unsupported histogram dimension {d}"))),
+        d => Err(PyValueError::new_err(format!(
+            "unsupported histogram dimension {d}"
+        ))),
     }
 }
 
@@ -631,7 +707,9 @@ pub fn any_histogram_to_dict<'py>(py: Python<'py>, h: &AnyHistogram) -> PyResult
             &h.title,
             2,
             h.entries,
-            vec![h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2, h.tsumwy, h.tsumwy2, h.tsumwxy],
+            vec![
+                h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2, h.tsumwy, h.tsumwy2, h.tsumwxy,
+            ],
             h.bin_error_option,
             vec![&h.x_axis, &h.y_axis, &h.z_axis],
             &h.contents,
@@ -644,8 +722,8 @@ pub fn any_histogram_to_dict<'py>(py: Python<'py>, h: &AnyHistogram) -> PyResult
             3,
             h.entries,
             vec![
-                h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2, h.tsumwy, h.tsumwy2, h.tsumwxy, h.tsumwz, h.tsumwz2,
-                h.tsumwxz, h.tsumwyz,
+                h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2, h.tsumwy, h.tsumwy2, h.tsumwxy, h.tsumwz,
+                h.tsumwz2, h.tsumwxz, h.tsumwyz,
             ],
             h.bin_error_option,
             vec![&h.x_axis, &h.y_axis, &h.z_axis],
@@ -658,7 +736,15 @@ pub fn any_histogram_to_dict<'py>(py: Python<'py>, h: &AnyHistogram) -> PyResult
     d.set_item("title", title)?;
     d.set_item("dimension", dim)?;
     d.set_item("entries", entries)?;
-    d.set_item("axes", PyList::new(py, axes.into_iter().map(|a| axis_to_dict(py, a)).collect::<PyResult<Vec<_>>>()?)?)?;
+    d.set_item(
+        "axes",
+        PyList::new(
+            py,
+            axes.into_iter()
+                .map(|a| axis_to_dict(py, a))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?,
+    )?;
     d.set_item("contents", contents.to_vec().into_pyarray(py))?;
     d.set_item("sumw2", sumw2.to_vec().into_pyarray(py))?;
     d.set_item("stats", stats.into_pyarray(py))?;
@@ -699,21 +785,30 @@ fn fill_profile_dict<'py>(
 
 pub fn profile1d_to_dict<'py>(py: Python<'py>, p: Profile) -> PyResult<Py<PyAny>> {
     let d = PyDict::new(py);
-    d.set_item("histogram", any_histogram_to_dict(py, &AnyHistogram::One(p.histogram))?)?;
+    d.set_item(
+        "histogram",
+        any_histogram_to_dict(py, &AnyHistogram::One(p.histogram))?,
+    )?;
     fill_profile_dict(py, &d, &p.bins, [p.y_min, p.y_max], [p.tsumwy, p.tsumwy2])?;
     Ok(d.into_any().unbind())
 }
 
 pub fn profile2d_to_dict<'py>(py: Python<'py>, p: Profile2D) -> PyResult<Py<PyAny>> {
     let d = PyDict::new(py);
-    d.set_item("histogram", any_histogram_to_dict(py, &AnyHistogram::Two(p.histogram))?)?;
+    d.set_item(
+        "histogram",
+        any_histogram_to_dict(py, &AnyHistogram::Two(p.histogram))?,
+    )?;
     fill_profile_dict(py, &d, &p.bins, [p.z_min, p.z_max], [p.tsumwz, p.tsumwz2])?;
     Ok(d.into_any().unbind())
 }
 
 pub fn profile3d_to_dict<'py>(py: Python<'py>, p: Profile3D) -> PyResult<Py<PyAny>> {
     let d = PyDict::new(py);
-    d.set_item("histogram", any_histogram_to_dict(py, &AnyHistogram::Three(p.histogram))?)?;
+    d.set_item(
+        "histogram",
+        any_histogram_to_dict(py, &AnyHistogram::Three(p.histogram))?,
+    )?;
     fill_profile_dict(py, &d, &p.bins, [p.t_min, p.t_max], [p.tsumwt, p.tsumwt2])?;
     Ok(d.into_any().unbind())
 }
@@ -842,15 +937,33 @@ pub fn fit_result_to_dict<'py>(py: Python<'py>, f: FitResult) -> PyResult<Py<PyA
     d.set_item("status_history", &f.status_history)?;
     d.set_item(
         "constant_parameters",
-        PyList::new(py, f.constant_parameters.iter().map(|v| variable_to_dict(py, v)).collect::<PyResult<Vec<_>>>()?)?,
+        PyList::new(
+            py,
+            f.constant_parameters
+                .iter()
+                .map(|v| variable_to_dict(py, v))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?,
     )?;
     d.set_item(
         "initial_parameters",
-        PyList::new(py, f.initial_parameters.iter().map(|v| variable_to_dict(py, v)).collect::<PyResult<Vec<_>>>()?)?,
+        PyList::new(
+            py,
+            f.initial_parameters
+                .iter()
+                .map(|v| variable_to_dict(py, v))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?,
     )?;
     d.set_item(
         "final_parameters",
-        PyList::new(py, f.final_parameters.iter().map(|v| variable_to_dict(py, v)).collect::<PyResult<Vec<_>>>()?)?,
+        PyList::new(
+            py,
+            f.final_parameters
+                .iter()
+                .map(|v| variable_to_dict(py, v))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?,
     )?;
     if f.correlation.len() == n * n && n > 0 {
         let corr = f.correlation.into_pyarray(py).reshape([n, n])?;
@@ -864,7 +977,10 @@ pub fn fit_result_to_dict<'py>(py: Python<'py>, f: FitResult) -> PyResult<Py<PyA
     } else {
         d.set_item("covariance", f.covariance.into_pyarray(py))?;
     }
-    d.set_item("global_correlations", f.global_correlations.into_pyarray(py))?;
+    d.set_item(
+        "global_correlations",
+        f.global_correlations.into_pyarray(py),
+    )?;
     Ok(d.into_any().unbind())
 }
 
@@ -903,7 +1019,13 @@ fn named_set_to_dict<'py>(py: Python<'py>, ns: &NamedSet) -> PyResult<Py<PyAny>>
     d.set_item("members", &ns.members)?;
     d.set_item(
         "variables",
-        PyList::new(py, ns.variables.iter().map(|v| variable_to_dict(py, v)).collect::<PyResult<Vec<_>>>()?)?,
+        PyList::new(
+            py,
+            ns.variables
+                .iter()
+                .map(|v| variable_to_dict(py, v))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?,
     )?;
     Ok(d.into_any().unbind())
 }
@@ -930,7 +1052,11 @@ pub fn data_hist_axis_to_dict<'py>(py: Python<'py>, axis: &DataHistAxis) -> PyRe
             d.set_item("uniform", *uniform)?;
             d.set_item("states", Vec::<(String, i32)>::new())?;
         }
-        DataHistAxis::Category { name, title, states } => {
+        DataHistAxis::Category {
+            name,
+            title,
+            states,
+        } => {
             d.set_item("kind", "Category")?;
             d.set_item("name", name)?;
             d.set_item("title", title)?;
@@ -973,7 +1099,11 @@ pub fn data_hist_to_dict<'py>(py: Python<'py>, dh: DataHist) -> PyResult<Py<PyAn
 pub fn data_column_to_dict<'py>(py: Python<'py>, col: DataColumn) -> PyResult<Py<PyAny>> {
     let d = PyDict::new(py);
     match col {
-        DataColumn::Real { name, title, values } => {
+        DataColumn::Real {
+            name,
+            title,
+            values,
+        } => {
             d.set_item("kind", "Real")?;
             d.set_item("name", name)?;
             d.set_item("title", title)?;
@@ -1067,7 +1197,10 @@ pub fn model_config_to_dict<'py>(py: Python<'py>, mc: ModelConfig) -> PyResult<P
     d.set_item("nuisance_set", mc.nuisance_set)?;
     d.set_item("observables_set", mc.observables_set)?;
     d.set_item("global_observables_set", mc.global_observables_set)?;
-    d.set_item("conditional_observables_set", mc.conditional_observables_set)?;
+    d.set_item(
+        "conditional_observables_set",
+        mc.conditional_observables_set,
+    )?;
     d.set_item("constraint_parameters_set", mc.constraint_parameters_set)?;
     d.set_item("external_constraints_set", mc.external_constraints_set)?;
     d.set_item("poi", mc.poi)?;
@@ -1077,7 +1210,10 @@ pub fn model_config_to_dict<'py>(py: Python<'py>, mc: ModelConfig) -> PyResult<P
     Ok(d.into_any().unbind())
 }
 
-pub fn sampling_distribution_to_dict<'py>(py: Python<'py>, sd: SamplingDistribution) -> PyResult<Py<PyAny>> {
+pub fn sampling_distribution_to_dict<'py>(
+    py: Python<'py>,
+    sd: SamplingDistribution,
+) -> PyResult<Py<PyAny>> {
     let d = PyDict::new(py);
     d.set_item("name", sd.name)?;
     d.set_item("title", sd.title)?;
@@ -1109,7 +1245,10 @@ pub fn hypo_test_result_to_dict<'py>(py: Python<'py>, r: HypoTestResult) -> PyRe
     Ok(d.into_any().unbind())
 }
 
-pub fn hypo_test_inverter_point_to_dict<'py>(py: Python<'py>, pt: HypoTestInverterPoint) -> PyResult<Py<PyAny>> {
+pub fn hypo_test_inverter_point_to_dict<'py>(
+    py: Python<'py>,
+    pt: HypoTestInverterPoint,
+) -> PyResult<Py<PyAny>> {
     let d = PyDict::new(py);
     d.set_item("x", pt.x)?;
     d.set_item("result", hypo_test_result_to_dict(py, pt.result)?)?;
@@ -1120,7 +1259,10 @@ pub fn hypo_test_inverter_point_to_dict<'py>(py: Python<'py>, pt: HypoTestInvert
     Ok(d.into_any().unbind())
 }
 
-pub fn hypo_test_inverter_result_to_dict<'py>(py: Python<'py>, r: HypoTestInverterResult) -> PyResult<Py<PyAny>> {
+pub fn hypo_test_inverter_result_to_dict<'py>(
+    py: Python<'py>,
+    r: HypoTestInverterResult,
+) -> PyResult<Py<PyAny>> {
     let d = PyDict::new(py);
     d.set_item("name", r.name)?;
     d.set_item("title", r.title)?;
@@ -1364,57 +1506,135 @@ pub fn workspace_to_dict<'py>(py: Python<'py>, w: Workspace) -> PyResult<Py<PyAn
     let d = PyDict::new(py);
     d.set_item("name", &w.name)?;
     d.set_item("title", &w.title)?;
-    d.set_item("nodes", PyList::new(py, w.nodes.iter().map(|x| node_to_dict(py, x)).collect::<PyResult<Vec<_>>>()?)?)?;
+    d.set_item(
+        "nodes",
+        PyList::new(
+            py,
+            w.nodes
+                .iter()
+                .map(|x| node_to_dict(py, x))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?,
+    )?;
     d.set_item(
         "variables",
-        PyList::new(py, w.variables.iter().map(|x| variable_to_dict(py, x)).collect::<PyResult<Vec<_>>>()?)?,
+        PyList::new(
+            py,
+            w.variables
+                .iter()
+                .map(|x| variable_to_dict(py, x))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?,
     )?;
     d.set_item(
         "categories",
-        PyList::new(py, w.categories.iter().map(|x| category_to_dict(py, x)).collect::<PyResult<Vec<_>>>()?)?,
+        PyList::new(
+            py,
+            w.categories
+                .iter()
+                .map(|x| category_to_dict(py, x))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?,
     )?;
     d.set_item(
         "datasets",
-        PyList::new(py, w.datasets.iter().map(|x| dataset_to_dict(py, x)).collect::<PyResult<Vec<_>>>()?)?,
+        PyList::new(
+            py,
+            w.datasets
+                .iter()
+                .map(|x| dataset_to_dict(py, x))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?,
     )?;
     d.set_item(
         "embedded_datasets",
         PyList::new(
             py,
-            w.embedded_datasets.iter().map(|x| dataset_to_dict(py, x)).collect::<PyResult<Vec<_>>>()?,
+            w.embedded_datasets
+                .iter()
+                .map(|x| dataset_to_dict(py, x))
+                .collect::<PyResult<Vec<_>>>()?,
         )?,
     )?;
     d.set_item(
         "snapshots",
-        PyList::new(py, w.snapshots.iter().map(|x| named_set_to_dict(py, x)).collect::<PyResult<Vec<_>>>()?)?,
+        PyList::new(
+            py,
+            w.snapshots
+                .iter()
+                .map(|x| named_set_to_dict(py, x))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?,
     )?;
     d.set_item(
         "named_sets",
-        PyList::new(py, w.named_sets.iter().map(|x| named_set_to_dict(py, x)).collect::<PyResult<Vec<_>>>()?)?,
+        PyList::new(
+            py,
+            w.named_sets
+                .iter()
+                .map(|x| named_set_to_dict(py, x))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?,
     )?;
     d.set_item(
         "generic_objects",
-        PyList::new(py, w.generic_objects.iter().map(|x| node_to_dict(py, x)).collect::<PyResult<Vec<_>>>()?)?,
+        PyList::new(
+            py,
+            w.generic_objects
+                .iter()
+                .map(|x| node_to_dict(py, x))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?,
     )?;
     d.set_item(
         "data_hists",
-        PyList::new(py, w.data_hists.into_iter().map(|x| data_hist_to_dict(py, x)).collect::<PyResult<Vec<_>>>()?)?,
+        PyList::new(
+            py,
+            w.data_hists
+                .into_iter()
+                .map(|x| data_hist_to_dict(py, x))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?,
     )?;
     d.set_item(
         "data_sets",
-        PyList::new(py, w.data_sets.into_iter().map(|x| data_set_to_dict(py, x)).collect::<PyResult<Vec<_>>>()?)?,
+        PyList::new(
+            py,
+            w.data_sets
+                .into_iter()
+                .map(|x| data_set_to_dict(py, x))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?,
     )?;
     d.set_item(
         "hist_pdfs",
-        PyList::new(py, w.hist_pdfs.into_iter().map(|x| hist_pdf_to_dict(py, x)).collect::<PyResult<Vec<_>>>()?)?,
+        PyList::new(
+            py,
+            w.hist_pdfs
+                .into_iter()
+                .map(|x| hist_pdf_to_dict(py, x))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?,
     )?;
     d.set_item(
         "formulas",
-        PyList::new(py, w.formulas.into_iter().map(|x| formula_var_to_dict(py, x)).collect::<PyResult<Vec<_>>>()?)?,
+        PyList::new(
+            py,
+            w.formulas
+                .into_iter()
+                .map(|x| formula_var_to_dict(py, x))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?,
     )?;
     d.set_item(
         "model_configs",
-        PyList::new(py, w.model_configs.into_iter().map(|x| model_config_to_dict(py, x)).collect::<PyResult<Vec<_>>>()?)?,
+        PyList::new(
+            py,
+            w.model_configs
+                .into_iter()
+                .map(|x| model_config_to_dict(py, x))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?,
     )?;
     d.set_item(
         "hypo_test_results",
@@ -1519,7 +1739,16 @@ pub fn sparse_to_dict<'py>(py: Python<'py>, s: SparseHistogram) -> PyResult<Py<P
     d.set_item("class_name", s.class_name)?;
     d.set_item("name", s.name)?;
     d.set_item("title", s.title)?;
-    d.set_item("axes", PyList::new(py, s.axes.iter().map(|a| axis_to_dict(py, a)).collect::<PyResult<Vec<_>>>()?)?)?;
+    d.set_item(
+        "axes",
+        PyList::new(
+            py,
+            s.axes
+                .iter()
+                .map(|a| axis_to_dict(py, a))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?,
+    )?;
     d.set_item("entries", s.entries)?;
     d.set_item("tsumw", s.tsumw)?;
     d.set_item("tsumw2", s.tsumw2)?;
@@ -1542,7 +1771,16 @@ pub fn nd_to_dict<'py>(py: Python<'py>, h: NdHistogram) -> PyResult<Py<PyAny>> {
     d.set_item("class_name", h.class_name)?;
     d.set_item("name", h.name)?;
     d.set_item("title", h.title)?;
-    d.set_item("axes", PyList::new(py, h.axes.iter().map(|a| axis_to_dict(py, a)).collect::<PyResult<Vec<_>>>()?)?)?;
+    d.set_item(
+        "axes",
+        PyList::new(
+            py,
+            h.axes
+                .iter()
+                .map(|a| axis_to_dict(py, a))
+                .collect::<PyResult<Vec<_>>>()?,
+        )?,
+    )?;
     d.set_item("entries", h.entries)?;
     d.set_item("tsumw", h.tsumw)?;
     d.set_item("tsumw2", h.tsumw2)?;
@@ -1550,7 +1788,10 @@ pub fn nd_to_dict<'py>(py: Python<'py>, h: NdHistogram) -> PyResult<Py<PyAny>> {
     d.set_item("tsumwx2", h.tsumwx2.into_pyarray(py))?;
     let total: usize = shape.iter().product();
     if h.contents.len() == total && !shape.is_empty() {
-        d.set_item("contents", h.contents.into_pyarray(py).reshape(shape.clone())?)?;
+        d.set_item(
+            "contents",
+            h.contents.into_pyarray(py).reshape(shape.clone())?,
+        )?;
     } else {
         d.set_item("contents", h.contents.into_pyarray(py))?;
     }
@@ -1570,7 +1811,11 @@ pub fn collection_to_list<'py>(py: Python<'py>, list: &ObjectList) -> PyResult<P
             Some(o) => object_to_py(py, o, pool, 0)?,
             None => py.None(),
         };
-        out.push(PyTuple::new(py, &[py_obj, opt.into_pyobject(py)?.into_any().unbind()])?.into_any().unbind());
+        out.push(
+            PyTuple::new(py, &[py_obj, opt.into_pyobject(py)?.into_any().unbind()])?
+                .into_any()
+                .unbind(),
+        );
     }
     Ok(PyList::new(py, out)?.into_any().unbind())
 }
@@ -1657,7 +1902,9 @@ pub fn parse_kind(s: &str) -> PyResult<Kind> {
         "u64" | "uint64" => Ok(Kind::U64),
         "f32" | "float32" | "float" => Ok(Kind::F32),
         "f64" | "float64" | "double" => Ok(Kind::F64),
-        other => Err(PyValueError::new_err(format!("unknown numeric kind {other:?}"))),
+        other => Err(PyValueError::new_err(format!(
+            "unknown numeric kind {other:?}"
+        ))),
     }
 }
 
@@ -1693,7 +1940,11 @@ pub fn parse_branch_spec(name: String, spec: &Bound<'_, PyAny>) -> PyResult<Bran
         "string" => BranchKind::StdString,
         "tstring" => BranchKind::TString,
         "vector_string" => BranchKind::VectorString,
-        other => return Err(PyValueError::new_err(format!("unknown branch spec tag {other:?}"))),
+        other => {
+            return Err(PyValueError::new_err(format!(
+                "unknown branch spec tag {other:?}"
+            )))
+        }
     };
     Ok(BranchSpec::new(name, kind))
 }
@@ -1711,12 +1962,16 @@ fn numpy_dtype_kind(dt: &str) -> PyResult<Kind> {
         "uint64" | "<u8" | "=u8" | ">u8" => Ok(Kind::U64),
         "float32" | "<f4" | "=f4" | ">f4" => Ok(Kind::F32),
         "float64" | "<f8" | "=f8" | ">f8" => Ok(Kind::F64),
-        other => Err(PyTypeError::new_err(format!("unsupported NumPy dtype {other:?}"))),
+        other => Err(PyTypeError::new_err(format!(
+            "unsupported NumPy dtype {other:?}"
+        ))),
     }
 }
 
 fn numpy_1d_to_le_bytes<'py>(arr: &Bound<'py, PyAny>) -> PyResult<(Kind, usize, Vec<u8>)> {
-    let untyped = arr.cast::<PyUntypedArray>().map_err(|_| PyTypeError::new_err("expected 1D NumPy array"))?;
+    let untyped = arr
+        .cast::<PyUntypedArray>()
+        .map_err(|_| PyTypeError::new_err("expected 1D NumPy array"))?;
     let dt = untyped.dtype().str()?.to_string();
     let kind = numpy_dtype_kind(&dt)?;
     macro_rules! pack {
@@ -1766,25 +2021,95 @@ fn numpy_1d_to_le_bytes<'py>(arr: &Bound<'py, PyAny>) -> PyResult<(Kind, usize, 
 /// - `("tstring", list_of_str)`
 /// - `("vector_string", list_of_list_of_str)`
 pub fn py_to_column(obj: &Bound<'_, PyAny>) -> PyResult<Column> {
-    let tup = obj.cast::<PyTuple>().map_err(|_| PyTypeError::new_err("internal: expected tagged column tuple"))?;
+    let tup = obj
+        .cast::<PyTuple>()
+        .map_err(|_| PyTypeError::new_err("internal: expected tagged column tuple"))?;
     let tag: String = tup.get_item(0)?.extract()?;
     match tag.as_str() {
         "scalar" => {
             let arr = tup.get_item(1)?;
-            let untyped = arr.cast::<PyUntypedArray>().map_err(|_| PyTypeError::new_err("expected 1D NumPy array"))?;
+            let untyped = arr
+                .cast::<PyUntypedArray>()
+                .map_err(|_| PyTypeError::new_err("expected 1D NumPy array"))?;
             let dt = untyped.dtype().str()?.to_string();
             let col = match numpy_dtype_kind(&dt)? {
-                Kind::Bool => Column::Bool(arr.extract::<PyReadonlyArray1<'_, bool>>()?.as_array().iter().copied().collect()),
-                Kind::I8 => Column::I8(arr.extract::<PyReadonlyArray1<'_, i8>>()?.as_array().iter().copied().collect()),
-                Kind::U8 => Column::U8(arr.extract::<PyReadonlyArray1<'_, u8>>()?.as_array().iter().copied().collect()),
-                Kind::I16 => Column::I16(arr.extract::<PyReadonlyArray1<'_, i16>>()?.as_array().iter().copied().collect()),
-                Kind::U16 => Column::U16(arr.extract::<PyReadonlyArray1<'_, u16>>()?.as_array().iter().copied().collect()),
-                Kind::I32 => Column::I32(arr.extract::<PyReadonlyArray1<'_, i32>>()?.as_array().iter().copied().collect()),
-                Kind::U32 => Column::U32(arr.extract::<PyReadonlyArray1<'_, u32>>()?.as_array().iter().copied().collect()),
-                Kind::I64 => Column::I64(arr.extract::<PyReadonlyArray1<'_, i64>>()?.as_array().iter().copied().collect()),
-                Kind::U64 => Column::U64(arr.extract::<PyReadonlyArray1<'_, u64>>()?.as_array().iter().copied().collect()),
-                Kind::F32 => Column::F32(arr.extract::<PyReadonlyArray1<'_, f32>>()?.as_array().iter().copied().collect()),
-                Kind::F64 => Column::F64(arr.extract::<PyReadonlyArray1<'_, f64>>()?.as_array().iter().copied().collect()),
+                Kind::Bool => Column::Bool(
+                    arr.extract::<PyReadonlyArray1<'_, bool>>()?
+                        .as_array()
+                        .iter()
+                        .copied()
+                        .collect(),
+                ),
+                Kind::I8 => Column::I8(
+                    arr.extract::<PyReadonlyArray1<'_, i8>>()?
+                        .as_array()
+                        .iter()
+                        .copied()
+                        .collect(),
+                ),
+                Kind::U8 => Column::U8(
+                    arr.extract::<PyReadonlyArray1<'_, u8>>()?
+                        .as_array()
+                        .iter()
+                        .copied()
+                        .collect(),
+                ),
+                Kind::I16 => Column::I16(
+                    arr.extract::<PyReadonlyArray1<'_, i16>>()?
+                        .as_array()
+                        .iter()
+                        .copied()
+                        .collect(),
+                ),
+                Kind::U16 => Column::U16(
+                    arr.extract::<PyReadonlyArray1<'_, u16>>()?
+                        .as_array()
+                        .iter()
+                        .copied()
+                        .collect(),
+                ),
+                Kind::I32 => Column::I32(
+                    arr.extract::<PyReadonlyArray1<'_, i32>>()?
+                        .as_array()
+                        .iter()
+                        .copied()
+                        .collect(),
+                ),
+                Kind::U32 => Column::U32(
+                    arr.extract::<PyReadonlyArray1<'_, u32>>()?
+                        .as_array()
+                        .iter()
+                        .copied()
+                        .collect(),
+                ),
+                Kind::I64 => Column::I64(
+                    arr.extract::<PyReadonlyArray1<'_, i64>>()?
+                        .as_array()
+                        .iter()
+                        .copied()
+                        .collect(),
+                ),
+                Kind::U64 => Column::U64(
+                    arr.extract::<PyReadonlyArray1<'_, u64>>()?
+                        .as_array()
+                        .iter()
+                        .copied()
+                        .collect(),
+                ),
+                Kind::F32 => Column::F32(
+                    arr.extract::<PyReadonlyArray1<'_, f32>>()?
+                        .as_array()
+                        .iter()
+                        .copied()
+                        .collect(),
+                ),
+                Kind::F64 => Column::F64(
+                    arr.extract::<PyReadonlyArray1<'_, f64>>()?
+                        .as_array()
+                        .iter()
+                        .copied()
+                        .collect(),
+                ),
             };
             Ok(col)
         }
@@ -1802,7 +2127,12 @@ pub fn py_to_column(obj: &Bound<'_, PyAny>) -> PyResult<Column> {
                 .map(|&c| usize::try_from(c).map_err(|_| PyValueError::new_err("negative count")))
                 .collect::<PyResult<_>>()?;
             let (kind, _, values) = numpy_1d_to_le_bytes(&tup.get_item(3)?)?;
-            Ok(Column::Counted { counter, kind, counts, values })
+            Ok(Column::Counted {
+                counter,
+                kind,
+                counts,
+                values,
+            })
         }
         "vector" => {
             let counts_ro: PyReadonlyArray1<'_, i64> = tup.get_item(1)?.extract()?;
@@ -1812,12 +2142,18 @@ pub fn py_to_column(obj: &Bound<'_, PyAny>) -> PyResult<Column> {
                 .map(|&c| usize::try_from(c).map_err(|_| PyValueError::new_err("negative count")))
                 .collect::<PyResult<_>>()?;
             let (kind, _, values) = numpy_1d_to_le_bytes(&tup.get_item(2)?)?;
-            Ok(Column::Vector { kind, counts, values })
+            Ok(Column::Vector {
+                kind,
+                counts,
+                values,
+            })
         }
         "string" => Ok(Column::StdString(tup.get_item(1)?.extract()?)),
         "tstring" => Ok(Column::TString(tup.get_item(1)?.extract()?)),
         "vector_string" => Ok(Column::VectorString(tup.get_item(1)?.extract()?)),
-        other => Err(PyValueError::new_err(format!("unknown column tag {other:?}"))),
+        other => Err(PyValueError::new_err(format!(
+            "unknown column tag {other:?}"
+        ))),
     }
 }
 
@@ -1830,8 +2166,11 @@ pub fn parse_write_axis(obj: &Bound<'_, PyAny>) -> PyResult<write::Axis> {
 }
 
 pub fn parse_histogram_class(s: &str) -> PyResult<HistogramClass> {
-    HistogramClass::from_name(s)
-        .ok_or_else(|| PyValueError::new_err(format!("unknown histogram class {s:?} (expected TH1C..TH3D)")))
+    HistogramClass::from_name(s).ok_or_else(|| {
+        PyValueError::new_err(format!(
+            "unknown histogram class {s:?} (expected TH1C..TH3D)"
+        ))
+    })
 }
 
 pub fn parse_write_histogram(
@@ -1849,11 +2188,21 @@ pub fn parse_write_histogram(
     labels: Option<[Vec<(usize, String)>; 3]>,
 ) -> PyResult<write::Histogram> {
     let cls = parse_histogram_class(class_name)?;
-    let axes: Vec<write::Axis> = axes_py.iter().map(parse_write_axis).collect::<PyResult<_>>()?;
+    let axes: Vec<write::Axis> = axes_py
+        .iter()
+        .map(parse_write_axis)
+        .collect::<PyResult<_>>()?;
     let mut h = match (cls.dimension(), axes.len()) {
         (1, 1) => write::Histogram::new(cls, name, title, axes[0].clone()),
         (2, 2) => write::Histogram::new_2d(cls, name, title, axes[0].clone(), axes[1].clone()),
-        (3, 3) => write::Histogram::new_3d(cls, name, title, axes[0].clone(), axes[1].clone(), axes[2].clone()),
+        (3, 3) => write::Histogram::new_3d(
+            cls,
+            name,
+            title,
+            axes[0].clone(),
+            axes[1].clone(),
+            axes[2].clone(),
+        ),
         (d, n) => {
             return Err(PyValueError::new_err(format!(
                 "class {class_name} expects {d} axes, got {n}"
@@ -1898,7 +2247,9 @@ pub fn parse_efficiency_statistic(s: &str) -> PyResult<EfficiencyStatistic> {
         "BayesianUniform" => Ok(EfficiencyStatistic::BayesianUniform),
         "Bayesian" => Ok(EfficiencyStatistic::Bayesian),
         "MidP" => Ok(EfficiencyStatistic::MidP),
-        other => Err(PyValueError::new_err(format!("unknown EfficiencyStatistic {other:?}"))),
+        other => Err(PyValueError::new_err(format!(
+            "unknown EfficiencyStatistic {other:?}"
+        ))),
     }
 }
 
@@ -1931,11 +2282,20 @@ pub fn parse_write_profile(
     z_title: Option<String>,
     labels: Option<[Vec<(usize, String)>; 3]>,
 ) -> PyResult<write::Profile> {
-    let axes: Vec<write::Axis> = axes_py.iter().map(parse_write_axis).collect::<PyResult<_>>()?;
+    let axes: Vec<write::Axis> = axes_py
+        .iter()
+        .map(parse_write_axis)
+        .collect::<PyResult<_>>()?;
     let mut p = match axes.len() {
         1 => write::Profile::new(name, title, axes[0].clone()),
         2 => write::Profile::new_2d(name, title, axes[0].clone(), axes[1].clone()),
-        3 => write::Profile::new_3d(name, title, axes[0].clone(), axes[1].clone(), axes[2].clone()),
+        3 => write::Profile::new_3d(
+            name,
+            title,
+            axes[0].clone(),
+            axes[1].clone(),
+            axes[2].clone(),
+        ),
         n => {
             return Err(PyValueError::new_err(format!(
                 "profile expects 1, 2, or 3 axes, got {n}"
@@ -1976,7 +2336,9 @@ pub fn parse_write_profile(
 pub fn parse_metadata_conflict(s: &str) -> PyResult<MetadataConflictPolicy> {
     match s.to_ascii_lowercase().as_str() {
         "keep_first" | "keep-first" | "keepfirst" => Ok(MetadataConflictPolicy::KeepFirst),
-        "error" | "error_on_mismatch" | "error-on-mismatch" => Ok(MetadataConflictPolicy::ErrorOnMismatch),
+        "error" | "error_on_mismatch" | "error-on-mismatch" => {
+            Ok(MetadataConflictPolicy::ErrorOnMismatch)
+        }
         other => Err(PyValueError::new_err(format!(
             "unknown metadata_conflict policy {other:?} (expected 'keep_first' or 'error')"
         ))),
@@ -2020,14 +2382,17 @@ pub fn parse_field_spec(obj: &Bound<'_, PyAny>) -> PyResult<FieldSpec> {
     if let Ok(s) = obj.extract::<String>() {
         return parse_field_spec_str(&s);
     }
-    let tup = obj
-        .cast::<PyTuple>()
-        .map_err(|_| PyTypeError::new_err("RNTuple field spec must be a type string or tagged tuple"))?;
+    let tup = obj.cast::<PyTuple>().map_err(|_| {
+        PyTypeError::new_err("RNTuple field spec must be a type string or tagged tuple")
+    })?;
     let tag: String = tup.get_item(0)?.extract()?;
     match tag.as_str() {
         "vector" => Ok(FieldSpec::vector(parse_field_spec(&tup.get_item(1)?)?)),
         "rvec" => Ok(FieldSpec::rvec(parse_field_spec(&tup.get_item(1)?)?)),
-        "array" => Ok(FieldSpec::array(tup.get_item(1)?.extract()?, parse_field_spec(&tup.get_item(2)?)?)),
+        "array" => Ok(FieldSpec::array(
+            tup.get_item(1)?.extract()?,
+            parse_field_spec(&tup.get_item(2)?)?,
+        )),
         "optional" => Ok(FieldSpec::optional(parse_field_spec(&tup.get_item(1)?)?)),
         "record" => {
             let type_name: String = tup.get_item(1)?.extract()?;
@@ -2064,11 +2429,17 @@ pub fn parse_field_spec(obj: &Bound<'_, PyAny>) -> PyResult<FieldSpec> {
                 "splituint64" => ColumnEncoding::Explicit(ColumnType::SplitUInt64),
                 "splitreal32" => ColumnEncoding::Explicit(ColumnType::SplitReal32),
                 "splitreal64" => ColumnEncoding::Explicit(ColumnType::SplitReal64),
-                other => return Err(PyValueError::new_err(format!("unknown RNTuple column encoding {other:?}"))),
+                other => {
+                    return Err(PyValueError::new_err(format!(
+                        "unknown RNTuple column encoding {other:?}"
+                    )))
+                }
             };
             Ok(inner.with_encoding(enc))
         }
-        other => Err(PyValueError::new_err(format!("unknown RNTuple field spec tag {other:?}"))),
+        other => Err(PyValueError::new_err(format!(
+            "unknown RNTuple field spec tag {other:?}"
+        ))),
     }
 }
 
@@ -2080,7 +2451,10 @@ fn parse_field_spec_str(s: &str) -> PyResult<FieldSpec> {
     if let Some(inner) = t.strip_prefix("rvec<").and_then(|x| x.strip_suffix('>')) {
         return Ok(FieldSpec::rvec(parse_field_spec_str(inner)?));
     }
-    if let Some(inner) = t.strip_prefix("optional<").and_then(|x| x.strip_suffix('>')) {
+    if let Some(inner) = t
+        .strip_prefix("optional<")
+        .and_then(|x| x.strip_suffix('>'))
+    {
         return Ok(FieldSpec::optional(parse_field_spec_str(inner)?));
     }
     match t.to_ascii_lowercase().as_str() {
@@ -2098,7 +2472,9 @@ fn parse_field_spec_str(s: &str) -> PyResult<FieldSpec> {
         "f32" | "float32" | "float" => Ok(FieldSpec::F32),
         "f64" | "float64" | "double" => Ok(FieldSpec::F64),
         "str" | "string" | "std::string" => Ok(FieldSpec::String),
-        other => Err(PyValueError::new_err(format!("unknown RNTuple field type {other:?}"))),
+        other => Err(PyValueError::new_err(format!(
+            "unknown RNTuple field type {other:?}"
+        ))),
     }
 }
 
@@ -2143,7 +2519,9 @@ pub fn py_to_entry_value(obj: &Bound<'_, PyAny>, spec: &FieldSpec) -> PyResult<E
         FieldSpec::F32 => Ok(EntryValue::F32(obj.extract()?)),
         FieldSpec::F64 => Ok(EntryValue::F64(obj.extract()?)),
         FieldSpec::String => Ok(EntryValue::String(obj.extract()?)),
-        FieldSpec::Vector(inner) | FieldSpec::RVec(inner) | FieldSpec::Array { item: inner, .. } => {
+        FieldSpec::Vector(inner)
+        | FieldSpec::RVec(inner)
+        | FieldSpec::Array { item: inner, .. } => {
             let mut list = Vec::new();
             for item in obj.try_iter()? {
                 list.push(py_to_entry_value(&item?, inner)?);
@@ -2154,16 +2532,18 @@ pub fn py_to_entry_value(obj: &Bound<'_, PyAny>, spec: &FieldSpec) -> PyResult<E
             if obj.is_none() {
                 Ok(EntryValue::Option(None))
             } else {
-                Ok(EntryValue::Option(Some(Box::new(py_to_entry_value(obj, inner)?))))
+                Ok(EntryValue::Option(Some(Box::new(py_to_entry_value(
+                    obj, inner,
+                )?))))
             }
         }
         FieldSpec::Record { fields, .. } => {
             let mut vals = Vec::with_capacity(fields.len());
             if let Ok(dict) = obj.cast::<PyDict>() {
                 for (fname, fspec) in fields {
-                    let v = dict
-                        .get_item(fname)?
-                        .ok_or_else(|| PyValueError::new_err(format!("missing record field {fname:?}")))?;
+                    let v = dict.get_item(fname)?.ok_or_else(|| {
+                        PyValueError::new_err(format!("missing record field {fname:?}"))
+                    })?;
                     vals.push(py_to_entry_value(&v, fspec)?);
                 }
             } else {
@@ -2194,12 +2574,18 @@ pub fn py_to_entry_value(obj: &Bound<'_, PyAny>, spec: &FieldSpec) -> PyResult<E
 /// - `("optional", valid_bool_np, inner)`
 /// - `("record", len, [(name, inner), ...])`
 pub fn py_to_field_data(obj: &Bound<'_, PyAny>) -> PyResult<FieldData> {
-    let tup = obj.cast::<PyTuple>().map_err(|_| PyTypeError::new_err("expected tagged FieldData tuple"))?;
+    let tup = obj
+        .cast::<PyTuple>()
+        .map_err(|_| PyTypeError::new_err("expected tagged FieldData tuple"))?;
     let tag: String = tup.get_item(0)?.extract()?;
     match tag.as_str() {
         "values" => {
             let (kind, _, bytes) = numpy_1d_to_le_bytes(&tup.get_item(1)?)?;
-            Ok(FieldData::Values(Values { kind, bytes, counts: None }))
+            Ok(FieldData::Values(Values {
+                kind,
+                bytes,
+                counts: None,
+            }))
         }
         "strings" => {
             let list: Vec<String> = tup.get_item(1)?.extract()?;
@@ -2246,6 +2632,8 @@ pub fn py_to_field_data(obj: &Bound<'_, PyAny>) -> PyResult<FieldData> {
             }
             Ok(FieldData::Record { fields, len })
         }
-        other => Err(PyValueError::new_err(format!("unknown FieldData tag {other:?}"))),
+        other => Err(PyValueError::new_err(format!(
+            "unknown FieldData tag {other:?}"
+        ))),
     }
 }

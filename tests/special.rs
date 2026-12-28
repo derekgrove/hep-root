@@ -13,7 +13,10 @@ fn special_functions_equal_root_math() {
     let mut largest = (0.0f64, String::new());
     let mut different = 0;
     let mut counts = std::collections::BTreeMap::new();
-    for line in include_str!("vectors/special_functions.txt").lines().filter(|l| !l.starts_with('#')) {
+    for line in include_str!("vectors/special_functions.txt")
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+    {
         let w: Vec<&str> = line.split(' ').collect();
         let n: Vec<f64> = w[1..].iter().map(|v| v.parse().unwrap()).collect();
         let (ours, root) = match w[0] {
@@ -40,7 +43,10 @@ fn special_functions_equal_root_math() {
             largest = (d, format!("{line}: ours {ours}"));
         }
     }
-    println!("{counts:?}: {different} not identical, largest relative difference {:e} at {}", largest.0, largest.1);
+    println!(
+        "{counts:?}: {different} not identical, largest relative difference {:e} at {}",
+        largest.0, largest.1
+    );
     assert_eq!(counts.len(), 10);
     assert!(largest.0 <= TOLERANCE, "{}", largest.1);
 }
@@ -54,8 +60,22 @@ fn hand_checked_values() {
     assert_eq!(inc_beta(0.3, 1.0, 1.0), 0.3);
     assert!((inc_beta(0.3, 2.0, 1.0) - 0.09).abs() < 1e-16);
     assert!((beta_quantile(0.25, 2.0, 1.0) - 0.5).abs() < 1e-15);
-    assert_eq!((inc_beta(0.0, 2.0, 3.0), inc_beta(1.0, 2.0, 3.0), inc_beta(0.5, 0.0, 3.0)), (0.0, 1.0, 0.0));
-    assert_eq!((beta_quantile(0.0, 2.0, 3.0), beta_quantile(1.0, 2.0, 3.0), beta_quantile(0.5, -1.0, 3.0)), (0.0, 1.0, 0.0));
+    assert_eq!(
+        (
+            inc_beta(0.0, 2.0, 3.0),
+            inc_beta(1.0, 2.0, 3.0),
+            inc_beta(0.5, 0.0, 3.0)
+        ),
+        (0.0, 1.0, 0.0)
+    );
+    assert_eq!(
+        (
+            beta_quantile(0.0, 2.0, 3.0),
+            beta_quantile(1.0, 2.0, 3.0),
+            beta_quantile(0.5, -1.0, 3.0)
+        ),
+        (0.0, 1.0, 0.0)
+    );
     assert_eq!(beta_pdf(0.5, 1.0, 1.0), 1.0);
     assert_eq!(gamma(5.0), 24.0);
     assert!((lgamma(10.0) - 362880f64.ln()).abs() < 1e-14);
@@ -98,5 +118,8 @@ fn nan_and_inf_inputs_return_immediately_without_spinning() {
     assert_eq!(beta_quantile(f64::INFINITY, 2.0, 2.0), 1.0);
     assert_eq!(beta_quantile(0.5, f64::NEG_INFINITY, 2.0), 0.0);
     let elapsed = start.elapsed();
-    assert!(elapsed < std::time::Duration::from_millis(10), "NaN/Inf special functions took {elapsed:?}");
+    assert!(
+        elapsed < std::time::Duration::from_millis(10),
+        "NaN/Inf special functions took {elapsed:?}"
+    );
 }

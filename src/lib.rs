@@ -77,14 +77,14 @@ pub mod tree_objects;
 pub mod write;
 
 pub use analysis::{
-    Matrix, Named, NdHistogram, ObjString, ObjectList, ObjectMap, Parameter, ParameterValue, SparseBin, SparseHistogram,
-    Vector,
+    Matrix, Named, NdHistogram, ObjString, ObjectList, ObjectMap, Parameter, ParameterValue,
+    SparseBin, SparseHistogram, Vector,
 };
 pub use bulk::{BranchBatches, NestedValues, Values};
 pub use chain::{LazyTreeChain, RNTupleChain, TreeChain};
 pub use convert::{
-    chain_to_rntuple, chain_to_rntuple_file, infer_rntuple_schema, tree_to_rntuple, tree_to_rntuple_file,
-    ConvertOptions, ConvertReport, JaggedContainer, UnsupportedBranchPolicy,
+    chain_to_rntuple, chain_to_rntuple_file, infer_rntuple_schema, tree_to_rntuple,
+    tree_to_rntuple_file, ConvertOptions, ConvertReport, JaggedContainer, UnsupportedBranchPolicy,
 };
 #[cfg(feature = "remote")]
 pub use convert::{chain_to_rntuple_file_with_remote, tree_to_rntuple_file_with_remote};
@@ -92,26 +92,29 @@ pub use efficiency::{Efficiency, EfficiencyInterval, EfficiencyStatistic};
 pub use error::{Error, Result};
 pub use file::{DirHandle, RootFile};
 pub use graph::{Graph, Graph2D};
-pub use histogram::{AnyHistogram, Axis, AxisAttributes, BinErrorOption, Histogram1D, Histogram2D, Histogram3D};
+pub use histogram::{
+    AnyHistogram, Axis, AxisAttributes, BinErrorOption, Histogram1D, Histogram2D, Histogram3D,
+};
 pub use members::{Name, Object, StreamedObject, StreamerTable, Value};
+#[cfg(feature = "remote")]
+pub use merge::merge_files_with_remote;
 pub use merge::{
     merge_files, merge_sources, MergeOptions, MergeReport, MetadataConflictPolicy,
     TargetCompression, UnsupportedObjectPolicy,
 };
-#[cfg(feature = "remote")]
-pub use merge::merge_files_with_remote;
 pub use objects::{classify, ObjectKind};
 pub use profile::{Profile, Profile2D, Profile3D, ProfileBins, ProfileErrorMode};
 #[cfg(feature = "remote")]
 pub use remote::{
-    AnySource, Credential, HeadInfo, RemoteClient, RemoteEvent, RemoteFailure, RemoteFile, RemoteObserver,
-    RemoteOptions, RemoteScheme, ResolvedUrl, SecretString,
+    AnySource, Credential, HeadInfo, RemoteClient, RemoteEvent, RemoteFailure, RemoteFile,
+    RemoteObserver, RemoteOptions, RemoteScheme, ResolvedUrl, SecretString,
 };
 pub use rntuple::{FieldData, RNTuple, RNTupleBatches, RNTupleStorageReport};
 pub use roofit::{
-    Category, CategoryDiff, DataColumn, DataHist, DataHistAxis, DataSetData, Dataset, DatasetDiff, FitResult,
-    FormulaVar, HistPdf, HypoTestInverterPoint, HypoTestInverterResult, HypoTestResult, ModelConfig, NamedSet, Node,
-    NodeDiff, SamplingDistribution, SnapshotDiff, Variable, VariableDiff, Workspace, WorkspaceDiff,
+    Category, CategoryDiff, DataColumn, DataHist, DataHistAxis, DataSetData, Dataset, DatasetDiff,
+    FitResult, FormulaVar, HistPdf, HypoTestInverterPoint, HypoTestInverterResult, HypoTestResult,
+    ModelConfig, NamedSet, Node, NodeDiff, SamplingDistribution, SnapshotDiff, Variable,
+    VariableDiff, Workspace, WorkspaceDiff,
 };
 pub use source::{ByteSource, LocalFile, ReadRange, ReadStats};
 pub use streamer_info::{StreamerElement, StreamerInfo};

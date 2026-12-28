@@ -33,6 +33,9 @@ pub type Result<T> = std::result::Result<T, Error>;
 
 impl Error {
     pub fn format(offset: u64, message: impl fmt::Display) -> Self {
-        Error::Format { offset, message: message.to_string() }
+        Error::Format {
+            offset,
+            message: message.to_string(),
+        }
     }
 }

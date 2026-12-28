@@ -57,7 +57,12 @@ pub struct Efficiency {
 impl Efficiency {
     /// A `TEfficiency` with ROOT's defaults (Clopper-Pearson, 1-sigma confidence level, uniform global Beta(1, 1)
     /// prior, weight 1.0, all option flags false).
-    pub fn new(name: impl Into<String>, title: impl Into<String>, passed: Histogram, total: Histogram) -> Self {
+    pub fn new(
+        name: impl Into<String>,
+        title: impl Into<String>,
+        passed: Histogram,
+        total: Histogram,
+    ) -> Self {
         Efficiency {
             name: name.into(),
             title: title.into(),
@@ -83,20 +88,39 @@ impl Efficiency {
         check_key("TEfficiency", &self.name, &self.title)?;
         self.passed.check()?;
         self.total.check()?;
-        if self.passed.class.dimension() != self.total.class.dimension() || self.passed.axes != self.total.axes {
-            return Err(WriteError::Invalid(format!("{what}: passed and total histograms have different binning")));
+        if self.passed.class.dimension() != self.total.class.dimension()
+            || self.passed.axes != self.total.axes
+        {
+            return Err(WriteError::Invalid(format!(
+                "{what}: passed and total histograms have different binning"
+            )));
         }
-        if !(self.confidence_level.is_finite() && self.confidence_level > 0.0 && self.confidence_level < 1.0) {
-            return Err(WriteError::Invalid(format!("{what}: confidence level {} must lie in (0, 1)", self.confidence_level)));
+        if !(self.confidence_level.is_finite()
+            && self.confidence_level > 0.0
+            && self.confidence_level < 1.0)
+        {
+            return Err(WriteError::Invalid(format!(
+                "{what}: confidence level {} must lie in (0, 1)",
+                self.confidence_level
+            )));
         }
         if !self.beta_alpha.is_finite() || !self.beta_beta.is_finite() {
-            return Err(WriteError::Invalid(format!("{what}: Beta prior parameters ({}, {}) must be finite", self.beta_alpha, self.beta_beta)));
+            return Err(WriteError::Invalid(format!(
+                "{what}: Beta prior parameters ({}, {}) must be finite",
+                self.beta_alpha, self.beta_beta
+            )));
         }
         if !self.weight.is_finite() {
-            return Err(WriteError::Invalid(format!("{what}: weight {} must be finite", self.weight)));
+            return Err(WriteError::Invalid(format!(
+                "{what}: weight {} must be finite",
+                self.weight
+            )));
         }
         if self.beta_bin_parameters.len() > i32::MAX as usize {
-            return Err(WriteError::Invalid(format!("{what}: {} per-bin prior entries do not fit", self.beta_bin_parameters.len())));
+            return Err(WriteError::Invalid(format!(
+                "{what}: {} per-bin prior entries do not fit",
+                self.beta_bin_parameters.len()
+            )));
         }
         let est = self.estimated_size();
         if est > MAX_OBJECT_SIZE as u64 {
@@ -106,8 +130,13 @@ impl Efficiency {
     }
 
     pub(crate) fn estimated_size(&self) -> u64 {
-        let hist_bytes = |h: &Histogram| h.contents.len() as u64 * h.class.width() as u64 + h.sumw2.len() as u64 * 8;
-        hist_bytes(&self.passed) + hist_bytes(&self.total) + self.beta_bin_parameters.len() as u64 * 16 + 2048
+        let hist_bytes = |h: &Histogram| {
+            h.contents.len() as u64 * h.class.width() as u64 + h.sumw2.len() as u64 * 8
+        };
+        hist_bytes(&self.passed)
+            + hist_bytes(&self.total)
+            + self.beta_bin_parameters.len() as u64 * 16
+            + 2048
     }
 
     /// The `TEfficiency` record (version 2); `keylen` is the length of its key, from whose start class tags count.
@@ -157,7 +186,9 @@ impl Efficiency {
             b.f64(self.beta_alpha).f64(self.beta_beta);
             // fBeta_bin_params: std::vector<std::pair<double, double>>, member-wise (version 10 | STREAMED_MEMBER_WISE)
             b.versioned(10 | STREAMED_MEMBER_WISE, |b| {
-                b.i16(0).u32(PAIR_DOUBLE_CHECKSUM).i32(self.beta_bin_parameters.len() as i32);
+                b.i16(0)
+                    .u32(PAIR_DOUBLE_CHECKSUM)
+                    .i32(self.beta_bin_parameters.len() as i32);
                 for &(a, _) in &self.beta_bin_parameters {
                     b.f64(a);
                 }
@@ -260,7 +291,11 @@ pub struct Parameter {
 
 impl Parameter {
     pub fn new(name: impl Into<String>, value: ParameterValue) -> Self {
-        Parameter { name: name.into(), value, bits: PARAMETER_IS_CONST }
+        Parameter {
+            name: name.into(),
+            value,
+            bits: PARAMETER_IS_CONST,
+        }
     }
 
     /// Set `TObject::fBits` (for example to preserve merge-mode flags such as `kMultiply`, `kMax`, `kMin`,
@@ -341,11 +376,17 @@ pub struct ObjString {
 
 impl ObjString {
     pub fn new(value: impl Into<String>) -> Self {
-        ObjString { value: value.into(), unique_id: 0 }
+        ObjString {
+            value: value.into(),
+            unique_id: 0,
+        }
     }
 
     pub fn with_unique_id(value: impl Into<String>, unique_id: u32) -> Self {
-        ObjString { value: value.into(), unique_id }
+        ObjString {
+            value: value.into(),
+            unique_id,
+        }
     }
 
     pub(crate) fn check(&self, key_name: &str) -> Result<(), WriteError> {
@@ -370,7 +411,10 @@ impl ObjString {
 
 impl From<&crate::analysis::ObjString> for ObjString {
     fn from(s: &crate::analysis::ObjString) -> Self {
-        ObjString { value: s.value.clone(), unique_id: s.unique_id }
+        ObjString {
+            value: s.value.clone(),
+            unique_id: s.unique_id,
+        }
     }
 }
 
@@ -385,7 +429,10 @@ pub struct Named {
 
 impl Named {
     pub fn new(name: impl Into<String>, title: impl Into<String>) -> Self {
-        Named { name: name.into(), title: title.into() }
+        Named {
+            name: name.into(),
+            title: title.into(),
+        }
     }
 
     pub(crate) fn check(&self) -> Result<(), WriteError> {
@@ -416,7 +463,10 @@ impl Named {
 
 impl From<&crate::analysis::Named> for Named {
     fn from(n: &crate::analysis::Named) -> Self {
-        Named { name: n.name.clone(), title: n.title.clone() }
+        Named {
+            name: n.name.clone(),
+            title: n.title.clone(),
+        }
     }
 }
 
@@ -440,7 +490,9 @@ impl TryFrom<&crate::analysis::Parameter> for Parameter {
                 }
             }
             crate::analysis::ParameterValue::Int(v) => {
-                if (norm == "TParameter<int>" || norm == "TParameter<Int_t>") && i32::try_from(v).is_ok() {
+                if (norm == "TParameter<int>" || norm == "TParameter<Int_t>")
+                    && i32::try_from(v).is_ok()
+                {
                     ParameterValue::I32(v as i32)
                 } else {
                     ParameterValue::I64(v)
@@ -456,6 +508,10 @@ impl TryFrom<&crate::analysis::Parameter> for Parameter {
                 ParameterValue::I64(i)
             }
         };
-        Ok(Parameter { name: p.name.clone(), value, bits: p.bits })
+        Ok(Parameter {
+            name: p.name.clone(),
+            value,
+            bits: p.bits,
+        })
     }
 }

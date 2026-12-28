@@ -5,14 +5,21 @@
 
 use hep_root::streamer_info::{stl, types, ElementKind, StreamerElement, StreamerInfo};
 use hep_root::{
-    classify, roofit, DataColumn, DataHist, DataHistAxis, DataSetData, Error, LocalFile, ObjectKind, RootFile,
+    classify, roofit, DataColumn, DataHist, DataHistAxis, DataSetData, Error, LocalFile,
+    ObjectKind, RootFile,
 };
 
 const VALUES: &str = include_str!("vectors/roofit_v06_values.txt");
 
 fn open_v06() -> RootFile<LocalFile> {
-    RootFile::open(LocalFile::open(format!("{}/tests/vectors/roofit_v06.root", env!("CARGO_MANIFEST_DIR"))).unwrap())
-        .unwrap()
+    RootFile::open(
+        LocalFile::open(format!(
+            "{}/tests/vectors/roofit_v06.root",
+            env!("CARGO_MANIFEST_DIR")
+        ))
+        .unwrap(),
+    )
+    .unwrap()
 }
 
 fn line_after<'a>(values: &'a str, key: &str) -> &'a str {
@@ -20,22 +27,29 @@ fn line_after<'a>(values: &'a str, key: &str) -> &'a str {
         .lines()
         .find(|l| {
             l == &key
-                || l.strip_prefix(key).is_some_and(|rest| rest.starts_with(' '))
+                || l.strip_prefix(key)
+                    .is_some_and(|rest| rest.starts_with(' '))
         })
         .unwrap_or_else(|| panic!("missing key {key} in roofit_v06_values.txt"));
     line.strip_prefix(key).unwrap().trim_start_matches(' ')
 }
 
 fn f64_val(key: &str) -> f64 {
-    line_after(VALUES, key).parse().unwrap_or_else(|e| panic!("{key}: {e}"))
+    line_after(VALUES, key)
+        .parse()
+        .unwrap_or_else(|e| panic!("{key}: {e}"))
 }
 
 fn u64_val(key: &str) -> u64 {
-    line_after(VALUES, key).parse().unwrap_or_else(|e| panic!("{key}: {e}"))
+    line_after(VALUES, key)
+        .parse()
+        .unwrap_or_else(|e| panic!("{key}: {e}"))
 }
 
 fn i32_val(key: &str) -> i32 {
-    line_after(VALUES, key).parse().unwrap_or_else(|e| panic!("{key}: {e}"))
+    line_after(VALUES, key)
+        .parse()
+        .unwrap_or_else(|e| panic!("{key}: {e}"))
 }
 
 fn f64_vec(key: &str) -> Vec<f64> {
@@ -59,11 +73,21 @@ fn i32_vec(key: &str) -> Vec<i32> {
 }
 
 fn assert_bits_eq(ours: f64, expected: f64, what: &str) {
-    assert_eq!(ours.to_bits(), expected.to_bits(), "{what}: got {ours}, expected {expected}");
+    assert_eq!(
+        ours.to_bits(),
+        expected.to_bits(),
+        "{what}: got {ours}, expected {expected}"
+    );
 }
 
 fn assert_slice_bits_eq(ours: &[f64], expected: &[f64], what: &str) {
-    assert_eq!(ours.len(), expected.len(), "{what}: len {} vs {}", ours.len(), expected.len());
+    assert_eq!(
+        ours.len(),
+        expected.len(),
+        "{what}: len {} vs {}",
+        ours.len(),
+        expected.len()
+    );
     for (i, (&a, &b)) in ours.iter().zip(expected).enumerate() {
         assert_bits_eq(a, b, &format!("{what}[{i}]"));
     }
@@ -81,12 +105,35 @@ fn assert_approx(ours: f64, expected: f64, rel: f64, what: &str) {
 fn assert_data_hist_matches(dh: &DataHist, prefix: &str) {
     assert_eq!(dh.name, line_after(VALUES, &format!("{prefix}.name")));
     assert_eq!(dh.title, line_after(VALUES, &format!("{prefix}.title")));
-    assert_eq!(dh.num_bins() as u64, u64_val(&format!("{prefix}.numEntries")));
-    assert_bits_eq(dh.sum_entries, f64_val(&format!("{prefix}.sumEntries")), &format!("{prefix}.sumEntries"));
-    assert_slice_bits_eq(&dh.weights, &f64_vec(&format!("{prefix}.weights")), &format!("{prefix}.weights"));
-    assert_slice_bits_eq(&dh.sumw2, &f64_vec(&format!("{prefix}.sumw2")), &format!("{prefix}.sumw2"));
-    assert_slice_bits_eq(&dh.bin_errors(), &f64_vec(&format!("{prefix}.bin_errors")), &format!("{prefix}.bin_errors"));
-    assert_slice_bits_eq(&dh.bin_volumes, &f64_vec(&format!("{prefix}.bin_volumes")), &format!("{prefix}.bin_volumes"));
+    assert_eq!(
+        dh.num_bins() as u64,
+        u64_val(&format!("{prefix}.numEntries"))
+    );
+    assert_bits_eq(
+        dh.sum_entries,
+        f64_val(&format!("{prefix}.sumEntries")),
+        &format!("{prefix}.sumEntries"),
+    );
+    assert_slice_bits_eq(
+        &dh.weights,
+        &f64_vec(&format!("{prefix}.weights")),
+        &format!("{prefix}.weights"),
+    );
+    assert_slice_bits_eq(
+        &dh.sumw2,
+        &f64_vec(&format!("{prefix}.sumw2")),
+        &format!("{prefix}.sumw2"),
+    );
+    assert_slice_bits_eq(
+        &dh.bin_errors(),
+        &f64_vec(&format!("{prefix}.bin_errors")),
+        &format!("{prefix}.bin_errors"),
+    );
+    assert_slice_bits_eq(
+        &dh.bin_volumes,
+        &f64_vec(&format!("{prefix}.bin_volumes")),
+        &format!("{prefix}.bin_volumes"),
+    );
 }
 
 fn assert_data_set_matches(ds: &DataSetData, prefix: &str, expected_store: &str) {
@@ -101,7 +148,10 @@ fn assert_data_set_matches(ds: &DataSetData, prefix: &str, expected_store: &str)
     );
     let weighted = i32_val(&format!("{prefix}.weighted")) != 0;
     if weighted {
-        assert_eq!(ds.weight_variable.as_deref(), Some(line_after(VALUES, &format!("{prefix}.weightVar"))));
+        assert_eq!(
+            ds.weight_variable.as_deref(),
+            Some(line_after(VALUES, &format!("{prefix}.weightVar")))
+        );
         assert_slice_bits_eq(
             ds.weights.as_deref().expect("weights"),
             &f64_vec(&format!("{prefix}.weights")),
@@ -124,10 +174,18 @@ fn assert_data_set_matches(ds: &DataSetData, prefix: &str, expected_store: &str)
     for col in &ds.columns {
         match col {
             DataColumn::Real { name, values, .. } => {
-                assert_slice_bits_eq(values, &f64_vec(&format!("{prefix}.col.{name}")), &format!("{prefix}.col.{name}"));
+                assert_slice_bits_eq(
+                    values,
+                    &f64_vec(&format!("{prefix}.col.{name}")),
+                    &format!("{prefix}.col.{name}"),
+                );
             }
             DataColumn::Category { name, indices, .. } => {
-                assert_eq!(indices, &i32_vec(&format!("{prefix}.col.{name}")), "{prefix}.col.{name}");
+                assert_eq!(
+                    indices,
+                    &i32_vec(&format!("{prefix}.col.{name}")),
+                    "{prefix}.col.{name}"
+                );
             }
         }
     }
@@ -144,7 +202,15 @@ fn data_hists_standalone_and_in_workspace() {
     assert_data_hist_matches(obs, "w.data_obs");
     assert_eq!(obs.axes.len(), 2);
     match &obs.axes[0] {
-        DataHistAxis::Real { name, bins, min, max, edges, uniform, .. } => {
+        DataHistAxis::Real {
+            name,
+            bins,
+            min,
+            max,
+            edges,
+            uniform,
+            ..
+        } => {
             assert_eq!(name, "pt");
             assert_eq!((*bins, *min, *max, *uniform), (4, 0.0, 200.0, false));
             assert_eq!(edges, &[0.0, 20.0, 50.0, 100.0, 200.0]);
@@ -162,7 +228,15 @@ fn data_hists_standalone_and_in_workspace() {
     let asimov = w.data_hist("asimov").unwrap();
     assert_data_hist_matches(asimov, "w.asimov");
     match &asimov.axes[0] {
-        DataHistAxis::Real { name, bins, min, max, edges, uniform, .. } => {
+        DataHistAxis::Real {
+            name,
+            bins,
+            min,
+            max,
+            edges,
+            uniform,
+            ..
+        } => {
             assert_eq!(name, "mass");
             assert_eq!((*bins, *min, *max, *uniform), (12, 100.0, 160.0, true));
             assert_eq!(edges.len(), 13);
@@ -174,7 +248,10 @@ fn data_hists_standalone_and_in_workspace() {
 
     let unw = w.data_hist("data_unw").unwrap();
     assert_data_hist_matches(unw, "w.data_unw");
-    assert!(unw.sumw2.is_empty(), "unweighted RooDataHist should have empty sumw2");
+    assert!(
+        unw.sumw2.is_empty(),
+        "unweighted RooDataHist should have empty sumw2"
+    );
 
     // Standalone RooDataHists: variable binning + explicit asym errors on bin 3, and RooRangeBinning.
     let sdh = f.data_hist_at("standalone_dh").unwrap();
@@ -187,7 +264,15 @@ fn data_hists_standalone_and_in_workspace() {
     let sdh_range = f.data_hist_at("standalone_dh_range").unwrap();
     assert_data_hist_matches(&sdh_range, "standalone_dh_range");
     match &sdh_range.axes[0] {
-        DataHistAxis::Real { name, bins, min, max, edges, uniform, .. } => {
+        DataHistAxis::Real {
+            name,
+            bins,
+            min,
+            max,
+            edges,
+            uniform,
+            ..
+        } => {
             assert_eq!(name, "rvar");
             assert_eq!((*bins, *min, *max, *uniform), (1, 2.0, 8.0, false));
             assert_eq!(edges, &[2.0, 8.0]);
@@ -202,10 +287,26 @@ fn data_sets_vector_and_external_tree_stores() {
     let w = f.workspace_at("w").unwrap();
 
     assert_eq!(w.data_sets.len(), 4);
-    assert_data_set_matches(w.data_set("ds_vec_unw").unwrap(), "w.ds_vec_unw", "RooVectorDataStore");
-    assert_data_set_matches(w.data_set("ds_vec_wgt").unwrap(), "w.ds_vec_wgt", "RooVectorDataStore");
-    assert_data_set_matches(w.data_set("ds_tree_unw").unwrap(), "w.ds_tree_unw", "RooTreeDataStore");
-    assert_data_set_matches(w.data_set("ds_tree_wgt").unwrap(), "w.ds_tree_wgt", "RooTreeDataStore");
+    assert_data_set_matches(
+        w.data_set("ds_vec_unw").unwrap(),
+        "w.ds_vec_unw",
+        "RooVectorDataStore",
+    );
+    assert_data_set_matches(
+        w.data_set("ds_vec_wgt").unwrap(),
+        "w.ds_vec_wgt",
+        "RooVectorDataStore",
+    );
+    assert_data_set_matches(
+        w.data_set("ds_tree_unw").unwrap(),
+        "w.ds_tree_unw",
+        "RooTreeDataStore",
+    );
+    assert_data_set_matches(
+        w.data_set("ds_tree_wgt").unwrap(),
+        "w.ds_tree_wgt",
+        "RooTreeDataStore",
+    );
 
     let svec = f.data_set_at("standalone_ds_vec").unwrap();
     assert_data_set_matches(&svec, "standalone_ds_vec", "RooVectorDataStore");
@@ -219,9 +320,13 @@ fn data_sets_vector_and_external_tree_stores() {
 
     // Calling parse_data_set directly on an external RooTreeDataStore must cleanly return Unsupported naming the tree.
     let infos = f.streamer_infos().unwrap();
-    let (bytes, origin) = f.read_object(&f.key_at("standalone_ds_tree").unwrap()).unwrap();
+    let (bytes, origin) = f
+        .read_object(&f.key_at("standalone_ds_tree").unwrap())
+        .unwrap();
     match roofit::parse_data_set(&infos, &bytes, origin) {
-        Err(Error::Unsupported(msg)) => assert!(msg.contains("RooTreeDataStore_standalone_ds_tree"), "{msg}"),
+        Err(Error::Unsupported(msg)) => {
+            assert!(msg.contains("RooTreeDataStore_standalone_ds_tree"), "{msg}")
+        }
         other => panic!("expected Unsupported naming external tree, got {other:?}"),
     }
 }
@@ -242,10 +347,20 @@ fn hist_pdfs_and_formulas_and_model_configs() {
     assert_eq!(hp_w.data_hist.num_bins(), 12);
 
     let hp_s = f.hist_pdf_at("standalone_histpdf").unwrap();
-    assert_eq!(hp_s.interpolation_order, i32_val("standalone_histpdf.intOrder"));
+    assert_eq!(
+        hp_s.interpolation_order,
+        i32_val("standalone_histpdf.intOrder")
+    );
     assert_eq!(hp_s.unit_norm, i32_val("standalone_histpdf.unitNorm") != 0);
-    assert_eq!(hp_s.cdf_boundaries, i32_val("standalone_histpdf.cdfBoundaries") != 0);
-    assert_bits_eq(hp_s.data_hist.sum_entries, f64_val("standalone_histpdf.dhSumEntries"), "standalone_histpdf.dhSumEntries");
+    assert_eq!(
+        hp_s.cdf_boundaries,
+        i32_val("standalone_histpdf.cdfBoundaries") != 0
+    );
+    assert_bits_eq(
+        hp_s.data_hist.sum_entries,
+        f64_val("standalone_histpdf.dhSumEntries"),
+        "standalone_histpdf.dhSumEntries",
+    );
 
     // RooFormulaVar inside workspace & standalone
     assert_eq!(w.formulas.len(), 2);
@@ -259,7 +374,10 @@ fn hist_pdfs_and_formulas_and_model_configs() {
     assert_eq!(bkg_y.servers, ["bkg_nom", "jes"]);
 
     let sfv = f.formula_var_at("standalone_formula").unwrap();
-    assert_eq!(sfv.expression, line_after(VALUES, "standalone_formula.expr"));
+    assert_eq!(
+        sfv.expression,
+        line_after(VALUES, "standalone_formula.expr")
+    );
     assert_eq!(sfv.dependents, ["r", "lumi", "jes"]);
     assert_eq!(sfv.servers, ["r", "lumi", "jes"]);
 
@@ -274,9 +392,18 @@ fn hist_pdfs_and_formulas_and_model_configs() {
     assert_eq!(mc.nuisance_set, "ModelConfig_NuisParams");
     assert_eq!(mc.observables_set, "ModelConfig_Observables");
     assert_eq!(mc.global_observables_set, "ModelConfig_GlobalObservables");
-    assert_eq!(mc.conditional_observables_set, "ModelConfig_ConditionalObservables");
-    assert_eq!(mc.constraint_parameters_set, "ModelConfig_ConstrainedParams");
-    assert_eq!(mc.external_constraints_set, "ModelConfig_ExternalConstraints");
+    assert_eq!(
+        mc.conditional_observables_set,
+        "ModelConfig_ConditionalObservables"
+    );
+    assert_eq!(
+        mc.constraint_parameters_set,
+        "ModelConfig_ConstrainedParams"
+    );
+    assert_eq!(
+        mc.external_constraints_set,
+        "ModelConfig_ExternalConstraints"
+    );
     assert_eq!(mc.poi, ["r"]);
     assert_eq!(mc.nuisance_parameters, ["lumi", "jes", "bkg_slope"]);
     assert_eq!(mc.observables, ["mass", "channel"]);
@@ -286,7 +413,10 @@ fn hist_pdfs_and_formulas_and_model_configs() {
     assert_eq!(smc.name, "standalone_mc");
     assert_eq!(smc.pdf_name, "model");
     assert_eq!(smc.poi_set, "ModelConfig_POI");
-    assert!(smc.poi.is_empty(), "standalone ModelConfig has no enclosing workspace sets");
+    assert!(
+        smc.poi.is_empty(),
+        "standalone ModelConfig has no enclosing workspace sets"
+    );
 }
 
 #[test]
@@ -296,20 +426,61 @@ fn roostats_hypo_test_and_inverter_results() {
 
     // Standalone HypoTestResult with SamplingDistributions
     for (prefix, htr) in [
-        ("standalone_htr", f.hypo_test_result_at("standalone_htr").unwrap()),
-        ("standalone_htr_alt", f.hypo_test_result_at("standalone_htr_alt").unwrap()),
+        (
+            "standalone_htr",
+            f.hypo_test_result_at("standalone_htr").unwrap(),
+        ),
+        (
+            "standalone_htr_alt",
+            f.hypo_test_result_at("standalone_htr_alt").unwrap(),
+        ),
     ] {
         assert_eq!(htr.name, line_after(VALUES, &format!("{prefix}.name")));
-        assert_bits_eq(htr.null_pvalue, f64_val(&format!("{prefix}.nullP")), &format!("{prefix}.nullP"));
-        assert_bits_eq(htr.alternate_pvalue, f64_val(&format!("{prefix}.altP")), &format!("{prefix}.altP"));
-        assert_bits_eq(htr.null_pvalue_error, f64_val(&format!("{prefix}.nullPErr")), &format!("{prefix}.nullPErr"));
-        assert_bits_eq(htr.alternate_pvalue_error, f64_val(&format!("{prefix}.altPErr")), &format!("{prefix}.altPErr"));
-        assert_bits_eq(htr.test_statistic_data, f64_val(&format!("{prefix}.tsData")), &format!("{prefix}.tsData"));
-        assert_bits_eq(htr.cl_b(), f64_val(&format!("{prefix}.CLb")), &format!("{prefix}.CLb"));
-        assert_bits_eq(htr.cls_b(), f64_val(&format!("{prefix}.CLsb")), &format!("{prefix}.CLsb"));
-        assert_bits_eq(htr.cl_s(), f64_val(&format!("{prefix}.CLs")), &format!("{prefix}.CLs"));
+        assert_bits_eq(
+            htr.null_pvalue,
+            f64_val(&format!("{prefix}.nullP")),
+            &format!("{prefix}.nullP"),
+        );
+        assert_bits_eq(
+            htr.alternate_pvalue,
+            f64_val(&format!("{prefix}.altP")),
+            &format!("{prefix}.altP"),
+        );
+        assert_bits_eq(
+            htr.null_pvalue_error,
+            f64_val(&format!("{prefix}.nullPErr")),
+            &format!("{prefix}.nullPErr"),
+        );
+        assert_bits_eq(
+            htr.alternate_pvalue_error,
+            f64_val(&format!("{prefix}.altPErr")),
+            &format!("{prefix}.altPErr"),
+        );
+        assert_bits_eq(
+            htr.test_statistic_data,
+            f64_val(&format!("{prefix}.tsData")),
+            &format!("{prefix}.tsData"),
+        );
+        assert_bits_eq(
+            htr.cl_b(),
+            f64_val(&format!("{prefix}.CLb")),
+            &format!("{prefix}.CLb"),
+        );
+        assert_bits_eq(
+            htr.cls_b(),
+            f64_val(&format!("{prefix}.CLsb")),
+            &format!("{prefix}.CLsb"),
+        );
+        assert_bits_eq(
+            htr.cl_s(),
+            f64_val(&format!("{prefix}.CLs")),
+            &format!("{prefix}.CLs"),
+        );
         let flags = i32_vec(&format!("{prefix}.flags"));
-        assert_eq!((htr.pvalue_is_right_tail, htr.background_is_alt), (flags[0] != 0, flags[1] != 0));
+        assert_eq!(
+            (htr.pvalue_is_right_tail, htr.background_is_alt),
+            (flags[0] != 0, flags[1] != 0)
+        );
     }
 
     let htr = f.hypo_test_result_at("standalone_htr").unwrap();
@@ -322,33 +493,94 @@ fn roostats_hypo_test_and_inverter_results() {
 
     // HypoTestInverterResult (asymptotic AND toy-based!)
     for (prefix, htir) in [
-        ("standalone_htir_asym", f.hypo_test_inverter_result_at("standalone_htir_asym").unwrap()),
-        ("standalone_htir_toy", f.hypo_test_inverter_result_at("standalone_htir_toy").unwrap()),
+        (
+            "standalone_htir_asym",
+            f.hypo_test_inverter_result_at("standalone_htir_asym")
+                .unwrap(),
+        ),
+        (
+            "standalone_htir_toy",
+            f.hypo_test_inverter_result_at("standalone_htir_toy")
+                .unwrap(),
+        ),
     ] {
         assert_eq!(htir.name, line_after(VALUES, &format!("{prefix}.name")));
-        assert_bits_eq(htir.confidence_level, f64_val(&format!("{prefix}.CL")), &format!("{prefix}.CL"));
+        assert_bits_eq(
+            htir.confidence_level,
+            f64_val(&format!("{prefix}.CL")),
+            &format!("{prefix}.CL"),
+        );
         assert!(htir.use_cls);
         assert!(!htir.is_two_sided);
-        assert_eq!(htir.points.len() as u64, u64_val(&format!("{prefix}.nPoints")));
-        assert_bits_eq(htir.upper_limit, f64_val(&format!("{prefix}.upperLimit")), &format!("{prefix}.upperLimit"));
-        assert_bits_eq(htir.lower_limit, f64_val(&format!("{prefix}.lowerLimit")), &format!("{prefix}.lowerLimit"));
+        assert_eq!(
+            htir.points.len() as u64,
+            u64_val(&format!("{prefix}.nPoints"))
+        );
+        assert_bits_eq(
+            htir.upper_limit,
+            f64_val(&format!("{prefix}.upperLimit")),
+            &format!("{prefix}.upperLimit"),
+        );
+        assert_bits_eq(
+            htir.lower_limit,
+            f64_val(&format!("{prefix}.lowerLimit")),
+            &format!("{prefix}.lowerLimit"),
+        );
         let xs: Vec<f64> = htir.points.iter().map(|p| p.x).collect();
         let ys: Vec<f64> = htir.points.iter().map(|p| p.result.cl_s()).collect();
-        assert_slice_bits_eq(&xs, &f64_vec(&format!("{prefix}.x")), &format!("{prefix}.x"));
-        assert_slice_bits_eq(&ys, &f64_vec(&format!("{prefix}.y")), &format!("{prefix}.y"));
-        assert_approx(htir.expected_limit_minus_2sigma, f64_val(&format!("{prefix}.expM2")), 1e-5, &format!("{prefix}.expM2"));
-        assert_approx(htir.expected_limit_minus_1sigma, f64_val(&format!("{prefix}.expM1")), 1e-5, &format!("{prefix}.expM1"));
-        assert_approx(htir.expected_limit, f64_val(&format!("{prefix}.exp0")), 1e-5, &format!("{prefix}.exp0"));
-        assert_approx(htir.expected_limit_plus_1sigma, f64_val(&format!("{prefix}.expP1")), 1e-5, &format!("{prefix}.expP1"));
-        assert_approx(htir.expected_limit_plus_2sigma, f64_val(&format!("{prefix}.expP2")), 1e-5, &format!("{prefix}.expP2"));
+        assert_slice_bits_eq(
+            &xs,
+            &f64_vec(&format!("{prefix}.x")),
+            &format!("{prefix}.x"),
+        );
+        assert_slice_bits_eq(
+            &ys,
+            &f64_vec(&format!("{prefix}.y")),
+            &format!("{prefix}.y"),
+        );
+        assert_approx(
+            htir.expected_limit_minus_2sigma,
+            f64_val(&format!("{prefix}.expM2")),
+            1e-5,
+            &format!("{prefix}.expM2"),
+        );
+        assert_approx(
+            htir.expected_limit_minus_1sigma,
+            f64_val(&format!("{prefix}.expM1")),
+            1e-5,
+            &format!("{prefix}.expM1"),
+        );
+        assert_approx(
+            htir.expected_limit,
+            f64_val(&format!("{prefix}.exp0")),
+            1e-5,
+            &format!("{prefix}.exp0"),
+        );
+        assert_approx(
+            htir.expected_limit_plus_1sigma,
+            f64_val(&format!("{prefix}.expP1")),
+            1e-5,
+            &format!("{prefix}.expP1"),
+        );
+        assert_approx(
+            htir.expected_limit_plus_2sigma,
+            f64_val(&format!("{prefix}.expP2")),
+            1e-5,
+            &format!("{prefix}.expP2"),
+        );
     }
 
     // Generic HypoTestResult & HypoTestInverterResult inside workspace `w`
     assert_eq!(w.hypo_test_results.len(), 1);
-    assert_eq!(w.hypo_test_result("htr_in_ws").unwrap().cl_s().to_bits(), f64_val("standalone_htr.CLs").to_bits());
+    assert_eq!(
+        w.hypo_test_result("htr_in_ws").unwrap().cl_s().to_bits(),
+        f64_val("standalone_htr.CLs").to_bits()
+    );
     assert_eq!(w.hypo_test_inverter_results.len(), 1);
     assert_approx(
-        w.hypo_test_inverter_result("htir_in_ws").unwrap().upper_limit,
+        w.hypo_test_inverter_result("htir_in_ws")
+            .unwrap()
+            .upper_limit,
         f64_val("standalone_htir_asym.upperLimit"),
         1e-5,
         "w.htir_in_ws.upperLimit",
@@ -363,7 +595,10 @@ fn workspace_diff_detects_all_changes_and_empty_self_diff() {
 
     // Diffing a workspace against itself must be empty.
     assert!(w.diff(&w).is_empty(), "self-diff of w should be empty");
-    assert!(w_alt.diff(&w_alt).is_empty(), "self-diff of w_alt should be empty");
+    assert!(
+        w_alt.diff(&w_alt).is_empty(),
+        "self-diff of w_alt should be empty"
+    );
 
     let diff = w.diff(&w_alt);
     assert!(!diff.is_empty());
@@ -371,19 +606,48 @@ fn workspace_diff_detects_all_changes_and_empty_self_diff() {
     // Variables: `extra_var` and `probe_tau` added; `bkg_slope`, `pt`, etc. removed; `r` and `lumi` changed.
     assert!(diff.variables_added.iter().any(|v| v.name == "extra_var"));
     assert!(diff.variables_removed.iter().any(|v| v.name == "bkg_slope"));
-    let r_diff = diff.variables_changed.iter().find(|d| d.name == "r").expect("r changed");
-    assert!(r_diff.value_changed && r_diff.error_changed && r_diff.range_changed && !r_diff.constant_changed);
-    let lumi_diff = diff.variables_changed.iter().find(|d| d.name == "lumi").expect("lumi changed");
-    assert!(!lumi_diff.value_changed && !lumi_diff.error_changed && !lumi_diff.range_changed && lumi_diff.constant_changed);
+    let r_diff = diff
+        .variables_changed
+        .iter()
+        .find(|d| d.name == "r")
+        .expect("r changed");
+    assert!(
+        r_diff.value_changed
+            && r_diff.error_changed
+            && r_diff.range_changed
+            && !r_diff.constant_changed
+    );
+    let lumi_diff = diff
+        .variables_changed
+        .iter()
+        .find(|d| d.name == "lumi")
+        .expect("lumi changed");
+    assert!(
+        !lumi_diff.value_changed
+            && !lumi_diff.error_changed
+            && !lumi_diff.range_changed
+            && lumi_diff.constant_changed
+    );
 
     // Categories: `cat_added` added, `channel` states & index changed.
     assert!(diff.categories_added.iter().any(|c| c.name == "cat_added"));
-    let ch_diff = diff.categories_changed.iter().find(|d| d.name == "channel").expect("channel changed");
+    let ch_diff = diff
+        .categories_changed
+        .iter()
+        .find(|d| d.name == "channel")
+        .expect("channel changed");
     assert!(ch_diff.states_changed && ch_diff.index_changed);
 
     // Nodes: `probe_node` changed class from RooGaussian -> RooExponential.
-    let probe_diff = diff.nodes_changed.iter().find(|d| d.name == "probe_node").expect("probe_node class changed");
-    assert_eq!((probe_diff.old_class.as_str(), probe_diff.new_class.as_str()), ("RooGaussian", "RooExponential"));
+    let probe_diff = diff
+        .nodes_changed
+        .iter()
+        .find(|d| d.name == "probe_node")
+        .expect("probe_node class changed");
+    assert_eq!(
+        (probe_diff.old_class.as_str(), probe_diff.new_class.as_str()),
+        ("RooGaussian", "RooExponential")
+    );
     assert!(diff.nodes_removed.iter().any(|n| n.name == "bkg_pdf"));
     assert!(diff.nodes_added.iter().any(|n| n.name == "extra_var"));
 
@@ -394,12 +658,25 @@ fn workspace_diff_detects_all_changes_and_empty_self_diff() {
 
     // Snapshots: `postfit` added, `ModelConfig__snapshot` removed, `prefit` changed members & `r`/`lumi` values.
     assert!(diff.snapshots_added.iter().any(|s| s.name == "postfit"));
-    assert!(diff.snapshots_removed.iter().any(|s| s.name == "ModelConfig__snapshot"));
-    let prefit = diff.snapshots_changed.iter().find(|s| s.name == "prefit").expect("prefit snapshot changed");
+    assert!(diff
+        .snapshots_removed
+        .iter()
+        .any(|s| s.name == "ModelConfig__snapshot"));
+    let prefit = diff
+        .snapshots_changed
+        .iter()
+        .find(|s| s.name == "prefit")
+        .expect("prefit snapshot changed");
     assert!(prefit.members_added.contains(&"extra_var".to_string()));
     assert!(prefit.members_removed.contains(&"bkg_slope".to_string()));
-    assert!(prefit.variables_changed.iter().any(|v| v.name == "r" && v.value_changed));
-    assert!(prefit.variables_changed.iter().any(|v| v.name == "lumi" && v.constant_changed));
+    assert!(prefit
+        .variables_changed
+        .iter()
+        .any(|v| v.name == "r" && v.value_changed));
+    assert!(prefit
+        .variables_changed
+        .iter()
+        .any(|v| v.name == "lumi" && v.constant_changed));
 }
 
 #[test]
@@ -424,8 +701,14 @@ fn object_kind_classification_and_class_mismatch_errors() {
     assert!(matches!(f.hist_pdf_at("w"), Err(Error::KeyNotFound(_))));
     assert!(matches!(f.formula_var_at("w"), Err(Error::KeyNotFound(_))));
     assert!(matches!(f.model_config_at("w"), Err(Error::KeyNotFound(_))));
-    assert!(matches!(f.hypo_test_result_at("w"), Err(Error::KeyNotFound(_))));
-    assert!(matches!(f.hypo_test_inverter_result_at("w"), Err(Error::KeyNotFound(_))));
+    assert!(matches!(
+        f.hypo_test_result_at("w"),
+        Err(Error::KeyNotFound(_))
+    ));
+    assert!(matches!(
+        f.hypo_test_inverter_result_at("w"),
+        Err(Error::KeyNotFound(_))
+    ));
 }
 
 /// Pure-Rust synthetic test exercising inline `RooTreeDataStore` (where `_tree` is streamed directly inside
@@ -454,10 +737,17 @@ fn inline_tree_data_store_extracts_embedded_basket_columns() {
         e
     }
     fn si(class: &str, version: i32, elements: Vec<StreamerElement>) -> StreamerInfo {
-        StreamerInfo { class: class.into(), version, checksum: 0, elements }
+        StreamerInfo {
+            class: class.into(),
+            version,
+            checksum: 0,
+            elements,
+        }
     }
     fn rec(version: u16, body: &[u8]) -> Vec<u8> {
-        let mut out = (0x4000_0000u32 | (body.len() as u32 + 2)).to_be_bytes().to_vec();
+        let mut out = (0x4000_0000u32 | (body.len() as u32 + 2))
+            .to_be_bytes()
+            .to_vec();
         out.extend(version.to_be_bytes());
         out.extend(body);
         out
@@ -520,7 +810,7 @@ fn inline_tree_data_store_extracts_embedded_basket_columns() {
         out.extend(nev.to_be_bytes()); // fNevBuf
         out.extend(last.to_be_bytes()); // fLast
         out.push(12u8); // flag=12 (>10, ends in 2 -> fixed-size entries, buffer stored)
-        // Embedded buffer: fKeylen header bytes + payload
+                        // Embedded buffer: fKeylen header bytes + payload
         out.extend(vec![0u8; key_len as usize]);
         out.extend_from_slice(payload);
         out
@@ -529,7 +819,12 @@ fn inline_tree_data_store_extracts_embedded_basket_columns() {
     // Minimal streamer infos for RooDataSet -> RooAbsData + RooTreeDataStore -> inline TTree/TBranch/TLeafD/TLeafI.
     let mut vec_arg_el = el(ElementKind::Stl, "_list", types::STL, "vector<RooAbsArg*>");
     vec_arg_el.stl = Some((stl::VECTOR, 64));
-    let mut map_cat_el = el(ElementKind::Stl, "_stateNames", types::STL, "map<string,int>");
+    let mut map_cat_el = el(
+        ElementKind::Stl,
+        "_stateNames",
+        types::STL,
+        "map<string,int>",
+    );
     map_cat_el.stl = Some((stl::MAP, 61));
 
     let infos = vec![
@@ -544,37 +839,91 @@ fn inline_tree_data_store_extracts_embedded_basket_columns() {
                 el(ElementKind::BasicType, "_currentIndex", types::INT, "int"),
             ],
         ),
-        si("RooAbsData", 7, vec![
-            base("TNamed", types::TNAMED, 1),
-            el(ElementKind::Object, "_vars", types::OBJECT, "RooArgSet"),
-            el(ElementKind::ObjectPointer, "_dstore", types::OBJECT_POINTER, "RooAbsDataStore*"),
-        ]),
-        si("RooDataSet", 2, vec![
-            base("RooAbsData", types::BASE, 7),
-            el(ElementKind::Object, "_varsNoWgt", types::OBJECT, "RooArgSet"),
-            el(ElementKind::ObjectPointer, "_wgtVar", types::OBJECT_POINTER, "RooRealVar*"),
-        ]),
-        si("RooTreeDataStore", 2, vec![
-            base("TNamed", types::TNAMED, 1),
-            el(ElementKind::ObjectPointer, "_tree", types::OBJECT_POINTER, "TTree*"),
-            el(ElementKind::ObjectPointer, "_wgtVar", types::OBJECT_POINTER, "RooRealVar*"),
-        ]),
-        si("TTree", 20, vec![
-            base("TNamed", types::TNAMED, 1),
-            el(ElementKind::BasicType, "fEntries", types::LONG64, "Long64_t"),
-            el(ElementKind::Object, "fBranches", types::OBJECT, "TObjArray"),
-        ]),
-        si("TBranch", 13, vec![
-            base("TNamed", types::TNAMED, 1),
-            el(ElementKind::BasicType, "fWriteBasket", types::INT, "int"),
-            el(ElementKind::Object, "fLeaves", types::OBJECT, "TObjArray"),
-            el(ElementKind::Object, "fBaskets", types::OBJECT, "TObjArray"),
-        ]),
-        si("TLeaf", 2, vec![
-            base("TNamed", types::TNAMED, 1),
-            el(ElementKind::BasicType, "fLen", types::INT, "int"),
-            el(ElementKind::BasicType, "fIsUnsigned", types::BOOL, "bool"),
-        ]),
+        si(
+            "RooAbsData",
+            7,
+            vec![
+                base("TNamed", types::TNAMED, 1),
+                el(ElementKind::Object, "_vars", types::OBJECT, "RooArgSet"),
+                el(
+                    ElementKind::ObjectPointer,
+                    "_dstore",
+                    types::OBJECT_POINTER,
+                    "RooAbsDataStore*",
+                ),
+            ],
+        ),
+        si(
+            "RooDataSet",
+            2,
+            vec![
+                base("RooAbsData", types::BASE, 7),
+                el(
+                    ElementKind::Object,
+                    "_varsNoWgt",
+                    types::OBJECT,
+                    "RooArgSet",
+                ),
+                el(
+                    ElementKind::ObjectPointer,
+                    "_wgtVar",
+                    types::OBJECT_POINTER,
+                    "RooRealVar*",
+                ),
+            ],
+        ),
+        si(
+            "RooTreeDataStore",
+            2,
+            vec![
+                base("TNamed", types::TNAMED, 1),
+                el(
+                    ElementKind::ObjectPointer,
+                    "_tree",
+                    types::OBJECT_POINTER,
+                    "TTree*",
+                ),
+                el(
+                    ElementKind::ObjectPointer,
+                    "_wgtVar",
+                    types::OBJECT_POINTER,
+                    "RooRealVar*",
+                ),
+            ],
+        ),
+        si(
+            "TTree",
+            20,
+            vec![
+                base("TNamed", types::TNAMED, 1),
+                el(
+                    ElementKind::BasicType,
+                    "fEntries",
+                    types::LONG64,
+                    "Long64_t",
+                ),
+                el(ElementKind::Object, "fBranches", types::OBJECT, "TObjArray"),
+            ],
+        ),
+        si(
+            "TBranch",
+            13,
+            vec![
+                base("TNamed", types::TNAMED, 1),
+                el(ElementKind::BasicType, "fWriteBasket", types::INT, "int"),
+                el(ElementKind::Object, "fLeaves", types::OBJECT, "TObjArray"),
+                el(ElementKind::Object, "fBaskets", types::OBJECT, "TObjArray"),
+            ],
+        ),
+        si(
+            "TLeaf",
+            2,
+            vec![
+                base("TNamed", types::TNAMED, 1),
+                el(ElementKind::BasicType, "fLen", types::INT, "int"),
+                el(ElementKind::BasicType, "fIsUnsigned", types::BOOL, "bool"),
+            ],
+        ),
         si("TLeafD", 1, vec![base("TLeaf", types::BASE, 2)]),
         si("TLeafI", 1, vec![base("TLeaf", types::BASE, 2)]),
         si("TLeafG", 1, vec![base("TLeaf", types::BASE, 2)]),
@@ -592,7 +941,10 @@ fn inline_tree_data_store_extracts_embedded_basket_columns() {
         let mut body = tnamed_bytes(name, name);
         body.extend(0i32.to_be_bytes()); // fWriteBasket = 0
         body.extend(tobjarray_bytes(&[make_leaf(leaf_cls, name)]));
-        body.extend(tobjarray_bytes(&[ptr_new("TBasket", &tbasket_bytes(name, 3, payload))]));
+        body.extend(tobjarray_bytes(&[ptr_new(
+            "TBasket",
+            &tbasket_bytes(name, 3, payload),
+        )]));
         ptr_new("TBranch", &rec(13, &body))
     };
 
@@ -696,21 +1048,33 @@ fn damaged_v06_records_are_errors_not_panics() {
                 "RooDataSet" => roofit::parse_data_set(&infos, bytes, origin).map(|_| ()),
                 "RooHistPdf" => roofit::parse_hist_pdf(&infos, bytes, origin).map(|_| ()),
                 "RooFormulaVar" => roofit::parse_formula_var(&infos, bytes, origin).map(|_| ()),
-                "RooStats::ModelConfig" => roofit::parse_model_config(&infos, bytes, origin).map(|_| ()),
-                "RooStats::HypoTestResult" => roofit::parse_hypo_test_result(&infos, bytes, origin).map(|_| ()),
-                "RooStats::HypoTestInverterResult" => roofit::parse_hypo_test_inverter_result(&infos, bytes, origin).map(|_| ()),
+                "RooStats::ModelConfig" => {
+                    roofit::parse_model_config(&infos, bytes, origin).map(|_| ())
+                }
+                "RooStats::HypoTestResult" => {
+                    roofit::parse_hypo_test_result(&infos, bytes, origin).map(|_| ())
+                }
+                "RooStats::HypoTestInverterResult" => {
+                    roofit::parse_hypo_test_inverter_result(&infos, bytes, origin).map(|_| ())
+                }
                 other => panic!("unexpected class {other}"),
             }
         };
         parse(&object).unwrap();
         let step = (object.len() / 53).max(1);
         for end in (0..object.len()).step_by(step) {
-            assert!(parse(&object[..end]).is_err(), "{name} truncated at {end} succeeded");
+            assert!(
+                parse(&object[..end]).is_err(),
+                "{name} truncated at {end} succeeded"
+            );
         }
         // Longer byte count must fail with Format error.
         let mut longer = object.clone();
         longer[3] = longer[3].wrapping_add(1);
-        assert!(matches!(parse(&longer), Err(Error::Format { .. })), "{name} with longer byte count");
+        assert!(
+            matches!(parse(&longer), Err(Error::Format { .. })),
+            "{name} with longer byte count"
+        );
     }
 }
 
@@ -737,7 +1101,11 @@ fn hypo_test_result_zero_clb_returns_minus_one_and_diff_detects_bin_weight_chang
     let f = open_v06();
     let w1 = f.workspace_at("w").unwrap();
     let mut w2 = w1.clone();
-    let asimov = w2.data_hists.iter_mut().find(|d| d.name == "asimov").unwrap();
+    let asimov = w2
+        .data_hists
+        .iter_mut()
+        .find(|d| d.name == "asimov")
+        .unwrap();
     asimov.weights[0] += 1.0;
     asimov.weights[1] -= 1.0;
     let d = w1.diff(&w2);
@@ -750,8 +1118,15 @@ fn hypo_test_result_zero_clb_returns_minus_one_and_diff_detects_bin_weight_chang
     let rev = w_alt.diff(&w1);
     assert!(rev.variables_added.iter().any(|v| v.name == "bkg_slope"));
     assert!(rev.variables_removed.iter().any(|v| v.name == "extra_var"));
-    let rev_probe = rev.nodes_changed.iter().find(|n| n.name == "probe_node").unwrap();
-    assert_eq!((rev_probe.old_class.as_str(), rev_probe.new_class.as_str()), ("RooExponential", "RooGaussian"));
+    let rev_probe = rev
+        .nodes_changed
+        .iter()
+        .find(|n| n.name == "probe_node")
+        .unwrap();
+    assert_eq!(
+        (rev_probe.old_class.as_str(), rev_probe.new_class.as_str()),
+        ("RooExponential", "RooGaussian")
+    );
 }
 
 #[test]
@@ -822,10 +1197,17 @@ fn hypo_test_inverter_result_c6_matches_root638_exact_cases() {
         e
     }
     fn si(class: &str, version: i32, elements: Vec<StreamerElement>) -> StreamerInfo {
-        StreamerInfo { class: class.into(), version, checksum: 0, elements }
+        StreamerInfo {
+            class: class.into(),
+            version,
+            checksum: 0,
+            elements,
+        }
     }
     fn rec(version: u16, body: &[u8]) -> Vec<u8> {
-        let mut out = (0x4000_0000u32 | (body.len() as u32 + 2)).to_be_bytes().to_vec();
+        let mut out = (0x4000_0000u32 | (body.len() as u32 + 2))
+            .to_be_bytes()
+            .to_vec();
         out.extend(version.to_be_bytes());
         out.extend(body);
         out
@@ -877,58 +1259,147 @@ fn hypo_test_inverter_result_c6_matches_root638_exact_cases() {
     vec_arg.stl = Some((stl::VECTOR, 64));
     let mut vec_dbl_x = el(ElementKind::Stl, "fXValues", types::STL, "vector<double>");
     vec_dbl_x.stl = Some((stl::VECTOR, 8));
-    let mut vec_dbl_sd = el(ElementKind::Stl, "fSamplingDist", types::STL, "vector<double>");
+    let mut vec_dbl_sd = el(
+        ElementKind::Stl,
+        "fSamplingDist",
+        types::STL,
+        "vector<double>",
+    );
     vec_dbl_sd.stl = Some((stl::VECTOR, 8));
-    let mut vec_dbl_w = el(ElementKind::Stl, "fSampleWeights", types::STL, "vector<double>");
+    let mut vec_dbl_w = el(
+        ElementKind::Stl,
+        "fSampleWeights",
+        types::STL,
+        "vector<double>",
+    );
     vec_dbl_w.stl = Some((stl::VECTOR, 8));
     let mut set_str = el(ElementKind::Stl, "_boolAttrib", types::STL, "set<string>");
     set_str.stl = Some((stl::SET, 61));
 
     let infos = vec![
         si("RooArgSet", 3, vec![vec_arg]),
-        si("RooAbsRealLValue", 1, vec![
-            base("TNamed", types::TNAMED, 1),
-            el(ElementKind::BasicType, "_value", types::DOUBLE, "double"),
-            set_str,
-        ]),
+        si(
+            "RooAbsRealLValue",
+            1,
+            vec![
+                base("TNamed", types::TNAMED, 1),
+                el(ElementKind::BasicType, "_value", types::DOUBLE, "double"),
+                set_str,
+            ],
+        ),
         si("RooRealVarSharedProperties", 1, vec![]),
-        si("RooUniformBinning", 1, vec![
-            el(ElementKind::BasicType, "_xlo", types::DOUBLE, "double"),
-            el(ElementKind::BasicType, "_xhi", types::DOUBLE, "double"),
-            el(ElementKind::BasicType, "_nbins", types::INT, "int"),
-        ]),
-        si("RooStats::SamplingDistribution", 2, vec![
-            base("TNamed", types::TNAMED, 1),
-            vec_dbl_sd,
-            vec_dbl_w,
-            el(ElementKind::String, "fVarName", types::TSTRING, "TString"),
-        ]),
-        si("RooStats::HypoTestResult", 3, vec![
-            base("TNamed", types::TNAMED, 1),
-            el(ElementKind::BasicType, "fNullPValue", types::DOUBLE, "double"),
-            el(ElementKind::BasicType, "fAlternatePValue", types::DOUBLE, "double"),
-            el(ElementKind::BasicType, "fTestStatisticData", types::DOUBLE, "double"),
-            el(ElementKind::BasicType, "fPValueIsRightTail", types::BOOL, "bool"),
-            el(ElementKind::BasicType, "fBackgroundIsAlt", types::BOOL, "bool"),
-            el(ElementKind::ObjectPointer, "fNullDistr", types::OBJECT_POINTER, "RooStats::SamplingDistribution*"),
-            el(ElementKind::ObjectPointer, "fAltDistr", types::OBJECT_POINTER, "RooStats::SamplingDistribution*"),
-        ]),
-        si("RooStats::SimpleInterval", 1, vec![
-            base("TNamed", types::TNAMED, 1),
-            el(ElementKind::Object, "fParameters", types::OBJECT, "RooArgSet"),
-            el(ElementKind::BasicType, "fLowerLimit", types::DOUBLE, "double"),
-            el(ElementKind::BasicType, "fUpperLimit", types::DOUBLE, "double"),
-            el(ElementKind::BasicType, "fConfidenceLevel", types::DOUBLE, "double"),
-        ]),
-        si("RooStats::HypoTestInverterResult", 5, vec![
-            base("RooStats::SimpleInterval", types::BASE, 1),
-            el(ElementKind::BasicType, "fUseCLs", types::BOOL, "bool"),
-            el(ElementKind::BasicType, "fIsTwoSided", types::BOOL, "bool"),
-            el(ElementKind::BasicType, "fInterpolOption", types::INT, "int"),
-            vec_dbl_x,
-            el(ElementKind::Object, "fYObjects", types::OBJECT, "TList"),
-            el(ElementKind::Object, "fExpPValues", types::OBJECT, "TList"),
-        ]),
+        si(
+            "RooUniformBinning",
+            1,
+            vec![
+                el(ElementKind::BasicType, "_xlo", types::DOUBLE, "double"),
+                el(ElementKind::BasicType, "_xhi", types::DOUBLE, "double"),
+                el(ElementKind::BasicType, "_nbins", types::INT, "int"),
+            ],
+        ),
+        si(
+            "RooStats::SamplingDistribution",
+            2,
+            vec![
+                base("TNamed", types::TNAMED, 1),
+                vec_dbl_sd,
+                vec_dbl_w,
+                el(ElementKind::String, "fVarName", types::TSTRING, "TString"),
+            ],
+        ),
+        si(
+            "RooStats::HypoTestResult",
+            3,
+            vec![
+                base("TNamed", types::TNAMED, 1),
+                el(
+                    ElementKind::BasicType,
+                    "fNullPValue",
+                    types::DOUBLE,
+                    "double",
+                ),
+                el(
+                    ElementKind::BasicType,
+                    "fAlternatePValue",
+                    types::DOUBLE,
+                    "double",
+                ),
+                el(
+                    ElementKind::BasicType,
+                    "fTestStatisticData",
+                    types::DOUBLE,
+                    "double",
+                ),
+                el(
+                    ElementKind::BasicType,
+                    "fPValueIsRightTail",
+                    types::BOOL,
+                    "bool",
+                ),
+                el(
+                    ElementKind::BasicType,
+                    "fBackgroundIsAlt",
+                    types::BOOL,
+                    "bool",
+                ),
+                el(
+                    ElementKind::ObjectPointer,
+                    "fNullDistr",
+                    types::OBJECT_POINTER,
+                    "RooStats::SamplingDistribution*",
+                ),
+                el(
+                    ElementKind::ObjectPointer,
+                    "fAltDistr",
+                    types::OBJECT_POINTER,
+                    "RooStats::SamplingDistribution*",
+                ),
+            ],
+        ),
+        si(
+            "RooStats::SimpleInterval",
+            1,
+            vec![
+                base("TNamed", types::TNAMED, 1),
+                el(
+                    ElementKind::Object,
+                    "fParameters",
+                    types::OBJECT,
+                    "RooArgSet",
+                ),
+                el(
+                    ElementKind::BasicType,
+                    "fLowerLimit",
+                    types::DOUBLE,
+                    "double",
+                ),
+                el(
+                    ElementKind::BasicType,
+                    "fUpperLimit",
+                    types::DOUBLE,
+                    "double",
+                ),
+                el(
+                    ElementKind::BasicType,
+                    "fConfidenceLevel",
+                    types::DOUBLE,
+                    "double",
+                ),
+            ],
+        ),
+        si(
+            "RooStats::HypoTestInverterResult",
+            5,
+            vec![
+                base("RooStats::SimpleInterval", types::BASE, 1),
+                el(ElementKind::BasicType, "fUseCLs", types::BOOL, "bool"),
+                el(ElementKind::BasicType, "fIsTwoSided", types::BOOL, "bool"),
+                el(ElementKind::BasicType, "fInterpolOption", types::INT, "int"),
+                vec_dbl_x,
+                el(ElementKind::Object, "fYObjects", types::OBJECT, "TList"),
+                el(ElementKind::Object, "fExpPValues", types::OBJECT, "TList"),
+            ],
+        ),
     ];
 
     let make_sd_ptr = |vals: &[f64]| -> Vec<u8> {
@@ -939,7 +1410,15 @@ fn hypo_test_inverter_result_c6_matches_root638_exact_cases() {
         ptr_new("RooStats::SamplingDistribution", &rec(2, &body))
     };
 
-    type ScanPointSpec<'a> = (f64, f64, f64, bool, Option<&'a [f64]>, Option<&'a [f64]>, Option<&'a [f64]>);
+    type ScanPointSpec<'a> = (
+        f64,
+        f64,
+        f64,
+        bool,
+        Option<&'a [f64]>,
+        Option<&'a [f64]>,
+        Option<&'a [f64]>,
+    );
 
     #[allow(clippy::too_many_arguments)]
     let build_htir = |name: &str,
@@ -948,7 +1427,8 @@ fn hypo_test_inverter_result_c6_matches_root638_exact_cases() {
                       is_two_sided: bool,
                       interpol: i32,
                       poi_range: (f64, f64),
-                      pts: &[ScanPointSpec<'_>]| -> Vec<u8> {
+                      pts: &[ScanPointSpec<'_>]|
+     -> Vec<u8> {
         // RooRealVar v4 for POI bounds in fParameters
         let mut lval = tnamed_bytes("mu", "mu");
         lval.extend(poi_range.0.to_be_bytes());
@@ -982,10 +1462,20 @@ fn hypo_test_inverter_result_c6_matches_root638_exact_cases() {
             htr.extend(0.2f64.to_be_bytes());
             htr.push(0u8); // fPValueIsRightTail = false
             htr.push(u8::from(bg_is_alt));
-            htr.extend(nd.map(make_sd_ptr).unwrap_or_else(|| 0u32.to_be_bytes().to_vec()));
-            htr.extend(ad.map(make_sd_ptr).unwrap_or_else(|| 0u32.to_be_bytes().to_vec()));
+            htr.extend(
+                nd.map(make_sd_ptr)
+                    .unwrap_or_else(|| 0u32.to_be_bytes().to_vec()),
+            );
+            htr.extend(
+                ad.map(make_sd_ptr)
+                    .unwrap_or_else(|| 0u32.to_be_bytes().to_vec()),
+            );
             y_ptrs.push(ptr_new("RooStats::HypoTestResult", &rec(3, &htr)));
-            exp_ptrs.push(exp_sd.map(make_sd_ptr).unwrap_or_else(|| 0u32.to_be_bytes().to_vec()));
+            exp_ptrs.push(
+                exp_sd
+                    .map(make_sd_ptr)
+                    .unwrap_or_else(|| 0u32.to_be_bytes().to_vec()),
+            );
         }
 
         let mut body = rec(1, &si_body);
@@ -1009,25 +1499,90 @@ fn hypo_test_inverter_result_c6_matches_root638_exact_cases() {
     // 1. Two-sided bell curve (linear AND spline) from real ROOT 6.38.04 AsymptoticCalculator scan:
     // Exact ROOT 6.38.04 ground-truth values captured from `AsymptoticCalculator` + `HypoTestInverter`:
     let bell_pts = [
-        (1.8, 2.94231505171e-05, 0.000169302393458, true, None, None, None),
-        (2.2, 0.00533931370659, 0.266900388565, true, None, None, None),
+        (
+            1.8,
+            2.94231505171e-05,
+            0.000169302393458,
+            true,
+            None,
+            None,
+            None,
+        ),
+        (
+            2.2,
+            0.00533931370659,
+            0.266900388565,
+            true,
+            None,
+            None,
+            None,
+        ),
         (2.6, 0.136787792954, 0.866982767452, true, None, None, None),
         (3.0, 0.82357518486, 0.997891661956, true, None, None, None),
         (3.4, 0.297429285222, 0.990818550372, true, None, None, None),
         (3.8, 0.0210618960138, 0.932298015434, true, None, None, None),
-        (4.2, 0.000354557574563, 0.735068723691, true, None, None, None),
-        (4.6, 1.30023753917e-06, 0.404086034653, true, None, None, None),
-        (5.0, 7.68969899278e-10, 0.110672416391, true, None, None, None),
+        (
+            4.2,
+            0.000354557574563,
+            0.735068723691,
+            true,
+            None,
+            None,
+            None,
+        ),
+        (
+            4.6,
+            1.30023753917e-06,
+            0.404086034653,
+            true,
+            None,
+            None,
+            None,
+        ),
+        (
+            5.0,
+            7.68969899278e-10,
+            0.110672416391,
+            true,
+            None,
+            None,
+            None,
+        ),
     ];
     let bell_lin_bytes = build_htir("bell_lin", 0.95, false, true, 0, (0.0, 10.0), &bell_pts);
     let bell_lin = roofit::parse_hypo_test_inverter_result(&infos, &bell_lin_bytes, 0).unwrap();
     assert_near(bell_lin.upper_limit, 3.75811494586, 2e-6, "bell_lin.UL");
     assert_near(bell_lin.lower_limit, 2.33590281718, 2e-6, "bell_lin.LL");
-    assert_near(bell_lin.expected_limit_minus_2sigma, 0.0, 1e-6, "bell_lin.expM2");
-    assert_near(bell_lin.expected_limit_minus_1sigma, 2.00265624835, 2e-6, "bell_lin.expM1");
-    assert_near(bell_lin.expected_limit, 2.18017128767, 2e-6, "bell_lin.exp0");
-    assert_near(bell_lin.expected_limit_plus_1sigma, 2.97191299968, 2e-6, "bell_lin.expP1");
-    assert_near(bell_lin.expected_limit_plus_2sigma, 3.99849040008, 2e-6, "bell_lin.expP2");
+    assert_near(
+        bell_lin.expected_limit_minus_2sigma,
+        0.0,
+        1e-6,
+        "bell_lin.expM2",
+    );
+    assert_near(
+        bell_lin.expected_limit_minus_1sigma,
+        2.00265624835,
+        2e-6,
+        "bell_lin.expM1",
+    );
+    assert_near(
+        bell_lin.expected_limit,
+        2.18017128767,
+        2e-6,
+        "bell_lin.exp0",
+    );
+    assert_near(
+        bell_lin.expected_limit_plus_1sigma,
+        2.97191299968,
+        2e-6,
+        "bell_lin.expP1",
+    );
+    assert_near(
+        bell_lin.expected_limit_plus_2sigma,
+        3.99849040008,
+        2e-6,
+        "bell_lin.expP2",
+    );
 
     // Same bell curve with kSpline (not-a-knot TSpline3) verified against ROOT 6.38.04:
     let bell_sp_pts = [
@@ -1040,7 +1595,15 @@ fn hypo_test_inverter_result_c6_matches_root638_exact_cases() {
         (7.0, 0.08, 0.5, true, None, None, None),
         (8.0, 0.02, 0.5, true, None, None, None),
     ];
-    let bell_sp_bytes = build_htir("bell_spline", 0.95, false, true, 1, (0.0, 10.0), &bell_sp_pts);
+    let bell_sp_bytes = build_htir(
+        "bell_spline",
+        0.95,
+        false,
+        true,
+        1,
+        (0.0, 10.0),
+        &bell_sp_pts,
+    );
     let bell_sp = roofit::parse_hypo_test_inverter_result(&infos, &bell_sp_bytes, 0).unwrap();
     assert_near(bell_sp.upper_limit, 7.26712285924, 2e-6, "bell_spline.UL");
     assert_near(bell_sp.lower_limit, 2.38091687359, 2e-6, "bell_spline.LL");
@@ -1057,25 +1620,84 @@ fn hypo_test_inverter_result_c6_matches_root638_exact_cases() {
     let falling = roofit::parse_hypo_test_inverter_result(&infos, &falling_bytes, 0).unwrap();
     assert_near(falling.upper_limit, 3.69999865645, 2e-6, "falling_2s.UL");
     assert_near(falling.lower_limit, 0.5, 1e-12, "falling_2s.LL");
-    assert_near(falling.expected_limit_minus_2sigma, 0.5, 1e-6, "falling_2s.expM2");
-    assert_near(falling.expected_limit_minus_1sigma, 1.03793580498, 2e-6, "falling_2s.expM1");
-    assert_near(falling.expected_limit, 3.09999957696, 2e-6, "falling_2s.exp0");
-    assert_near(falling.expected_limit_plus_1sigma, 10.0, 1e-6, "falling_2s.expP1");
-    assert_near(falling.expected_limit_plus_2sigma, 10.0, 1e-6, "falling_2s.expP2");
+    assert_near(
+        falling.expected_limit_minus_2sigma,
+        0.5,
+        1e-6,
+        "falling_2s.expM2",
+    );
+    assert_near(
+        falling.expected_limit_minus_1sigma,
+        1.03793580498,
+        2e-6,
+        "falling_2s.expM1",
+    );
+    assert_near(
+        falling.expected_limit,
+        3.09999957696,
+        2e-6,
+        "falling_2s.exp0",
+    );
+    assert_near(
+        falling.expected_limit_plus_1sigma,
+        10.0,
+        1e-6,
+        "falling_2s.expP1",
+    );
+    assert_near(
+        falling.expected_limit_plus_2sigma,
+        10.0,
+        1e-6,
+        "falling_2s.expP2",
+    );
 
     // 3. Uneven expected p-value distributions across scan points (resampling at TMath::Quantiles type 1):
     // 3 points with lengths 4, 7, 10 (mean = 7, clamped to n_samples = 10) exercising non-uniform resampling.
     let d0 = [0.10, 0.25, 0.50, 0.80];
     let d1 = [0.01, 0.02, 0.04, 0.06, 0.12, 0.25, 0.60];
-    let d2 = [0.001, 0.002, 0.005, 0.01, 0.02, 0.03, 0.04, 0.06, 0.10, 0.20];
+    let d2 = [
+        0.001, 0.002, 0.005, 0.01, 0.02, 0.03, 0.04, 0.06, 0.10, 0.20,
+    ];
     // Mark as toy-backed by giving each point non-empty alt_distribution so `is_asymptotic == false`.
     let dummy_bg = [0.0];
     let uneven_toy_pts = [
-        (1.0, 0.40, 0.50, true, Some(&dummy_bg[..]), Some(&dummy_bg[..]), Some(&d0[..])),
-        (2.0, 0.10, 0.50, true, Some(&dummy_bg[..]), Some(&dummy_bg[..]), Some(&d1[..])),
-        (3.0, 0.01, 0.50, true, Some(&dummy_bg[..]), Some(&dummy_bg[..]), Some(&d2[..])),
+        (
+            1.0,
+            0.40,
+            0.50,
+            true,
+            Some(&dummy_bg[..]),
+            Some(&dummy_bg[..]),
+            Some(&d0[..]),
+        ),
+        (
+            2.0,
+            0.10,
+            0.50,
+            true,
+            Some(&dummy_bg[..]),
+            Some(&dummy_bg[..]),
+            Some(&d1[..]),
+        ),
+        (
+            3.0,
+            0.01,
+            0.50,
+            true,
+            Some(&dummy_bg[..]),
+            Some(&dummy_bg[..]),
+            Some(&d2[..]),
+        ),
     ];
-    let uneven_bytes = build_htir("uneven_synth", 0.95, true, false, 0, (0.0, 5.0), &uneven_toy_pts);
+    let uneven_bytes = build_htir(
+        "uneven_synth",
+        0.95,
+        true,
+        false,
+        0,
+        (0.0, 5.0),
+        &uneven_toy_pts,
+    );
     let uneven = roofit::parse_hypo_test_inverter_result(&infos, &uneven_bytes, 0).unwrap();
     // Independently verify type-1 quantile resampling at j=0..10:
     // n_samples = (4+7+10)/3 = 7 -> clamped to 10.
@@ -1089,7 +1711,12 @@ fn hypo_test_inverter_result_c6_matches_root638_exact_cases() {
     assert!(uneven.expected_limit_minus_1sigma <= uneven.expected_limit);
     assert!(uneven.expected_limit <= uneven.expected_limit_plus_1sigma);
     assert!(uneven.expected_limit_plus_1sigma <= uneven.expected_limit_plus_2sigma);
-    assert_near(uneven.expected_limit, 2.513888888889, 1e-6, "uneven_synth.exp0");
+    assert_near(
+        uneven.expected_limit,
+        2.513888888889,
+        1e-6,
+        "uneven_synth.exp0",
+    );
 
     // 4. All p-values below target (falling & rising): MUST NOT return an inverted interval (lower > upper)!
     let below_fall_pts = [
@@ -1100,7 +1727,15 @@ fn hypo_test_inverter_result_c6_matches_root638_exact_cases() {
     ];
     let below_fall = roofit::parse_hypo_test_inverter_result(
         &infos,
-        &build_htir("below_fall", 0.95, false, true, 0, (2.0, 10.0), &below_fall_pts),
+        &build_htir(
+            "below_fall",
+            0.95,
+            false,
+            true,
+            0,
+            (2.0, 10.0),
+            &below_fall_pts,
+        ),
         0,
     )
     .unwrap();
@@ -1116,7 +1751,15 @@ fn hypo_test_inverter_result_c6_matches_root638_exact_cases() {
     ];
     let below_rise = roofit::parse_hypo_test_inverter_result(
         &infos,
-        &build_htir("below_rise", 0.95, false, true, 0, (2.0, 10.0), &below_rise_pts),
+        &build_htir(
+            "below_rise",
+            0.95,
+            false,
+            true,
+            0,
+            (2.0, 10.0),
+            &below_rise_pts,
+        ),
         0,
     )
     .unwrap();
@@ -1126,11 +1769,11 @@ fn hypo_test_inverter_result_c6_matches_root638_exact_cases() {
 
     // 5. Invalid points (`CLb == 0` -> `CLs == -1.0`, and `NaN`) filtered cleanly before linear and spline crossing!
     let dirty_pts = [
-        (1.0, 0.40, 0.50, true, None, None, None), // CLs = 0.80
-        (2.0, 0.15, 0.00, true, None, None, None), // CLb = 0 -> CLs = -1.0 (filtered!)
+        (1.0, 0.40, 0.50, true, None, None, None),     // CLs = 0.80
+        (2.0, 0.15, 0.00, true, None, None, None),     // CLb = 0 -> CLs = -1.0 (filtered!)
         (2.5, f64::NAN, 0.50, true, None, None, None), // NaN (filtered!)
-        (3.0, 0.08, 0.50, true, None, None, None), // CLs = 0.16
-        (4.0, 0.01, 0.50, true, None, None, None), // CLs = 0.02
+        (3.0, 0.08, 0.50, true, None, None, None),     // CLs = 0.16
+        (4.0, 0.01, 0.50, true, None, None, None),     // CLs = 0.02
     ];
     let dirty_lin = roofit::parse_hypo_test_inverter_result(
         &infos,
@@ -1139,7 +1782,12 @@ fn hypo_test_inverter_result_c6_matches_root638_exact_cases() {
     )
     .unwrap();
     // Valid points are (1, 0.80), (3, 0.16), (4, 0.02): linear crossing of 0.05 is 3 + (0.05 - 0.16)/(0.02 - 0.16) = 3.7857142857.
-    assert_near(dirty_lin.upper_limit, 3.0 + 0.11 / 0.14, 1e-12, "dirty_lin.UL");
+    assert_near(
+        dirty_lin.upper_limit,
+        3.0 + 0.11 / 0.14,
+        1e-12,
+        "dirty_lin.UL",
+    );
     let dirty_sp = roofit::parse_hypo_test_inverter_result(
         &infos,
         &build_htir("dirty_sp", 0.95, true, false, 1, (0.0, 10.0), &dirty_pts),
@@ -1174,12 +1822,29 @@ fn hypo_test_inverter_result_c6_matches_root638_exact_cases() {
     )
     .unwrap();
     assert_bits_eq(r_alt.upper_limit, r_null.upper_limit, "bg_is_alt UL");
-    assert_bits_eq(r_alt.expected_limit_minus_2sigma, r_null.expected_limit_minus_2sigma, "bg_is_alt expM2");
-    assert_bits_eq(r_alt.expected_limit_minus_1sigma, r_null.expected_limit_minus_1sigma, "bg_is_alt expM1");
-    assert_bits_eq(r_alt.expected_limit, r_null.expected_limit, "bg_is_alt exp0");
-    assert_bits_eq(r_alt.expected_limit_plus_1sigma, r_null.expected_limit_plus_1sigma, "bg_is_alt expP1");
-    assert_bits_eq(r_alt.expected_limit_plus_2sigma, r_null.expected_limit_plus_2sigma, "bg_is_alt expP2");
+    assert_bits_eq(
+        r_alt.expected_limit_minus_2sigma,
+        r_null.expected_limit_minus_2sigma,
+        "bg_is_alt expM2",
+    );
+    assert_bits_eq(
+        r_alt.expected_limit_minus_1sigma,
+        r_null.expected_limit_minus_1sigma,
+        "bg_is_alt expM1",
+    );
+    assert_bits_eq(
+        r_alt.expected_limit,
+        r_null.expected_limit,
+        "bg_is_alt exp0",
+    );
+    assert_bits_eq(
+        r_alt.expected_limit_plus_1sigma,
+        r_null.expected_limit_plus_1sigma,
+        "bg_is_alt expP1",
+    );
+    assert_bits_eq(
+        r_alt.expected_limit_plus_2sigma,
+        r_null.expected_limit_plus_2sigma,
+        "bg_is_alt expP2",
+    );
 }
-
-
-

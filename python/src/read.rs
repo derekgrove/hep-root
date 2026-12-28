@@ -165,14 +165,18 @@ fn read_branch_any(
         }
     } else if nested_vector_info(branch).is_some() {
         let nested = file.read_nested_range(branch, first, last)?;
-        Ok(BranchReadResult::Nested(DecodedNested::from_nested(nested)?))
+        Ok(BranchReadResult::Nested(DecodedNested::from_nested(
+            nested,
+        )?))
     } else if is_object_branch(branch) || is_object_vector_branch(branch) {
         Ok(BranchReadResult::Objects(
             file.read_object_range(branch, first, last)?,
         ))
     } else {
         let values = file.read_range(branch, first, last)?;
-        Ok(BranchReadResult::Numeric(DecodedValues::from_values(values)?))
+        Ok(BranchReadResult::Numeric(DecodedValues::from_values(
+            values,
+        )?))
     }
 }
 
@@ -217,7 +221,9 @@ fn branch_result_to_py<'py>(py: Python<'py>, res: BranchReadResult) -> PyResult<
             let list_arr = list_offsets.into_pyarray(py).into_any().unbind();
             let str_arr = str_offsets.into_pyarray(py).into_any().unbind();
             let raw = PyBytes::new(py, &bytes).into_any().unbind();
-            let inner = PyTuple::new(py, &[list_arr, str_arr, raw])?.into_any().unbind();
+            let inner = PyTuple::new(py, &[list_arr, str_arr, raw])?
+                .into_any()
+                .unbind();
             Ok(PyTuple::new(
                 py,
                 &[
@@ -266,7 +272,11 @@ fn collect_branch_paths(prefix: &str, branches: &[Branch], out: &mut Vec<(String
         } else {
             format!("{prefix}/{}", b.name)
         };
-        let leaf_type = b.leaves.first().map(|l| l.class.clone()).unwrap_or_default();
+        let leaf_type = b
+            .leaves
+            .first()
+            .map(|l| l.class.clone())
+            .unwrap_or_default();
         let meta = BranchMeta {
             name: b.name.clone(),
             path: path.clone(),
@@ -312,7 +322,11 @@ impl PyRootFile {
     fn open(py: Python<'_>, path: String, threads: usize) -> PyResult<Self> {
         let p = path.clone();
         let rf = py
-            .detach(move || LocalFile::open(&p).map(PySource::Local).and_then(RootFile::open))
+            .detach(move || {
+                LocalFile::open(&p)
+                    .map(PySource::Local)
+                    .and_then(RootFile::open)
+            })
             .map_err(|e| map_err_with_path(e, Some(&path)))?;
         rf.set_decompression_threads(threads);
         Ok(PyRootFile {
@@ -347,7 +361,12 @@ impl PyRootFile {
 
     #[staticmethod]
     #[pyo3(signature = (data, threads=0, name="memory"))]
-    fn from_bytes(py: Python<'_>, data: &Bound<'_, PyAny>, threads: usize, name: &str) -> PyResult<Self> {
+    fn from_bytes(
+        py: Python<'_>,
+        data: &Bound<'_, PyAny>,
+        threads: usize,
+        name: &str,
+    ) -> PyResult<Self> {
         let bytes = extract_bytes_like(data)?;
         let path = name.to_string();
         let desc = path.clone();
@@ -586,14 +605,18 @@ impl PyRootFile {
     fn formula_var<'py>(&self, py: Python<'py>, path: &str) -> PyResult<Py<PyAny>> {
         let file = borrow_file(&self.inner)?;
         let p = path.to_string();
-        let fv = py.detach(move || file.formula_var_at(&p)).map_err(map_err)?;
+        let fv = py
+            .detach(move || file.formula_var_at(&p))
+            .map_err(map_err)?;
         convert::formula_var_to_dict(py, fv)
     }
 
     fn model_config<'py>(&self, py: Python<'py>, path: &str) -> PyResult<Py<PyAny>> {
         let file = borrow_file(&self.inner)?;
         let p = path.to_string();
-        let mc = py.detach(move || file.model_config_at(&p)).map_err(map_err)?;
+        let mc = py
+            .detach(move || file.model_config_at(&p))
+            .map_err(map_err)?;
         convert::model_config_to_dict(py, mc)
     }
 
@@ -625,7 +648,9 @@ impl PyRootFile {
     fn histogram<'py>(&self, py: Python<'py>, path: &str) -> PyResult<Py<PyAny>> {
         let file = borrow_file(&self.inner)?;
         let p = path.to_string();
-        let h = py.detach(move || file.any_histogram_at(&p)).map_err(map_err)?;
+        let h = py
+            .detach(move || file.any_histogram_at(&p))
+            .map_err(map_err)?;
         convert::any_histogram_to_dict(py, &h)
     }
 
@@ -725,7 +750,9 @@ impl PyRootFile {
     fn nd_histogram<'py>(&self, py: Python<'py>, path: &str) -> PyResult<Py<PyAny>> {
         let file = borrow_file(&self.inner)?;
         let p = path.to_string();
-        let h = py.detach(move || file.nd_histogram_at(&p)).map_err(map_err)?;
+        let h = py
+            .detach(move || file.nd_histogram_at(&p))
+            .map_err(map_err)?;
         convert::nd_to_dict(py, h)
     }
 
@@ -948,7 +975,8 @@ impl PyTree {
                 if !numeric_refs.is_empty() {
                     let numeric_vals = file.read_branches(&numeric_refs, start, last)?;
                     for (idx, val) in numeric_indices.into_iter().zip(numeric_vals) {
-                        slots[idx] = Some(BranchReadResult::Numeric(DecodedValues::from_values(val)?));
+                        slots[idx] =
+                            Some(BranchReadResult::Numeric(DecodedValues::from_values(val)?));
                     }
                 }
                 for (i, &b) in resolved.iter().enumerate() {
@@ -1326,7 +1354,8 @@ impl PyTreeChain {
                 if !numeric_names.is_empty() {
                     let numeric_vals = chain.read_branches(&numeric_names, start, last)?;
                     for (idx, val) in numeric_indices.into_iter().zip(numeric_vals) {
-                        slots[idx] = Some(BranchReadResult::Numeric(DecodedValues::from_values(val)?));
+                        slots[idx] =
+                            Some(BranchReadResult::Numeric(DecodedValues::from_values(val)?));
                     }
                 }
                 for (i, &b) in resolved.iter().enumerate() {
@@ -1403,16 +1432,18 @@ impl PyLazyTreeChain {
                 } else {
                     None
                 };
-                let openers: Vec<Box<dyn Fn() -> hep_root::Result<AnySource> + Send + Sync>> = paths
-                    .into_iter()
-                    .map(|p| {
-                        let client = client.clone();
-                        Box::new(move || match &client {
-                            Some(c) => AnySource::open_with(&p, c),
-                            None => AnySource::open(&p),
-                        }) as Box<dyn Fn() -> hep_root::Result<AnySource> + Send + Sync>
-                    })
-                    .collect();
+                let openers: Vec<Box<dyn Fn() -> hep_root::Result<AnySource> + Send + Sync>> =
+                    paths
+                        .into_iter()
+                        .map(|p| {
+                            let client = client.clone();
+                            Box::new(move || match &client {
+                                Some(c) => AnySource::open_with(&p, c),
+                                None => AnySource::open(&p),
+                            })
+                                as Box<dyn Fn() -> hep_root::Result<AnySource> + Send + Sync>
+                        })
+                        .collect();
                 let chain = LazyTreeChain::from_openers(openers, tree_path, max_open);
                 chain.set_decompression_threads(threads);
                 Ok::<_, Error>(chain)
@@ -1502,11 +1533,7 @@ impl PyLazyTreeChain {
     }
 
     #[pyo3(signature = (branches, step_size=100_000))]
-    fn iter_branches(
-        &self,
-        branches: Vec<String>,
-        step_size: i64,
-    ) -> PyResult<PyBranchBatchIter> {
+    fn iter_branches(&self, branches: Vec<String>, step_size: i64) -> PyResult<PyBranchBatchIter> {
         let chain = borrow_lazy_chain(&self.inner)?;
         let step = step_size.max(1);
         let (req_tx, req_rx) = mpsc::sync_channel::<()>(0);
@@ -1687,15 +1714,20 @@ fn hist_find_bin<'py>(
             Ok(h.find_bin(x).into_pyobject(py)?.into_any().unbind())
         }
         AnyHistogram::Two(h) => {
-            let yv = y.ok_or_else(|| PyValueError::new_err("2D histogram find_bin requires (x, y)"))?;
+            let yv =
+                y.ok_or_else(|| PyValueError::new_err("2D histogram find_bin requires (x, y)"))?;
             if z.is_some() {
-                return Err(PyValueError::new_err("2D histogram find_bin takes only (x, y)"));
+                return Err(PyValueError::new_err(
+                    "2D histogram find_bin takes only (x, y)",
+                ));
             }
             Ok(h.find_bin(x, yv).into_pyobject(py)?.into_any().unbind())
         }
         AnyHistogram::Three(h) => {
-            let yv = y.ok_or_else(|| PyValueError::new_err("3D histogram find_bin requires (x, y, z)"))?;
-            let zv = z.ok_or_else(|| PyValueError::new_err("3D histogram find_bin requires (x, y, z)"))?;
+            let yv =
+                y.ok_or_else(|| PyValueError::new_err("3D histogram find_bin requires (x, y, z)"))?;
+            let zv =
+                z.ok_or_else(|| PyValueError::new_err("3D histogram find_bin requires (x, y, z)"))?;
             Ok(h.find_bin(x, yv, zv).into_pyobject(py)?.into_any().unbind())
         }
     }
@@ -1740,7 +1772,9 @@ fn hist_rebin<'py>(py: Python<'py>, hist: &Bound<'py, PyAny>, group: usize) -> P
             let rebinned = h.rebin(group).map_err(map_err)?;
             convert::any_histogram_to_dict(py, &AnyHistogram::One(rebinned))
         }
-        _ => Err(PyValueError::new_err("rebin() is supported on 1D histograms")),
+        _ => Err(PyValueError::new_err(
+            "rebin() is supported on 1D histograms",
+        )),
     }
 }
 

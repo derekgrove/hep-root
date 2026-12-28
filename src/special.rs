@@ -39,16 +39,44 @@ fn polynomial1(x: f64, a: &[f64]) -> f64 {
 
 /// `std::max` and `std::min` as C++ defines them (the first argument when neither is less).
 fn cmax(a: f64, b: f64) -> f64 {
-    if a < b { b } else { a }
+    if a < b {
+        b
+    } else {
+        a
+    }
 }
 
 fn cmin(a: f64, b: f64) -> f64 {
-    if b < a { b } else { a }
+    if b < a {
+        b
+    } else {
+        a
+    }
 }
 
-const LGAM_A: [f64; 5] = [8.11614167470508450300E-4, -5.95061904284301438324E-4, 7.93650340457716943945E-4, -2.77777777730099687205E-3, 8.33333333333331927722E-2];
-const LGAM_B: [f64; 6] = [-1.37825152569120859100E3, -3.88016315134637840924E4, -3.31612992738871184744E5, -1.16237097492762307383E6, -1.72173700820839662146E6, -8.53555664245765465627E5];
-const LGAM_C: [f64; 6] = [-3.51815701436523470549E2, -1.70642106651881159223E4, -2.20528590553854454839E5, -1.13933444367982507207E6, -2.53252307177582951285E6, -2.01889141433532773231E6];
+const LGAM_A: [f64; 5] = [
+    8.11614167470508450300E-4,
+    -5.95061904284301438324E-4,
+    7.93650340457716943945E-4,
+    -2.77777777730099687205E-3,
+    8.33333333333331927722E-2,
+];
+const LGAM_B: [f64; 6] = [
+    -1.37825152569120859100E3,
+    -3.88016315134637840924E4,
+    -3.31612992738871184744E5,
+    -1.16237097492762307383E6,
+    -1.72173700820839662146E6,
+    -8.53555664245765465627E5,
+];
+const LGAM_C: [f64; 6] = [
+    -3.51815701436523470549E2,
+    -1.70642106651881159223E4,
+    -2.20528590553854454839E5,
+    -1.13933444367982507207E6,
+    -2.53252307177582951285E6,
+    -2.01889141433532773231E6,
+];
 
 /// `ROOT::Math::lgamma` (Cephes `lgam`): the logarithm of the absolute value of the gamma function.
 pub fn lgamma(x: f64) -> f64 {
@@ -111,16 +139,41 @@ pub fn lgamma(x: f64) -> f64 {
     }
     let p = 1.0 / (x * x);
     if x >= 1000.0 {
-        q += ((7.9365079365079365079365e-4 * p - 2.7777777777777777777778e-3) * p + 0.0833333333333333333333) / x;
+        q += ((7.9365079365079365079365e-4 * p - 2.7777777777777777777778e-3) * p
+            + 0.0833333333333333333333)
+            / x;
     } else {
         q += polynomial(p, &LGAM_A) / x;
     }
     q
 }
 
-const GAMMA_P: [f64; 7] = [1.60119522476751861407E-4, 1.19135147006586384913E-3, 1.04213797561761569935E-2, 4.76367800457137231464E-2, 2.07448227648435975150E-1, 4.94214826801497100753E-1, 9.99999999999999996796E-1];
-const GAMMA_Q: [f64; 8] = [-2.31581873324120129819E-5, 5.39605580493303397842E-4, -4.45641913851797240494E-3, 1.18139785222060435552E-2, 3.58236398605498653373E-2, -2.34591795718243348568E-1, 7.14304917030273074085E-2, 1.00000000000000000320E0];
-const STIR: [f64; 5] = [7.87311395793093628397E-4, -2.29549961613378126380E-4, -2.68132617805781232825E-3, 3.47222221605458667310E-3, 8.33333333333482257126E-2];
+const GAMMA_P: [f64; 7] = [
+    1.60119522476751861407E-4,
+    1.19135147006586384913E-3,
+    1.04213797561761569935E-2,
+    4.76367800457137231464E-2,
+    2.07448227648435975150E-1,
+    4.94214826801497100753E-1,
+    9.99999999999999996796E-1,
+];
+const GAMMA_Q: [f64; 8] = [
+    -2.31581873324120129819E-5,
+    5.39605580493303397842E-4,
+    -4.45641913851797240494E-3,
+    1.18139785222060435552E-2,
+    3.58236398605498653373E-2,
+    -2.34591795718243348568E-1,
+    7.14304917030273074085E-2,
+    1.00000000000000000320E0,
+];
+const STIR: [f64; 5] = [
+    7.87311395793093628397E-4,
+    -2.29549961613378126380E-4,
+    -2.68132617805781232825E-3,
+    3.47222221605458667310E-3,
+    8.33333333333482257126E-2,
+];
 
 /// Cephes `stirf`: Stirling's formula for the gamma function.
 fn stirf(x: f64) -> f64 {
@@ -165,7 +218,13 @@ pub fn gamma(x: f64) -> f64 {
         }
         return stirf(x);
     }
-    let small = |x: f64, z: f64| if x == 0.0 { f64::INFINITY } else { z / ((1.0 + 0.5772156649015329 * x) * x) };
+    let small = |x: f64, z: f64| {
+        if x == 0.0 {
+            f64::INFINITY
+        } else {
+            z / ((1.0 + 0.5772156649015329 * x) * x)
+        }
+    };
     let (mut x, mut z) = (x, 1.0);
     while x >= 3.0 {
         x -= 1.0;
@@ -195,8 +254,11 @@ pub fn gamma(x: f64) -> f64 {
 /// Cephes `incbcf` (`continued == false`) and `incbd` (`true`): the two continued fractions of the incomplete beta
 /// integral.
 fn incbeta_fraction(a: f64, b: f64, x: f64, second: bool) -> f64 {
-    let (mut k1, mut k2, mut k3, mut k4, mut k5, mut k6, mut k7, mut k8) =
-        if second { (a, b - 1.0, a, a + 1.0, 1.0, a + b, a + 1.0, a + 2.0) } else { (a, a + b, a, a + 1.0, 1.0, b - 1.0, a + 1.0, a + 2.0) };
+    let (mut k1, mut k2, mut k3, mut k4, mut k5, mut k6, mut k7, mut k8) = if second {
+        (a, b - 1.0, a, a + 1.0, 1.0, a + b, a + 1.0, a + 2.0)
+    } else {
+        (a, a + b, a, a + 1.0, 1.0, b - 1.0, a + 1.0, a + 2.0)
+    };
     let z = if second { x / (1.0 - x) } else { x };
     let (mut pkm2, mut qkm2, mut pkm1, mut qkm1) = (0.0, 1.0, 1.0, 1.0);
     let (mut ans, mut r) = (1.0, 1.0);
@@ -286,7 +348,11 @@ fn pseries(a: f64, b: f64, x: f64) -> f64 {
         s * t * x.powf(a)
     } else {
         let t = lgamma(a + b) - lgamma(a) - lgamma(b) + u + s.ln();
-        if t < MINLOG { 0.0 } else { t.exp() }
+        if t < MINLOG {
+            0.0
+        } else {
+            t.exp()
+        }
     }
 }
 
@@ -311,12 +377,20 @@ fn incbet(aa: f64, bb: f64, xx: f64) -> f64 {
     let w = 1.0 - xx;
     // Reverse a and b if x is greater than the mean.
     let flag = xx > aa / (aa + bb);
-    let (a, b, xc, x) = if flag { (bb, aa, xx, w) } else { (aa, bb, w, xx) };
+    let (a, b, xc, x) = if flag {
+        (bb, aa, xx, w)
+    } else {
+        (aa, bb, w, xx)
+    };
     let t = if flag && b * x <= 1.0 && x <= 0.95 {
         pseries(a, b, x)
     } else {
         let y = x * (a + b - 2.0) - (a - 1.0);
-        let w = if y < 0.0 { incbeta_fraction(a, b, x, false) } else { incbeta_fraction(a, b, x, true) / xc };
+        let w = if y < 0.0 {
+            incbeta_fraction(a, b, x, false)
+        } else {
+            incbeta_fraction(a, b, x, true) / xc
+        };
         let y = a * x.ln();
         let t = b * xc.ln();
         if a + b < MAXSTIR && y.abs() < MAXLOG && t.abs() < MAXLOG {
@@ -328,11 +402,19 @@ fn incbet(aa: f64, bb: f64, xx: f64) -> f64 {
         } else {
             let mut y = y + t + lgamma(a + b) - lgamma(a) - lgamma(b);
             y += (w / a).ln();
-            if y < MINLOG { 0.0 } else { y.exp() }
+            if y < MINLOG {
+                0.0
+            } else {
+                y.exp()
+            }
         }
     };
     if flag {
-        if t <= MACHEP { 1.0 - MACHEP } else { 1.0 - t }
+        if t <= MACHEP {
+            1.0 - MACHEP
+        } else {
+            1.0 - t
+        }
     } else {
         t
     }
@@ -387,16 +469,70 @@ pub fn binomial_pdf(k: u32, p: f64, n: u32) -> f64 {
     if k > n {
         return 0.0;
     }
-    let coeff = lgamma(f64::from(n) + 1.0) - lgamma(f64::from(k) + 1.0) - lgamma(f64::from(n - k) + 1.0);
+    let coeff =
+        lgamma(f64::from(n) + 1.0) - lgamma(f64::from(k) + 1.0) - lgamma(f64::from(n - k) + 1.0);
     (coeff + f64::from(k) * p.ln() + f64::from(n - k) * (-p).ln_1p()).exp()
 }
 
-const NDTRI_P0: [f64; 5] = [-5.99633501014107895267E1, 9.80010754185999661536E1, -5.66762857469070293439E1, 1.39312609387279679503E1, -1.23916583867381258016E0];
-const NDTRI_Q0: [f64; 8] = [1.95448858338141759834E0, 4.67627912898881538453E0, 8.63602421390890590575E1, -2.25462687854119370527E2, 2.00260212380060660359E2, -8.20372256168333339912E1, 1.59056225126211695515E1, -1.18331621121330003142E0];
-const NDTRI_P1: [f64; 9] = [4.05544892305962419923E0, 3.15251094599893866154E1, 5.71628192246421288162E1, 4.40805073893200834700E1, 1.46849561928858024014E1, 2.18663306850790267539E0, -1.40256079171354495875E-1, -3.50424626827848203418E-2, -8.57456785154685413611E-4];
-const NDTRI_Q1: [f64; 8] = [1.57799883256466749731E1, 4.53907635128879210584E1, 4.13172038254672030440E1, 1.50425385692907503408E1, 2.50464946208309415979E0, -1.42182922854787788574E-1, -3.80806407691578277194E-2, -9.33259480895457427372E-4];
-const NDTRI_P2: [f64; 9] = [3.23774891776946035970E0, 6.91522889068984211695E0, 3.93881025292474443415E0, 1.33303460815807542389E0, 2.01485389549179081538E-1, 1.23716634817820021358E-2, 3.01581553508235416007E-4, 2.65806974686737550832E-6, 6.23974539184983293730E-9];
-const NDTRI_Q2: [f64; 8] = [6.02427039364742014255E0, 3.67983563856160859403E0, 1.37702099489081330271E0, 2.16236993594496635890E-1, 1.34204006088543189037E-2, 3.28014464682127739104E-4, 2.89247864745380683936E-6, 6.79019408009981274425E-9];
+const NDTRI_P0: [f64; 5] = [
+    -5.99633501014107895267E1,
+    9.80010754185999661536E1,
+    -5.66762857469070293439E1,
+    1.39312609387279679503E1,
+    -1.23916583867381258016E0,
+];
+const NDTRI_Q0: [f64; 8] = [
+    1.95448858338141759834E0,
+    4.67627912898881538453E0,
+    8.63602421390890590575E1,
+    -2.25462687854119370527E2,
+    2.00260212380060660359E2,
+    -8.20372256168333339912E1,
+    1.59056225126211695515E1,
+    -1.18331621121330003142E0,
+];
+const NDTRI_P1: [f64; 9] = [
+    4.05544892305962419923E0,
+    3.15251094599893866154E1,
+    5.71628192246421288162E1,
+    4.40805073893200834700E1,
+    1.46849561928858024014E1,
+    2.18663306850790267539E0,
+    -1.40256079171354495875E-1,
+    -3.50424626827848203418E-2,
+    -8.57456785154685413611E-4,
+];
+const NDTRI_Q1: [f64; 8] = [
+    1.57799883256466749731E1,
+    4.53907635128879210584E1,
+    4.13172038254672030440E1,
+    1.50425385692907503408E1,
+    2.50464946208309415979E0,
+    -1.42182922854787788574E-1,
+    -3.80806407691578277194E-2,
+    -9.33259480895457427372E-4,
+];
+const NDTRI_P2: [f64; 9] = [
+    3.23774891776946035970E0,
+    6.91522889068984211695E0,
+    3.93881025292474443415E0,
+    1.33303460815807542389E0,
+    2.01485389549179081538E-1,
+    1.23716634817820021358E-2,
+    3.01581553508235416007E-4,
+    2.65806974686737550832E-6,
+    6.23974539184983293730E-9,
+];
+const NDTRI_Q2: [f64; 8] = [
+    6.02427039364742014255E0,
+    3.67983563856160859403E0,
+    1.37702099489081330271E0,
+    2.16236993594496635890E-1,
+    1.34204006088543189037E-2,
+    3.28014464682127739104E-4,
+    2.89247864745380683936E-6,
+    6.79019408009981274425E-9,
+];
 
 /// Cephes `ndtri`: the quantile of the standard normal distribution; infinite at 0 and 1 and beyond.
 fn ndtri(y0: f64) -> f64 {
@@ -425,9 +561,17 @@ fn ndtri(y0: f64) -> f64 {
     let x = (-2.0 * y.ln()).sqrt();
     let x0 = x - x.ln() / x;
     let z = 1.0 / x;
-    let x1 = if x < 8.0 { z * polynomial(z, &NDTRI_P1) / polynomial1(z, &NDTRI_Q1) } else { z * polynomial(z, &NDTRI_P2) / polynomial1(z, &NDTRI_Q2) };
+    let x1 = if x < 8.0 {
+        z * polynomial(z, &NDTRI_P1) / polynomial1(z, &NDTRI_Q1)
+    } else {
+        z * polynomial(z, &NDTRI_P2) / polynomial1(z, &NDTRI_Q2)
+    };
     let x = x0 - x1;
-    if negate { -x } else { x }
+    if negate {
+        -x
+    } else {
+        x
+    }
 }
 
 /// `ROOT::Math::normal_quantile(z, sigma)`: the `z` quantile of a normal distribution of mean 0 and width `sigma`.
@@ -493,7 +637,8 @@ fn incbi(aa: f64, bb: f64, yy0: f64) -> f64 {
         }
         let lgm = (yp * yp - 3.0) / 6.0;
         x = 2.0 / (1.0 / (2.0 * a - 1.0) + 1.0 / (2.0 * b - 1.0));
-        let d = yp * (x + lgm).sqrt() / x - (1.0 / (2.0 * b - 1.0) - 1.0 / (2.0 * a - 1.0)) * (lgm + 5.0 / 6.0 - 2.0 / (3.0 * x));
+        let d = yp * (x + lgm).sqrt() / x
+            - (1.0 / (2.0 * b - 1.0) - 1.0 / (2.0 * a - 1.0)) * (lgm + 5.0 / 6.0 - 2.0 / (3.0 * x));
         let d = 2.0 * d;
         if d < MINLOG {
             y = 0.0;
@@ -502,7 +647,11 @@ fn incbi(aa: f64, bb: f64, yy0: f64) -> f64 {
             x = a / (a + b * d.exp());
             y = incbet(a, b, x);
             let yp = (y - y0) / y0;
-            step = if yp.abs() < 0.2 { Step::Newton } else { Step::Halve };
+            step = if yp.abs() < 0.2 {
+                Step::Newton
+            } else {
+                Step::Halve
+            };
         }
     }
     let mut halvings = 0;
@@ -532,7 +681,9 @@ fn incbi(aa: f64, bb: f64, yy0: f64) -> f64 {
                             }
                         }
                         y = incbet(a, b, x);
-                        if ((x1 - x0) / (x1 + x0)).abs() < dithresh || ((y - y0) / y0).abs() < dithresh {
+                        if ((x1 - x0) / (x1 + x0)).abs() < dithresh
+                            || ((y - y0) / y0).abs() < dithresh
+                        {
                             next = Some(Step::Newton);
                             break;
                         }
@@ -681,18 +832,34 @@ pub fn beta_quantile(z: f64, a: f64, b: f64) -> f64 {
 /// `ROOT::Math::beta_quantile_c(z, a, b)`: the `x` for which `1 - I_x(a, b) = z`, computed as
 /// `1 - incbi(b, a, z)` below `z = 0.5` and `incbi(a, b, 1 - z)` from it on.
 pub fn beta_quantile_c(z: f64, a: f64, b: f64) -> f64 {
-    if z < 0.5 { 1.0 - incbi(b, a, z) } else { incbi(a, b, 1.0 - z) }
+    if z < 0.5 {
+        1.0 - incbi(b, a, z)
+    } else {
+        incbi(a, b, 1.0 - z)
+    }
 }
 
 /// `ROOT::Math::BrentMinimizer1D` with `SetNpx(npx)` and `Minimize(max_iterations, absolute, relative)` on
 /// `[low, high]`, as `TEfficiency::BetaShortestInterval` uses it: up to 10 rounds of a grid search of `npx` points
 /// (`BrentMethods::MinimStep`) and Brent's method (`BrentMethods::MinimBrent`) on the bracket it leaves. Returns the
 /// position of the minimum, or `None` when no round converged.
-pub(crate) fn brent_minimum(f: impl Fn(f64) -> f64, low: f64, high: f64, npx: i32, max_iterations: usize, absolute: f64, relative: f64) -> Option<f64> {
+pub(crate) fn brent_minimum(
+    f: impl Fn(f64) -> f64,
+    low: f64,
+    high: f64,
+    npx: i32,
+    max_iterations: usize,
+    absolute: f64,
+    relative: f64,
+) -> Option<f64> {
     if !low.is_finite() || !high.is_finite() || !absolute.is_finite() || !relative.is_finite() {
         return None;
     }
-    let (mut xmin, mut xmax) = if low >= high { (high, low) } else { (low, high) };
+    let (mut xmin, mut xmax) = if low >= high {
+        (high, low)
+    } else {
+        (low, high)
+    };
     let mut rounds = 0;
     loop {
         if rounds > 10 {
@@ -722,7 +889,15 @@ pub(crate) fn brent_minimum(f: impl Fn(f64) -> f64, low: f64, high: f64, npx: i3
             xmax = cmin(xmax, xxmin + dx);
             cmin(xxmin, xmax)
         };
-        let (x, converged) = brent(&f, &mut xmin, &mut xmax, middle, absolute, relative, max_iterations)?;
+        let (x, converged) = brent(
+            &f,
+            &mut xmin,
+            &mut xmax,
+            middle,
+            absolute,
+            relative,
+            max_iterations,
+        )?;
         rounds += 1;
         if converged {
             return Some(x);
@@ -734,7 +909,15 @@ pub(crate) fn brent_minimum(f: impl Fn(f64) -> f64, low: f64, high: f64, npx: i3
 /// `|x - m| <= 2 tol - (b - a) / 2` with `tol = relative |x| + absolute`. Returns `Some((x, converged))`, or
 /// `None` immediately if the objective yields `NaN` or non-finite values; when not converged the bracket is left
 /// in `xmin`, `xmax`.
-fn brent(f: &impl Fn(f64) -> f64, xmin: &mut f64, xmax: &mut f64, middle: f64, absolute: f64, relative: f64, max_iterations: usize) -> Option<(f64, bool)> {
+fn brent(
+    f: &impl Fn(f64) -> f64,
+    xmin: &mut f64,
+    xmax: &mut f64,
+    middle: f64,
+    absolute: f64,
+    relative: f64,
+    max_iterations: usize,
+) -> Option<(f64, bool)> {
     const C: f64 = 3.81966011250105097e-01;
     let (mut v, mut w, mut x) = (middle, middle, middle);
     let mut e: f64 = 0.0;
@@ -780,7 +963,11 @@ fn brent(f: &impl Fn(f64) -> f64, xmin: &mut f64, xmax: &mut f64, middle: f64, a
             e = if x >= m { a - x } else { b - x };
             d = C * e;
         }
-        let u = if d.abs() >= tol { x + d } else { x + sign(tol, d) };
+        let u = if d.abs() >= tol {
+            x + d
+        } else {
+            x + sign(tol, d)
+        };
         let fu = f(u);
         if !fu.is_finite() {
             return None;

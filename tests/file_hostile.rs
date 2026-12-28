@@ -62,7 +62,11 @@ fn measure<T>(run: impl FnOnce() -> T) -> (T, usize, usize) {
 }
 
 fn fixture(name: &str) -> Vec<u8> {
-    std::fs::read(format!("{}/tests/vectors/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    std::fs::read(format!(
+        "{}/tests/vectors/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap()
 }
 
 fn put_u32(buf: &mut [u8], at: usize, value: u32) {
@@ -74,7 +78,9 @@ fn put_u16(buf: &mut [u8], at: usize, value: u16) {
 }
 
 fn exercise_file(bytes: Vec<u8>) {
-    let Ok(file) = RootFile::open(MemorySource(bytes)) else { return };
+    let Ok(file) = RootFile::open(MemorySource(bytes)) else {
+        return;
+    };
     let _ = file.streamer_infos();
     let _ = file.trees_listing();
     for key in file.keys() {
@@ -113,8 +119,14 @@ fn hostile_file_inputs_never_oom_or_panic() {
         put_u32(&mut bytes, dir_start + 10, 0xBE6D_F36D);
         let (res, peak, largest) = measure(|| RootFile::open(MemorySource(bytes)));
         let err = res.err();
-        assert!(matches!(err, Some(Error::Format { .. })), "expected format error, got {err:?}");
-        assert!(largest < MIB && peak < 2 * MIB, "A1 allocated too much: peak={peak}, largest={largest}");
+        assert!(
+            matches!(err, Some(Error::Format { .. })),
+            "expected format error, got {err:?}"
+        );
+        assert!(
+            largest < MIB && peak < 2 * MIB,
+            "A1 allocated too much: peak={peak}, largest={largest}"
+        );
     }
 
     // --- 2. Audit A2: corrupted header fNbytesInfo (~4.28 GiB) in streamer_infos ---
@@ -129,8 +141,14 @@ fn hostile_file_inputs_never_oom_or_panic() {
         let file = RootFile::open(MemorySource(bytes)).unwrap();
         let (res, peak, largest) = measure(|| file.streamer_infos());
         let err = res.err();
-        assert!(matches!(err, Some(Error::Format { .. })), "expected format error, got {err:?}");
-        assert!(largest < MIB && peak < 2 * MIB, "A2 allocated too much: peak={peak}, largest={largest}");
+        assert!(
+            matches!(err, Some(Error::Format { .. })),
+            "expected format error, got {err:?}"
+        );
+        assert!(
+            largest < MIB && peak < 2 * MIB,
+            "A2 allocated too much: peak={peak}, largest={largest}"
+        );
     }
 
     // --- 3. Audit A3: corrupted key fNbytes (2.15 GiB) in read_object ---
@@ -141,8 +159,14 @@ fn hostile_file_inputs_never_oom_or_panic() {
         bad_key.nbytes = 0x7FFF_FFFF;
         let (res, peak, largest) = measure(|| file.read_object(&bad_key));
         let err = res.err();
-        assert!(matches!(err, Some(Error::Format { .. })), "expected format error, got {err:?}");
-        assert!(largest < MIB && peak < 2 * MIB, "A3 allocated too much: peak={peak}, largest={largest}");
+        assert!(
+            matches!(err, Some(Error::Format { .. })),
+            "expected format error, got {err:?}"
+        );
+        assert!(
+            largest < MIB && peak < 2 * MIB,
+            "A3 allocated too much: peak={peak}, largest={largest}"
+        );
     }
 
     // --- 4. Audit A5: corrupted basket byte count (2.15 GiB) in read_spans / read_ranges / read_range ---
@@ -155,15 +179,27 @@ fn hostile_file_inputs_never_oom_or_panic() {
         branch.basket_bytes[0] = i32::MAX;
         let (res, peak, largest) = measure(|| file.read_range(&branch, 0, 1));
         let err = res.err();
-        assert!(matches!(err, Some(Error::Format { .. })), "expected format error, got {err:?}");
-        assert!(largest < MIB && peak < 2 * MIB, "A5 read_range allocated too much: peak={peak}, largest={largest}");
+        assert!(
+            matches!(err, Some(Error::Format { .. })),
+            "expected format error, got {err:?}"
+        );
+        assert!(
+            largest < MIB && peak < 2 * MIB,
+            "A5 read_range allocated too much: peak={peak}, largest={largest}"
+        );
 
         // Direct ByteSource::read_ranges bounds check.
         let src = MemorySource(vec![0u8; 64]);
         let (res, peak, largest) = measure(|| src.read_ranges(&[(16, i32::MAX as usize)]));
         let err = res.err();
-        assert!(matches!(err, Some(Error::Format { .. })), "expected format error, got {err:?}");
-        assert!(largest < MIB && peak < 2 * MIB, "A5 read_ranges allocated too much: peak={peak}, largest={largest}");
+        assert!(
+            matches!(err, Some(Error::Format { .. })),
+            "expected format error, got {err:?}"
+        );
+        assert!(
+            largest < MIB && peak < 2 * MIB,
+            "A5 read_ranges allocated too much: peak={peak}, largest={largest}"
+        );
     }
 
     // --- 5. Audit P1: TBasket fKeylen larger than raw basket buffer in parse_basket ---
@@ -178,7 +214,10 @@ fn hostile_file_inputs_never_oom_or_panic() {
         let mutated = RootFile::open(MemorySource(bytes)).unwrap();
         let tree = mutated.tree("analysis").unwrap();
         let res = mutated.read_basket(&tree.branches[0], 0);
-        assert!(matches!(res, Err(Error::Format { .. })), "expected format error for oversized fKeylen, got {res:?}");
+        assert!(
+            matches!(res, Err(Error::Format { .. })),
+            "expected format error for oversized fKeylen, got {res:?}"
+        );
     }
 
     // --- 6. Audit P2: corrupted fBasketEntry in bulk::read_range ---
@@ -200,7 +239,10 @@ fn hostile_file_inputs_never_oom_or_panic() {
         branch2.basket_entry[0] = 0;
         branch2.basket_entry[1] = 1_000_000;
         let res2 = file.read_range(&branch2, 999_000, 999_005);
-        assert!(matches!(res2, Err(Error::Format { .. })), "expected format error for out-of-basket range, got {res2:?}");
+        assert!(
+            matches!(res2, Err(Error::Format { .. })),
+            "expected format error for out-of-basket range, got {res2:?}"
+        );
 
         // Huge negative/overflowing basket_entry[0].
         let mut branch3 = tree.branches[0].clone();
@@ -219,8 +261,12 @@ fn hostile_file_inputs_never_oom_or_panic() {
         let orig_hist = orig.histogram_at(&orig_keys[0]).unwrap();
         // Patch fVersion (bytes 4..8) to 0xFFC3EA00 (-3937792 as signed i32), matching real CMS datacard_{ele,mu}.root.
         put_u32(&mut bytes, 4, 0xFFC3_EA00);
-        let opened = RootFile::open(MemorySource(bytes)).expect("signed negative fVersion must open as 32-bit header");
-        assert!(!opened.header().large(), "negative signed fVersion must not be treated as a 64-bit large header");
+        let opened = RootFile::open(MemorySource(bytes))
+            .expect("signed negative fVersion must open as 32-bit header");
+        assert!(
+            !opened.header().large(),
+            "negative signed fVersion must not be treated as a 64-bit large header"
+        );
         assert_eq!(opened.header().version, 0xFFC3_EA00);
         let hist = opened.histogram_at(&orig_keys[0]).unwrap();
         assert_eq!(hist, orig_hist);
@@ -232,7 +278,10 @@ fn hostile_file_inputs_never_oom_or_panic() {
         let mut bytes = fixture("histograms.root");
         // fNbytesName is at offset 28 in a small header.
         put_u32(&mut bytes, 28, 0x7FFF_FFFF);
-        assert!(matches!(RootFile::open(MemorySource(bytes)), Err(Error::Format { .. })));
+        assert!(matches!(
+            RootFile::open(MemorySource(bytes)),
+            Err(Error::Format { .. })
+        ));
 
         // Cursor::skip overflow must return Err, not panic.
         let mut c = Cursor::new(&[1, 2, 3, 4], 0);
@@ -255,9 +304,18 @@ fn hostile_file_inputs_never_oom_or_panic() {
         assert!(largest < MIB && peak < MIB);
 
         // feldman_cousins with NaN or negative total must return Err::Interval.
-        assert!(matches!(feldman_cousins(f64::NAN, 0.0, 0.68), Err(Error::Interval(_))));
-        assert!(matches!(feldman_cousins(-5.0, 0.0, 0.68), Err(Error::Interval(_))));
-        assert!(matches!(feldman_cousins(f64::INFINITY, 0.0, 0.68), Err(Error::Interval(_))));
+        assert!(matches!(
+            feldman_cousins(f64::NAN, 0.0, 0.68),
+            Err(Error::Interval(_))
+        ));
+        assert!(matches!(
+            feldman_cousins(-5.0, 0.0, 0.68),
+            Err(Error::Interval(_))
+        ));
+        assert!(matches!(
+            feldman_cousins(f64::INFINITY, 0.0, 0.68),
+            Err(Error::Interval(_))
+        ));
     }
 
     // --- 8b. R1: Hostile TTree with fEntries = 1 << 45 in TreeChain must never OOM-abort ---
@@ -265,14 +323,21 @@ fn hostile_file_inputs_never_oom_or_panic() {
         let sentinel: usize = 137;
         let mut opts = Options::default();
         opts.compression = Compression::None;
-        let mut fw = FileWriter::new(std::io::Cursor::new(Vec::new()), "huge_entries.root", &opts).unwrap();
+        let mut fw =
+            FileWriter::new(std::io::Cursor::new(Vec::new()), "huge_entries.root", &opts).unwrap();
         fw.add_tree(
             "",
             &WriteTree::new(
                 "Events",
                 vec![
-                    ("label".into(), Column::StdString(vec!["a".into(); sentinel])),
-                    ("tags".into(), Column::VectorString(vec![vec!["t".into()]; sentinel])),
+                    (
+                        "label".into(),
+                        Column::StdString(vec!["a".into(); sentinel]),
+                    ),
+                    (
+                        "tags".into(),
+                        Column::VectorString(vec![vec!["t".into()]; sentinel]),
+                    ),
                 ],
             ),
         )
@@ -295,21 +360,41 @@ fn hostile_file_inputs_never_oom_or_panic() {
                 pos += 1;
             }
         }
-        assert!(patched_count >= 2, "expected to patch tree + branch fEntries");
+        assert!(
+            patched_count >= 2,
+            "expected to patch tree + branch fEntries"
+        );
         let chain = TreeChain::open(vec![MemorySource(bytes)], "Events").unwrap();
         assert_eq!(chain.entries(), 1i64 << 45);
 
         let (res_s, peak_s, largest_s) = measure(|| chain.read_strings("label", 0, 1i64 << 45));
         assert!(res_s.is_err(), "read_strings over huge fEntries must fail");
-        assert!(peak_s < 2 * MIB && largest_s < MIB, "R1 read_strings: peak={peak_s}, largest={largest_s}");
+        assert!(
+            peak_s < 2 * MIB && largest_s < MIB,
+            "R1 read_strings: peak={peak_s}, largest={largest_s}"
+        );
 
-        let (res_sv, peak_sv, largest_sv) = measure(|| chain.read_string_vectors("tags", 0, 1i64 << 45));
-        assert!(res_sv.is_err(), "read_string_vectors over huge fEntries must fail");
-        assert!(peak_sv < 2 * MIB && largest_sv < MIB, "R1 read_string_vectors: peak={peak_sv}, largest={largest_sv}");
+        let (res_sv, peak_sv, largest_sv) =
+            measure(|| chain.read_string_vectors("tags", 0, 1i64 << 45));
+        assert!(
+            res_sv.is_err(),
+            "read_string_vectors over huge fEntries must fail"
+        );
+        assert!(
+            peak_sv < 2 * MIB && largest_sv < MIB,
+            "R1 read_string_vectors: peak={peak_sv}, largest={largest_sv}"
+        );
 
-        let (res_o, peak_o, largest_o) = measure(|| chain.read_object_range("label", 0, 1i64 << 45));
-        assert!(res_o.is_err(), "read_object_range over huge fEntries must fail");
-        assert!(peak_o < 2 * MIB && largest_o < MIB, "R1 read_object_range: peak={peak_o}, largest={largest_o}");
+        let (res_o, peak_o, largest_o) =
+            measure(|| chain.read_object_range("label", 0, 1i64 << 45));
+        assert!(
+            res_o.is_err(),
+            "read_object_range over huge fEntries must fail"
+        );
+        assert!(
+            peak_o < 2 * MIB && largest_o < MIB,
+            "R1 read_object_range: peak={peak_o}, largest={largest_o}"
+        );
     }
 
     // --- 9. Deterministic mutation sweep across real ROOT fixtures ---
@@ -322,28 +407,48 @@ fn hostile_file_inputs_never_oom_or_panic() {
             fixture("embedded_basket.root"),
             fixture("roofit-6.38.root"),
         ];
-        let patterns: &[u32] = &[0x7FFF_FFFF, 0xFFFF_FFFF, 0x4000_0000, 0x8000_0000, 0x0000_0000];
+        let patterns: &[u32] = &[
+            0x7FFF_FFFF,
+            0xFFFF_FFFF,
+            0x4000_0000,
+            0x8000_0000,
+            0x0000_0000,
+        ];
         let mut mutants = 0usize;
         for base in &fixtures {
             // Truncations across the first 512 bytes and strided through the file.
-            for cut in (0..base.len().min(256)).step_by(7).chain((256..base.len()).step_by(512)) {
+            for cut in (0..base.len().min(256))
+                .step_by(7)
+                .chain((256..base.len()).step_by(512))
+            {
                 let (_, _, largest) = measure(|| exercise_file(base[..cut].to_vec()));
-                assert!(largest < 32 * MIB, "truncation {cut} allocated {largest} bytes");
+                assert!(
+                    largest < 32 * MIB,
+                    "truncation {cut} allocated {largest} bytes"
+                );
                 mutants += 1;
             }
             // Hostile 4-byte overwrites in header + directory + strided across the whole file.
-            let mut offsets: Vec<usize> = (0..base.len().saturating_sub(4).min(300)).step_by(3).collect();
+            let mut offsets: Vec<usize> = (0..base.len().saturating_sub(4).min(300))
+                .step_by(3)
+                .collect();
             offsets.extend((300..base.len().saturating_sub(4)).step_by(97));
             for off in offsets {
                 for &pat in patterns {
                     let mut m = base.clone();
                     put_u32(&mut m, off, pat);
                     let (_, _, largest) = measure(|| exercise_file(m));
-                    assert!(largest < 32 * MIB, "mutant at offset {off} pattern {pat:#x} allocated {largest} bytes");
+                    assert!(
+                        largest < 32 * MIB,
+                        "mutant at offset {off} pattern {pat:#x} allocated {largest} bytes"
+                    );
                     mutants += 1;
                 }
             }
         }
-        assert!(mutants > 2000, "expected thorough mutation sweep, ran {mutants}");
+        assert!(
+            mutants > 2000,
+            "expected thorough mutation sweep, ran {mutants}"
+        );
     }
 }

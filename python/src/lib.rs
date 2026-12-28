@@ -85,9 +85,9 @@ pub(crate) fn map_err_with_path(err: Error, filename: Option<&str>) -> PyErr {
     match err {
         Error::Io(e) => map_io_err(e, filename),
         Error::Remote(msg) => PyOSError::new_err(msg),
-        Error::EntryOutOfRange { entry, entries } => {
-            PyIndexError::new_err(format!("entry {entry} is outside the tree ({entries} entries)"))
-        }
+        Error::EntryOutOfRange { entry, entries } => PyIndexError::new_err(format!(
+            "entry {entry} is outside the tree ({entries} entries)"
+        )),
         Error::KeyNotFound(k) => PyKeyError::new_err(format!("key not found: {k}")),
         Error::BranchNotFound(b) => PyKeyError::new_err(format!("branch not found: {b}")),
         Error::Unsupported(msg) => PyNotImplementedError::new_err(msg),

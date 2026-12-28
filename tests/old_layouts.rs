@@ -15,7 +15,14 @@ use hep_root::{Error, LocalFile, RootFile};
 const BYTE_COUNT: u32 = 0x4000_0000;
 
 fn object(path: &str) -> (String, Vec<u8>, u64) {
-    let file = RootFile::open(LocalFile::open(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/objects.root")).unwrap()).unwrap();
+    let file = RootFile::open(
+        LocalFile::open(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/vectors/objects.root"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
     let key = file.key_at(path).unwrap();
     let (bytes, origin) = file.read_object(&key).unwrap();
     (key.class_name, bytes, origin)
@@ -26,12 +33,18 @@ fn header(data: &[u8], at: usize) -> (u16, usize, usize) {
     let count = u32::from_be_bytes(data[at..at + 4].try_into().unwrap());
     assert!(count & BYTE_COUNT != 0, "no byte count at {at}");
     let end = at + 4 + (count & !BYTE_COUNT) as usize;
-    (u16::from_be_bytes([data[at + 4], data[at + 5]]), at + 6, end)
+    (
+        u16::from_be_bytes([data[at + 4], data[at + 5]]),
+        at + 6,
+        end,
+    )
 }
 
 /// A record of `version` around `body`, with its byte count.
 fn wrap(version: u16, body: &[u8]) -> Vec<u8> {
-    let mut out = ((body.len() as u32 + 2) | BYTE_COUNT).to_be_bytes().to_vec();
+    let mut out = ((body.len() as u32 + 2) | BYTE_COUNT)
+        .to_be_bytes()
+        .to_vec();
     out.extend(version.to_be_bytes());
     out.extend(body);
     out
@@ -84,7 +97,11 @@ fn th1(data: &[u8], at: usize, old: Old) -> (Vec<u8>, usize) {
         _ => 0,
     };
     if old.th1 == 6 {
-        assert_eq!(rest[rest.len() - 8..rest.len() - 4], [0, 0, 0, 0], "a bin error option version 6 cannot hold");
+        assert_eq!(
+            rest[rest.len() - 8..rest.len() - 4],
+            [0, 0, 0, 0],
+            "a bin error option version 6 cannot hold"
+        );
     }
     rest.truncate(rest.len() - dropped);
     rest.extend(vec![0; old.extra]);
@@ -95,7 +112,9 @@ fn th1(data: &[u8], at: usize, old: Old) -> (Vec<u8>, usize) {
 /// The record at `at` with each enclosing record's version replaced by `versions` (outermost first) down to the
 /// `TH1` base, which becomes `old`; every enclosing record's first member is the next one down.
 fn rewrite(data: &[u8], at: usize, versions: &[u16], old: Old) -> (Vec<u8>, usize) {
-    let Some((&version, inner)) = versions.split_first() else { return th1(data, at, old) };
+    let Some((&version, inner)) = versions.split_first() else {
+        return th1(data, at, old);
+    };
     let (_, body, end) = header(data, at);
     let (mut out, e) = rewrite(data, body, inner, old);
     out.extend(&data[e..end]);
@@ -113,13 +132,30 @@ fn rewritten(path: &str, versions: &[u16], old: Old) -> (String, Vec<u8>, Vec<u8
 fn same_histogram(path: &str, versions: &[u16], old: Old) {
     let (class, data, out, origin) = rewritten(path, versions, old);
     let original = parse_histogram(&class, &data, origin).unwrap();
-    let older = parse_histogram(&class, &out, origin).unwrap_or_else(|e| panic!("{path} as {versions:?}: {e}"));
-    assert_eq!(format!("{older:?}"), format!("{original:?}"), "{path} as {versions:?}");
+    let older = parse_histogram(&class, &out, origin)
+        .unwrap_or_else(|e| panic!("{path} as {versions:?}: {e}"));
+    assert_eq!(
+        format!("{older:?}"),
+        format!("{original:?}"),
+        "{path} as {versions:?}"
+    );
 }
 
-const ROOT_5_34: Old = Old { th1: 7, axis: 9, extra: 0 };
-const ROOT_5_28: Old = Old { th1: 6, axis: 9, extra: 0 };
-const ROOT_6_12: Old = Old { th1: 8, axis: 10, extra: 0 };
+const ROOT_5_34: Old = Old {
+    th1: 7,
+    axis: 9,
+    extra: 0,
+};
+const ROOT_5_28: Old = Old {
+    th1: 6,
+    axis: 9,
+    extra: 0,
+};
+const ROOT_6_12: Old = Old {
+    th1: 8,
+    axis: 10,
+    extra: 0,
+};
 
 #[test]
 fn one_dimensional_layouts_of_root_5_and_6() {
@@ -133,7 +169,10 @@ fn one_dimensional_layouts_of_root_5_and_6() {
     same_histogram("h1/c", &[1], ROOT_5_34);
     let (class, _, out, origin) = rewritten("h1/c", &[1], ROOT_5_34);
     let h = parse_histogram(&class, &out, origin).unwrap();
-    assert_eq!(h.axes()[0].labels, [(1, "one".to_string()), (3, "three".to_string())]);
+    assert_eq!(
+        h.axes()[0].labels,
+        [(1, "one".to_string()), (3, "three".to_string())]
+    );
 }
 
 #[test]
@@ -173,19 +212,62 @@ fn unsupported(path: &str, versions: &[u16], old: Old) -> String {
 
 #[test]
 fn versions_outside_the_known_ranges_and_leftover_bytes_are_refused() {
-    assert_eq!(unsupported("h1/d", &[3], Old { th1: 5, axis: 10, extra: 0 }), "TH1 class version 5 (written before ROOT 5.10)");
-    assert_eq!(unsupported("h2/f", &[4, 3], ROOT_6_12), "TH2 class version 3");
-    assert_eq!(unsupported("h2/f", &[5, 5], ROOT_6_12), "TH2F class version 5");
+    assert_eq!(
+        unsupported(
+            "h1/d",
+            &[3],
+            Old {
+                th1: 5,
+                axis: 10,
+                extra: 0
+            }
+        ),
+        "TH1 class version 5 (written before ROOT 5.10)"
+    );
+    assert_eq!(
+        unsupported("h2/f", &[4, 3], ROOT_6_12),
+        "TH2 class version 3"
+    );
+    assert_eq!(
+        unsupported("h2/f", &[5, 5], ROOT_6_12),
+        "TH2F class version 5"
+    );
     assert_eq!(unsupported("h1/f", &[4], ROOT_6_12), "TH1F class version 4");
-    assert_eq!(unsupported("h3/d", &[4, 4], ROOT_6_12), "TH3 class version 4");
+    assert_eq!(
+        unsupported("h3/d", &[4, 4], ROOT_6_12),
+        "TH3 class version 4"
+    );
     // A layout that reads short of its byte count is an error, not skipped over.
-    let (class, _, out, origin) = rewritten("h1/f", &[3], Old { th1: 8, axis: 10, extra: 4 });
-    let error = parse_histogram(&class, &out, origin).unwrap_err().to_string();
-    assert!(error.contains("TH1 version 8: 4 bytes left after its last member"), "{error}");
+    let (class, _, out, origin) = rewritten(
+        "h1/f",
+        &[3],
+        Old {
+            th1: 8,
+            axis: 10,
+            extra: 4,
+        },
+    );
+    let error = parse_histogram(&class, &out, origin)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        error.contains("TH1 version 8: 4 bytes left after its last member"),
+        "{error}"
+    );
     // TH1 version 7 with the version 8 layout: 4 bytes (fStatOverflows) left.
-    let (class, _, out, origin) = rewritten("h1/f", &[3], Old { th1: 8, axis: 10, extra: 0 });
+    let (class, _, out, origin) = rewritten(
+        "h1/f",
+        &[3],
+        Old {
+            th1: 8,
+            axis: 10,
+            extra: 0,
+        },
+    );
     let mut out = out;
     out[10..12].copy_from_slice(&7u16.to_be_bytes());
-    let error = parse_histogram(&class, &out, origin).unwrap_err().to_string();
+    let error = parse_histogram(&class, &out, origin)
+        .unwrap_err()
+        .to_string();
     assert!(error.contains("TH1 version 7: 4 bytes left"), "{error}");
 }

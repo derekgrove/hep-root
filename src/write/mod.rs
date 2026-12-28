@@ -191,7 +191,9 @@ impl Directory {
 
     fn claim(&mut self, name: &str, what: &str) -> Result<(), WriteError> {
         if !self.names.insert(name.to_string()) {
-            return Err(WriteError::Invalid(format!("{what} {name:?}: the directory already holds an item of that name")));
+            return Err(WriteError::Invalid(format!(
+                "{what} {name:?}: the directory already holds an item of that name"
+            )));
         }
         Ok(())
     }
@@ -269,11 +271,16 @@ impl Directory {
 
     /// Add `directory` as the subdirectory `name` (not empty, without `/`, new to this directory; its title is its
     /// name, as ROOT's `mkdir` gives it) and return it, to add to it further.
-    pub fn add_directory(&mut self, name: &str, directory: Directory) -> Result<&mut Directory, WriteError> {
+    pub fn add_directory(
+        &mut self,
+        name: &str,
+        directory: Directory,
+    ) -> Result<&mut Directory, WriteError> {
         check_name(name, "directory")?;
         check_key("TDirectory", name, name)?;
         self.claim(name, "directory")?;
-        self.items.push(Item::Directory(name.to_string(), directory));
+        self.items
+            .push(Item::Directory(name.to_string(), directory));
         match self.items.last_mut() {
             Some(Item::Directory(_, d)) => Ok(d),
             _ => unreachable!("just pushed"),
@@ -283,13 +290,20 @@ impl Directory {
     /// The file whose top directory this is, as bytes; `file_name` is the name ROOT records for it (the `TFile`
     /// key's name). Automatically upgrades to 64-bit positions past [`Options::large_file_threshold`].
     pub fn to_bytes(&self, file_name: &str, options: &Options) -> Result<Vec<u8>, WriteError> {
-        self.write_into(Cursor::new(Vec::new()), file_name, options, None).map(Cursor::into_inner)
+        self.write_into(Cursor::new(Vec::new()), file_name, options, None)
+            .map(Cursor::into_inner)
     }
 
     /// `to_bytes`, refusing a file of more than `limit` bytes.
     #[cfg(test)]
-    fn bytes_within(&self, file_name: &str, options: &Options, limit: u64) -> Result<Vec<u8>, WriteError> {
-        self.write_into(Cursor::new(Vec::new()), file_name, options, Some(limit)).map(Cursor::into_inner)
+    fn bytes_within(
+        &self,
+        file_name: &str,
+        options: &Options,
+        limit: u64,
+    ) -> Result<Vec<u8>, WriteError> {
+        self.write_into(Cursor::new(Vec::new()), file_name, options, Some(limit))
+            .map(Cursor::into_inner)
     }
 
     fn write_into<W: Write + Seek>(
@@ -310,29 +324,47 @@ impl Directory {
     /// component of `path`.
     pub fn write_file(&self, path: impl AsRef<Path>, options: &Options) -> Result<(), WriteError> {
         let path = path.as_ref();
-        let name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let _ = validate_file_options(&name, options)?;
         write_replacing(
             path,
             &[],
             |p| WriteError::Invalid(format!("output path {} matches an input file", p.display())),
             |f| {
-                let mut writer = self.write_into(BufWriter::new(f), &name, options, None).map_err(|e| match e {
-                    WriteError::Io(io) => WriteError::Io(std::io::Error::new(io.kind(), format!("{}: {io}", path.display()))),
-                    other => other,
+                let mut writer = self
+                    .write_into(BufWriter::new(f), &name, options, None)
+                    .map_err(|e| match e {
+                        WriteError::Io(io) => WriteError::Io(std::io::Error::new(
+                            io.kind(),
+                            format!("{}: {io}", path.display()),
+                        )),
+                        other => other,
+                    })?;
+                writer.flush().map_err(|e| {
+                    std::io::Error::new(e.kind(), format!("{}: {e}", path.display()))
                 })?;
-                writer.flush().map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
                 Ok(())
             },
         )
     }
 }
 
-fn write_directory_items<W: Write + Seek>(fw: &mut FileWriter<W>, path: &str, dir: &Directory) -> Result<(), WriteError> {
+fn write_directory_items<W: Write + Seek>(
+    fw: &mut FileWriter<W>,
+    path: &str,
+    dir: &Directory,
+) -> Result<(), WriteError> {
     for item in &dir.items {
         match item {
             Item::Directory(name, sub) => {
-                let sub_path = if path.is_empty() { name.clone() } else { format!("{path}/{name}") };
+                let sub_path = if path.is_empty() {
+                    name.clone()
+                } else {
+                    format!("{path}/{name}")
+                };
                 fw.mkdir(&sub_path)?;
                 write_directory_items(fw, &sub_path, sub)?;
             }
@@ -374,10 +406,15 @@ pub(crate) fn checked_auto_flush(options: &Options) -> Result<i64, WriteError> {
 
 /// Upfront validation of file-level options (`TFile` key name, `TDatime`, compression setting,
 /// `large_file_threshold`, and `auto_flush`) before creating or truncating any output file.
-pub(crate) fn validate_file_options(file_name: &str, options: &Options) -> Result<(u32, i32, u64), WriteError> {
+pub(crate) fn validate_file_options(
+    file_name: &str,
+    options: &Options,
+) -> Result<(u32, i32, u64), WriteError> {
     check_key("TFile", file_name, "")?;
     let dt = datime(options.time.unwrap_or_else(|| {
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_secs())
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_secs())
     }))?;
     let setting = options.compression.effective_setting()?;
     let threshold = checked_threshold(options)?;
@@ -480,14 +517,20 @@ pub(crate) fn write_replacing<T, E: From<std::io::Error>>(
     for _ in 0..1024 {
         let seq = TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_path = parent.join(format!(".hep-root-{prefix}.{pid}.{seq}.tmp"));
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp_path) {
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+        {
             Ok(f) => {
                 created = Some((tmp_path, f));
                 break;
             }
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
             Err(e) => {
-                return Err(std::io::Error::new(e.kind(), format!("{}: {e}", out.display())).into());
+                return Err(
+                    std::io::Error::new(e.kind(), format!("{}: {e}", out.display())).into(),
+                );
             }
         }
     }
@@ -500,7 +543,9 @@ pub(crate) fn write_replacing<T, E: From<std::io::Error>>(
     };
 
     // Declare guard BEFORE sync_file so on unwind/error sync_file closes before remove_file runs.
-    let mut guard = TempFileGuard { path: Some(tmp_path.clone()) };
+    let mut guard = TempFileGuard {
+        path: Some(tmp_path.clone()),
+    };
     let sync_file = file
         .try_clone()
         .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", out.display())))?;
@@ -524,7 +569,9 @@ pub(crate) fn check_name(name: &str, what: &str) -> Result<(), WriteError> {
         return Err(WriteError::Invalid(format!("{what} with an empty name")));
     }
     if name.contains('/') {
-        return Err(WriteError::Invalid(format!("{what} {name:?}: a name cannot contain '/', which separates directories in a path")));
+        return Err(WriteError::Invalid(format!(
+            "{what} {name:?}: a name cannot contain '/', which separates directories in a path"
+        )));
     }
     Ok(())
 }
@@ -563,16 +610,25 @@ pub(crate) fn datime(secs: u64) -> Result<u32, WriteError> {
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 };
     if !(1995..=2058).contains(&year) {
-        return Err(WriteError::Invalid(format!("time {secs} falls in {year}; a TDatime holds the years 1995 to 2058")));
+        return Err(WriteError::Invalid(format!(
+            "time {secs} falls in {year}; a TDatime holds the years 1995 to 2058"
+        )));
     }
-    Ok((((year - 1995) << 26) | (month << 22) | (day << 17) | ((rem / 3600) << 12) | ((rem % 3600 / 60) << 6) | (rem % 60)) as u32)
+    Ok((((year - 1995) << 26)
+        | (month << 22)
+        | (day << 17)
+        | ((rem / 3600) << 12)
+        | ((rem % 3600 / 60) << 6)
+        | (rem % 60)) as u32)
 }
 
 /// A random version-4 UUID, from the standard library's randomly keyed hasher.
 pub(crate) fn random_uuid() -> [u8; 16] {
     use std::hash::{BuildHasher, Hasher};
     let mut uuid = [0u8; 16];
-    let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
     for (i, half) in uuid.chunks_mut(8).enumerate() {
         let mut h = std::collections::hash_map::RandomState::new().build_hasher();
         h.write_u128(nanos);
@@ -593,19 +649,40 @@ mod tests {
         // 2026-11-26 13:42:05 UTC
         let dt = datime(1_795_700_525).unwrap();
         assert_eq!((dt >> 26) + 1995, 2026);
-        assert_eq!(((dt >> 22) & 0xf, (dt >> 17) & 0x1f, (dt >> 12) & 0x1f, (dt >> 6) & 0x3f, dt & 0x3f), (11, 26, 13, 42, 5));
+        assert_eq!(
+            (
+                (dt >> 22) & 0xf,
+                (dt >> 17) & 0x1f,
+                (dt >> 12) & 0x1f,
+                (dt >> 6) & 0x3f,
+                dt & 0x3f
+            ),
+            (11, 26, 13, 42, 5)
+        );
         assert!(datime(0).unwrap_err().to_string().contains("1970"));
     }
 
     #[test]
     fn a_file_past_the_limit_is_refused() {
         let mut top = Directory::new();
-        top.add_tree(Tree::new("t", vec![("x".into(), Column::F64(vec![0.0; 2000]))])).unwrap();
-        let options = Options { time: Some(1_795_700_525), ..Options::default() };
+        top.add_tree(Tree::new(
+            "t",
+            vec![("x".into(), Column::F64(vec![0.0; 2000]))],
+        ))
+        .unwrap();
+        let options = Options {
+            time: Some(1_795_700_525),
+            ..Options::default()
+        };
         let size = top.to_bytes("f.root", &options).unwrap().len() as u64;
-        assert_eq!(top.bytes_within("f.root", &options, size).unwrap().len() as u64, size);
+        assert_eq!(
+            top.bytes_within("f.root", &options, size).unwrap().len() as u64,
+            size
+        );
         match top.bytes_within("f.root", &options, size - 1) {
-            Err(WriteError::TooLarge { bytes, limit }) => assert_eq!((bytes, limit), (size, size - 1)),
+            Err(WriteError::TooLarge { bytes, limit }) => {
+                assert_eq!((bytes, limit), (size, size - 1))
+            }
             other => panic!("{other:?}"),
         }
         // the basket alone is refused before its values are copied
@@ -614,9 +691,24 @@ mod tests {
             other => panic!("{other:?}"),
         }
         let mut h = Directory::new();
-        h.add_histogram(Histogram::new(HistogramClass::TH1D, "h", "", Axis::Fixed { bins: 10_000, min: 0.0, max: 1.0 })).unwrap();
-        assert!(matches!(h.bytes_within("f.root", &options, 50_000), Err(WriteError::TooLarge { .. })));
-        assert!(WriteError::TooLarge { bytes: 3, limit: 2 }.to_string().contains("32-bit positions"));
+        h.add_histogram(Histogram::new(
+            HistogramClass::TH1D,
+            "h",
+            "",
+            Axis::Fixed {
+                bins: 10_000,
+                min: 0.0,
+                max: 1.0,
+            },
+        ))
+        .unwrap();
+        assert!(matches!(
+            h.bytes_within("f.root", &options, 50_000),
+            Err(WriteError::TooLarge { .. })
+        ));
+        assert!(WriteError::TooLarge { bytes: 3, limit: 2 }
+            .to_string()
+            .contains("32-bit positions"));
     }
 
     #[test]
@@ -626,20 +718,36 @@ mod tests {
 
     #[test]
     fn checked_threshold_rejects_above_max_file_size() {
-        assert_eq!(checked_threshold(&Options { large_file_threshold: 0, ..Options::default() }).unwrap(), 0);
         assert_eq!(
-            checked_threshold(&Options { large_file_threshold: MAX_FILE_SIZE, ..Options::default() }).unwrap(),
+            checked_threshold(&Options {
+                large_file_threshold: 0,
+                ..Options::default()
+            })
+            .unwrap(),
+            0
+        );
+        assert_eq!(
+            checked_threshold(&Options {
+                large_file_threshold: MAX_FILE_SIZE,
+                ..Options::default()
+            })
+            .unwrap(),
             MAX_FILE_SIZE
         );
         assert!(matches!(
-            checked_threshold(&Options { large_file_threshold: MAX_FILE_SIZE + 1, ..Options::default() }),
+            checked_threshold(&Options {
+                large_file_threshold: MAX_FILE_SIZE + 1,
+                ..Options::default()
+            }),
             Err(WriteError::Invalid(_))
         ));
     }
 
     #[test]
     fn options_builders_and_auto_flush_validation() {
-        let o = Options::default().with_compression_threads(4).with_auto_flush(1000);
+        let o = Options::default()
+            .with_compression_threads(4)
+            .with_auto_flush(1000);
         assert_eq!(o.compression_threads, 4);
         assert_eq!(o.auto_flush, 1000);
         assert_eq!(checked_auto_flush(&o).unwrap(), 1000);
@@ -671,8 +779,15 @@ mod tests {
         );
         assert!(matches!(err, Err(WriteError::Invalid(_))));
         assert_eq!(std::fs::read(&target).unwrap(), b"original-bytes");
-        let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
-        assert_eq!(entries.len(), 1, "stray temp files left after error: {entries:?}");
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            entries.len(),
+            1,
+            "stray temp files left after error: {entries:?}"
+        );
 
         // 2. Panic inside closure preserves existing target and removes temp file via RAII drop guard.
         let panic_res = std::panic::catch_unwind(|| {
@@ -688,8 +803,15 @@ mod tests {
         });
         assert!(panic_res.is_err());
         assert_eq!(std::fs::read(&target).unwrap(), b"original-bytes");
-        let entries: Vec<_> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().file_name()).collect();
-        assert_eq!(entries.len(), 1, "stray temp files left after panic: {entries:?}");
+        let entries: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(
+            entries.len(),
+            1,
+            "stray temp files left after panic: {entries:?}"
+        );
 
         // 3. Refuses output == local input (direct path, relative `./` path, and Unix symlink/hardlink).
         let input = dir.join("input.root");
@@ -714,7 +836,9 @@ mod tests {
                 |p| WriteError::Invalid(format!("same via symlink: {}", p.display())),
                 |_| Ok(()),
             );
-            assert!(matches!(res, Err(WriteError::Invalid(ref m)) if m.contains("same via symlink")));
+            assert!(
+                matches!(res, Err(WriteError::Invalid(ref m)) if m.contains("same via symlink"))
+            );
             let _ = std::fs::remove_file(&link);
 
             let hard = dir.join("hardlink_to_input.root");
@@ -725,7 +849,9 @@ mod tests {
                 |p| WriteError::Invalid(format!("same via hardlink: {}", p.display())),
                 |_| Ok(()),
             );
-            assert!(matches!(res, Err(WriteError::Invalid(ref m)) if m.contains("same via hardlink")));
+            assert!(
+                matches!(res, Err(WriteError::Invalid(ref m)) if m.contains("same via hardlink"))
+            );
             let _ = std::fs::remove_file(&hard);
         }
 

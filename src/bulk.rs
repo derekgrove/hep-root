@@ -13,8 +13,8 @@ use std::ops::Range;
 use std::sync::Arc;
 
 use crate::columns::{
-    append_nested_vector_entry, fixed_leaf_layout, layout, nested_vector_info, nested_vector_too_deep, resolve_float_pack, Kind, Layout,
-    LeafLayout, MAX_VECTOR_DEPTH,
+    append_nested_vector_entry, fixed_leaf_layout, layout, nested_vector_info,
+    nested_vector_too_deep, resolve_float_pack, Kind, Layout, LeafLayout, MAX_VECTOR_DEPTH,
 };
 use crate::cursor::BYTE_COUNT_MASK;
 use crate::error::{Error, Result};
@@ -159,11 +159,22 @@ impl<T> FusedIterator for EntrySlices<'_, T> {}
 
 fn expect_kind(actual: Kind, expected: Kind, bytes: &[u8]) -> Result<()> {
     if actual != expected {
-        return Err(Error::Unsupported(format!("expected {} values, found {}", expected.name(), actual.name())));
+        return Err(Error::Unsupported(format!(
+            "expected {} values, found {}",
+            expected.name(),
+            actual.name()
+        )));
     }
     let width = expected.size();
     if !bytes.len().is_multiple_of(width) {
-        return Err(Error::format(0, format!("{} bytes are not a whole number of {width}-byte {} values", bytes.len(), expected.name())));
+        return Err(Error::format(
+            0,
+            format!(
+                "{} bytes are not a whole number of {width}-byte {} values",
+                bytes.len(),
+                expected.name()
+            ),
+        ));
     }
     Ok(())
 }
@@ -185,22 +196,34 @@ fn le_u8(kind: Kind, bytes: &[u8]) -> Result<Vec<u8>> {
 
 fn le_i16(kind: Kind, bytes: &[u8]) -> Result<Vec<i16>> {
     expect_kind(kind, Kind::I16, bytes)?;
-    Ok(bytes.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]])).collect())
+    Ok(bytes
+        .chunks_exact(2)
+        .map(|c| i16::from_le_bytes([c[0], c[1]]))
+        .collect())
 }
 
 fn le_u16(kind: Kind, bytes: &[u8]) -> Result<Vec<u16>> {
     expect_kind(kind, Kind::U16, bytes)?;
-    Ok(bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]])).collect())
+    Ok(bytes
+        .chunks_exact(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect())
 }
 
 fn le_i32(kind: Kind, bytes: &[u8]) -> Result<Vec<i32>> {
     expect_kind(kind, Kind::I32, bytes)?;
-    Ok(bytes.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+    Ok(bytes
+        .chunks_exact(4)
+        .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect())
 }
 
 fn le_u32(kind: Kind, bytes: &[u8]) -> Result<Vec<u32>> {
     expect_kind(kind, Kind::U32, bytes)?;
-    Ok(bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+    Ok(bytes
+        .chunks_exact(4)
+        .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect())
 }
 
 fn le_i64(kind: Kind, bytes: &[u8]) -> Result<Vec<i64>> {
@@ -221,7 +244,10 @@ fn le_u64(kind: Kind, bytes: &[u8]) -> Result<Vec<u64>> {
 
 fn le_f32(kind: Kind, bytes: &[u8]) -> Result<Vec<f32>> {
     expect_kind(kind, Kind::F32, bytes)?;
-    Ok(bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect())
+    Ok(bytes
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect())
 }
 
 fn le_f64(kind: Kind, bytes: &[u8]) -> Result<Vec<f64>> {
@@ -234,13 +260,28 @@ fn le_f64(kind: Kind, bytes: &[u8]) -> Result<Vec<f64>> {
 
 fn le_f64_lossy(kind: Kind, bytes: &[u8]) -> Vec<f64> {
     match kind {
-        Kind::Bool => bytes.iter().map(|&b| if b != 0 { 1.0 } else { 0.0 }).collect(),
+        Kind::Bool => bytes
+            .iter()
+            .map(|&b| if b != 0 { 1.0 } else { 0.0 })
+            .collect(),
         Kind::U8 => bytes.iter().map(|&b| b as f64).collect(),
         Kind::I8 => bytes.iter().map(|&b| b as i8 as f64).collect(),
-        Kind::I16 => bytes.chunks_exact(2).map(|c| i16::from_le_bytes([c[0], c[1]]) as f64).collect(),
-        Kind::U16 => bytes.chunks_exact(2).map(|c| u16::from_le_bytes([c[0], c[1]]) as f64).collect(),
-        Kind::I32 => bytes.chunks_exact(4).map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64).collect(),
-        Kind::U32 => bytes.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64).collect(),
+        Kind::I16 => bytes
+            .chunks_exact(2)
+            .map(|c| i16::from_le_bytes([c[0], c[1]]) as f64)
+            .collect(),
+        Kind::U16 => bytes
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]) as f64)
+            .collect(),
+        Kind::I32 => bytes
+            .chunks_exact(4)
+            .map(|c| i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64)
+            .collect(),
+        Kind::U32 => bytes
+            .chunks_exact(4)
+            .map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64)
+            .collect(),
         Kind::I64 => bytes
             .chunks_exact(8)
             .map(|c| i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as f64)
@@ -249,7 +290,10 @@ fn le_f64_lossy(kind: Kind, bytes: &[u8]) -> Vec<f64> {
             .chunks_exact(8)
             .map(|c| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]) as f64)
             .collect(),
-        Kind::F32 => bytes.chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64).collect(),
+        Kind::F32 => bytes
+            .chunks_exact(4)
+            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]) as f64)
+            .collect(),
         Kind::F64 => bytes
             .chunks_exact(8)
             .map(|c| f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
@@ -347,12 +391,19 @@ impl Values {
 
     /// Raw little-endian `&[u8]` slice per entry, for both flat and jagged values.
     pub fn jagged_bytes(&self) -> JaggedBytes<'_> {
-        JaggedBytes { bytes: &self.bytes, width: self.kind.size(), ranges: self.entry_ranges() }
+        JaggedBytes {
+            bytes: &self.bytes,
+            width: self.kind.size(),
+            ranges: self.entry_ranges(),
+        }
     }
 
     /// Zero-copy `&[T]` slice per entry over an extracted flat slice `flat`.
     pub fn iter_entries<'a, T>(&'a self, flat: &'a [T]) -> EntrySlices<'a, T> {
-        EntrySlices { flat, ranges: self.entry_ranges() }
+        EntrySlices {
+            flat,
+            ranges: self.entry_ranges(),
+        }
     }
 
     fn decode_jagged<T>(&self, expected: Kind, decode: impl Fn(&[u8]) -> T) -> Result<Vec<Vec<T>>> {
@@ -367,7 +418,9 @@ impl Values {
             if total != flat_len {
                 return Err(Error::format(
                     0,
-                    format!("jagged Values counts sum to {total}, but buffer holds {flat_len} values"),
+                    format!(
+                        "jagged Values counts sum to {total}, but buffer holds {flat_len} values"
+                    ),
                 ));
             }
             let mut out = Vec::with_capacity(counts.len());
@@ -380,12 +433,18 @@ impl Values {
             }
             Ok(out)
         } else {
-            Ok(self.bytes.chunks_exact(width).map(|c| vec![decode(c)]).collect())
+            Ok(self
+                .bytes
+                .chunks_exact(width)
+                .map(|c| vec![decode(c)])
+                .collect())
         }
     }
 
     pub fn jagged_f64(&self) -> Result<Vec<Vec<f64>>> {
-        self.decode_jagged(Kind::F64, |c| f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+        self.decode_jagged(Kind::F64, |c| {
+            f64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
+        })
     }
 
     pub fn jagged_f32(&self) -> Result<Vec<Vec<f32>>> {
@@ -401,11 +460,15 @@ impl Values {
     }
 
     pub fn jagged_i64(&self) -> Result<Vec<Vec<i64>>> {
-        self.decode_jagged(Kind::I64, |c| i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+        self.decode_jagged(Kind::I64, |c| {
+            i64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
+        })
     }
 
     pub fn jagged_u64(&self) -> Result<Vec<Vec<u64>>> {
-        self.decode_jagged(Kind::U64, |c| u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]]))
+        self.decode_jagged(Kind::U64, |c| {
+            u64::from_le_bytes([c[0], c[1], c[2], c[3], c[4], c[5], c[6], c[7]])
+        })
     }
 
     pub fn jagged_bool(&self) -> Result<Vec<Vec<bool>>> {
@@ -415,7 +478,11 @@ impl Values {
 
 impl NestedValues {
     pub(crate) fn empty(kind: Kind, depth: usize) -> Self {
-        NestedValues { kind, bytes: Vec::new(), offsets: vec![vec![0]; depth] }
+        NestedValues {
+            kind,
+            bytes: Vec::new(),
+            offsets: vec![vec![0]; depth],
+        }
     }
 
     /// Vector nesting depth (`offsets.len()`, always `>= 2`).
@@ -425,12 +492,18 @@ impl NestedValues {
 
     /// Number of tree entries represented by these nested values.
     pub fn entries(&self) -> usize {
-        self.offsets.first().map_or(0, |o| o.len().saturating_sub(1))
+        self.offsets
+            .first()
+            .map_or(0, |o| o.len().saturating_sub(1))
     }
 
     /// Flat leaf values (`counts: None`).
     pub fn values(&self) -> Values {
-        Values { kind: self.kind, bytes: self.bytes.clone(), counts: None }
+        Values {
+            kind: self.kind,
+            bytes: self.bytes.clone(),
+            counts: None,
+        }
     }
 
     pub fn to_bool_vec(&self) -> Result<Vec<bool>> {
@@ -484,12 +557,16 @@ impl NestedValues {
 
     /// Element counts at nesting `level` (`0..self.depth()`), or `None` if `level >= self.depth()`.
     pub fn level_counts(&self, level: usize) -> Option<Vec<usize>> {
-        self.offsets.get(level).map(|o| o.windows(2).map(|w| w[1].saturating_sub(w[0])).collect())
+        self.offsets
+            .get(level)
+            .map(|o| o.windows(2).map(|w| w[1].saturating_sub(w[0])).collect())
     }
 
     /// Child index ranges at nesting `level` (`0..self.depth()`), or `None` if `level >= self.depth()`.
     pub fn level_ranges(&self, level: usize) -> Option<Vec<Range<usize>>> {
-        self.offsets.get(level).map(|o| o.windows(2).map(|w| w[0]..w[1]).collect())
+        self.offsets
+            .get(level)
+            .map(|o| o.windows(2).map(|w| w[0]..w[1]).collect())
     }
 }
 
@@ -501,19 +578,36 @@ fn scalar(branch: &Branch) -> bool {
     let split_member = branch.kind == "TBranchElement" && matches!(branch.element_type, 31 | 41);
     !split_member
         && layout(branch) != Layout::Vector
-        && branch.leaves.iter().all(|leaf| leaf.len <= 1 && leaf.count.is_none())
+        && branch
+            .leaves
+            .iter()
+            .all(|leaf| leaf.len <= 1 && leaf.count.is_none())
 }
 
 /// The bytes of one `std::vector` entry's items, after checking its 10-byte header.
 fn vector_items<'a>(branch: &Branch, kind: Kind, entry: &'a [u8]) -> Result<&'a [u8]> {
-    let wrong = || Error::format(0, format!("branch {}: a std::vector entry does not hold what its header says", branch.name));
+    let wrong = || {
+        Error::format(
+            0,
+            format!(
+                "branch {}: a std::vector entry does not hold what its header says",
+                branch.name
+            ),
+        )
+    };
     let head = entry.get(..10).ok_or_else(wrong)?;
     let count = u32::from_be_bytes(head[..4].try_into().unwrap());
     let n = i32::from_be_bytes(head[6..10].try_into().unwrap());
-    let items = usize::try_from(n).ok().and_then(|n| n.checked_mul(kind.size())).ok_or_else(wrong)?;
+    let items = usize::try_from(n)
+        .ok()
+        .and_then(|n| n.checked_mul(kind.size()))
+        .ok_or_else(wrong)?;
     let expected_bc = items.checked_add(6).ok_or_else(wrong)?;
     let expected_len = items.checked_add(10).ok_or_else(wrong)?;
-    if count & BYTE_COUNT_MASK == 0 || ((count & !BYTE_COUNT_MASK) as usize) != expected_bc || entry.len() != expected_len {
+    if count & BYTE_COUNT_MASK == 0
+        || ((count & !BYTE_COUNT_MASK) as usize) != expected_bc
+        || entry.len() != expected_len
+    {
         return Err(wrong());
     }
     Ok(&entry[10..])
@@ -562,26 +656,42 @@ fn little(out: &mut Vec<u8>, big: &[u8], width: usize) {
 /// `Basket::entry_bounds`, with its checks.
 fn bounds(branch: &Branch, basket: &Basket) -> Result<Vec<(usize, usize)>> {
     let at = basket.key.seek_key;
-    let entries = usize::try_from(basket.nev_buf).map_err(|_| Error::format(at, format!("negative basket fNevBuf {}", basket.nev_buf)))?;
+    let entries = usize::try_from(basket.nev_buf)
+        .map_err(|_| Error::format(at, format!("negative basket fNevBuf {}", basket.nev_buf)))?;
     let key_len = basket.key.key_len as usize;
     let border = usize::try_from(basket.last)
         .ok()
         .and_then(|last| last.checked_sub(key_len))
         .ok_or_else(|| Error::format(at, "basket fLast precedes its key"))?;
     if border > basket.data.len() {
-        return Err(Error::format(at, format!("basket fLast {} beyond {} data bytes", basket.last, basket.data.len())));
+        return Err(Error::format(
+            at,
+            format!(
+                "basket fLast {} beyond {} data bytes",
+                basket.last,
+                basket.data.len()
+            ),
+        ));
     }
     if branch.entry_offset_len <= 0 {
         if entries == 0 {
             return if border == 0 {
                 Ok(Vec::new())
             } else {
-                Err(Error::format(at, format!("fixed-size basket of {border} bytes holds 0 entries")))
+                Err(Error::format(
+                    at,
+                    format!("fixed-size basket of {border} bytes holds 0 entries"),
+                ))
             };
         }
         let size = border / entries;
         if size == 0 || size * entries != border {
-            return Err(Error::format(at, format!("fixed-size basket of {border} bytes is not divisible by {entries} entries")));
+            return Err(Error::format(
+                at,
+                format!(
+                    "fixed-size basket of {border} bytes is not divisible by {entries} entries"
+                ),
+            ));
         }
         let mut out = Vec::with_capacity(entries);
         let mut start = 0usize;
@@ -598,10 +708,16 @@ fn bounds(branch: &Branch, basket: &Basket) -> Result<Vec<(usize, usize)>> {
         .and_then(|n| n.checked_add(4))
         .and_then(|n| border.checked_add(n))
         .ok_or_else(|| Error::format(at, "basket entry offset table size overflows"))?;
-    let table = basket.data.get(border..table_end).ok_or_else(|| Error::format(at, "basket entry offset table is cut short"))?;
+    let table = basket
+        .data
+        .get(border..table_end)
+        .ok_or_else(|| Error::format(at, "basket entry offset table is cut short"))?;
     let n = i32::from_be_bytes(table[..4].try_into().unwrap());
     if n < 0 || (n as usize) < entries {
-        return Err(Error::format(at, format!("entry offset table has {n} entries, basket holds {entries}")));
+        return Err(Error::format(
+            at,
+            format!("entry offset table has {n} entries, basket holds {entries}"),
+        ));
     }
     if entries == 0 {
         return Ok(Vec::new());
@@ -619,7 +735,10 @@ fn bounds(branch: &Branch, basket: &Basket) -> Result<Vec<(usize, usize)>> {
             border_i64
         };
         if start < 0 || start > end || end > border_i64 {
-            return Err(Error::format(at, format!("entry offsets {start}..{end} outside basket data {border}")));
+            return Err(Error::format(
+                at,
+                format!("entry offsets {start}..{end} outside basket data {border}"),
+            ));
         }
         out.push((start as usize, end as usize));
         start = end;
@@ -646,7 +765,13 @@ fn select_baskets_with_monotonic(
 ) -> Result<Vec<(&Branch, usize)>> {
     let baskets = branch.write_basket.max(0) as usize;
     if baskets > 0 && branch.basket_entry.len() < baskets + 1 {
-        return Err(Error::format(0, format!("branch {}: its basket table is shorter than its baskets", branch.name)));
+        return Err(Error::format(
+            0,
+            format!(
+                "branch {}: its basket table is shorter than its baskets",
+                branch.name
+            ),
+        ));
     }
     let mut out = Vec::new();
     if baskets > 0 && first < last {
@@ -684,7 +809,13 @@ fn select_baskets_with_monotonic(
 fn select_baskets(branch: &Branch, first: i64, last: i64) -> Result<Vec<(&Branch, usize)>> {
     let baskets = branch.write_basket.max(0) as usize;
     if baskets > 0 && branch.basket_entry.len() < baskets + 1 {
-        return Err(Error::format(0, format!("branch {}: its basket table is shorter than its baskets", branch.name)));
+        return Err(Error::format(
+            0,
+            format!(
+                "branch {}: its basket table is shorter than its baskets",
+                branch.name
+            ),
+        ));
     }
     let monotonic = baskets > 32 && branch.basket_entry[..=baskets].is_sorted();
     select_baskets_with_monotonic(branch, monotonic, first, last)
@@ -696,11 +827,23 @@ fn basket_slice(branch: &Branch, basket: &Basket, first: i64, last: i64) -> Resu
     let start = basket.first_entry;
     let entries = i64::from(basket.nev_buf);
     if entries < 0 {
-        return Err(Error::format(at, format!("branch {}: basket has negative fNevBuf {entries}", branch.name)));
+        return Err(Error::format(
+            at,
+            format!(
+                "branch {}: basket has negative fNevBuf {entries}",
+                branch.name
+            ),
+        ));
     }
-    let basket_end = start
-        .checked_add(entries)
-        .ok_or_else(|| Error::format(at, format!("branch {}: basket entry range starting at {start} overflows", branch.name)))?;
+    let basket_end = start.checked_add(entries).ok_or_else(|| {
+        Error::format(
+            at,
+            format!(
+                "branch {}: basket entry range starting at {start} overflows",
+                branch.name
+            ),
+        )
+    })?;
     let lo = first.max(start);
     let hi = last.min(basket_end);
     if lo > hi {
@@ -709,8 +852,10 @@ fn basket_slice(branch: &Branch, basket: &Basket, first: i64, last: i64) -> Resu
             format!("branch {}: basket entry range {start}..{basket_end} does not overlap requested {first}..{last}", branch.name),
         ));
     }
-    let from = usize::try_from(lo - start).map_err(|_| Error::format(at, "basket local start index overflow"))?;
-    let to = usize::try_from(hi - start).map_err(|_| Error::format(at, "basket local end index overflow"))?;
+    let from = usize::try_from(lo - start)
+        .map_err(|_| Error::format(at, "basket local start index overflow"))?;
+    let to = usize::try_from(hi - start)
+        .map_err(|_| Error::format(at, "basket local end index overflow"))?;
     Ok((from, to))
 }
 
@@ -742,7 +887,10 @@ fn fetch_baskets_for_range<S: ByteSource>(
         let seek = *branch.basket_seek.get(index).unwrap_or(&0);
         let nbytes = *branch.basket_bytes.get(index).unwrap_or(&0);
         if seek <= 0 || nbytes <= 0 {
-            return Err(Error::Unsupported(format!("basket {index} of {} has no on-disk location", branch.name)));
+            return Err(Error::Unsupported(format!(
+                "basket {index} of {} has no on-disk location",
+                branch.name
+            )));
         }
         let first_entry = *branch.basket_entry.get(index).unwrap_or(&0);
         let end_entry = *branch.basket_entry.get(index + 1).unwrap_or(&first_entry);
@@ -778,7 +926,10 @@ fn fetch_baskets_for_range<S: ByteSource>(
         Vec::new()
     } else {
         let raws = file.read_span_slices(&spans)?;
-        let total_bytes: usize = raws.iter().map(|r| r.len()).fold(0usize, usize::saturating_add);
+        let total_bytes: usize = raws
+            .iter()
+            .map(|r| r.len())
+            .fold(0usize, usize::saturating_add);
         let items: Vec<(&Branch, usize, u64, crate::file::SpanBytes)> = unique_disk
             .into_iter()
             .zip(raws)
@@ -797,7 +948,9 @@ fn fetch_baskets_for_range<S: ByteSource>(
         for (branch, position, basket) in decoded {
             if let Ok((from, to)) = basket_slice(branch, &basket, first, last) {
                 let nev_buf = basket.nev_buf.max(0) as usize;
-                if (from > 0 || to < nev_buf) && basket.data.len() <= crate::tree::MAX_BASKET_CACHE_BYTES {
+                if (from > 0 || to < nev_buf)
+                    && basket.data.len() <= crate::tree::MAX_BASKET_CACHE_BYTES
+                {
                     file.baskets.insert(position, Arc::clone(&basket));
                 }
             }
@@ -824,8 +977,15 @@ pub(crate) fn for_each_entry_in_range<S: ByteSource>(
     mut visit: impl FnMut(&[u8]) -> Result<()>,
 ) -> Result<()> {
     if first < 0 || first > last || last > branch.entries {
-        let entry = if first < 0 || first > last { first } else { last };
-        return Err(Error::EntryOutOfRange { entry, entries: branch.entries });
+        let entry = if first < 0 || first > last {
+            first
+        } else {
+            last
+        };
+        return Err(Error::EntryOutOfRange {
+            entry,
+            entries: branch.entries,
+        });
     }
     if first == last {
         return Ok(());
@@ -836,48 +996,112 @@ pub(crate) fn for_each_entry_in_range<S: ByteSource>(
         let at = basket.key.seek_key;
         let (from, to) = basket_slice(branch, &basket, first, last)?;
         let entry_bounds = bounds(branch, &basket)?;
-        let selected = entry_bounds
-            .get(from..to)
-            .ok_or_else(|| Error::format(at, format!("branch {}: basket entry range {from}..{to} outside {} entries", branch.name, entry_bounds.len())))?;
+        let selected = entry_bounds.get(from..to).ok_or_else(|| {
+            Error::format(
+                at,
+                format!(
+                    "branch {}: basket entry range {from}..{to} outside {} entries",
+                    branch.name,
+                    entry_bounds.len()
+                ),
+            )
+        })?;
         for &(start, end) in selected {
-            let entry = basket
-                .data
-                .get(start..end)
-                .ok_or_else(|| Error::format(at, format!("branch {}: entry slice {start}..{end} outside {} bytes", branch.name, basket.data.len())))?;
+            let entry = basket.data.get(start..end).ok_or_else(|| {
+                Error::format(
+                    at,
+                    format!(
+                        "branch {}: entry slice {start}..{end} outside {} bytes",
+                        branch.name,
+                        basket.data.len()
+                    ),
+                )
+            })?;
             visit(entry)?;
             read += 1;
         }
     }
     if read as i64 != last - first {
         if let Some(why) = &branch.kept_unread {
-            return Err(Error::Unsupported(format!("branch {}: entries {first} to {last}: {why}", branch.name)));
+            return Err(Error::Unsupported(format!(
+                "branch {}: entries {first} to {last}: {why}",
+                branch.name
+            )));
         }
-        return Err(Error::format(0, format!("branch {}: its baskets do not hold entries {first} to {last}", branch.name)));
+        return Err(Error::format(
+            0,
+            format!(
+                "branch {}: its baskets do not hold entries {first} to {last}",
+                branch.name
+            ),
+        ));
     }
     Ok(())
 }
 
 /// Entries `from..to` (local to the basket) of one basket, appended to `values`.
-fn take(branch: &Branch, basket: &Basket, from: usize, to: usize, pack: Option<FloatPack>, values: &mut Values) -> Result<()> {
+fn take(
+    branch: &Branch,
+    basket: &Basket,
+    from: usize,
+    to: usize,
+    pack: Option<FloatPack>,
+    values: &mut Values,
+) -> Result<()> {
     let at = basket.key.seek_key;
     let wire_width = pack.map_or_else(|| values.kind.size(), FloatPack::wire_size);
     let to_f64 = values.kind == Kind::F64;
-    let nev_buf = usize::try_from(basket.nev_buf).map_err(|_| Error::format(at, format!("branch {}: negative basket fNevBuf {}", branch.name, basket.nev_buf)))?;
+    let nev_buf = usize::try_from(basket.nev_buf).map_err(|_| {
+        Error::format(
+            at,
+            format!(
+                "branch {}: negative basket fNevBuf {}",
+                branch.name, basket.nev_buf
+            ),
+        )
+    })?;
     if from > to || to > nev_buf {
-        return Err(Error::format(at, format!("branch {}: basket slice {from}..{to} outside its {nev_buf} entries", branch.name)));
+        return Err(Error::format(
+            at,
+            format!(
+                "branch {}: basket slice {from}..{to} outside its {nev_buf} entries",
+                branch.name
+            ),
+        ));
     }
     if values.counts.is_none() && branch.entry_offset_len <= 0 {
-        let border = usize::try_from(basket.last).ok().and_then(|last| last.checked_sub(basket.key.key_len as usize));
+        let border = usize::try_from(basket.last)
+            .ok()
+            .and_then(|last| last.checked_sub(basket.key.key_len as usize));
         let expected = nev_buf.checked_mul(wire_width);
-        if expected.is_none() || border != expected || expected.is_some_and(|need| basket.data.len() < need) {
-            return Err(Error::format(at, format!("branch {}: a basket does not hold one value per entry", branch.name)));
+        if expected.is_none()
+            || border != expected
+            || expected.is_some_and(|need| basket.data.len() < need)
+        {
+            return Err(Error::format(
+                at,
+                format!(
+                    "branch {}: a basket does not hold one value per entry",
+                    branch.name
+                ),
+            ));
         }
-        let byte_start = from.checked_mul(wire_width).ok_or_else(|| Error::format(at, "basket byte start overflow"))?;
-        let byte_end = to.checked_mul(wire_width).ok_or_else(|| Error::format(at, "basket byte end overflow"))?;
-        let slice = basket
-            .data
-            .get(byte_start..byte_end)
-            .ok_or_else(|| Error::format(at, format!("branch {}: basket slice {byte_start}..{byte_end} outside {} bytes", branch.name, basket.data.len())))?;
+        let byte_start = from
+            .checked_mul(wire_width)
+            .ok_or_else(|| Error::format(at, "basket byte start overflow"))?;
+        let byte_end = to
+            .checked_mul(wire_width)
+            .ok_or_else(|| Error::format(at, "basket byte end overflow"))?;
+        let slice = basket.data.get(byte_start..byte_end).ok_or_else(|| {
+            Error::format(
+                at,
+                format!(
+                    "branch {}: basket slice {byte_start}..{byte_end} outside {} bytes",
+                    branch.name,
+                    basket.data.len()
+                ),
+            )
+        })?;
         if let Some(p) = pack {
             p.decode_to_le(slice, to_f64, &mut values.bytes)?;
         } else {
@@ -887,9 +1111,16 @@ fn take(branch: &Branch, basket: &Basket, from: usize, to: usize, pack: Option<F
     }
     let vector = layout(branch) == Layout::Vector;
     let entry_bounds = bounds(branch, basket)?;
-    let selected = entry_bounds
-        .get(from..to)
-        .ok_or_else(|| Error::format(at, format!("branch {}: basket entry range {from}..{to} outside {} entries", branch.name, entry_bounds.len())))?;
+    let selected = entry_bounds.get(from..to).ok_or_else(|| {
+        Error::format(
+            at,
+            format!(
+                "branch {}: basket entry range {from}..{to} outside {} entries",
+                branch.name,
+                entry_bounds.len()
+            ),
+        )
+    })?;
     if selected.is_empty() {
         return Ok(());
     }
@@ -898,13 +1129,25 @@ fn take(branch: &Branch, basket: &Basket, from: usize, to: usize, pack: Option<F
     if !vector && pack.is_none() {
         let run_start = selected[0].0;
         let run_end = selected[selected.len() - 1].1;
-        let _run_len = run_end
-            .checked_sub(run_start)
-            .ok_or_else(|| Error::format(at, format!("branch {}: non-monotonic entry offsets {run_start}..{run_end}", branch.name)))?;
-        let slice = basket
-            .data
-            .get(run_start..run_end)
-            .ok_or_else(|| Error::format(at, format!("branch {}: entry slice {run_start}..{run_end} outside {} bytes", branch.name, basket.data.len())))?;
+        let _run_len = run_end.checked_sub(run_start).ok_or_else(|| {
+            Error::format(
+                at,
+                format!(
+                    "branch {}: non-monotonic entry offsets {run_start}..{run_end}",
+                    branch.name
+                ),
+            )
+        })?;
+        let slice = basket.data.get(run_start..run_end).ok_or_else(|| {
+            Error::format(
+                at,
+                format!(
+                    "branch {}: entry slice {run_start}..{run_end} outside {} bytes",
+                    branch.name,
+                    basket.data.len()
+                ),
+            )
+        })?;
         if let Some(counts) = values.counts.as_mut() {
             counts.reserve(selected.len());
         }
@@ -913,15 +1156,35 @@ fn take(branch: &Branch, basket: &Basket, from: usize, to: usize, pack: Option<F
             let entry_len = end
                 .checked_sub(start)
                 .filter(|_| start == prev)
-                .ok_or_else(|| Error::format(at, format!("branch {}: non-contiguous entry offsets {start}..{end}", branch.name)))?;
+                .ok_or_else(|| {
+                    Error::format(
+                        at,
+                        format!(
+                            "branch {}: non-contiguous entry offsets {start}..{end}",
+                            branch.name
+                        ),
+                    )
+                })?;
             if !entry_len.is_multiple_of(wire_width) {
-                return Err(Error::format(at, format!("branch {}: an entry is not a whole number of values", branch.name)));
+                return Err(Error::format(
+                    at,
+                    format!(
+                        "branch {}: an entry is not a whole number of values",
+                        branch.name
+                    ),
+                ));
             }
             let n = entry_len / wire_width;
             if let Some(counts) = values.counts.as_mut() {
                 counts.push(n);
             } else if n != 1 {
-                return Err(Error::format(at, format!("branch {}: scalar entry holds {n} values, expected 1", branch.name)));
+                return Err(Error::format(
+                    at,
+                    format!(
+                        "branch {}: scalar entry holds {n} values, expected 1",
+                        branch.name
+                    ),
+                ));
             }
             prev = end;
         }
@@ -944,19 +1207,37 @@ fn take(branch: &Branch, basket: &Basket, from: usize, to: usize, pack: Option<F
         }
         let base = values.bytes.len();
         for &(start, end) in selected {
-            let entry = basket
-                .data
-                .get(start..end)
-                .ok_or_else(|| Error::format(at, format!("branch {}: entry slice {start}..{end} outside {} bytes", branch.name, basket.data.len())))?;
+            let entry = basket.data.get(start..end).ok_or_else(|| {
+                Error::format(
+                    at,
+                    format!(
+                        "branch {}: entry slice {start}..{end} outside {} bytes",
+                        branch.name,
+                        basket.data.len()
+                    ),
+                )
+            })?;
             let items = vector_items(branch, values.kind, entry)?;
             if !items.len().is_multiple_of(wire_width) {
-                return Err(Error::format(at, format!("branch {}: an entry is not a whole number of values", branch.name)));
+                return Err(Error::format(
+                    at,
+                    format!(
+                        "branch {}: an entry is not a whole number of values",
+                        branch.name
+                    ),
+                ));
             }
             let n = items.len() / wire_width;
             if let Some(counts) = values.counts.as_mut() {
                 counts.push(n);
             } else if n != 1 {
-                return Err(Error::format(at, format!("branch {}: scalar entry holds {n} values, expected 1", branch.name)));
+                return Err(Error::format(
+                    at,
+                    format!(
+                        "branch {}: scalar entry holds {n} values, expected 1",
+                        branch.name
+                    ),
+                ));
             }
             values.bytes.extend_from_slice(items);
         }
@@ -964,17 +1245,33 @@ fn take(branch: &Branch, basket: &Basket, from: usize, to: usize, pack: Option<F
         return Ok(());
     }
     for &(start, end) in selected {
-        let entry = basket
-            .data
-            .get(start..end)
-            .ok_or_else(|| Error::format(at, format!("branch {}: entry slice {start}..{end} outside {} bytes", branch.name, basket.data.len())))?;
-        let items = if vector { vector_items(branch, values.kind, entry)? } else { entry };
+        let entry = basket.data.get(start..end).ok_or_else(|| {
+            Error::format(
+                at,
+                format!(
+                    "branch {}: entry slice {start}..{end} outside {} bytes",
+                    branch.name,
+                    basket.data.len()
+                ),
+            )
+        })?;
+        let items = if vector {
+            vector_items(branch, values.kind, entry)?
+        } else {
+            entry
+        };
         let p = pack.expect("non-pack paths handled above");
         let n = p.decode_to_le(items, to_f64, &mut values.bytes)?;
         if let Some(counts) = values.counts.as_mut() {
             counts.push(n);
         } else if n != 1 {
-            return Err(Error::format(at, format!("branch {}: scalar entry holds {n} values, expected 1", branch.name)));
+            return Err(Error::format(
+                at,
+                format!(
+                    "branch {}: scalar entry holds {n} values, expected 1",
+                    branch.name
+                ),
+            ));
         }
     }
     Ok(())
@@ -982,23 +1279,43 @@ fn take(branch: &Branch, basket: &Basket, from: usize, to: usize, pack: Option<F
 
 /// Extract leaf slice `[ll.byte_offset .. ll.byte_offset + ll.byte_len]` for local entries
 /// `from..to` of a multi-leaf fixed-stride basket into `values`.
-fn take_leaf_slice(branch: &Branch, basket: &Basket, from: usize, to: usize, ll: LeafLayout, values: &mut Values) -> Result<()> {
+fn take_leaf_slice(
+    branch: &Branch,
+    basket: &Basket,
+    from: usize,
+    to: usize,
+    ll: LeafLayout,
+    values: &mut Values,
+) -> Result<()> {
     let at = basket.key.seek_key;
-    let nev_buf = usize::try_from(basket.nev_buf)
-        .map_err(|_| Error::format(at, format!("branch {}: negative basket fNevBuf {}", branch.name, basket.nev_buf)))?;
+    let nev_buf = usize::try_from(basket.nev_buf).map_err(|_| {
+        Error::format(
+            at,
+            format!(
+                "branch {}: negative basket fNevBuf {}",
+                branch.name, basket.nev_buf
+            ),
+        )
+    })?;
     if from > to || to > nev_buf {
         return Err(Error::format(
             at,
-            format!("branch {}: basket slice {from}..{to} outside its {nev_buf} entries", branch.name),
+            format!(
+                "branch {}: basket slice {from}..{to} outside its {nev_buf} entries",
+                branch.name
+            ),
         ));
     }
     let count = to - from;
     if count == 0 {
         return Ok(());
     }
-    let out_bytes = count
-        .checked_mul(ll.byte_len)
-        .ok_or_else(|| Error::format(at, format!("branch {}: leaf byte count overflows", branch.name)))?;
+    let out_bytes = count.checked_mul(ll.byte_len).ok_or_else(|| {
+        Error::format(
+            at,
+            format!("branch {}: leaf byte count overflows", branch.name),
+        )
+    })?;
     let elem_width = ll.kind.size();
 
     if branch.entry_offset_len <= 0 {
@@ -1006,7 +1323,10 @@ fn take_leaf_slice(branch: &Branch, basket: &Basket, from: usize, to: usize, ll:
             .ok()
             .and_then(|last| last.checked_sub(basket.key.key_len as usize));
         let expected = nev_buf.checked_mul(ll.entry_stride);
-        if expected.is_none() || border != expected || expected.is_some_and(|need| basket.data.len() < need) {
+        if expected.is_none()
+            || border != expected
+            || expected.is_some_and(|need| basket.data.len() < need)
+        {
             return Err(Error::format(
                 at,
                 format!(
@@ -1023,7 +1343,9 @@ fn take_leaf_slice(branch: &Branch, basket: &Basket, from: usize, to: usize, ll:
                 .ok_or_else(|| Error::format(at, "leaf-list entry offset overflow"))?;
             let slice_start = entry_start + ll.byte_offset;
             let slice_end = slice_start + ll.byte_len;
-            values.bytes.extend_from_slice(&basket.data[slice_start..slice_end]);
+            values
+                .bytes
+                .extend_from_slice(&basket.data[slice_start..slice_end]);
         }
         swap_endian_in_place(&mut values.bytes[base..], elem_width);
         if let Some(counts) = values.counts.as_mut() {
@@ -1036,7 +1358,11 @@ fn take_leaf_slice(branch: &Branch, basket: &Basket, from: usize, to: usize, ll:
     let selected = entry_bounds.get(from..to).ok_or_else(|| {
         Error::format(
             at,
-            format!("branch {}: basket entry range {from}..{to} outside {} entries", branch.name, entry_bounds.len()),
+            format!(
+                "branch {}: basket entry range {from}..{to} outside {} entries",
+                branch.name,
+                entry_bounds.len()
+            ),
         )
     })?;
     let base = values.bytes.len();
@@ -1046,7 +1372,10 @@ fn take_leaf_slice(branch: &Branch, basket: &Basket, from: usize, to: usize, ll:
         if entry_len != ll.entry_stride {
             return Err(Error::format(
                 at,
-                format!("branch {}: leaf-list entry holds {entry_len} bytes, expected stride {}", branch.name, ll.entry_stride),
+                format!(
+                    "branch {}: leaf-list entry holds {entry_len} bytes, expected stride {}",
+                    branch.name, ll.entry_stride
+                ),
             ));
         }
         let slice_start = start + ll.byte_offset;
@@ -1054,7 +1383,11 @@ fn take_leaf_slice(branch: &Branch, basket: &Basket, from: usize, to: usize, ll:
         let slice = basket.data.get(slice_start..slice_end).ok_or_else(|| {
             Error::format(
                 at,
-                format!("branch {}: leaf slice {slice_start}..{slice_end} outside {} bytes", branch.name, basket.data.len()),
+                format!(
+                    "branch {}: leaf slice {slice_start}..{slice_end} outside {} bytes",
+                    branch.name,
+                    basket.data.len()
+                ),
             )
         })?;
         values.bytes.extend_from_slice(slice);
@@ -1091,18 +1424,34 @@ impl<S: ByteSource> RootFile<S> {
     /// `[leaf_byte_offset .. leaf_byte_offset + leaf_bytes]` and converts big-endian values to
     /// little-endian. For a scalar leaf (`leaf.len == 1`), `Values::counts` is `None`; for a
     /// fixed-size array leaf (`leaf.len > 1`), `Values::counts` holds `leaf.len` per entry.
-    pub fn read_leaf_range(&self, branch: &Branch, leaf: &Leaf, first: i64, last: i64) -> Result<Values> {
+    pub fn read_leaf_range(
+        &self,
+        branch: &Branch,
+        leaf: &Leaf,
+        first: i64,
+        last: i64,
+    ) -> Result<Values> {
         if branch.leaves.len() == 1 {
             let only = &branch.leaves[0];
             if std::ptr::eq(only, leaf) || only.name == leaf.name {
                 return self.read_range(branch, first, last);
             }
-            return Err(Error::BranchNotFound(format!("{}/{}", branch.name, leaf.name)));
+            return Err(Error::BranchNotFound(format!(
+                "{}/{}",
+                branch.name, leaf.name
+            )));
         }
         let ll = fixed_leaf_layout(branch, leaf)?;
         if first < 0 || first > last || last > branch.entries {
-            let entry = if first < 0 || first > last { first } else { last };
-            return Err(Error::EntryOutOfRange { entry, entries: branch.entries });
+            let entry = if first < 0 || first > last {
+                first
+            } else {
+                last
+            };
+            return Err(Error::EntryOutOfRange {
+                entry,
+                entries: branch.entries,
+            });
         }
         let mut values = Values {
             kind: ll.kind,
@@ -1117,7 +1466,10 @@ impl<S: ByteSource> RootFile<S> {
             let (from, to) = basket_slice(branch, &basket, first, last)?;
             take_leaf_slice(branch, &basket, from, to, ll, &mut values)?;
         }
-        let read = values.counts.as_ref().map_or(values.bytes.len() / ll.kind.size(), Vec::len);
+        let read = values
+            .counts
+            .as_ref()
+            .map_or(values.bytes.len() / ll.kind.size(), Vec::len);
         if read as i64 != last - first {
             if let Some(why) = &branch.kept_unread {
                 return Err(Error::Unsupported(format!(
@@ -1127,7 +1479,10 @@ impl<S: ByteSource> RootFile<S> {
             }
             return Err(Error::format(
                 0,
-                format!("branch {} leaf {}: its baskets do not hold entries {first} to {last}", branch.name, leaf.name),
+                format!(
+                    "branch {} leaf {}: its baskets do not hold entries {first} to {last}",
+                    branch.name, leaf.name
+                ),
             ));
         }
         Ok(values)
@@ -1159,10 +1514,21 @@ impl<S: ByteSource> RootFile<S> {
         let kind = Kind::of(branch)?;
         let pack = resolve_float_pack(self, branch)?;
         if first < 0 || first > last || last > branch.entries {
-            let entry = if first < 0 || first > last { first } else { last };
-            return Err(Error::EntryOutOfRange { entry, entries: branch.entries });
+            let entry = if first < 0 || first > last {
+                first
+            } else {
+                last
+            };
+            return Err(Error::EntryOutOfRange {
+                entry,
+                entries: branch.entries,
+            });
         }
-        let mut values = Values { kind, bytes: Vec::new(), counts: (!scalar(branch)).then(Vec::new) };
+        let mut values = Values {
+            kind,
+            bytes: Vec::new(),
+            counts: (!scalar(branch)).then(Vec::new),
+        };
         if first == last {
             return Ok(values);
         }
@@ -1171,12 +1537,24 @@ impl<S: ByteSource> RootFile<S> {
             let (from, to) = basket_slice(branch, &basket, first, last)?;
             take(branch, &basket, from, to, pack, &mut values)?;
         }
-        let read = values.counts.as_ref().map_or(values.bytes.len() / kind.size(), Vec::len);
+        let read = values
+            .counts
+            .as_ref()
+            .map_or(values.bytes.len() / kind.size(), Vec::len);
         if read as i64 != last - first {
             if let Some(why) = &branch.kept_unread {
-                return Err(Error::Unsupported(format!("branch {}: entries {first} to {last}: {why}", branch.name)));
+                return Err(Error::Unsupported(format!(
+                    "branch {}: entries {first} to {last}: {why}",
+                    branch.name
+                )));
             }
-            return Err(Error::format(0, format!("branch {}: its baskets do not hold entries {first} to {last}", branch.name)));
+            return Err(Error::format(
+                0,
+                format!(
+                    "branch {}: its baskets do not hold entries {first} to {last}",
+                    branch.name
+                ),
+            ));
         }
         Ok(values)
     }
@@ -1188,10 +1566,18 @@ impl<S: ByteSource> RootFile<S> {
     /// baskets across all requested branches, reuses cached boundary baskets, deduplicates missing
     /// on-disk basket spans into a single coalesced I/O pass and one parallel decompression wave
     /// across all branches, and unpacks each branch's [`Values`] in exact input order.
-    pub fn read_branches(&self, branches: &[&Branch], first: i64, last: i64) -> Result<Vec<Values>> {
+    pub fn read_branches(
+        &self,
+        branches: &[&Branch],
+        first: i64,
+        last: i64,
+    ) -> Result<Vec<Values>> {
         if branches.is_empty() {
             if first < 0 || first > last {
-                return Err(Error::EntryOutOfRange { entry: first, entries: 0 });
+                return Err(Error::EntryOutOfRange {
+                    entry: first,
+                    entries: 0,
+                });
             }
             return Ok(Vec::new());
         }
@@ -1208,16 +1594,32 @@ impl<S: ByteSource> RootFile<S> {
             let kind = Kind::of(branch)?;
             let pack = resolve_float_pack(self, branch)?;
             if first < 0 || first > last || last > branch.entries {
-                let entry = if first < 0 || first > last { first } else { last };
-                return Err(Error::EntryOutOfRange { entry, entries: branch.entries });
+                let entry = if first < 0 || first > last {
+                    first
+                } else {
+                    last
+                };
+                return Err(Error::EntryOutOfRange {
+                    entry,
+                    entries: branch.entries,
+                });
             }
-            plans.push(BranchPlan { branch, kind, pack, is_scalar: scalar(branch) });
+            plans.push(BranchPlan {
+                branch,
+                kind,
+                pack,
+                is_scalar: scalar(branch),
+            });
         }
 
         if first == last {
             return Ok(plans
                 .into_iter()
-                .map(|p| Values { kind: p.kind, bytes: Vec::new(), counts: (!p.is_scalar).then(Vec::new) })
+                .map(|p| Values {
+                    kind: p.kind,
+                    bytes: Vec::new(),
+                    counts: (!p.is_scalar).then(Vec::new),
+                })
                 .collect());
         }
 
@@ -1230,38 +1632,52 @@ impl<S: ByteSource> RootFile<S> {
         }
 
         let resolved = fetch_baskets_for_range(self, &all_wanted, first, last)?;
-        let total_inflated: usize = resolved.iter().map(|b| b.data.len()).fold(0usize, usize::saturating_add);
+        let total_inflated: usize = resolved
+            .iter()
+            .map(|b| b.data.len())
+            .fold(0usize, usize::saturating_add);
 
         let work: Vec<(BranchPlan<'_>, &[Arc<Basket>])> = plans
             .into_iter()
             .zip(branch_ranges)
             .map(|(plan, r)| (plan, &resolved[r]))
             .collect();
-        crate::parallel::try_map_indexed(self.decompression_threads(), total_inflated, work, |_, (plan, baskets)| {
-            let mut values = Values {
-                kind: plan.kind,
-                bytes: Vec::new(),
-                counts: (!plan.is_scalar).then(Vec::new),
-            };
-            for basket in baskets {
-                let (from, to) = basket_slice(plan.branch, basket, first, last)?;
-                take(plan.branch, basket, from, to, plan.pack, &mut values)?;
-            }
-            let read = values.counts.as_ref().map_or(values.bytes.len() / plan.kind.size(), Vec::len);
-            if read as i64 != last - first {
-                if let Some(why) = &plan.branch.kept_unread {
-                    return Err(Error::Unsupported(format!(
-                        "branch {}: entries {first} to {last}: {why}",
-                        plan.branch.name
-                    )));
+        crate::parallel::try_map_indexed(
+            self.decompression_threads(),
+            total_inflated,
+            work,
+            |_, (plan, baskets)| {
+                let mut values = Values {
+                    kind: plan.kind,
+                    bytes: Vec::new(),
+                    counts: (!plan.is_scalar).then(Vec::new),
+                };
+                for basket in baskets {
+                    let (from, to) = basket_slice(plan.branch, basket, first, last)?;
+                    take(plan.branch, basket, from, to, plan.pack, &mut values)?;
                 }
-                return Err(Error::format(
-                    0,
-                    format!("branch {}: its baskets do not hold entries {first} to {last}", plan.branch.name),
-                ));
-            }
-            Ok(values)
-        })
+                let read = values
+                    .counts
+                    .as_ref()
+                    .map_or(values.bytes.len() / plan.kind.size(), Vec::len);
+                if read as i64 != last - first {
+                    if let Some(why) = &plan.branch.kept_unread {
+                        return Err(Error::Unsupported(format!(
+                            "branch {}: entries {first} to {last}: {why}",
+                            plan.branch.name
+                        )));
+                    }
+                    return Err(Error::format(
+                        0,
+                        format!(
+                            "branch {}: its baskets do not hold entries {first} to {last}",
+                            plan.branch.name
+                        ),
+                    ));
+                }
+                Ok(values)
+            },
+        )
     }
 
     /// One entry of an unsplit nested numeric `std::vector<...<T>...>` branch (`depth >= 2`).
@@ -1273,10 +1689,17 @@ impl<S: ByteSource> RootFile<S> {
 
     /// Entries `first..last` of an unsplit nested numeric `std::vector<...<T>...>` branch
     /// (`depth >= 2`), reading every needed basket in one coalesced pass.
-    pub fn read_nested_range(&self, branch: &Branch, first: i64, last: i64) -> Result<NestedValues> {
+    pub fn read_nested_range(
+        &self,
+        branch: &Branch,
+        first: i64,
+        last: i64,
+    ) -> Result<NestedValues> {
         let (kind, depth) = require_nested_vector(branch)?;
         let mut out = NestedValues::empty(kind, depth);
-        for_each_entry_in_range(self, branch, first, last, |bytes| append_nested_vector_entry(kind, depth, bytes, &mut out))?;
+        for_each_entry_in_range(self, branch, first, last, |bytes| {
+            append_nested_vector_entry(kind, depth, bytes, &mut out)
+        })?;
         Ok(out)
     }
 
@@ -1293,7 +1716,12 @@ impl<S: ByteSource> RootFile<S> {
         min_entries: i64,
     ) -> Result<BranchBatches<'a, S>> {
         let state = BatchState::new_cluster(self, tree, branches, 0, tree.entries, min_entries)?;
-        Ok(BranchBatches { file: self, tree, branches: branches.to_vec(), state })
+        Ok(BranchBatches {
+            file: self,
+            tree,
+            branches: branches.to_vec(),
+            state,
+        })
     }
 
     /// Like [`RootFile::iter_branches`], restricted to entry `range` (`range.start..range.end`).
@@ -1304,8 +1732,14 @@ impl<S: ByteSource> RootFile<S> {
         range: Range<i64>,
         min_entries: i64,
     ) -> Result<BranchBatches<'a, S>> {
-        let state = BatchState::new_cluster(self, tree, branches, range.start, range.end, min_entries)?;
-        Ok(BranchBatches { file: self, tree, branches: branches.to_vec(), state })
+        let state =
+            BatchState::new_cluster(self, tree, branches, range.start, range.end, min_entries)?;
+        Ok(BranchBatches {
+            file: self,
+            tree,
+            branches: branches.to_vec(),
+            state,
+        })
     }
 
     /// Iterate multiple numeric branches of `tree` across `0..tree.entries` in fixed-size chunks
@@ -1318,7 +1752,12 @@ impl<S: ByteSource> RootFile<S> {
         batch_size: i64,
     ) -> Result<BranchBatches<'a, S>> {
         let state = BatchState::new_fixed(self, tree, branches, 0, tree.entries, batch_size)?;
-        Ok(BranchBatches { file: self, tree, branches: branches.to_vec(), state })
+        Ok(BranchBatches {
+            file: self,
+            tree,
+            branches: branches.to_vec(),
+            state,
+        })
     }
 }
 
@@ -1327,14 +1766,22 @@ impl<S: ByteSource> RootFile<S> {
 
 enum OwnedBatchSchedule {
     Cluster(ClusterState),
-    Fixed { cursor: i64, end: i64, batch_size: i64 },
+    Fixed {
+        cursor: i64,
+        end: i64,
+        batch_size: i64,
+    },
 }
 
 impl OwnedBatchSchedule {
     fn next_range(&mut self, tree: &Tree) -> Option<Range<i64>> {
         match self {
             OwnedBatchSchedule::Cluster(state) => state.next_range(tree),
-            OwnedBatchSchedule::Fixed { cursor, end, batch_size } => {
+            OwnedBatchSchedule::Fixed {
+                cursor,
+                end,
+                batch_size,
+            } => {
                 if *cursor >= *end {
                     return None;
                 }
@@ -1420,18 +1867,34 @@ impl BatchState {
         last: i64,
     ) -> Result<Vec<BranchTailState>> {
         if tree.entries < 0 {
-            return Err(Error::format(0, format!("tree {} reports negative entries {}", tree.name, tree.entries)));
+            return Err(Error::format(
+                0,
+                format!(
+                    "tree {} reports negative entries {}",
+                    tree.name, tree.entries
+                ),
+            ));
         }
         if first < 0 || first > last || last > tree.entries {
-            let entry = if first < 0 || first > last { first } else { last };
-            return Err(Error::EntryOutOfRange { entry, entries: tree.entries });
+            let entry = if first < 0 || first > last {
+                first
+            } else {
+                last
+            };
+            return Err(Error::EntryOutOfRange {
+                entry,
+                entries: tree.entries,
+            });
         }
         let mut tails = Vec::with_capacity(branches.len());
         for &branch in branches {
             let kind = Kind::of(branch)?;
             let pack = resolve_float_pack(file, branch)?;
             if last > branch.entries {
-                return Err(Error::EntryOutOfRange { entry: last, entries: branch.entries });
+                return Err(Error::EntryOutOfRange {
+                    entry: last,
+                    entries: branch.entries,
+                });
             }
             tails.push(BranchTailState {
                 kind,
@@ -1494,7 +1957,12 @@ impl BatchState {
 
         for (b_idx, &branch) in branches.iter().enumerate() {
             let slot_start = slots.len();
-            let selected = match select_baskets_with_monotonic(branch, self.tails[b_idx].monotonic, first, last) {
+            let selected = match select_baskets_with_monotonic(
+                branch,
+                self.tails[b_idx].monotonic,
+                first,
+                last,
+            ) {
                 Ok(s) => s,
                 Err(e) => return self.finish_with_error(e),
             };
@@ -1544,7 +2012,10 @@ impl BatchState {
                 Ok(r) => r,
                 Err(e) => return self.finish_with_error(e),
             };
-            let total_bytes: usize = raws.iter().map(|r| r.len()).fold(0usize, usize::saturating_add);
+            let total_bytes: usize = raws
+                .iter()
+                .map(|r| r.len())
+                .fold(0usize, usize::saturating_add);
             let items: Vec<(&Branch, usize, crate::file::SpanBytes)> = unique_disk
                 .into_iter()
                 .zip(raws)
@@ -1555,7 +2026,9 @@ impl BatchState {
                 total_bytes,
                 items,
                 |_, (branch, index, raw)| -> Result<Arc<Basket>> {
-                    Ok(Arc::new(crate::tree::parse_basket_raw(branch, index, &raw)?))
+                    Ok(Arc::new(crate::tree::parse_basket_raw(
+                        branch, index, &raw,
+                    )?))
                 },
             ) {
                 Ok(b) => b,
@@ -1592,7 +2065,10 @@ impl BatchState {
             baskets: &'a [Arc<Basket>],
         }
 
-        let total_inflated: usize = resolved.iter().map(|b| b.data.len()).fold(0usize, usize::saturating_add);
+        let total_inflated: usize = resolved
+            .iter()
+            .map(|b| b.data.len())
+            .fold(0usize, usize::saturating_add);
         let work: Vec<DecodeJob<'_>> = branches
             .iter()
             .zip(&self.tails)
@@ -1620,7 +2096,10 @@ impl BatchState {
                     let (from, to) = basket_slice(job.branch, basket, first, last)?;
                     take(job.branch, basket, from, to, job.pack, &mut values)?;
                 }
-                let read = values.counts.as_ref().map_or(values.bytes.len() / job.kind.size(), Vec::len);
+                let read = values
+                    .counts
+                    .as_ref()
+                    .map_or(values.bytes.len() / job.kind.size(), Vec::len);
                 if read as i64 != last - first {
                     if let Some(why) = &job.branch.kept_unread {
                         return Err(Error::Unsupported(format!(
@@ -1630,7 +2109,10 @@ impl BatchState {
                     }
                     return Err(Error::format(
                         0,
-                        format!("branch {}: its baskets do not hold entries {first} to {last}", job.branch.name),
+                        format!(
+                            "branch {}: its baskets do not hold entries {first} to {last}",
+                            job.branch.name
+                        ),
                     ));
                 }
                 Ok(values)
@@ -1701,7 +2183,9 @@ mod tests {
 
     fn dummy_root_file() -> RootFile<MemorySource> {
         let dir = crate::write::Directory::new();
-        let bytes = dir.to_bytes("test.root", &crate::write::Options::default()).unwrap();
+        let bytes = dir
+            .to_bytes("test.root", &crate::write::Options::default())
+            .unwrap();
         RootFile::open(MemorySource(bytes)).unwrap()
     }
 
@@ -1880,7 +2364,7 @@ mod tests {
             (0, 1),
             (0, 10),
             (9, 11),
-            (95, 115), // spans empty basket 10
+            (95, 115),  // spans empty basket 10
             (335, 355), // spans empty basket 35
             (0, cur),
             (cur - 5, cur),
@@ -1913,7 +2397,11 @@ mod tests {
         // Corrupt monotonicity in the middle so basket 20 claims [50..210) while basket 19 is [190..50).
         hostile.basket_entry[20] = 50;
         assert!(!is_monotonic_baskets(&hostile));
-        let got: Vec<usize> = select_baskets(&hostile, 60, 70).unwrap().into_iter().map(|(_, i)| i).collect();
+        let got: Vec<usize> = select_baskets(&hostile, 60, 70)
+            .unwrap()
+            .into_iter()
+            .map(|(_, i)| i)
+            .collect();
         // Both basket 6 ([60..70)) and corrupt basket 20 ([50..210)) overlap [60..70).
         assert_eq!(got, vec![6, 20]);
     }

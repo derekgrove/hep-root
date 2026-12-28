@@ -10,8 +10,8 @@ use std::io::Cursor;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use hep_root::analysis::{
-    parse_matrix, parse_nd_histogram, parse_obj_string, parse_parameter, parse_sparse_histogram, parse_vector,
-    ParameterValue, MAX_SPARSE_AXIS_BINS,
+    parse_matrix, parse_nd_histogram, parse_obj_string, parse_parameter, parse_sparse_histogram,
+    parse_vector, ParameterValue, MAX_SPARSE_AXIS_BINS,
 };
 use hep_root::columns::{nested_vector_values, Kind};
 use hep_root::float_pack::FloatPack;
@@ -74,7 +74,9 @@ fn measure<T>(run: impl FnOnce() -> T) -> (T, usize, usize) {
 }
 
 fn record(version: u16, body: &[u8]) -> Vec<u8> {
-    let mut out = (0x4000_0000u32 | (body.len() as u32 + 2)).to_be_bytes().to_vec();
+    let mut out = (0x4000_0000u32 | (body.len() as u32 + 2))
+        .to_be_bytes()
+        .to_vec();
     out.extend_from_slice(&version.to_be_bytes());
     out.extend_from_slice(body);
     out
@@ -88,7 +90,11 @@ fn tobject_bytes(uid: u32, bits: u32) -> Vec<u8> {
 }
 
 fn fixture(name: &str) -> Vec<u8> {
-    std::fs::read(format!("{}/tests/vectors/{name}", env!("CARGO_MANIFEST_DIR"))).unwrap()
+    std::fs::read(format!(
+        "{}/tests/vectors/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    ))
+    .unwrap()
 }
 
 #[test]
@@ -103,7 +109,10 @@ fn hostile_v05_readers_and_updater_never_oom_or_panic() {
         bad.extend_from_slice(&i32::MAX.to_be_bytes());
         let (res, peak, largest) = measure(|| nested_vector_values(Kind::F32, 2, &bad));
         assert!(res.is_err());
-        assert!(peak < MIB && largest < MIB, "nested vec huge outer: peak={peak}, largest={largest}");
+        assert!(
+            peak < MIB && largest < MIB,
+            "nested vec huge outer: peak={peak}, largest={largest}"
+        );
 
         // Claim 1 outer element holding i32::MAX inner elements
         let mut bad_inner = (0x4000_0000u32 | 10).to_be_bytes().to_vec();
@@ -112,7 +121,10 @@ fn hostile_v05_readers_and_updater_never_oom_or_panic() {
         bad_inner.extend_from_slice(&i32::MAX.to_be_bytes());
         let (res, peak, largest) = measure(|| nested_vector_values(Kind::F64, 2, &bad_inner));
         assert!(res.is_err());
-        assert!(peak < MIB && largest < MIB, "nested vec huge inner: peak={peak}, largest={largest}");
+        assert!(
+            peak < MIB && largest < MIB,
+            "nested vec huge inner: peak={peak}, largest={largest}"
+        );
 
         // Depth exceeding MAX_VECTOR_DEPTH
         let (res, peak, _) = measure(|| nested_vector_values(Kind::I32, 100, &bad));
@@ -123,7 +135,10 @@ fn hostile_v05_readers_and_updater_never_oom_or_panic() {
         let mut mw = (0x4000_0000u32 | 6).to_be_bytes().to_vec();
         mw.extend_from_slice(&(0x4000u16 | 10).to_be_bytes());
         mw.extend_from_slice(&0i32.to_be_bytes());
-        assert!(matches!(nested_vector_values(Kind::F32, 2, &mw), Err(Error::Unsupported(_))));
+        assert!(matches!(
+            nested_vector_values(Kind::F32, 2, &mw),
+            Err(Error::Unsupported(_))
+        ));
     }
 
     // 2. Hostile Float16_t / Double32_t titles, recursive-expression bombs, and invalid pack params
@@ -142,22 +157,52 @@ fn hostile_v05_readers_and_updater_never_oom_or_panic() {
             assert!(FloatPack::from_title(bad, true).is_err(), "{bad}");
         }
         // ROOT resets out-of-range nbits (0, 1, 33, -5, huge integer) to 32 rather than crashing or looping.
-        assert_eq!(FloatPack::from_title("[0, 0, 1]", false).unwrap(), FloatPack::PlainF32);
-        assert_eq!(FloatPack::from_title("[0, 0, 1]", true).unwrap(), FloatPack::Truncated { bits: 12 });
-        assert_eq!(FloatPack::from_title("[0, 10, 99999999999999999999]", false).unwrap(), FloatPack::Range { min: 0.0, max: 10.0, bits: 32 });
+        assert_eq!(
+            FloatPack::from_title("[0, 0, 1]", false).unwrap(),
+            FloatPack::PlainF32
+        );
+        assert_eq!(
+            FloatPack::from_title("[0, 0, 1]", true).unwrap(),
+            FloatPack::Truncated { bits: 12 }
+        );
+        assert_eq!(
+            FloatPack::from_title("[0, 10, 99999999999999999999]", false).unwrap(),
+            FloatPack::Range {
+                min: 0.0,
+                max: 10.0,
+                bits: 32
+            }
+        );
         // Deeply repeated arithmetic operators must never recurse or overflow the stack in debug builds.
         let bomb = format!("[0, {}1, 12]", "1*".repeat(50_000));
         let (res, peak, _) = measure(|| FloatPack::from_title(&bomb, false));
-        assert_eq!(res.unwrap(), FloatPack::Range { min: 0.0, max: 1.0, bits: 12 });
+        assert_eq!(
+            res.unwrap(),
+            FloatPack::Range {
+                min: 0.0,
+                max: 1.0,
+                bits: 12
+            }
+        );
         assert!(peak < MIB);
 
         let trunc = FloatPack::Truncated { bits: 12 };
         let mut out = Vec::new();
         assert!(trunc.decode_to_le(&[0x80, 0x28], false, &mut out).is_err());
-        assert!(FloatPack::Range { min: -1.0, max: 1.0, bits: 12 }.decode_to_le(&[0, 1, 2], true, &mut out).is_err());
+        assert!(FloatPack::Range {
+            min: -1.0,
+            max: 1.0,
+            bits: 12
+        }
+        .decode_to_le(&[0, 1, 2], true, &mut out)
+        .is_err());
         // Direct invalid Truncated bits >= 23 must return Err rather than shift-panicking in debug builds.
-        assert!(FloatPack::Truncated { bits: 23 }.decode_to_le(&[0, 0, 0], false, &mut out).is_err());
-        assert!(FloatPack::Truncated { bits: 32 }.decode_f64(&[0, 0, 0]).is_err());
+        assert!(FloatPack::Truncated { bits: 23 }
+            .decode_to_le(&[0, 0, 0], false, &mut out)
+            .is_err());
+        assert!(FloatPack::Truncated { bits: 32 }
+            .decode_f64(&[0, 0, 0])
+            .is_err());
     }
 
     // 3. Hostile ROOT 5 TTree/TBranch versions & bogus fNClusterRange / fMaxBaskets
@@ -165,7 +210,10 @@ fn hostile_v05_readers_and_updater_never_oom_or_panic() {
         for bad_ver in [15u16, 21u16, 0u16, 999u16] {
             let bytes = record(bad_ver, &[0u8; 64]);
             let (res, peak, _) = measure(|| parse_tree(&bytes, 0));
-            assert!(matches!(res, Err(Error::Unsupported(_))), "version {bad_ver}: {res:?}");
+            assert!(
+                matches!(res, Err(Error::Unsupported(_))),
+                "version {bad_ver}: {res:?}"
+            );
             assert!(peak < MIB);
         }
         // TTree v19 with huge fNClusterRange
@@ -186,7 +234,10 @@ fn hostile_v05_readers_and_updater_never_oom_or_panic() {
         let bytes = record(19, &body);
         let (res, peak, largest) = measure(|| parse_tree(&bytes, 0));
         assert!(res.is_err());
-        assert!(peak < MIB && largest < MIB, "huge fNClusterRange: peak={peak}, largest={largest}");
+        assert!(
+            peak < MIB && largest < MIB,
+            "huge fNClusterRange: peak={peak}, largest={largest}"
+        );
 
         // R9 + F1-tree: TTree v19 retaining fAutoFlush / fClusterRangeEnd / fClusterSize and surfacing unread branch classes
         let make_tstring = |s: &str| -> Vec<u8> {
@@ -285,7 +336,10 @@ fn hostile_v05_readers_and_updater_never_oom_or_panic() {
         let vbytes = record(4, &vbody);
         let (res, peak, largest) = measure(|| parse_vector("TVectorT<double>", &vbytes, 0));
         assert!(res.is_err());
-        assert!(peak < MIB && largest < MIB, "TVectorT OOM guard: peak={peak}, largest={largest}");
+        assert!(
+            peak < MIB && largest < MIB,
+            "TVectorT OOM guard: peak={peak}, largest={largest}"
+        );
 
         // TMatrixT<double> with rows * cols overflow (100_000 x 100_000)
         let mut base = tobject_bytes(0, 0);
@@ -301,7 +355,10 @@ fn hostile_v05_readers_and_updater_never_oom_or_panic() {
         let mbytes = record(4, &mbody);
         let (res, peak, largest) = measure(|| parse_matrix("TMatrixT<double>", &mbytes, 0));
         assert!(res.is_err());
-        assert!(peak < MIB && largest < MIB, "TMatrixT OOM guard: peak={peak}, largest={largest}");
+        assert!(
+            peak < MIB && largest < MIB,
+            "TMatrixT OOM guard: peak={peak}, largest={largest}"
+        );
 
         // TMatrixTSym<float> claiming huge rows
         let mut sym = tobject_bytes(0, 0);
@@ -315,7 +372,10 @@ fn hostile_v05_readers_and_updater_never_oom_or_panic() {
         let sym_bytes = record(5, &sym);
         let (res, peak, largest) = measure(|| parse_matrix("TMatrixTSym<float>", &sym_bytes, 0));
         assert!(res.is_err());
-        assert!(peak < MIB && largest < MIB, "TMatrixTSym OOM guard: peak={peak}, largest={largest}");
+        assert!(
+            peak < MIB && largest < MIB,
+            "TMatrixTSym OOM guard: peak={peak}, largest={largest}"
+        );
 
         // TGraph2D claiming i32::MAX points
         let mut gbody = Vec::new();
@@ -331,7 +391,10 @@ fn hostile_v05_readers_and_updater_never_oom_or_panic() {
         let gbytes = record(1, &gbody);
         let (res, peak, largest) = measure(|| parse_graph2d("TGraph2D", &gbytes, 0));
         assert!(res.is_err());
-        assert!(peak < MIB && largest < MIB, "TGraph2D OOM guard: peak={peak}, largest={largest}");
+        assert!(
+            peak < MIB && largest < MIB,
+            "TGraph2D OOM guard: peak={peak}, largest={largest}"
+        );
 
         // Bad versions & truncated payloads on TProfile3D, THnSparseD, THnD, TParameter, TObjString
         assert!(parse_profile3d("TProfile3D", &record(99, &[0u8; 16]), 0).is_err());
@@ -414,7 +477,10 @@ fn hostile_v05_readers_and_updater_never_oom_or_panic() {
                 let raw = record(3, &h1);
                 let (res, peak, largest) = measure(|| parse_histogram1d("TH1D", &raw, 0));
                 assert!(res.is_err(), "TH1D unused y-axis {bad_y} should fail");
-                assert!(peak < MIB && largest < MIB, "TH1D unused axis OOM: peak={peak}, largest={largest}");
+                assert!(
+                    peak < MIB && largest < MIB,
+                    "TH1D unused axis OOM: peak={peak}, largest={largest}"
+                );
 
                 // TProfile wrapping the same hostile TH1D base
                 let mut prof = raw.clone();
@@ -449,7 +515,10 @@ fn hostile_v05_readers_and_updater_never_oom_or_panic() {
                 prof2.extend_from_slice(&0i32.to_be_bytes());
                 let prof2_raw = record(8, &prof2);
                 let (res, peak, largest) = measure(|| parse_profile2d("TProfile2D", &prof2_raw, 0));
-                assert!(res.is_err(), "TProfile2D unused z-axis i32::MAX should fail");
+                assert!(
+                    res.is_err(),
+                    "TProfile2D unused z-axis i32::MAX should fail"
+                );
                 assert!(peak < MIB && largest < MIB);
             }
 
@@ -459,11 +528,13 @@ fn hostile_v05_readers_and_updater_never_oom_or_panic() {
                 tn.extend_from_slice(&[2, b'h', b'n', 0]);
                 let mut base = record(1, &tn);
                 base.extend_from_slice(&1i32.to_be_bytes()); // fNdimensions = 1
-                // fAxes TObjArray v3 with 1 TAxis*
+                                                             // fAxes TObjArray v3 with 1 TAxis*
                 let mut ax_ptr_inner = 0xFFFF_FFFFu32.to_be_bytes().to_vec();
                 ax_ptr_inner.extend_from_slice(b"TAxis\0");
                 ax_ptr_inner.extend_from_slice(&make_taxis("axis0", nbins));
-                let mut ax_ptr = (0x4000_0000u32 | ax_ptr_inner.len() as u32).to_be_bytes().to_vec();
+                let mut ax_ptr = (0x4000_0000u32 | ax_ptr_inner.len() as u32)
+                    .to_be_bytes()
+                    .to_vec();
                 ax_ptr.extend_from_slice(&ax_ptr_inner);
                 let mut arr = tobject_bytes(0, 0);
                 arr.push(0); // name
@@ -487,9 +558,16 @@ fn hostile_v05_readers_and_updater_never_oom_or_panic() {
                 chunks_arr.extend_from_slice(&0i32.to_be_bytes());
                 sparse_body.extend_from_slice(&record(3, &chunks_arr));
                 let sparse_raw = record(1, &record(3, &sparse_body));
-                let (res, peak, largest) = measure(|| parse_sparse_histogram("THnSparseT<TArrayD>", &sparse_raw, 0));
-                assert!(res.is_err(), "empty THnSparseD with fNbins={bad_nbins} should fail");
-                assert!(peak < MIB && largest < MIB, "THnSparseD OOM: peak={peak}, largest={largest}");
+                let (res, peak, largest) =
+                    measure(|| parse_sparse_histogram("THnSparseT<TArrayD>", &sparse_raw, 0));
+                assert!(
+                    res.is_err(),
+                    "empty THnSparseD with fNbins={bad_nbins} should fail"
+                );
+                assert!(
+                    peak < MIB && largest < MIB,
+                    "THnSparseD OOM: peak={peak}, largest={largest}"
+                );
 
                 // Hostile unfilled THnT<double>
                 let empty_stl_vec = record(10, &0i32.to_be_bytes());
@@ -503,9 +581,16 @@ fn hostile_v05_readers_and_updater_never_oom_or_panic() {
                 let mut outer_thn = record(1, &thn_body);
                 outer_thn.extend_from_slice(&empty_nd_arr); // fArray
                 let thn_raw = record(1, &outer_thn);
-                let (res, peak, largest) = measure(|| parse_nd_histogram("THnT<double>", &thn_raw, 0));
-                assert!(res.is_err(), "unfilled THnD with fNbins={bad_nbins} should fail");
-                assert!(peak < MIB && largest < MIB, "THnD OOM: peak={peak}, largest={largest}");
+                let (res, peak, largest) =
+                    measure(|| parse_nd_histogram("THnT<double>", &thn_raw, 0));
+                assert!(
+                    res.is_err(),
+                    "unfilled THnD with fNbins={bad_nbins} should fail"
+                );
+                assert!(
+                    peak < MIB && largest < MIB,
+                    "THnD OOM: peak={peak}, largest={largest}"
+                );
             }
         }
 
@@ -529,9 +614,24 @@ fn hostile_v05_readers_and_updater_never_oom_or_panic() {
         let mut base_el = el(ElementKind::Base, "Base", types::BASE, "BASE");
         base_el.base_version = Some(1);
         let table = StreamerTable::new(&[
-            StreamerInfo { class: "Holder".into(), version: 1, checksum: 0, elements: vec![vec_el] },
-            StreamerInfo { class: "Base".into(), version: 1, checksum: 0, elements: vec![el(ElementKind::BasicType, "x", types::CHAR, "char")] },
-            StreamerInfo { class: "Child".into(), version: 1, checksum: 0, elements: vec![base_el] },
+            StreamerInfo {
+                class: "Holder".into(),
+                version: 1,
+                checksum: 0,
+                elements: vec![vec_el],
+            },
+            StreamerInfo {
+                class: "Base".into(),
+                version: 1,
+                checksum: 0,
+                elements: vec![el(ElementKind::BasicType, "x", types::CHAR, "char")],
+            },
+            StreamerInfo {
+                class: "Child".into(),
+                version: 1,
+                checksum: 0,
+                elements: vec![base_el],
+            },
         ]);
         // Claim 500_000 member-wise Child elements in a tiny buffer
         let n: u32 = 500_000;
@@ -541,7 +641,10 @@ fn hostile_v05_readers_and_updater_never_oom_or_panic() {
         let holder = record(1, &record(0x4000 | 9, &mw_body));
         let (res, peak, largest) = measure(|| parse_object(&table, "Holder", &holder, 0));
         assert!(res.is_err());
-        assert!(peak < 2 * MIB && largest < 2 * MIB, "member-wise base bomb: peak={peak}, largest={largest}");
+        assert!(
+            peak < 2 * MIB && largest < 2 * MIB,
+            "member-wise base bomb: peak={peak}, largest={largest}"
+        );
     }
 
     // 5. Hostile RNTuple chunked blobs & Structure::Streamer
@@ -576,7 +679,10 @@ fn hostile_v05_readers_and_updater_never_oom_or_panic() {
         };
         let (res, peak, largest) = measure(|| open_with_anchor(&src, huge_anchor, "huge_chunk"));
         assert!(res.is_err());
-        assert!(peak < MIB && largest < MIB, "huge chunked blob: peak={peak}, largest={largest}");
+        assert!(
+            peak < MIB && largest < MIB,
+            "huge chunked blob: peak={peak}, largest={largest}"
+        );
 
         // Corrupt extra_type_info / streamer entry bytes in rntuple_streamer.root
         let mut sbytes = fixture("rntuple_streamer.root");
@@ -649,8 +755,14 @@ fn hostile_v05_readers_and_updater_never_oom_or_panic() {
                 (out.is_err(), cur.into_inner())
             });
             assert!(res.0, "hostile FileUpdater case {i} unexpectedly succeeded");
-            assert_eq!(res.1, original, "hostile FileUpdater case {i} mutated input bytes on failure");
-            assert!(peak < 4 * MIB && largest < 2 * MIB, "hostile FileUpdater case {i}: peak={peak}, largest={largest}");
+            assert_eq!(
+                res.1, original,
+                "hostile FileUpdater case {i} mutated input bytes on failure"
+            );
+            assert!(
+                peak < 4 * MIB && largest < 2 * MIB,
+                "hostile FileUpdater case {i}: peak={peak}, largest={largest}"
+            );
         }
     }
 }

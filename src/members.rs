@@ -26,7 +26,9 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
-use crate::cursor::{Cursor, BYTE_COUNT_MASK, CLASS_MASK, MAP_OFFSET, NEW_CLASS_TAG, STREAMED_MEMBER_WISE};
+use crate::cursor::{
+    Cursor, BYTE_COUNT_MASK, CLASS_MASK, MAP_OFFSET, NEW_CLASS_TAG, STREAMED_MEMBER_WISE,
+};
 use crate::error::{Error, Result};
 use crate::streamed::{counted_version, exact, tobject, values};
 use crate::streamer_info::{stl, types, ElementKind, StreamerElement, StreamerInfo};
@@ -290,7 +292,9 @@ impl StreamedObject {
 
     /// The top-level object.
     pub fn root(&self) -> &Object {
-        self.objects[self.root].as_ref().expect("top-level streamed object present")
+        self.objects[self.root]
+            .as_ref()
+            .expect("top-level streamed object present")
     }
 
     /// All objects read through pointers in this record, indexed by [`Value::Pointer`].
@@ -305,21 +309,33 @@ impl StreamedObject {
             Value::Object(o) => Ok(Some(o)),
             Value::Pointer(i) => match self.objects.get(*i) {
                 Some(Some(o)) => Ok(Some(o)),
-                _ => Err(Error::Unsupported(format!("dangling object pointer index {i}"))),
+                _ => Err(Error::Unsupported(format!(
+                    "dangling object pointer index {i}"
+                ))),
             },
-            other => Err(Error::Unsupported(format!("expected an object or pointer, found {}", kind_of(other)))),
+            other => Err(Error::Unsupported(format!(
+                "expected an object or pointer, found {}",
+                kind_of(other)
+            ))),
         }
     }
 
     /// Consume and return the root [`Object`].
     pub fn into_root(mut self) -> Object {
-        self.objects[self.root].take().expect("top-level streamed object present")
+        self.objects[self.root]
+            .take()
+            .expect("top-level streamed object present")
     }
 }
 
 /// Parse an object of `class` from raw uncompressed object bytes (`origin` is the key header length
 /// for `TKey` records, or `0` for embedded/RNTuple buffers), using a pre-built [`StreamerTable`].
-pub fn parse_object(table: &StreamerTable, class: &str, bytes: &[u8], origin: u64) -> Result<StreamedObject> {
+pub fn parse_object(
+    table: &StreamerTable,
+    class: &str,
+    bytes: &[u8],
+    origin: u64,
+) -> Result<StreamedObject> {
     let class = normalise(class);
     let mut reader = Reader::new(table, bytes.len());
     let mut cursor = Cursor::new(bytes, origin);
@@ -330,18 +346,31 @@ pub fn parse_object(table: &StreamerTable, class: &str, bytes: &[u8], origin: u6
 /// Same as [`parse_object`]. The unified streamer engine hops onto a dedicated stack lazily only
 /// when nesting exceeds the shallow inline threshold, so both entry points are stack-safe without
 /// spawning a thread for shallow objects.
-pub fn parse_object_deep(table: &StreamerTable, class: &str, bytes: &[u8], origin: u64) -> Result<StreamedObject> {
+pub fn parse_object_deep(
+    table: &StreamerTable,
+    class: &str,
+    bytes: &[u8],
+    origin: u64,
+) -> Result<StreamedObject> {
     parse_object(table, class, bytes, origin)
 }
 
 /// Same as [`parse_object`], verifying that no trailing bytes remain in `bytes`.
-pub(crate) fn parse_object_exact(table: &StreamerTable, class: &str, bytes: &[u8], origin: u64) -> Result<StreamedObject> {
+pub(crate) fn parse_object_exact(
+    table: &StreamerTable,
+    class: &str,
+    bytes: &[u8],
+    origin: u64,
+) -> Result<StreamedObject> {
     let class = normalise(class);
     let mut reader = Reader::new(table, bytes.len());
     let mut cursor = Cursor::new(bytes, origin);
     let root = reader.top(&mut cursor, &class)?;
     if !cursor.at_end() {
-        return Err(cursor.error(format!("{class}: {} trailing bytes after object", cursor.remaining())));
+        return Err(cursor.error(format!(
+            "{class}: {} trailing bytes after object",
+            cursor.remaining()
+        )));
     }
     Ok(StreamedObject::from_reader(root, reader.objects))
 }
@@ -366,11 +395,18 @@ pub(crate) fn parse_unsplit_members(
 
 /// Parse an unsplit STL container `TBranchElement` (e.g. `std::vector<Object>`), returning a
 /// [`StreamedObject`] whose root [`Object`] has `class = normalise(class)` and member `"items"`.
-pub(crate) fn parse_stl_container(table: &StreamerTable, class: &str, bytes: &[u8], origin: u64) -> Result<StreamedObject> {
+pub(crate) fn parse_stl_container(
+    table: &StreamerTable,
+    class: &str,
+    bytes: &[u8],
+    origin: u64,
+) -> Result<StreamedObject> {
     let class = normalise(class);
     let ty = parse_type(&class)?;
     let Type::Stl { kind, args } = ty else {
-        return Err(Error::Unsupported(format!("{class} is not an STL container")));
+        return Err(Error::Unsupported(format!(
+            "{class} is not an STL container"
+        )));
     };
     let mut reader = Reader::new(table, bytes.len());
     let mut cursor = Cursor::new(bytes, origin);
@@ -381,10 +417,17 @@ pub(crate) fn parse_stl_container(table: &StreamerTable, class: &str, bytes: &[u
 /// Whether `class` is an STL `vector<T>` whose element `T` is a class, object pointer, or nested container
 /// (rather than a basic numeric type or string).
 pub(crate) fn is_object_vector_class(class: &str) -> bool {
-    let Ok(Type::Stl { kind: stl::VECTOR, args }) = parse_type(class) else {
+    let Ok(Type::Stl {
+        kind: stl::VECTOR,
+        args,
+    }) = parse_type(class)
+    else {
         return false;
     };
-    matches!(args.as_slice(), [Type::Class(_) | Type::Pointer(_) | Type::Stl { .. }])
+    matches!(
+        args.as_slice(),
+        [Type::Class(_) | Type::Pointer(_) | Type::Stl { .. }]
+    )
 }
 
 /// Whether `class` is any STL container recognised by the streamer engine (`vector<...>`, `map<...>`, etc.).
@@ -394,7 +437,12 @@ pub(crate) fn is_stl_container_class(class: &str) -> bool {
 
 impl Object {
     pub(crate) fn new(class: impl Into<Name>, version: i32) -> Object {
-        Object { class: class.into(), version, bases: Vec::new(), members: Vec::new() }
+        Object {
+            class: class.into(),
+            version,
+            bases: Vec::new(),
+            members: Vec::new(),
+        }
     }
 
     fn with(mut self, name: &str, value: Value) -> Object {
@@ -404,7 +452,11 @@ impl Object {
 
     /// The member `name` of this object or, when it has none, of its base classes (depth first).
     pub fn get(&self, name: &str) -> Option<&Value> {
-        self.members.iter().find(|(n, _)| n == name).map(|(_, v)| v).or_else(|| self.bases.iter().find_map(|b| b.get(name)))
+        self.members
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, v)| v)
+            .or_else(|| self.bases.iter().find_map(|b| b.get(name)))
     }
 
     /// The string member `name` of this object or its bases.
@@ -454,7 +506,13 @@ impl Object {
 
     /// The base class `class` (at any depth).
     pub fn base(&self, class: &str) -> Option<&Object> {
-        self.bases.iter().find_map(|b| if b.class == class { Some(b) } else { b.base(class) })
+        self.bases.iter().find_map(|b| {
+            if b.class == class {
+                Some(b)
+            } else {
+                b.base(class)
+            }
+        })
     }
 
     /// Whether the object is of class `class` or derives from it.
@@ -487,12 +545,30 @@ impl Info {
             .elements
             .into_iter()
             .map(|e| {
-                let of = if e.kind == ElementKind::Base { &e.name } else { e.type_name.trim_end_matches('*') };
-                let ty = if matches!(e.type_code, types::STL | types::STL_POINTER) { parse_type(e.type_name.trim_end_matches('*')).ok() } else { None };
-                Element { name: Name::from(e.name.as_str()), what: Name::from(format!("{}::{}", info.class, e.name)), class: Name::from(normalise(of)), ty, e }
+                let of = if e.kind == ElementKind::Base {
+                    &e.name
+                } else {
+                    e.type_name.trim_end_matches('*')
+                };
+                let ty = if matches!(e.type_code, types::STL | types::STL_POINTER) {
+                    parse_type(e.type_name.trim_end_matches('*')).ok()
+                } else {
+                    None
+                };
+                Element {
+                    name: Name::from(e.name.as_str()),
+                    what: Name::from(format!("{}::{}", info.class, e.name)),
+                    class: Name::from(normalise(of)),
+                    ty,
+                    e,
+                }
             })
             .collect();
-        Info { class, version: info.version, elements }
+        Info {
+            class,
+            version: info.version,
+            elements,
+        }
     }
 }
 
@@ -523,13 +599,26 @@ impl StreamerTable {
             })
             .enumerate()
             .map(|(i, (info, checksum))| {
-                by_version.entry(info.class.clone()).or_default().entry(info.version).or_insert(i);
-                by_checksum.entry(info.class.clone()).or_default().entry(checksum).or_insert(i);
+                by_version
+                    .entry(info.class.clone())
+                    .or_default()
+                    .entry(info.version)
+                    .or_insert(i);
+                by_checksum
+                    .entry(info.class.clone())
+                    .or_default()
+                    .entry(checksum)
+                    .or_insert(i);
                 *nonzero.entry(info.class.clone()).or_insert(false) |= info.version != 0;
                 info
             })
             .collect();
-        StreamerTable { list, by_version, by_checksum, nonzero }
+        StreamerTable {
+            list,
+            by_version,
+            by_checksum,
+            nonzero,
+        }
     }
 
     /// Whether this table holds at least one streamer info for `class` (normalised).
@@ -559,7 +648,13 @@ impl StreamerTable {
     /// Selects a deterministic `StreamerInfo` version (`checksum` → `version` → highest stored
     /// version) and recurses through base classes (`ElementKind::Base`) and embedded object/struct
     /// members (`ElementKind::Object`, `ElementKind::ObjectAny`, etc.) with cycle protection.
-    pub fn member_title(&self, class: &str, version: Option<i32>, checksum: Option<u32>, member: &str) -> Option<&str> {
+    pub fn member_title(
+        &self,
+        class: &str,
+        version: Option<i32>,
+        checksum: Option<u32>,
+        member: &str,
+    ) -> Option<&str> {
         let el = if version.is_none() && checksum.is_none() {
             self.member_element(class, member)
         } else {
@@ -594,7 +689,9 @@ impl StreamerTable {
             for start in 0..segments.len() {
                 let mut visited = Vec::new();
                 let mut steps = 0usize;
-                if let Some(el) = self.find_member_path(info, &segments[start..], false, &mut visited, &mut steps) {
+                if let Some(el) =
+                    self.find_member_path(info, &segments[start..], false, &mut visited, &mut steps)
+                {
                     return Some(el);
                 }
             }
@@ -611,7 +708,12 @@ impl StreamerTable {
 
     /// Deterministic ordered list of `Info` records for `norm_class`: exact `checksum` first, then
     /// exact `version`, then remaining stored versions in descending version order.
-    fn candidate_infos(&self, norm_class: &str, version: Option<i32>, checksum: Option<u32>) -> Vec<&Info> {
+    fn candidate_infos(
+        &self,
+        norm_class: &str,
+        version: Option<i32>,
+        checksum: Option<u32>,
+    ) -> Vec<&Info> {
         let mut out: Vec<&Info> = Vec::new();
         let mut seen: Vec<usize> = Vec::new();
         let mut push_idx = |idx: usize| {
@@ -666,7 +768,11 @@ impl StreamerTable {
 
         // 1. Direct non-base members.
         if rest.is_empty() {
-            if let Some(el) = info.elements.iter().find(|el| el.e.kind != ElementKind::Base && el.name == head) {
+            if let Some(el) = info
+                .elements
+                .iter()
+                .find(|el| el.e.kind != ElementKind::Base && el.name == head)
+            {
                 found = Some(&el.e);
             }
         } else {
@@ -679,13 +785,10 @@ impl StreamerTable {
                     | ElementKind::ObjectAny
                     | ElementKind::ObjectPointer
                     | ElementKind::ObjectAnyPointer => Some(el.class.as_str().to_string()),
-                    ElementKind::Stl => el
-                        .ty
-                        .as_ref()
-                        .and_then(|t| match t {
-                            Type::Stl { kind, args } => value_class(*kind, args).map(|c| normalise(&c)),
-                            _ => None,
-                        }),
+                    ElementKind::Stl => el.ty.as_ref().and_then(|t| match t {
+                        Type::Stl { kind, args } => value_class(*kind, args).map(|c| normalise(&c)),
+                        _ => None,
+                    }),
                     _ => None,
                 };
                 if let Some(nested) = nested_class {
@@ -708,13 +811,17 @@ impl StreamerTable {
                 let base_ver = el.e.base_version.filter(|&v| v > 0);
                 let base_infos = self.candidate_infos(el.class.as_str(), base_ver, None);
                 for base_info in &base_infos {
-                    if let Some(hit) = self.find_member_path(base_info, path, search_embedded_leaf, visited, steps) {
+                    if let Some(hit) =
+                        self.find_member_path(base_info, path, search_embedded_leaf, visited, steps)
+                    {
                         found = Some(hit);
                         break 'bases;
                     }
                     // Also allow an explicit base-class prefix segment (e.g. `Base.fX`).
                     if !rest.is_empty() && (el.name == head || el.class == head) {
-                        if let Some(hit) = self.find_member_path(base_info, rest, false, visited, steps) {
+                        if let Some(hit) =
+                            self.find_member_path(base_info, rest, false, visited, steps)
+                        {
                             found = Some(hit);
                             break 'bases;
                         }
@@ -743,11 +850,17 @@ impl StreamerTable {
     }
 
     fn at_version(&self, class: &str, version: i32) -> Option<&Info> {
-        self.by_version.get(class).and_then(|m| m.get(&version)).map(|&i| &self.list[i])
+        self.by_version
+            .get(class)
+            .and_then(|m| m.get(&version))
+            .map(|&i| &self.list[i])
     }
 
     fn at_checksum(&self, class: &str, checksum: u32) -> Option<&Info> {
-        self.by_checksum.get(class).and_then(|m| m.get(&checksum)).map(|&i| &self.list[i])
+        self.by_checksum
+            .get(class)
+            .and_then(|m| m.get(&checksum))
+            .map(|&i| &self.list[i])
     }
 }
 
@@ -760,7 +873,9 @@ pub(crate) fn normalise(name: &str) -> String {
         if i > 0 {
             let prev = out.chars().last().unwrap_or(' ');
             let next = w.chars().next().unwrap_or(' ');
-            if !matches!(prev, '<' | '>' | ',' | '*' | '&') && !matches!(next, '<' | '>' | ',' | '*' | '&') {
+            if !matches!(prev, '<' | '>' | ',' | '*' | '&')
+                && !matches!(next, '<' | '>' | ',' | '*' | '&')
+            {
                 out.push(' ');
             }
         }
@@ -833,14 +948,20 @@ const LONGEST_TYPE_NAME: usize = 1024;
 fn parse_type(name: &str) -> Result<Type> {
     let name = normalise(name);
     if name.len() > LONGEST_TYPE_NAME {
-        return Err(Error::Unsupported(format!("type name of {} characters", name.len())));
+        return Err(Error::Unsupported(format!(
+            "type name of {} characters",
+            name.len()
+        )));
     }
     parse_normalised(&name)
 }
 
 fn parse_normalised(name: &str) -> Result<Type> {
     if let Some(class) = name.strip_suffix('*') {
-        if class.ends_with('*') || basic_code(class).is_some() || class.contains('<') && stl_kind(class).is_some() {
+        if class.ends_with('*')
+            || basic_code(class).is_some()
+            || class.contains('<') && stl_kind(class).is_some()
+        {
             return Err(Error::Unsupported(format!("container element {name}")));
         }
         return Ok(Type::Pointer(class.to_string()));
@@ -854,14 +975,21 @@ fn parse_normalised(name: &str) -> Result<Type> {
         _ => {}
     }
     if let Some(kind) = stl_kind(name) {
-        let (_, args) = template_args(name).ok_or_else(|| Error::Unsupported(format!("container {name}")))?;
-        let args = args.into_iter().map(parse_normalised).collect::<Result<Vec<_>>>()?;
+        let (_, args) =
+            template_args(name).ok_or_else(|| Error::Unsupported(format!("container {name}")))?;
+        let args = args
+            .into_iter()
+            .map(parse_normalised)
+            .collect::<Result<Vec<_>>>()?;
         let wanted = if is_map(kind) { 2 } else { 1 };
         // Allocators and comparators after the element types are not streamed.
         if args.len() < wanted {
             return Err(Error::Unsupported(format!("container {name}")));
         }
-        return Ok(Type::Stl { kind, args: args[..wanted].to_vec() });
+        return Ok(Type::Stl {
+            kind,
+            args: args[..wanted].to_vec(),
+        });
     }
     Ok(Type::Class(name.to_string()))
 }
@@ -886,7 +1014,10 @@ fn stl_kind(name: &str) -> Option<i32> {
 }
 
 fn is_map(kind: i32) -> bool {
-    matches!(kind, stl::MAP | stl::MULTIMAP | stl::UNORDERED_MAP | stl::UNORDERED_MULTIMAP)
+    matches!(
+        kind,
+        stl::MAP | stl::MULTIMAP | stl::UNORDERED_MAP | stl::UNORDERED_MULTIMAP
+    )
 }
 
 /// The name of a container's value class: the element class of a sequence, `pair<K,V>` of a map.
@@ -912,7 +1043,10 @@ fn value_class(kind: i32, args: &[Type]) -> Option<String> {
                     stl::UNORDERED_MAP => "unordered_map",
                     _ => "unordered_multimap",
                 };
-                format!("{outer}<{}>", args.iter().map(name).collect::<Vec<_>>().join(","))
+                format!(
+                    "{outer}<{}>",
+                    args.iter().map(name).collect::<Vec<_>>().join(",")
+                )
             }
         }
     }
@@ -1036,7 +1170,9 @@ const VALUE: usize = std::mem::size_of::<Value>();
 impl<'i> Reader<'i> {
     /// A reader of a buffer of `len` bytes.
     pub fn new(infos: &'i Infos, len: usize) -> Reader<'i> {
-        let budget = len.saturating_mul(BUDGET_PER_BYTE).saturating_add(BUDGET_FLOOR);
+        let budget = len
+            .saturating_mul(BUDGET_PER_BYTE)
+            .saturating_add(BUDGET_FLOOR);
         Reader {
             infos,
             objects: Vec::new(),
@@ -1080,13 +1216,22 @@ impl<'i> Reader<'i> {
 
     /// An unsplit `TBranchElement` (`fType == 0`, `fID == -1`) object whose members are streamed directly
     /// without an outer version header; the branch provides `version` and `checksum`.
-    pub fn top_unsplit(&mut self, c: &mut Cursor, class: &str, version: i32, checksum: u32, end: usize) -> Result<usize> {
+    pub fn top_unsplit(
+        &mut self,
+        c: &mut Cursor,
+        class: &str,
+        version: i32,
+        checksum: u32,
+        end: usize,
+    ) -> Result<usize> {
         let index = self.objects.len();
         self.objects.push(None);
         self.tags.insert(1, index);
         if let Some(&(_, from)) = CLASS_BUFFER_FROM.iter().find(|(name, _)| *name == class) {
             if version > 0 && version < from {
-                return Err(Error::Unsupported(format!("{class} version {version} (its layout before version {from} is not read)")));
+                return Err(Error::Unsupported(format!(
+                    "{class} version {version} (its layout before version {from} is not read)"
+                )));
             }
         }
         let info = if checksum != 0 {
@@ -1118,7 +1263,10 @@ impl<'i> Reader<'i> {
         self.charge(c, 2 * OBJECT + MEMBER)?;
         let items = self.container(c, kind, args, class)?;
         if !c.at_end() {
-            return Err(c.error(format!("{class}: {} trailing bytes after STL container", c.remaining())));
+            return Err(c.error(format!(
+                "{class}: {} trailing bytes after STL container",
+                c.remaining()
+            )));
         }
         let object = Object::new(class, 0).with("items", items);
         self.objects[index] = Some(object);
@@ -1132,7 +1280,10 @@ impl<'i> Reader<'i> {
 
     /// The object at `index` of `objects`.
     pub fn object(&self, index: usize) -> Result<&Object> {
-        self.objects.get(index).and_then(Option::as_ref).ok_or_else(|| Error::Unsupported(format!("object {index} not read")))
+        self.objects
+            .get(index)
+            .and_then(Option::as_ref)
+            .ok_or_else(|| Error::Unsupported(format!("object {index} not read")))
     }
 
     /// The object behind pointer value `value`, `None` for a null pointer; an error for anything else.
@@ -1141,10 +1292,15 @@ impl<'i> Reader<'i> {
             Value::Null => Ok(None),
             Value::Pointer(i) => match self.objects.get(*i) {
                 Some(Some(o)) => Ok(Some(o)),
-                _ => Err(Error::Unsupported(format!("{what}: a reference to an object still being read"))),
+                _ => Err(Error::Unsupported(format!(
+                    "{what}: a reference to an object still being read"
+                ))),
             },
             Value::Object(o) => Ok(Some(o)),
-            other => Err(Error::Unsupported(format!("{what} is not an object ({})", kind_of(other)))),
+            other => Err(Error::Unsupported(format!(
+                "{what} is not an object ({})",
+                kind_of(other)
+            ))),
         }
     }
 
@@ -1168,7 +1324,9 @@ impl<'i> Reader<'i> {
             if self.value_depth > MAX_VALUE_DEPTH {
                 self.depth -= 1;
                 self.value_depth = prev_value_depth;
-                return Err(c.error(format!("by-value objects nested more than {MAX_VALUE_DEPTH} deep")));
+                return Err(c.error(format!(
+                    "by-value objects nested more than {MAX_VALUE_DEPTH} deep"
+                )));
             }
         } else {
             self.value_depth = 0;
@@ -1202,8 +1360,14 @@ impl<'i> Reader<'i> {
                 .name("hep-root reader".into())
                 .stack_size(HOP_STACK_SIZE)
                 .spawn_scoped(scope, || f(self, c))
-                .map_err(|e| Error::Unsupported(format!("cannot start a reader thread with a {HOP_STACK_SIZE}-byte stack: {e}")))?;
-            handle.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+                .map_err(|e| {
+                    Error::Unsupported(format!(
+                        "cannot start a reader thread with a {HOP_STACK_SIZE}-byte stack: {e}"
+                    ))
+                })?;
+            handle
+                .join()
+                .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
         });
         self.stack_depth = saved_stack_depth;
         self.stack_limit = saved_stack_limit;
@@ -1227,33 +1391,51 @@ impl<'i> Reader<'i> {
             };
         }
         let count = (first & !BYTE_COUNT_MASK) as usize;
-        let end = c.pos().checked_add(count).filter(|&end| end <= c.pos() + c.remaining()).ok_or_else(|| c.error(format!("object byte count {count} runs past the buffer")))?;
+        let end = c
+            .pos()
+            .checked_add(count)
+            .filter(|&end| end <= c.pos() + c.remaining())
+            .ok_or_else(|| c.error(format!("object byte count {count} runs past the buffer")))?;
         let tag_position = c.displacement();
         let tag = c.u32()?;
         let class = if tag == NEW_CLASS_TAG {
             let name = c.cstring()?;
             if name.len() > LONGEST_CLASS_NAME {
-                return Err(Error::Unsupported(format!("class name of {} characters", name.len())));
+                return Err(Error::Unsupported(format!(
+                    "class name of {} characters",
+                    name.len()
+                )));
             }
             let name = Name::from(normalise(&name));
-            self.classes.insert(tag_position.saturating_add(MAP_OFFSET), name.clone());
+            self.classes
+                .insert(tag_position.saturating_add(MAP_OFFSET), name.clone());
             name
         } else if tag & CLASS_MASK != 0 {
             let at = (tag & !CLASS_MASK) as u64;
-            self.classes.get(&at).cloned().ok_or_else(|| c.error(format!("class reference {at} to no class name read before it")))?
+            self.classes.get(&at).cloned().ok_or_else(|| {
+                c.error(format!(
+                    "class reference {at} to no class name read before it"
+                ))
+            })?
         } else {
             return Err(c.error(format!("object tag {tag:#x} after a byte count")));
         };
         if c.pos() > end {
-            return Err(c.error(format!("class name of {class} runs past its object's byte count")));
+            return Err(c.error(format!(
+                "class name of {class} runs past its object's byte count"
+            )));
         }
         self.charge(c, OBJECT + 32)?;
         let index = self.objects.len();
         self.objects.push(None);
-        self.tags.insert(beginning.saturating_add(MAP_OFFSET), index);
+        self.tags
+            .insert(beginning.saturating_add(MAP_OFFSET), index);
         let object = self.class_inner(c, &class, false)?;
         if c.pos() != end {
-            return Err(c.error(format!("{class} object ends {} bytes from its byte count", c.pos() as i64 - end as i64)));
+            return Err(c.error(format!(
+                "{class} object ends {} bytes from its byte count",
+                c.pos() as i64 - end as i64
+            )));
         }
         self.objects[index] = Some(object);
         Ok(Value::Pointer(index))
@@ -1283,9 +1465,15 @@ impl<'i> Reader<'i> {
             "TRefArray" => self.trefarray(c),
             "TRef" => self.tref(c),
             "TExMap" => self.texmap(c),
-            "TArrayC" | "TArrayS" | "TArrayI" | "TArrayL" | "TArrayL64" | "TArrayF" | "TArrayD" => self.tarray(c, class),
-            "TMatrixTSym<double>" | "TMatrixDSym" => self.matrix_sym(c, "TMatrixTSym<double>", "TMatrixTBase<double>", false),
-            "TMatrixTSym<float>" | "TMatrixFSym" => self.matrix_sym(c, "TMatrixTSym<float>", "TMatrixTBase<float>", true),
+            "TArrayC" | "TArrayS" | "TArrayI" | "TArrayL" | "TArrayL64" | "TArrayF" | "TArrayD" => {
+                self.tarray(c, class)
+            }
+            "TMatrixTSym<double>" | "TMatrixDSym" => {
+                self.matrix_sym(c, "TMatrixTSym<double>", "TMatrixTBase<double>", false)
+            }
+            "TMatrixTSym<float>" | "TMatrixFSym" => {
+                self.matrix_sym(c, "TMatrixTSym<float>", "TMatrixTBase<float>", true)
+            }
             _ => crate::custom::read(self, c, class),
         }
     }
@@ -1301,21 +1489,42 @@ impl<'i> Reader<'i> {
     pub fn version(&mut self, c: &mut Cursor, class: &str) -> Result<(i32, Option<u32>, usize)> {
         let (version, end) = counted_version(c, class)?;
         let version = version as i16 as i32;
-        let checksum = if version <= 0 && self.infos.nonzero.get(class).copied().unwrap_or(true) { Some(c.u32()?) } else { None };
+        let checksum = if version <= 0 && self.infos.nonzero.get(class).copied().unwrap_or(true) {
+            Some(c.u32()?)
+        } else {
+            None
+        };
         Ok((version, checksum, end))
     }
 
     /// The members of `class` at `version` (or with `checksum`), ending exactly at `end`.
-    pub fn members(&mut self, c: &mut Cursor, class: &str, version: i32, checksum: Option<u32>, end: usize) -> Result<Object> {
+    pub fn members(
+        &mut self,
+        c: &mut Cursor,
+        class: &str,
+        version: i32,
+        checksum: Option<u32>,
+        end: usize,
+    ) -> Result<Object> {
         if let Some(&(_, from)) = CLASS_BUFFER_FROM.iter().find(|(name, _)| *name == class) {
             if version < from {
-                return Err(Error::Unsupported(format!("{class} version {version} (its layout before version {from} is not read)")));
+                return Err(Error::Unsupported(format!(
+                    "{class} version {version} (its layout before version {from} is not read)"
+                )));
             }
         }
         let infos = self.infos;
         let info = match checksum {
-            Some(sum) => infos.at_checksum(class, sum).ok_or_else(|| Error::Unsupported(format!("{class}: no streamer info with checksum {sum:#x} in the file")))?,
-            None => infos.at_version(class, version).ok_or_else(|| Error::Unsupported(format!("{class} version {version}: no streamer info in the file")))?,
+            Some(sum) => infos.at_checksum(class, sum).ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "{class}: no streamer info with checksum {sum:#x} in the file"
+                ))
+            })?,
+            None => infos.at_version(class, version).ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "{class} version {version}: no streamer info in the file"
+                ))
+            })?,
         };
         let mut object = Object::new(info.class.clone(), info.version);
         let mut counters = Counters::new();
@@ -1324,14 +1533,25 @@ impl<'i> Reader<'i> {
         Ok(object)
     }
 
-    fn elements(&mut self, c: &mut Cursor, info: &Info, object: &mut Object, counters: &mut Counters) -> Result<()> {
+    fn elements(
+        &mut self,
+        c: &mut Cursor,
+        info: &Info,
+        object: &mut Object,
+        counters: &mut Counters,
+    ) -> Result<()> {
         for el in &info.elements {
             if el.e.kind == ElementKind::Base {
                 let base = match el.e.type_code {
                     types::TOBJECT => self.tobject(c)?,
                     types::TNAMED => self.tnamed(c)?,
                     types::BASE => self.class(c, &el.class)?,
-                    other => return Err(Error::Unsupported(format!("{}: base class {} of type {other}", info.class, el.name))),
+                    other => {
+                        return Err(Error::Unsupported(format!(
+                            "{}: base class {} of type {other}",
+                            info.class, el.name
+                        )))
+                    }
                 };
                 collect_counters(&base, counters);
                 object.bases.push(base);
@@ -1351,13 +1571,23 @@ impl<'i> Reader<'i> {
 
     /// One member, of type `t` (the element's own, or the type of one item of an array of objects), as
     /// `TStreamerInfo::ReadBuffer` reads it.
-    fn member(&mut self, c: &mut Cursor, el: &Element, t: i32, counters: &Counters) -> Result<Value> {
+    fn member(
+        &mut self,
+        c: &mut Cursor,
+        el: &Element,
+        t: i32,
+        counters: &Counters,
+    ) -> Result<Value> {
         use types::*;
         let e = &el.e;
-        let unsupported = || Error::Unsupported(format!("{} of type {t} ({})", el.what, e.type_name));
+        let unsupported =
+            || Error::Unsupported(format!("{} of type {t} ({})", el.what, e.type_name));
         let length = || match usize::try_from(e.array_length) {
             Ok(n) if n > 0 => Ok(n),
-            _ => Err(Error::Unsupported(format!("{}: fixed array of length {}", el.what, e.array_length))),
+            _ => Err(Error::Unsupported(format!(
+                "{}: fixed array of length {}",
+                el.what, e.array_length
+            ))),
         };
         match t {
             CHAR..=FLOAT16 => self.basic(c, t, &el.name, &e.title),
@@ -1366,20 +1596,38 @@ impl<'i> Reader<'i> {
                 self.basics(c, t - OFFSET_L, n, &el.name, &e.title)
             }
             _ if OFFSET_P < t && t < OFFSET_P + 20 => {
-                let name = e.counter.as_ref().map(|k| k.name.as_str()).unwrap_or_default();
-                let n = counters.iter().rev().find(|(k, _)| k == name).map(|(_, n)| *n).ok_or_else(|| c.error(format!("{}: no counter {name} read before it", el.what)))?;
-                let n = usize::try_from(n).map_err(|_| c.error(format!("{}: count {n}", el.what)))?;
+                let name = e
+                    .counter
+                    .as_ref()
+                    .map(|k| k.name.as_str())
+                    .unwrap_or_default();
+                let n = counters
+                    .iter()
+                    .rev()
+                    .find(|(k, _)| k == name)
+                    .map(|(_, n)| *n)
+                    .ok_or_else(|| {
+                        c.error(format!("{}: no counter {name} read before it", el.what))
+                    })?;
+                let n =
+                    usize::try_from(n).map_err(|_| c.error(format!("{}: count {n}", el.what)))?;
                 if c.u8()? == 0 {
                     return Ok(Value::Null);
                 }
                 self.basics(c, t - OFFSET_P, n, &el.name, &e.title)
             }
-            OBJECT | ANY | OBJECT_P_NOT_NULL | ANY_P_NOT_NULL => Ok(Value::Object(Box::new(self.class(c, &el.class)?))),
+            OBJECT | ANY | OBJECT_P_NOT_NULL | ANY_P_NOT_NULL => {
+                Ok(Value::Object(Box::new(self.class(c, &el.class)?)))
+            }
             OBJECT_POINTER | ANY_POINTER => self.pointer(c),
             TSTRING => Ok(Value::Str(c.string()?)),
             TOBJECT => Ok(Value::Object(Box::new(self.tobject(c)?))),
             TNAMED => Ok(Value::Object(Box::new(self.tnamed(c)?))),
-            _ if t == e.type_code && ((OFFSET_L + OBJECT..=OFFSET_L + TNAMED).contains(&t) || t == OFFSET_L + ANY_P_NOT_NULL || t == OFFSET_L + ANY_POINTER) => {
+            _ if t == e.type_code
+                && ((OFFSET_L + OBJECT..=OFFSET_L + TNAMED).contains(&t)
+                    || t == OFFSET_L + ANY_P_NOT_NULL
+                    || t == OFFSET_L + ANY_POINTER) =>
+            {
                 let n = length()?;
                 let mut out = Vec::new();
                 for _ in 0..n {
@@ -1441,7 +1689,14 @@ impl<'i> Reader<'i> {
     }
 
     /// `n` basic values of type `code`.
-    fn basics(&mut self, c: &mut Cursor, code: i32, n: usize, name: &str, title: &str) -> Result<Value> {
+    fn basics(
+        &mut self,
+        c: &mut Cursor,
+        code: i32,
+        n: usize,
+        name: &str,
+        title: &str,
+    ) -> Result<Value> {
         use types::*;
         let pack = match code {
             DOUBLE32 => Some(crate::float_pack::FloatPack::from_title(title, false)?),
@@ -1457,7 +1712,10 @@ impl<'i> Reader<'i> {
             _ => return Err(Error::Unsupported(format!("{name}: array of type {code}"))),
         };
         if n.checked_mul(width).is_none_or(|b| b > c.remaining()) {
-            return Err(c.error(format!("{name}: {n} values of {width} bytes, {} bytes remain", c.remaining())));
+            return Err(c.error(format!(
+                "{name}: {n} values of {width} bytes, {} bytes remain",
+                c.remaining()
+            )));
         }
         match code {
             DOUBLE => {
@@ -1466,21 +1724,30 @@ impl<'i> Reader<'i> {
             }
             FLOAT => {
                 self.charge_n(c, n, 8)?;
-                Ok(Value::Doubles(values(c, n, 4, name, |c| Ok(c.f32()? as f64))?))
+                Ok(Value::Doubles(values(c, n, 4, name, |c| {
+                    Ok(c.f32()? as f64)
+                })?))
             }
             DOUBLE32 => {
                 let p = pack.expect("Double32_t pack");
                 self.charge_n(c, n, 8)?;
-                Ok(Value::Doubles(values(c, n, width, name, |c| p.decode_f64(c.bytes(width)?))?))
+                Ok(Value::Doubles(values(c, n, width, name, |c| {
+                    p.decode_f64(c.bytes(width)?)
+                })?))
             }
             FLOAT16 => {
                 let p = pack.expect("Float16_t pack");
                 self.charge_n(c, n, 8)?;
-                Ok(Value::Doubles(values(c, n, width, name, |c| Ok(p.decode_f32(c.bytes(width)?)? as f64))?))
+                Ok(Value::Doubles(values(c, n, width, name, |c| {
+                    Ok(p.decode_f32(c.bytes(width)?)? as f64)
+                })?))
             }
             _ => {
                 self.charge_n(c, n, VALUE)?;
-                (0..n).map(|_| self.basic(c, code, name, title)).collect::<Result<Vec<_>>>().map(Value::Array)
+                (0..n)
+                    .map(|_| self.basic(c, code, name, title))
+                    .collect::<Result<Vec<_>>>()
+                    .map(Value::Array)
             }
         }
     }
@@ -1491,7 +1758,16 @@ impl<'i> Reader<'i> {
         let (stl_type, _) = el.e.stl.unwrap_or((0, 0));
         let t = match &el.ty {
             Some(t) => t,
-            None => return Err(parse_type(el.e.type_name.trim_end_matches('*')).err().unwrap_or_else(|| Error::Unsupported(format!("{}: container of type {}", el.what, el.e.type_name)))),
+            None => {
+                return Err(parse_type(el.e.type_name.trim_end_matches('*'))
+                    .err()
+                    .unwrap_or_else(|| {
+                        Error::Unsupported(format!(
+                            "{}: container of type {}",
+                            el.what, el.e.type_name
+                        ))
+                    }))
+            }
         };
         if stl_type == types::STL_STRING || *t == Type::StdString {
             let (_, end) = counted_version(c, &el.name)?;
@@ -1500,7 +1776,10 @@ impl<'i> Reader<'i> {
             return Ok(Value::Str(s));
         }
         let Type::Stl { kind, args } = t else {
-            return Err(Error::Unsupported(format!("{}: container of type {}", el.what, el.e.type_name)));
+            return Err(Error::Unsupported(format!(
+                "{}: container of type {}",
+                el.what, el.e.type_name
+            )));
         };
         self.container(c, *kind, args, &el.what)
     }
@@ -1511,10 +1790,18 @@ impl<'i> Reader<'i> {
         self.descend(c, true, |r, c| r.container_inner(c, kind, args, what))
     }
 
-    fn container_inner(&mut self, c: &mut Cursor, kind: i32, args: &[Type], what: &str) -> Result<Value> {
+    fn container_inner(
+        &mut self,
+        c: &mut Cursor,
+        kind: i32,
+        args: &[Type],
+        what: &str,
+    ) -> Result<Value> {
         let (version, end) = counted_version(c, what)?;
         let value = if version & STREAMED_MEMBER_WISE != 0 {
-            let class = value_class(kind, args).ok_or_else(|| Error::Unsupported(format!("{what}: member-wise container of {args:?}")))?;
+            let class = value_class(kind, args).ok_or_else(|| {
+                Error::Unsupported(format!("{what}: member-wise container of {args:?}"))
+            })?;
             let class = normalise(&class);
             // Match `TBufferFile::ReadVersion` / `ReadVersionForMemberWise`: optional 4-byte byte count
             // flagged by `kByteCountVMask` (0x4000), then signed 16-bit version, with a 4-byte checksum
@@ -1525,15 +1812,26 @@ impl<'i> Reader<'i> {
                 let low = c.u16()?;
                 let bcnt = (((raw_v & !BYTE_COUNT_VMASK) as u32) << 16) | (low as u32);
                 if c.pos().checked_add(bcnt as usize).is_none_or(|e| e > end) {
-                    return Err(c.error(format!("{what}: member-wise value-class byte count {bcnt} runs past container")));
+                    return Err(c.error(format!(
+                        "{what}: member-wise value-class byte count {bcnt} runs past container"
+                    )));
                 }
                 raw_v = c.u16()?;
             }
             let v = raw_v as i16 as i32;
             if v < 0 {
-                return Err(c.error(format!("{what}: negative member-wise value-class version {v}")));
+                return Err(c.error(format!(
+                    "{what}: negative member-wise value-class version {v}"
+                )));
             }
-            let checksum = if v == 0 && self.infos.nonzero.get(class.as_str()).copied().unwrap_or(true) {
+            let checksum = if v == 0
+                && self
+                    .infos
+                    .nonzero
+                    .get(class.as_str())
+                    .copied()
+                    .unwrap_or(true)
+            {
                 Some(c.u32()?)
             } else {
                 None
@@ -1554,8 +1852,12 @@ impl<'i> Reader<'i> {
                 Some(info) => info,
                 None => {
                     made = pair_info(kind, args).ok_or_else(|| match checksum {
-                        Some(sum) => Error::Unsupported(format!("{what}: no streamer info of {class} with checksum {sum:#x}")),
-                        None => Error::Unsupported(format!("{what}: no streamer info of {class} version {v}")),
+                        Some(sum) => Error::Unsupported(format!(
+                            "{what}: no streamer info of {class} with checksum {sum:#x}"
+                        )),
+                        None => Error::Unsupported(format!(
+                            "{what}: no streamer info of {class} version {v}"
+                        )),
                     })?;
                     &made
                 }
@@ -1564,10 +1866,15 @@ impl<'i> Reader<'i> {
             let stats = self.member_wise_plan(c, info, what, &mut visited)?;
             if stats.leaves == 0 {
                 // ROOT would make `n` objects without reading a byte.
-                return Err(Error::Unsupported(format!("{what}: member-wise container of {class}, which has no members")));
+                return Err(Error::Unsupported(format!(
+                    "{what}: member-wise container of {class}, which has no members"
+                )));
             }
             if n > c.remaining() {
-                return Err(c.error(format!("{what}: {n} elements, {} bytes remain", c.remaining())));
+                return Err(c.error(format!(
+                    "{what}: {n} elements, {} bytes remain",
+                    c.remaining()
+                )));
             }
             let per_item = stats
                 .objects_per_item
@@ -1575,10 +1882,17 @@ impl<'i> Reader<'i> {
                 .saturating_add(VALUE)
                 .saturating_add(stats.members_per_item.saturating_mul(MEMBER));
             self.charge_n(c, n, per_item)?;
-            let mut objects: Vec<Object> = (0..n).map(|_| Object::new(info.class.clone(), info.version)).collect();
+            let mut objects: Vec<Object> = (0..n)
+                .map(|_| Object::new(info.class.clone(), info.version))
+                .collect();
             let mut counters: Vec<Counters> = vec![Counters::new(); n];
             self.member_wise_elements(c, info, &mut objects, &mut counters, what)?;
-            Value::Array(objects.into_iter().map(|o| Value::Object(Box::new(o))).collect())
+            Value::Array(
+                objects
+                    .into_iter()
+                    .map(|o| Value::Object(Box::new(o)))
+                    .collect(),
+            )
         } else {
             self.elements_of(c, kind, args, what)?
         };
@@ -1592,7 +1906,9 @@ impl<'i> Reader<'i> {
         let version = el.e.base_version.unwrap_or(0);
         if let Some(&(_, from)) = CLASS_BUFFER_FROM.iter().find(|(name, _)| *name == class) {
             if version > 0 && version < from {
-                return Err(Error::Unsupported(format!("{class} version {version} (its layout before version {from} is not read)")));
+                return Err(Error::Unsupported(format!(
+                    "{class} version {version} (its layout before version {from} is not read)"
+                )));
             }
         }
         if let Some(info) = self.infos.at_version(class, version) {
@@ -1606,22 +1922,39 @@ impl<'i> Reader<'i> {
                 }
             }
         }
-        Err(Error::Unsupported(format!("{class} version {version}: no streamer info in the file")))
+        Err(Error::Unsupported(format!(
+            "{class} version {version}: no streamer info in the file"
+        )))
     }
 
     /// Validate a class's member-wise layout recursively across its base classes before allocating `n` objects,
     /// returning how many leaf fields, `Object` shells, and member slots each element will allocate.
-    fn member_wise_plan<'a>(&'a self, c: &Cursor, info: &'a Info, what: &str, visited: &mut Vec<(&'a str, i32)>) -> Result<MemberWiseStats> {
+    fn member_wise_plan<'a>(
+        &'a self,
+        c: &Cursor,
+        info: &'a Info,
+        what: &str,
+        visited: &mut Vec<(&'a str, i32)>,
+    ) -> Result<MemberWiseStats> {
         const MAX_BASE_DEPTH: usize = 128;
         let key = (info.class.as_str(), info.version);
         if visited.contains(&key) {
-            return Err(c.error(format!("{what}: cyclic base class hierarchy involving {}", info.class)));
+            return Err(c.error(format!(
+                "{what}: cyclic base class hierarchy involving {}",
+                info.class
+            )));
         }
         if visited.len() >= MAX_BASE_DEPTH {
-            return Err(c.error(format!("{what}: base classes nested more than {MAX_BASE_DEPTH} deep")));
+            return Err(c.error(format!(
+                "{what}: base classes nested more than {MAX_BASE_DEPTH} deep"
+            )));
         }
         visited.push(key);
-        let mut stats = MemberWiseStats { leaves: 0, objects_per_item: 1, members_per_item: 0 };
+        let mut stats = MemberWiseStats {
+            leaves: 0,
+            objects_per_item: 1,
+            members_per_item: 0,
+        };
         for el in &info.elements {
             if el.e.kind == ElementKind::Base {
                 match el.e.type_code {
@@ -1644,19 +1977,27 @@ impl<'i> Reader<'i> {
                             let base_info = self.base_info(el)?;
                             let sub = self.member_wise_plan(c, base_info, what, visited)?;
                             stats.leaves = stats.leaves.saturating_add(sub.leaves);
-                            stats.objects_per_item = stats.objects_per_item.saturating_add(sub.objects_per_item);
-                            stats.members_per_item = stats.members_per_item.saturating_add(sub.members_per_item);
+                            stats.objects_per_item =
+                                stats.objects_per_item.saturating_add(sub.objects_per_item);
+                            stats.members_per_item =
+                                stats.members_per_item.saturating_add(sub.members_per_item);
                         }
                     }
                     other => {
                         visited.pop();
-                        return Err(Error::Unsupported(format!("{}: base class {} of type {other}", info.class, el.name)));
+                        return Err(Error::Unsupported(format!(
+                            "{}: base class {} of type {other}",
+                            info.class, el.name
+                        )));
                     }
                 }
             } else {
                 if is_fixed_array(el.e.type_code) && el.e.array_length <= 0 {
                     visited.pop();
-                    return Err(Error::Unsupported(format!("{}: fixed array of length {}", el.what, el.e.array_length)));
+                    return Err(Error::Unsupported(format!(
+                        "{}: fixed array of length {}",
+                        el.what, el.e.array_length
+                    )));
                 }
                 stats.leaves += 1;
                 stats.members_per_item = stats.members_per_item.saturating_add(1);
@@ -1668,11 +2009,27 @@ impl<'i> Reader<'i> {
 
     /// Read member-wise elements of `info` into `objects` (and their per-element `counters`), recursively
     /// flattening `TStreamerBase` classes in the order ROOT streams them.
-    fn member_wise_elements(&mut self, c: &mut Cursor, info: &Info, objects: &mut [Object], counters: &mut [Counters], what: &str) -> Result<()> {
-        self.descend(c, true, |r, c| r.member_wise_elements_inner(c, info, objects, counters, what))
+    fn member_wise_elements(
+        &mut self,
+        c: &mut Cursor,
+        info: &Info,
+        objects: &mut [Object],
+        counters: &mut [Counters],
+        what: &str,
+    ) -> Result<()> {
+        self.descend(c, true, |r, c| {
+            r.member_wise_elements_inner(c, info, objects, counters, what)
+        })
     }
 
-    fn member_wise_elements_inner(&mut self, c: &mut Cursor, info: &Info, objects: &mut [Object], counters: &mut [Counters], what: &str) -> Result<()> {
+    fn member_wise_elements_inner(
+        &mut self,
+        c: &mut Cursor,
+        info: &Info,
+        objects: &mut [Object],
+        counters: &mut [Counters],
+        what: &str,
+    ) -> Result<()> {
         for el in &info.elements {
             if el.e.kind == ElementKind::Base {
                 match el.e.type_code {
@@ -1699,14 +2056,21 @@ impl<'i> Reader<'i> {
                             }
                         } else {
                             let base_info = self.base_info(el)?;
-                            let mut bases: Vec<Object> = (0..objects.len()).map(|_| Object::new(base_info.class.clone(), base_info.version)).collect();
+                            let mut bases: Vec<Object> = (0..objects.len())
+                                .map(|_| Object::new(base_info.class.clone(), base_info.version))
+                                .collect();
                             self.member_wise_elements(c, base_info, &mut bases, counters, what)?;
                             for (object, base) in objects.iter_mut().zip(bases) {
                                 object.bases.push(base);
                             }
                         }
                     }
-                    other => return Err(Error::Unsupported(format!("{}: base class {} of type {other}", info.class, el.name))),
+                    other => {
+                        return Err(Error::Unsupported(format!(
+                            "{}: base class {} of type {other}",
+                            info.class, el.name
+                        )))
+                    }
                 }
                 continue;
             }
@@ -1715,15 +2079,25 @@ impl<'i> Reader<'i> {
                 // every element, each without a header of its own.
                 let (v, member_end) = counted_version(c, &el.what)?;
                 if v & STREAMED_MEMBER_WISE != 0 {
-                    return Err(Error::Unsupported(format!("{what}: {} streamed member-wise inside a member-wise container", el.what)));
+                    return Err(Error::Unsupported(format!(
+                        "{what}: {} streamed member-wise inside a member-wise container",
+                        el.what
+                    )));
                 }
                 let string = el.e.stl.is_some_and(|(kind, _)| kind == types::STL_STRING);
                 for object in objects.iter_mut() {
                     let value = match &el.ty {
                         _ if string => Value::Str(c.string()?),
                         Some(Type::StdString) => Value::Str(c.string()?),
-                        Some(Type::Stl { kind, args }) => self.elements_of(c, *kind, args, &el.what)?,
-                        _ => return Err(Error::Unsupported(format!("{what}: {} of type {}", el.what, el.e.type_name))),
+                        Some(Type::Stl { kind, args }) => {
+                            self.elements_of(c, *kind, args, &el.what)?
+                        }
+                        _ => {
+                            return Err(Error::Unsupported(format!(
+                                "{what}: {} of type {}",
+                                el.what, el.e.type_name
+                            )))
+                        }
                     };
                     object.members.push((el.name.clone(), value));
                 }
@@ -1744,7 +2118,13 @@ impl<'i> Reader<'i> {
     }
 
     /// A container's size and its elements, object-wise, without a version header (as inside another container).
-    fn elements_of(&mut self, c: &mut Cursor, kind: i32, args: &[Type], what: &str) -> Result<Value> {
+    fn elements_of(
+        &mut self,
+        c: &mut Cursor,
+        kind: i32,
+        args: &[Type],
+        what: &str,
+    ) -> Result<Value> {
         let n = crate::streamed::count(c, what)?;
         if is_map(kind) {
             if n > c.remaining() / 2 {
@@ -1756,7 +2136,11 @@ impl<'i> Reader<'i> {
             for _ in 0..n {
                 let first = self.element(c, &args[0], what)?;
                 let second = self.element(c, &args[1], what)?;
-                out.push(Value::Object(Box::new(Object::new(class.clone(), 0).with("first", first).with("second", second))));
+                out.push(Value::Object(Box::new(
+                    Object::new(class.clone(), 0)
+                        .with("first", first)
+                        .with("second", second),
+                )));
             }
             return Ok(Value::Array(out));
         }
@@ -1766,10 +2150,16 @@ impl<'i> Reader<'i> {
             Type::Basic(code) => self.basics(c, *code, n, what, ""),
             t => {
                 if n > c.remaining() {
-                    return Err(c.error(format!("{what}: {n} elements, {} bytes remain", c.remaining())));
+                    return Err(c.error(format!(
+                        "{what}: {n} elements, {} bytes remain",
+                        c.remaining()
+                    )));
                 }
                 self.charge_n(c, n, VALUE)?;
-                (0..n).map(|_| self.element(c, t, what)).collect::<Result<Vec<_>>>().map(Value::Array)
+                (0..n)
+                    .map(|_| self.element(c, t, what))
+                    .collect::<Result<Vec<_>>>()
+                    .map(Value::Array)
             }
         }
     }
@@ -1782,7 +2172,9 @@ impl<'i> Reader<'i> {
             Type::StdString | Type::TString => Ok(Value::Str(c.string()?)),
             Type::Pointer(_) => self.pointer(c),
             Type::Class(class) => Ok(Value::Object(Box::new(self.class(c, class)?))),
-            Type::Stl { kind, args } => self.descend(c, true, |r, c| r.elements_of(c, *kind, args, what)),
+            Type::Stl { kind, args } => {
+                self.descend(c, true, |r, c| r.elements_of(c, *kind, args, what))
+            }
         }
     }
 
@@ -1791,17 +2183,33 @@ impl<'i> Reader<'i> {
     fn stream_loop(&mut self, c: &mut Cursor, el: &Element, counters: &Counters) -> Result<Value> {
         let what = &el.what;
         let (version, end) = counted_version(c, what)?;
-        let name = el.e.counter.as_ref().map(|k| k.name.as_str()).unwrap_or_default();
-        let n = counters.iter().rev().find(|(k, _)| k == name).map(|(_, n)| *n).ok_or_else(|| c.error(format!("{what}: no counter {name} read before it")))?;
+        let name =
+            el.e.counter
+                .as_ref()
+                .map(|k| k.name.as_str())
+                .unwrap_or_default();
+        let n = counters
+            .iter()
+            .rev()
+            .find(|(k, _)| k == name)
+            .map(|(_, n)| *n)
+            .ok_or_else(|| c.error(format!("{what}: no counter {name} read before it")))?;
         let n = usize::try_from(n).map_err(|_| c.error(format!("{what}: count {n}")))?;
         if n > c.remaining() {
-            return Err(c.error(format!("{what}: {n} objects, {} bytes remain", c.remaining())));
+            return Err(c.error(format!(
+                "{what}: {n} objects, {} bytes remain",
+                c.remaining()
+            )));
         }
         self.charge_n(c, n, VALUE)?;
         let pointers = el.e.type_name.contains("**");
         let mut out = Vec::with_capacity(n);
         for _ in 0..n {
-            out.push(if pointers { self.pointer(c)? } else { Value::Object(Box::new(self.class(c, &el.class)?)) });
+            out.push(if pointers {
+                self.pointer(c)?
+            } else {
+                Value::Object(Box::new(self.class(c, &el.class)?))
+            });
         }
         exact(c, end, what, version)?;
         Ok(Value::Array(out))
@@ -1810,7 +2218,9 @@ impl<'i> Reader<'i> {
     /// `TObject::Streamer`: version, `fUniqueID`, `fBits` and the process ID of a referenced object.
     pub fn tobject(&mut self, c: &mut Cursor) -> Result<Object> {
         let (unique_id, bits) = tobject(c)?;
-        Ok(Object::new("TObject", 1).with("fUniqueID", Value::UInt(unique_id as u64)).with("fBits", Value::UInt(bits as u64)))
+        Ok(Object::new("TObject", 1)
+            .with("fUniqueID", Value::UInt(unique_id as u64))
+            .with("fBits", Value::UInt(bits as u64)))
     }
 
     /// `TNamed::Streamer`: a version header (version 1), its `TObject`, `fName` and `fTitle`.
@@ -1821,7 +2231,9 @@ impl<'i> Reader<'i> {
         }
         let mut object = Object::new("TNamed", 1);
         object.bases.push(self.tobject(c)?);
-        let object = object.with("fName", Value::Str(c.string()?)).with("fTitle", Value::Str(c.string()?));
+        let object = object
+            .with("fName", Value::Str(c.string()?))
+            .with("fTitle", Value::Str(c.string()?));
         exact(c, end, "TNamed", version)?;
         Ok(object)
     }
@@ -1851,10 +2263,17 @@ impl<'i> Reader<'i> {
         if version > 2 {
             object.bases.push(self.tobject(c)?);
         }
-        let name = if version > 1 { c.string()? } else { String::new() };
+        let name = if version > 1 {
+            c.string()?
+        } else {
+            String::new()
+        };
         let n = crate::streamed::count(c, class)?;
         if n > c.remaining() {
-            return Err(c.error(format!("{class} of {n} objects, {} bytes remain", c.remaining())));
+            return Err(c.error(format!(
+                "{class} of {n} objects, {} bytes remain",
+                c.remaining()
+            )));
         }
         self.charge_n(c, n, 2 * VALUE)?;
         let mut objects = Vec::with_capacity(n);
@@ -1866,11 +2285,16 @@ impl<'i> Reader<'i> {
                 if len == 255 && version > 4 {
                     len = c.u32()? as usize;
                 }
-                options.push(Value::Str(String::from_utf8_lossy(c.bytes(len)?).into_owned()));
+                options.push(Value::Str(
+                    String::from_utf8_lossy(c.bytes(len)?).into_owned(),
+                ));
             }
         }
         exact(c, end, class, version)?;
-        Ok(object.with("fName", Value::Str(name)).with("objects", Value::Array(objects)).with("options", Value::Array(options)))
+        Ok(object
+            .with("fName", Value::Str(name))
+            .with("objects", Value::Array(objects))
+            .with("options", Value::Array(options)))
     }
 
     /// `TObjArray::Streamer` (version 1 to 3): its `TObject` (from version 3), `fName` (from 2), the size,
@@ -1884,16 +2308,28 @@ impl<'i> Reader<'i> {
         if version > 2 {
             object.bases.push(self.tobject(c)?);
         }
-        let name = if version > 1 { c.string()? } else { String::new() };
+        let name = if version > 1 {
+            c.string()?
+        } else {
+            String::new()
+        };
         let n = crate::streamed::count(c, "TObjArray")?;
         let lower_bound = c.i32()?;
         if n > c.remaining() {
-            return Err(c.error(format!("TObjArray of {n} objects, {} bytes remain", c.remaining())));
+            return Err(c.error(format!(
+                "TObjArray of {n} objects, {} bytes remain",
+                c.remaining()
+            )));
         }
         self.charge_n(c, n, VALUE)?;
-        let objects = (0..n).map(|_| self.pointer(c)).collect::<Result<Vec<_>>>()?;
+        let objects = (0..n)
+            .map(|_| self.pointer(c))
+            .collect::<Result<Vec<_>>>()?;
         exact(c, end, "TObjArray", version)?;
-        Ok(object.with("fName", Value::Str(name)).with("fLowerBound", Value::Int(lower_bound as i64)).with("objects", Value::Array(objects)))
+        Ok(object
+            .with("fName", Value::Str(name))
+            .with("fLowerBound", Value::Int(lower_bound as i64))
+            .with("objects", Value::Array(objects)))
     }
 
     /// `TMap::Streamer` (version 1 to 3): its `TObject` (from version 3), `fName` (from 2), the size,
@@ -1907,10 +2343,17 @@ impl<'i> Reader<'i> {
         if version > 2 {
             object.bases.push(self.tobject(c)?);
         }
-        let name = if version > 1 { c.string()? } else { String::new() };
+        let name = if version > 1 {
+            c.string()?
+        } else {
+            String::new()
+        };
         let n = crate::streamed::count(c, "TMap")?;
         if n > c.remaining() / 8 {
-            return Err(c.error(format!("TMap of {n} entries, {} bytes remain", c.remaining())));
+            return Err(c.error(format!(
+                "TMap of {n} entries, {} bytes remain",
+                c.remaining()
+            )));
         }
         self.charge_n(c, n, 2 * VALUE)?;
         let mut keys = Vec::with_capacity(n);
@@ -1920,7 +2363,10 @@ impl<'i> Reader<'i> {
             vals.push(self.pointer(c)?);
         }
         exact(c, end, "TMap", version)?;
-        Ok(object.with("fName", Value::Str(name)).with("keys", Value::Array(keys)).with("values", Value::Array(vals)))
+        Ok(object
+            .with("fName", Value::Str(name))
+            .with("keys", Value::Array(keys))
+            .with("values", Value::Array(vals)))
     }
 
     /// `TPair`: `TObject`, `fKey` (object pointer), `fValue` (object pointer).
@@ -1944,7 +2390,10 @@ impl<'i> Reader<'i> {
         let size = c.i32()?;
         let tally = crate::streamed::count(c, "TExMap")?;
         if tally > c.remaining() / 28 {
-            return Err(c.error(format!("TExMap of {tally} entries, {} bytes remain", c.remaining())));
+            return Err(c.error(format!(
+                "TExMap of {tally} entries, {} bytes remain",
+                c.remaining()
+            )));
         }
         self.charge_n(c, tally, 2 * VALUE)?;
         let mut keys = Vec::with_capacity(tally);
@@ -1977,7 +2426,10 @@ impl<'i> Reader<'i> {
         let lower_bound = c.i32()?;
         let pid = c.u16()?;
         if n > c.remaining() / 4 {
-            return Err(c.error(format!("TRefArray of {n} objects, {} bytes remain", c.remaining())));
+            return Err(c.error(format!(
+                "TRefArray of {n} objects, {} bytes remain",
+                c.remaining()
+            )));
         }
         self.charge_n(c, n, VALUE)?;
         let uids = values(c, n, 4, "TRefArray", |c| Ok(Value::UInt(c.u32()? as u64)))?;
@@ -1998,7 +2450,11 @@ impl<'i> Reader<'i> {
         const HAS_UUID: u64 = 1 << 5;
         let has_uuid = matches!(base.get("fBits"), Some(Value::UInt(bits)) if bits & HAS_UUID != 0);
         object.bases.push(base);
-        Ok(if has_uuid { object.with("uuid", Value::Str(c.string()?)) } else { object.with("pid", Value::UInt(c.u16()? as u64)) })
+        Ok(if has_uuid {
+            object.with("uuid", Value::Str(c.string()?))
+        } else {
+            object.with("pid", Value::UInt(c.u16()? as u64))
+        })
     }
 
     /// `TArrayC` ... `TArrayD` as their `Streamer` writes them: `fN`, then `fN` values, no version header. Member
@@ -2006,24 +2462,37 @@ impl<'i> Reader<'i> {
     fn tarray(&mut self, c: &mut Cursor, class: &str) -> Result<Object> {
         let n = crate::streamed::count(c, class)?;
         if n > c.remaining() {
-            return Err(c.error(format!("{class} of {n} values, {} bytes remain", c.remaining())));
+            return Err(c.error(format!(
+                "{class} of {n} values, {} bytes remain",
+                c.remaining()
+            )));
         }
         self.charge_n(c, n, VALUE)?;
         let array = match class {
             "TArrayD" => Value::Doubles(values(c, n, 8, class, |c| c.f64())?),
             "TArrayF" => Value::Doubles(values(c, n, 4, class, |c| Ok(c.f32()? as f64))?),
-            "TArrayC" => Value::Array(values(c, n, 1, class, |c| Ok(Value::Int(c.u8()? as i8 as i64)))?),
+            "TArrayC" => Value::Array(values(c, n, 1, class, |c| {
+                Ok(Value::Int(c.u8()? as i8 as i64))
+            })?),
             "TArrayS" => Value::Array(values(c, n, 2, class, |c| Ok(Value::Int(c.i16()? as i64)))?),
             "TArrayI" => Value::Array(values(c, n, 4, class, |c| Ok(Value::Int(c.i32()? as i64)))?),
             _ => Value::Array(values(c, n, 8, class, |c| Ok(Value::Int(c.i64()?)))?),
         };
-        Ok(Object::new(class, 1).with("fN", Value::Int(n as i64)).with("fArray", array))
+        Ok(Object::new(class, 1)
+            .with("fN", Value::Int(n as i64))
+            .with("fArray", array))
     }
 
     /// `TMatrixTSym<double>::Streamer` / `TMatrixTSym<float>::Streamer`: a `TMatrixTBase<T>` record (its version
     /// header and members), then, after that record's byte count, the upper triangle row by row (`fNcols - i`
     /// values of row `i`). Member `fElements` holds the whole matrix, row by row, widened to `f64`.
-    fn matrix_sym(&mut self, c: &mut Cursor, class: &str, base_class: &str, is_float: bool) -> Result<Object> {
+    fn matrix_sym(
+        &mut self,
+        c: &mut Cursor,
+        class: &str,
+        base_class: &str,
+        is_float: bool,
+    ) -> Result<Object> {
         let base = self.class_buffer(c, base_class)?;
         let int = |name: &str| match base.get(name) {
             Some(Value::Int(n)) => usize::try_from(*n).ok(),
@@ -2034,17 +2503,29 @@ impl<'i> Reader<'i> {
             return Err(c.error(format!("{class} without a size")));
         };
         let Some(nelems) = rows.checked_mul(cols) else {
-            return Err(c.error(format!("{class} of {rows} x {cols} overflows element count")));
+            return Err(c.error(format!(
+                "{class} of {rows} x {cols} overflows element count"
+            )));
         };
         if rows != cols || int("fNelems") != Some(nelems) {
-            return Err(c.error(format!("{class} of {rows} x {cols} with {:?} elements", int("fNelems"))));
+            return Err(c.error(format!(
+                "{class} of {rows} x {cols} with {:?} elements",
+                int("fNelems")
+            )));
         }
-        let Some(triangle) = rows.checked_add(1).and_then(|r| rows.checked_mul(r)).map(|p| p / 2) else {
+        let Some(triangle) = rows
+            .checked_add(1)
+            .and_then(|r| rows.checked_mul(r))
+            .map(|p| p / 2)
+        else {
             return Err(c.error(format!("{class} of {rows} rows overflows triangle count")));
         };
         let width = if is_float { 4 } else { 8 };
         if triangle > c.remaining() / width {
-            return Err(c.error(format!("{class} of {rows} rows, {} bytes remain", c.remaining())));
+            return Err(c.error(format!(
+                "{class} of {rows} rows, {} bytes remain",
+                c.remaining()
+            )));
         }
         self.charge_n(c, nelems, 8)?;
         let mut elements = vec![0.0; nelems];
@@ -2105,25 +2586,52 @@ fn pair_info(kind: i32, args: &[Type]) -> Option<Info> {
     let args = if is_map(kind) {
         args.to_vec()
     } else {
-        let Some(Type::Class(c)) = args.first() else { return None };
+        let Some(Type::Class(c)) = args.first() else {
+            return None;
+        };
         let (_, inner) = template_args(c)?;
-        inner.into_iter().map(parse_normalised).collect::<Result<Vec<_>>>().ok()?
+        inner
+            .into_iter()
+            .map(parse_normalised)
+            .collect::<Result<Vec<_>>>()
+            .ok()?
     };
     let element = |name: &str, t: &Type| -> Option<StreamerElement> {
         let (kind, type_code, stl) = match t {
             Type::Basic(code) => (ElementKind::BasicType, *code, None),
-            Type::StdString => (ElementKind::StlString, types::STL, Some((types::STL_STRING, types::STL_STRING))),
+            Type::StdString => (
+                ElementKind::StlString,
+                types::STL,
+                Some((types::STL_STRING, types::STL_STRING)),
+            ),
             Type::TString => (ElementKind::String, types::TSTRING, None),
             _ => return None,
         };
         Some(StreamerElement {
-            kind, name: name.into(), title: String::new(), type_code, type_name: String::new(), size: 0, array_length: 0, array_dim: 0,
-            max_index: [0; 5], counter: None, base_version: None, stl,
+            kind,
+            name: name.into(),
+            title: String::new(),
+            type_code,
+            type_name: String::new(),
+            size: 0,
+            array_length: 0,
+            array_dim: 0,
+            max_index: [0; 5],
+            counter: None,
+            base_version: None,
+            stl,
         })
     };
-    let [first, second] = args.as_slice() else { return None };
+    let [first, second] = args.as_slice() else {
+        return None;
+    };
     let elements = vec![element("first", first)?, element("second", second)?];
-    Some(Info::new(StreamerInfo { class: value_class(stl::MAP, &args)?, version: 1, checksum: 0, elements }))
+    Some(Info::new(StreamerInfo {
+        class: value_class(stl::MAP, &args)?,
+        version: 1,
+        checksum: 0,
+        elements,
+    }))
 }
 
 /// Whether a type code is a fixed-length array (`kOffsetL` plus a basic or object type).
@@ -2134,7 +2642,10 @@ fn is_fixed_array(t: i32) -> bool {
 /// Whether `type_code` is a scalar integer basic type that ROOT may use as a counted-array counter.
 fn is_integer_counter(type_code: i32) -> bool {
     use types::*;
-    matches!(type_code, CHAR | SHORT | INT | LONG | COUNTER | UCHAR | USHORT | UINT | ULONG | LONG64 | ULONG64)
+    matches!(
+        type_code,
+        CHAR | SHORT | INT | LONG | COUNTER | UCHAR | USHORT | UINT | ULONG | LONG64 | ULONG64
+    )
 }
 
 /// Extract an integer counter value from `Value::Int` or `Value::UInt`.
@@ -2177,22 +2688,66 @@ mod tests {
 
     #[test]
     fn type_names_are_parsed() {
-        assert_eq!(normalise("std::vector<std::pair<std::string, int> >"), "vector<pair<string,int>>");
-        assert_eq!(normalise("map<string,vector<int> >*"), "map<string,vector<int>>*");
+        assert_eq!(
+            normalise("std::vector<std::pair<std::string, int> >"),
+            "vector<pair<string,int>>"
+        );
+        assert_eq!(
+            normalise("map<string,vector<int> >*"),
+            "map<string,vector<int>>*"
+        );
         assert_eq!(normalise("unsigned  long long"), "unsigned long long");
         assert_eq!(normalise("const TNamed *"), "TNamed*");
-        assert_eq!(parse_type("vector<unsigned int>").unwrap(), Type::Stl { kind: stl::VECTOR, args: vec![Type::Basic(types::UINT)] });
+        assert_eq!(
+            parse_type("vector<unsigned int>").unwrap(),
+            Type::Stl {
+                kind: stl::VECTOR,
+                args: vec![Type::Basic(types::UINT)]
+            }
+        );
         let map = parse_type("map<TString,RooExpensiveObjectCache::ExpensiveObject*>").unwrap();
-        assert_eq!(map, Type::Stl { kind: stl::MAP, args: vec![Type::TString, Type::Pointer("RooExpensiveObjectCache::ExpensiveObject".into())] });
-        let Type::Stl { kind, args } = parse_type("map<string, vector<int> >").unwrap() else { panic!() };
-        assert_eq!(value_class(kind, &args).unwrap(), "pair<string,vector<int>>");
-        assert_eq!(parse_type("vector<RooAbsArg*>").unwrap(), Type::Stl { kind: stl::VECTOR, args: vec![Type::Pointer("RooAbsArg".into())] });
-        assert!(matches!(parse_type("vector<int*>"), Err(Error::Unsupported(_))));
+        assert_eq!(
+            map,
+            Type::Stl {
+                kind: stl::MAP,
+                args: vec![
+                    Type::TString,
+                    Type::Pointer("RooExpensiveObjectCache::ExpensiveObject".into())
+                ]
+            }
+        );
+        let Type::Stl { kind, args } = parse_type("map<string, vector<int> >").unwrap() else {
+            panic!()
+        };
+        assert_eq!(
+            value_class(kind, &args).unwrap(),
+            "pair<string,vector<int>>"
+        );
+        assert_eq!(
+            parse_type("vector<RooAbsArg*>").unwrap(),
+            Type::Stl {
+                kind: stl::VECTOR,
+                args: vec![Type::Pointer("RooAbsArg".into())]
+            }
+        );
+        assert!(matches!(
+            parse_type("vector<int*>"),
+            Err(Error::Unsupported(_))
+        ));
         assert!(matches!(parse_type("bitset<8>").unwrap(), Type::Class(_)));
-        assert!(matches!(parse_type(&format!("vector<{}>", "vector<".repeat(600))), Err(Error::Unsupported(_))));
+        assert!(matches!(
+            parse_type(&format!("vector<{}>", "vector<".repeat(600))),
+            Err(Error::Unsupported(_))
+        ));
     }
 
-    fn mk_el(kind: ElementKind, name: &str, title: &str, type_code: i32, type_name: &str) -> StreamerElement {
+    fn mk_el(
+        kind: ElementKind,
+        name: &str,
+        title: &str,
+        type_code: i32,
+        type_name: &str,
+    ) -> StreamerElement {
         StreamerElement {
             kind,
             name: name.into(),
@@ -2210,7 +2765,9 @@ mod tests {
     }
 
     fn mk_rec(version: u16, body: &[u8]) -> Vec<u8> {
-        let mut out = (0x4000_0000u32 | (body.len() as u32 + 2)).to_be_bytes().to_vec();
+        let mut out = (0x4000_0000u32 | (body.len() as u32 + 2))
+            .to_be_bytes()
+            .to_vec();
         out.extend(version.to_be_bytes());
         out.extend(body);
         out
@@ -2249,7 +2806,13 @@ mod tests {
         base_el.base_version = Some(2);
         let mut mid_base_el = mk_el(ElementKind::Base, "MidBase", "", types::BASE, "BASE");
         mid_base_el.base_version = Some(1);
-        let mut stl_el = mk_el(ElementKind::Stl, "tracks", "", types::STL, "std::vector<Track>");
+        let mut stl_el = mk_el(
+            ElementKind::Stl,
+            "tracks",
+            "",
+            types::STL,
+            "std::vector<Track>",
+        );
         stl_el.stl = Some((stl::VECTOR, 61));
 
         let infos = vec![
@@ -2258,13 +2821,25 @@ mod tests {
                 class: "GrandBase".into(),
                 version: 1,
                 checksum: 111,
-                elements: vec![mk_el(ElementKind::BasicType, "fBaseD32", "[-1, 1, 8]", types::DOUBLE32, "Double32_t")],
+                elements: vec![mk_el(
+                    ElementKind::BasicType,
+                    "fBaseD32",
+                    "[-1, 1, 8]",
+                    types::DOUBLE32,
+                    "Double32_t",
+                )],
             },
             StreamerInfo {
                 class: "GrandBase".into(),
                 version: 2,
                 checksum: 222,
-                elements: vec![mk_el(ElementKind::BasicType, "fBaseD32", "[-10, 10, 12]", types::DOUBLE32, "Double32_t")],
+                elements: vec![mk_el(
+                    ElementKind::BasicType,
+                    "fBaseD32",
+                    "[-10, 10, 12]",
+                    types::DOUBLE32,
+                    "Double32_t",
+                )],
             },
             StreamerInfo {
                 class: "MidBase".into(),
@@ -2279,22 +2854,46 @@ mod tests {
                 class: "Other".into(),
                 version: 1,
                 checksum: 444,
-                elements: vec![mk_el(ElementKind::BasicType, "fDup", "[-99, 99, 10]", types::DOUBLE32, "Double32_t")],
+                elements: vec![mk_el(
+                    ElementKind::BasicType,
+                    "fDup",
+                    "[-99, 99, 10]",
+                    types::DOUBLE32,
+                    "Double32_t",
+                )],
             },
             StreamerInfo {
                 class: "Inner".into(),
                 version: 1,
                 checksum: 555,
                 elements: vec![
-                    mk_el(ElementKind::BasicType, "fDup", "[-5, 5, 16]", types::DOUBLE32, "Double32_t"),
-                    mk_el(ElementKind::StlString, "fLabel", "a label", types::STL, "std::string"),
+                    mk_el(
+                        ElementKind::BasicType,
+                        "fDup",
+                        "[-5, 5, 16]",
+                        types::DOUBLE32,
+                        "Double32_t",
+                    ),
+                    mk_el(
+                        ElementKind::StlString,
+                        "fLabel",
+                        "a label",
+                        types::STL,
+                        "std::string",
+                    ),
                 ],
             },
             StreamerInfo {
                 class: "Track".into(),
                 version: 1,
                 checksum: 666,
-                elements: vec![mk_el(ElementKind::BasicType, "fPt", "[0, 1000, 14]", types::DOUBLE32, "Double32_t")],
+                elements: vec![mk_el(
+                    ElementKind::BasicType,
+                    "fPt",
+                    "[0, 1000, 14]",
+                    types::DOUBLE32,
+                    "Double32_t",
+                )],
             },
             StreamerInfo {
                 class: "Outer".into(),
@@ -2329,22 +2928,52 @@ mod tests {
         let table = StreamerTable::new(&infos);
 
         // Deterministic highest version when version/checksum omitted; explicit version respected.
-        assert_eq!(table.member_title("GrandBase", None, None, "fBaseD32"), Some("[-10, 10, 12]"));
-        assert_eq!(table.member_title("GrandBase", Some(1), None, "fBaseD32"), Some("[-1, 1, 8]"));
-        assert_eq!(table.member_title("GrandBase", None, Some(111), "fBaseD32"), Some("[-1, 1, 8]"));
+        assert_eq!(
+            table.member_title("GrandBase", None, None, "fBaseD32"),
+            Some("[-10, 10, 12]")
+        );
+        assert_eq!(
+            table.member_title("GrandBase", Some(1), None, "fBaseD32"),
+            Some("[-1, 1, 8]")
+        );
+        assert_eq!(
+            table.member_title("GrandBase", None, Some(111), "fBaseD32"),
+            Some("[-1, 1, 8]")
+        );
 
         // Inherited across 2 base levels (with or without branch/base prefixes).
-        assert_eq!(table.member_title("Outer", None, None, "fBaseD32"), Some("[-10, 10, 12]"));
-        assert_eq!(table.member_title("Outer", None, None, "evt.fBaseD32"), Some("[-10, 10, 12]"));
-        assert_eq!(table.member_title("Outer", None, None, "evt.MidBase.GrandBase.fBaseD32"), Some("[-10, 10, 12]"));
+        assert_eq!(
+            table.member_title("Outer", None, None, "fBaseD32"),
+            Some("[-10, 10, 12]")
+        );
+        assert_eq!(
+            table.member_title("Outer", None, None, "evt.fBaseD32"),
+            Some("[-10, 10, 12]")
+        );
+        assert_eq!(
+            table.member_title("Outer", None, None, "evt.MidBase.GrandBase.fBaseD32"),
+            Some("[-10, 10, 12]")
+        );
 
         // Dotted embedded struct path disambiguates `Outer::fInner.fDup` from `MidBase::fOther.fDup`.
-        assert_eq!(table.member_title("Outer", None, None, "evt.fInner.fDup"), Some("[-5, 5, 16]"));
-        assert_eq!(table.member_title("Outer", None, None, "fOther.fDup"), Some("[-99, 99, 10]"));
+        assert_eq!(
+            table.member_title("Outer", None, None, "evt.fInner.fDup"),
+            Some("[-5, 5, 16]")
+        );
+        assert_eq!(
+            table.member_title("Outer", None, None, "fOther.fDup"),
+            Some("[-99, 99, 10]")
+        );
 
         // STL container member and top-level STL class element lookup.
-        assert_eq!(table.member_title("Outer", None, None, "evt.tracks.fPt"), Some("[0, 1000, 14]"));
-        assert_eq!(table.member_title("std::vector<Track>", None, None, "tracks.fPt"), Some("[0, 1000, 14]"));
+        assert_eq!(
+            table.member_title("Outer", None, None, "evt.tracks.fPt"),
+            Some("[0, 1000, 14]")
+        );
+        assert_eq!(
+            table.member_title("std::vector<Track>", None, None, "tracks.fPt"),
+            Some("[0, 1000, 14]")
+        );
 
         // `member_element` exposes the full `StreamerElement` (e.g. `ElementKind::StlString`).
         let label = table.member_element("Outer", "evt.fInner.fLabel").unwrap();
@@ -2353,7 +2982,10 @@ mod tests {
 
         // Cycles terminate cleanly with `None`.
         assert_eq!(table.member_title("CycleA", None, None, "missing"), None);
-        assert_eq!(table.member_title("CycleA", None, None, "self_b.self_a.missing"), None);
+        assert_eq!(
+            table.member_title("CycleA", None, None, "self_b.self_a.missing"),
+            None
+        );
     }
 
     #[test]
@@ -2363,22 +2995,64 @@ mod tests {
         // 1. Direct UShort_t counter + inherited UInt_t counter from Base!
         let mut base_ref = mk_el(ElementKind::Base, "CounterBase", "", types::BASE, "BASE");
         base_ref.base_version = Some(1);
-        let mut arr_from_ushort = mk_el(ElementKind::BasicPointer, "fVals", "[fN]", types::OFFSET_P + types::DOUBLE, "double*");
-        arr_from_ushort.counter = Some(Counter { name: "fN".into(), class: "Holder".into(), version: 1 });
-        let mut arr_from_base_uint = mk_el(ElementKind::BasicPointer, "fBaseVals", "[fBaseN]", types::OFFSET_P + types::INT, "int*");
-        arr_from_base_uint.counter = Some(Counter { name: "fBaseN".into(), class: "CounterBase".into(), version: 1 });
+        let mut arr_from_ushort = mk_el(
+            ElementKind::BasicPointer,
+            "fVals",
+            "[fN]",
+            types::OFFSET_P + types::DOUBLE,
+            "double*",
+        );
+        arr_from_ushort.counter = Some(Counter {
+            name: "fN".into(),
+            class: "Holder".into(),
+            version: 1,
+        });
+        let mut arr_from_base_uint = mk_el(
+            ElementKind::BasicPointer,
+            "fBaseVals",
+            "[fBaseN]",
+            types::OFFSET_P + types::INT,
+            "int*",
+        );
+        arr_from_base_uint.counter = Some(Counter {
+            name: "fBaseN".into(),
+            class: "CounterBase".into(),
+            version: 1,
+        });
 
-        let mut vec_el = mk_el(ElementKind::Stl, "fItems", "", types::STL, "std::vector<SmallItem>");
+        let mut vec_el = mk_el(
+            ElementKind::Stl,
+            "fItems",
+            "",
+            types::STL,
+            "std::vector<SmallItem>",
+        );
         vec_el.stl = Some((stl::VECTOR, 61));
-        let mut mw_arr = mk_el(ElementKind::BasicPointer, "fData", "[fCnt]", types::OFFSET_P + types::FLOAT, "float*");
-        mw_arr.counter = Some(Counter { name: "fCnt".into(), class: "SmallItem".into(), version: 1 });
+        let mut mw_arr = mk_el(
+            ElementKind::BasicPointer,
+            "fData",
+            "[fCnt]",
+            types::OFFSET_P + types::FLOAT,
+            "float*",
+        );
+        mw_arr.counter = Some(Counter {
+            name: "fCnt".into(),
+            class: "SmallItem".into(),
+            version: 1,
+        });
 
         let infos = vec![
             StreamerInfo {
                 class: "CounterBase".into(),
                 version: 1,
                 checksum: 0,
-                elements: vec![mk_el(ElementKind::BasicType, "fBaseN", "", types::UINT, "UInt_t")],
+                elements: vec![mk_el(
+                    ElementKind::BasicType,
+                    "fBaseN",
+                    "",
+                    types::UINT,
+                    "UInt_t",
+                )],
             },
             StreamerInfo {
                 class: "Holder".into(),
@@ -2424,8 +3098,14 @@ mod tests {
         let parsed = parse_object_exact(&table, "Holder", &rec, 0).unwrap();
         assert_eq!(parsed.root().get_u64("fN"), Some(3));
         assert_eq!(parsed.root().get_u64("fBaseN"), Some(2));
-        assert_eq!(parsed.root().get_doubles("fVals"), Some(&[1.5, 2.5, 3.5][..]));
-        assert_eq!(parsed.root().get_array("fBaseVals"), Some(&[Value::Int(10), Value::Int(20)][..]));
+        assert_eq!(
+            parsed.root().get_doubles("fVals"),
+            Some(&[1.5, 2.5, 3.5][..])
+        );
+        assert_eq!(
+            parsed.root().get_array("fBaseVals"),
+            Some(&[Value::Int(10), Value::Int(20)][..])
+        );
 
         // 2. Member-wise STL container with UChar_t counter AND optional kByteCountVMask (0x4000) 4-byte byte count prefix!
         let mut mw_payload = Vec::new();
@@ -2437,15 +3117,23 @@ mod tests {
         mw_payload.push(1u8); // item 1 fData non-null
         mw_payload.extend(1.0f32.to_be_bytes());
         mw_payload.extend(2.0f32.to_be_bytes());
-        let mut mw_body = (0x4000_0000u32 | (mw_payload.len() as u32 + 2)).to_be_bytes().to_vec(); // kByteCountVMask prefix
+        let mut mw_body = (0x4000_0000u32 | (mw_payload.len() as u32 + 2))
+            .to_be_bytes()
+            .to_vec(); // kByteCountVMask prefix
         mw_body.extend(2u16.to_be_bytes()); // SmallItem version 2
         mw_body.extend(&mw_payload);
         let vec_holder_rec = mk_rec(1, &mk_rec(0x4000 | 9, &mw_body));
         let parsed_mw = parse_object_exact(&table, "VecHolder", &vec_holder_rec, 0).unwrap();
         let items = parsed_mw.root().get_array("fItems").unwrap();
         assert_eq!(items.len(), 2);
-        assert_eq!(items[0].as_object().unwrap().get_doubles("fData"), Some(&[4.25][..]));
-        assert_eq!(items[1].as_object().unwrap().get_doubles("fData"), Some(&[1.0, 2.0][..]));
+        assert_eq!(
+            items[0].as_object().unwrap().get_doubles("fData"),
+            Some(&[4.25][..])
+        );
+        assert_eq!(
+            items[1].as_object().unwrap().get_doubles("fData"),
+            Some(&[1.0, 2.0][..])
+        );
 
         // 3. Negative member-wise version (e.g. 0x8001 = -32767) must be rejected instead of reading 4 bytes as checksum.
         let mut neg_body = (-1i16).to_be_bytes().to_vec();
@@ -2453,7 +3141,9 @@ mod tests {
         neg_body.extend(0i32.to_be_bytes()); // n = 0
         let neg_rec = mk_rec(1, &mk_rec(0x4000 | 9, &neg_body));
         match parse_object_exact(&table, "VecHolder", &neg_rec, 0) {
-            Err(Error::Format { message, .. }) => assert!(message.contains("negative member-wise"), "{message}"),
+            Err(Error::Format { message, .. }) => {
+                assert!(message.contains("negative member-wise"), "{message}")
+            }
             other => panic!("expected negative version error, got {other:?}"),
         }
     }

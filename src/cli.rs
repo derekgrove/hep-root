@@ -91,7 +91,11 @@ pub fn run(args: &[String], out: &mut impl Write, err: &mut impl Write) -> u8 {
             let _ = out.flush();
             let _ = writeln!(err, "error: {msg}");
             let _ = err.flush();
-            if diff_exit_mode { 2 } else { 1 }
+            if diff_exit_mode {
+                2
+            } else {
+                1
+            }
         }
     }
 }
@@ -815,10 +819,8 @@ fn cmd_ls(args: &[String], out: &mut impl Write) -> CliResult<u8> {
         rows: &mut Vec<LsRow>,
     ) {
         let latest = latest_cycles(keys);
-        let latest_cycles_map: HashMap<&str, u16> = latest
-            .iter()
-            .map(|k| (k.name.as_str(), k.cycle))
-            .collect();
+        let latest_cycles_map: HashMap<&str, u16> =
+            latest.iter().map(|k| (k.name.as_str(), k.cycle)).collect();
 
         let iter_keys: Vec<&Key> = if all_cycles {
             keys.iter().collect()
@@ -1117,11 +1119,7 @@ fn format_var_error(v: &Variable) -> String {
                 format_num(v.error_high)
             )
         } else {
-            format!(
-                "{}/+{}",
-                format_num(v.error_low),
-                format_num(v.error_high)
-            )
+            format!("{}/+{}", format_num(v.error_low), format_num(v.error_high))
         }
     } else if v.has_error {
         format!("±{}", format_num(v.error))
@@ -1165,7 +1163,11 @@ fn print_fit_result(
         out,
         "  status:        {} ({})",
         fit.status,
-        if fit.status == 0 { "converged" } else { "non-zero" }
+        if fit.status == 0 {
+            "converged"
+        } else {
+            "non-zero"
+        }
     )?;
     writeln!(
         out,
@@ -1234,7 +1236,11 @@ fn print_fit_result(
 
     if !fit.constant_parameters.is_empty() {
         writeln!(out)?;
-        writeln!(out, "Constant parameters ({}):", fit.constant_parameters.len())?;
+        writeln!(
+            out,
+            "Constant parameters ({}):",
+            fit.constant_parameters.len()
+        )?;
         let mut rows = Vec::with_capacity(fit.constant_parameters.len());
         for p in &fit.constant_parameters {
             rows.push(vec![
@@ -1253,11 +1259,7 @@ fn print_fit_result(
 
     // Top pulls sorted by |pull|
     if top_n > 0 && !pulls.is_empty() {
-        pulls.sort_by(|a, b| {
-            b.4.abs()
-                .total_cmp(&a.4.abs())
-                .then_with(|| a.0.cmp(b.0))
-        });
+        pulls.sort_by(|a, b| b.4.abs().total_cmp(&a.4.abs()).then_with(|| a.0.cmp(b.0)));
         let shown = pulls.len().min(top_n);
         writeln!(out)?;
         writeln!(out, "Top pulls (top {shown} of {}):", pulls.len())?;
@@ -1634,7 +1636,10 @@ enum ObjectDiff {
 impl ObjectDiff {
     fn from_parts(diffs: Vec<String>, not_compared: Vec<String>) -> Self {
         if !diffs.is_empty() {
-            ObjectDiff::Different { diffs, not_compared }
+            ObjectDiff::Different {
+                diffs,
+                not_compared,
+            }
         } else if !not_compared.is_empty() {
             ObjectDiff::NotCompared(not_compared)
         } else {
@@ -1643,11 +1648,7 @@ impl ObjectDiff {
     }
 }
 
-fn cmd_diff(
-    args: &[String],
-    out: &mut impl Write,
-    diff_exit_mode: &mut bool,
-) -> CliResult<u8> {
+fn cmd_diff(args: &[String], out: &mut impl Write, diff_exit_mode: &mut bool) -> CliResult<u8> {
     let mut positionals: Vec<String> = Vec::new();
     let mut exit_code = false;
     let mut tol = 0.0f64;
@@ -1749,7 +1750,10 @@ fn cmd_diff(
                 }
                 match diff_matching_object(&file_a, &file_b, path, ka, kb, tol)? {
                     ObjectDiff::Same => {}
-                    ObjectDiff::Different { diffs, not_compared } => {
+                    ObjectDiff::Different {
+                        diffs,
+                        not_compared,
+                    } => {
                         writeln!(out, "~ {path} ({}):", ka.class_name)?;
                         for line in diffs {
                             writeln!(out, "    {line}")?;
@@ -1762,7 +1766,11 @@ fn cmd_diff(
                     }
                     ObjectDiff::NotCompared(reasons) => {
                         if reasons.len() == 1 {
-                            writeln!(out, "? {path} ({}): not compared: {}", ka.class_name, reasons[0])?;
+                            writeln!(
+                                out,
+                                "? {path} ({}): not compared: {}",
+                                ka.class_name, reasons[0]
+                            )?;
                         } else {
                             writeln!(out, "? {path} ({}): not compared:", ka.class_name)?;
                             for r in &reasons {
@@ -1838,7 +1846,10 @@ fn collect_all_latest_keys(file: &RootFile<CliSource>) -> CliResult<CollectedKey
             out.insert(path.clone(), key.clone());
             if is_dir_class(&key.class_name) {
                 if depth >= DEFAULT_MAX_DEPTH {
-                    truncated.push((path, format!("directory exceeds max depth ({DEFAULT_MAX_DEPTH})")));
+                    truncated.push((
+                        path,
+                        format!("directory exceeds max depth ({DEFAULT_MAX_DEPTH})"),
+                    ));
                 } else if *dirs_opened >= MAX_LIST_DIRS {
                     truncated.push((path, format!("directory limit ({MAX_LIST_DIRS}) reached")));
                 } else if !visited.insert(key.seek_key) {
@@ -1846,7 +1857,16 @@ fn collect_all_latest_keys(file: &RootFile<CliSource>) -> CliResult<CollectedKey
                 } else {
                     *dirs_opened += 1;
                     let sub = file.directory_keys(key)?;
-                    walk(file, &path, &sub, depth + 1, visited, dirs_opened, out, truncated)?;
+                    walk(
+                        file,
+                        &path,
+                        &sub,
+                        depth + 1,
+                        visited,
+                        dirs_opened,
+                        out,
+                        truncated,
+                    )?;
                 }
             }
         }
@@ -1959,7 +1979,13 @@ fn diff_axis(label: &str, a: &Axis, b: &Axis, tol: f64, out: &mut Vec<String>) {
     }
 }
 
-fn diff_any_histogram(prefix: &str, a: &AnyHistogram, b: &AnyHistogram, tol: f64, out: &mut Vec<String>) {
+fn diff_any_histogram(
+    prefix: &str,
+    a: &AnyHistogram,
+    b: &AnyHistogram,
+    tol: f64,
+    out: &mut Vec<String>,
+) {
     if a.dimension() != b.dimension() {
         out.push(format!(
             "{prefix}dimension: {}D -> {}D",
@@ -2141,7 +2167,11 @@ fn diff_profile_common(
 
 fn diff_efficiency(a: &Efficiency, b: &Efficiency, tol: f64, out: &mut Vec<String>) {
     if a.dimension() != b.dimension() {
-        out.push(format!("dimension: {}D -> {}D", a.dimension(), b.dimension()));
+        out.push(format!(
+            "dimension: {}D -> {}D",
+            a.dimension(),
+            b.dimension()
+        ));
     }
     if a.statistic != b.statistic {
         out.push(format!(
@@ -2158,7 +2188,10 @@ fn diff_efficiency(a: &Efficiency, b: &Efficiency, tol: f64, out: &mut Vec<Strin
         ));
     }
     if a.uses_weights != b.uses_weights {
-        out.push(format!("weighted: {} -> {}", a.uses_weights, b.uses_weights));
+        out.push(format!(
+            "weighted: {} -> {}",
+            a.uses_weights, b.uses_weights
+        ));
     }
     if a.is_bayesian != b.is_bayesian {
         out.push(format!("bayesian: {} -> {}", a.is_bayesian, b.is_bayesian));
@@ -2204,7 +2237,11 @@ fn diff_efficiency(a: &Efficiency, b: &Efficiency, tol: f64, out: &mut Vec<Strin
                 changed += 1;
                 let da = (a2 - a1).abs();
                 let db = (b2 - b1).abs();
-                let d = if da.is_nan() || db.is_nan() { f64::NAN } else { da.max(db) };
+                let d = if da.is_nan() || db.is_nan() {
+                    f64::NAN
+                } else {
+                    da.max(db)
+                };
                 if d.is_nan() || max_abs.is_nan() {
                     max_abs = f64::NAN;
                 } else {
@@ -2261,11 +2298,7 @@ fn format_workspace_diff(diff: &WorkspaceDiff, out: &mut Vec<String>) {
         ));
     }
     for v in &diff.variables_removed {
-        out.push(format!(
-            "- variable {} = {}",
-            v.name,
-            format_num(v.value)
-        ));
+        out.push(format!("- variable {} = {}", v.name, format_num(v.value)));
     }
     for vd in &diff.variables_changed {
         let mut parts = Vec::new();
@@ -2310,10 +2343,7 @@ fn format_workspace_diff(diff: &WorkspaceDiff, out: &mut Vec<String>) {
     for cd in &diff.categories_changed {
         let mut parts = Vec::new();
         if cd.states_changed {
-            parts.push(format!(
-                "states {:?} -> {:?}",
-                cd.old.states, cd.new.states
-            ));
+            parts.push(format!("states {:?} -> {:?}", cd.old.states, cd.new.states));
         }
         if cd.index_changed {
             parts.push(format!("index {} -> {}", cd.old.index, cd.new.index));
@@ -2359,7 +2389,10 @@ fn format_workspace_diff(diff: &WorkspaceDiff, out: &mut Vec<String>) {
     for dd in &diff.datasets_changed {
         let mut parts = Vec::new();
         if dd.old.class_name != dd.new.class_name {
-            parts.push(format!("class {} -> {}", dd.old.class_name, dd.new.class_name));
+            parts.push(format!(
+                "class {} -> {}",
+                dd.old.class_name, dd.new.class_name
+            ));
         }
         if dd.old.entries != dd.new.entries {
             parts.push(format!(
@@ -2447,10 +2480,21 @@ fn diff_typed_bytes(kind: Kind, a: &[u8], b: &[u8], tol: f64) -> Option<(usize, 
     }
     match kind {
         Kind::Bool => {
-            let changed = a.iter().zip(b).filter(|(&x, &y)| (x != 0) != (y != 0)).count();
+            let changed = a
+                .iter()
+                .zip(b)
+                .filter(|(&x, &y)| (x != 0) != (y != 0))
+                .count();
             Some((changed, None))
         }
-        Kind::I8 | Kind::U8 | Kind::I16 | Kind::U16 | Kind::I32 | Kind::U32 | Kind::I64 | Kind::U64 => {
+        Kind::I8
+        | Kind::U8
+        | Kind::I16
+        | Kind::U16
+        | Kind::I32
+        | Kind::U32
+        | Kind::I64
+        | Kind::U64 => {
             if a == b {
                 return Some((0, None));
             }
@@ -2501,15 +2545,27 @@ fn diff_typed_bytes(kind: Kind, a: &[u8], b: &[u8], tol: f64) -> Option<(usize, 
 }
 
 /// Compare two `Values` batches. Returns `Ok(())` if equal within `tol`, or `Err(summary)`.
-fn diff_values_pair(a: &Values, b: &Values, tol: f64) -> Result<(), (usize, Option<f64>, Option<String>)> {
+fn diff_values_pair(
+    a: &Values,
+    b: &Values,
+    tol: f64,
+) -> Result<(), (usize, Option<f64>, Option<String>)> {
     if a.kind != b.kind {
-        return Err((0, None, Some(format!("kind {} -> {}", a.kind.name(), b.kind.name()))));
+        return Err((
+            0,
+            None,
+            Some(format!("kind {} -> {}", a.kind.name(), b.kind.name())),
+        ));
     }
     if a.counts != b.counts {
         return Err((0, None, Some("jagged entry counts differ".into())));
     }
     match diff_typed_bytes(a.kind, &a.bytes, &b.bytes, tol) {
-        None => Err((0, None, Some(format!("value count {} -> {}", a.len(), b.len())))),
+        None => Err((
+            0,
+            None,
+            Some(format!("value count {} -> {}", a.len(), b.len())),
+        )),
         Some((0, _)) => Ok(()),
         Some((changed, max_abs)) => Err((changed, max_abs, None)),
     }
@@ -2546,9 +2602,12 @@ fn object_near(
     {
         return false;
     }
-    oa.members.iter().zip(&ob.members).all(|((na, va), (nb, vb))| {
-        na == nb && value_near(va, vb, sa, sb, tol, depth + 1, seen_ptrs)
-    })
+    oa.members
+        .iter()
+        .zip(&ob.members)
+        .all(|((na, va), (nb, vb))| {
+            na == nb && value_near(va, vb, sa, sb, tol, depth + 1, seen_ptrs)
+        })
 }
 
 fn value_near(
@@ -2580,7 +2639,9 @@ fn value_near(
                     .all(|(u, v)| value_near(u, v, sa, sb, tol, depth + 1, seen_ptrs))
         }
         (Value::Bytes(x), Value::Bytes(y)) => x == y,
-        (Value::Object(x), Value::Object(y)) => object_near(x, y, sa, sb, tol, depth + 1, seen_ptrs),
+        (Value::Object(x), Value::Object(y)) => {
+            object_near(x, y, sa, sb, tol, depth + 1, seen_ptrs)
+        }
         (Value::Pointer(pa), Value::Pointer(pb)) => {
             if !seen_ptrs.insert((*pa, *pb)) {
                 return true;
@@ -2611,11 +2672,21 @@ fn field_data_diff(a: &FieldData, b: &FieldData, tol: f64) -> Option<String> {
             Err((changed, None, None)) => Some(format!("{changed}/{} values differ", va.len())),
         },
         (
-            FieldData::Strings { offsets: oa, bytes: ba },
-            FieldData::Strings { offsets: ob, bytes: bb },
+            FieldData::Strings {
+                offsets: oa,
+                bytes: ba,
+            },
+            FieldData::Strings {
+                offsets: ob,
+                bytes: bb,
+            },
         ) => {
             if oa.len() != ob.len() {
-                return Some(format!("string count {} -> {}", oa.len().saturating_sub(1), ob.len().saturating_sub(1)));
+                return Some(format!(
+                    "string count {} -> {}",
+                    oa.len().saturating_sub(1),
+                    ob.len().saturating_sub(1)
+                ));
             }
             if oa == ob && ba == bb {
                 return None;
@@ -2636,8 +2707,14 @@ fn field_data_diff(a: &FieldData, b: &FieldData, tol: f64) -> Option<String> {
             }
         }
         (
-            FieldData::Collection { offsets: oa, items: ia },
-            FieldData::Collection { offsets: ob, items: ib },
+            FieldData::Collection {
+                offsets: oa,
+                items: ia,
+            },
+            FieldData::Collection {
+                offsets: ob,
+                items: ib,
+            },
         ) => {
             if oa != ob {
                 return Some("collection offsets differ".into());
@@ -2645,8 +2722,14 @@ fn field_data_diff(a: &FieldData, b: &FieldData, tol: f64) -> Option<String> {
             field_data_diff(ia, ib, tol)
         }
         (
-            FieldData::Optional { valid: va, items: ia },
-            FieldData::Optional { valid: vb, items: ib },
+            FieldData::Optional {
+                valid: va,
+                items: ia,
+            },
+            FieldData::Optional {
+                valid: vb,
+                items: ib,
+            },
         ) => {
             if va != vb {
                 return Some("optional validity differs".into());
@@ -2654,8 +2737,14 @@ fn field_data_diff(a: &FieldData, b: &FieldData, tol: f64) -> Option<String> {
             field_data_diff(ia, ib, tol)
         }
         (
-            FieldData::Array { size: sa, items: ia },
-            FieldData::Array { size: sb, items: ib },
+            FieldData::Array {
+                size: sa,
+                items: ia,
+            },
+            FieldData::Array {
+                size: sb,
+                items: ib,
+            },
         ) => {
             if sa != sb {
                 return Some(format!("array size {sa} -> {sb}"));
@@ -2663,8 +2752,14 @@ fn field_data_diff(a: &FieldData, b: &FieldData, tol: f64) -> Option<String> {
             field_data_diff(ia, ib, tol)
         }
         (
-            FieldData::Record { len: la, fields: fa },
-            FieldData::Record { len: lb, fields: fb },
+            FieldData::Record {
+                len: la,
+                fields: fa,
+            },
+            FieldData::Record {
+                len: lb,
+                fields: fb,
+            },
         ) => {
             if la != lb {
                 return Some(format!("record length {la} -> {lb}"));
@@ -2683,8 +2778,14 @@ fn field_data_diff(a: &FieldData, b: &FieldData, tol: f64) -> Option<String> {
             None
         }
         (
-            FieldData::Variant { tags: ta, alternatives: aa },
-            FieldData::Variant { tags: tb, alternatives: ab },
+            FieldData::Variant {
+                tags: ta,
+                alternatives: aa,
+            },
+            FieldData::Variant {
+                tags: tb,
+                alternatives: ab,
+            },
         ) => {
             if ta != tb {
                 return Some("variant tags differ".into());
@@ -2701,7 +2802,11 @@ fn field_data_diff(a: &FieldData, b: &FieldData, tol: f64) -> Option<String> {
         }
         (FieldData::Streamed(sa), FieldData::Streamed(sb)) => {
             if sa.len() != sb.len() {
-                return Some(format!("streamed object count {} -> {}", sa.len(), sb.len()));
+                return Some(format!(
+                    "streamed object count {} -> {}",
+                    sa.len(),
+                    sb.len()
+                ));
             }
             let changed = sa
                 .iter()
@@ -2722,7 +2827,8 @@ fn parent_has_own_data(tree: &Tree, branch: &Branch) -> bool {
     if tree.entries <= 0 {
         return true;
     }
-    branch.entries >= tree.entries && (branch.write_basket > 0 || !branch.embedded_baskets.is_empty())
+    branch.entries >= tree.entries
+        && (branch.write_basket > 0 || !branch.embedded_baskets.is_empty())
 }
 
 fn tree_branch_entries<'a>(
@@ -2748,7 +2854,15 @@ fn diff_tree(
     diffs: &mut Vec<String>,
     not_compared: &mut Vec<String>,
 ) -> CliResult<()> {
-    diff_tree_generic(file_a, file_b, path, tol, DIFF_BATCH_ENTRIES, diffs, not_compared)
+    diff_tree_generic(
+        file_a,
+        file_b,
+        path,
+        tol,
+        DIFF_BATCH_ENTRIES,
+        diffs,
+        not_compared,
+    )
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -2913,8 +3027,13 @@ fn diff_tree_generic<S1: ByteSource, S2: ByteSource>(
             diffs.push(format!("~ branch {bpath}: container/data layout changed"));
             continue;
         }
-        if ia.type_name != ib.type_name || std::mem::discriminant(&ia.shape) != std::mem::discriminant(&ib.shape) {
-            diffs.push(format!("~ branch {bpath}: type {} -> {}", ia.type_name, ib.type_name));
+        if ia.type_name != ib.type_name
+            || std::mem::discriminant(&ia.shape) != std::mem::discriminant(&ib.shape)
+        {
+            diffs.push(format!(
+                "~ branch {bpath}: type {} -> {}",
+                ia.type_name, ib.type_name
+            ));
             continue;
         }
         if ta.entries != tb.entries || entries <= 0 {
@@ -2961,7 +3080,9 @@ fn diff_tree_generic<S1: ByteSource, S2: ByteSource>(
                         if structural_msg[i].is_some() {
                             continue;
                         }
-                        if let Err((changed, batch_max, msg)) = diff_values_pair(&cols_a[i], &cols_b[i], tol) {
+                        if let Err((changed, batch_max, msg)) =
+                            diff_values_pair(&cols_a[i], &cols_b[i], tol)
+                        {
                             if let Some(m) = msg {
                                 structural_msg[i] = Some(m);
                                 continue;
@@ -3043,7 +3164,11 @@ fn diff_tree_generic<S1: ByteSource, S2: ByteSource>(
                         }
                     };
                     if na.kind != nb.kind {
-                        structural_msg = Some(format!("nested kind {} -> {}", na.kind.name(), nb.kind.name()));
+                        structural_msg = Some(format!(
+                            "nested kind {} -> {}",
+                            na.kind.name(),
+                            nb.kind.name()
+                        ));
                         break;
                     }
                     if na.offsets != nb.offsets {
@@ -3114,7 +3239,9 @@ fn diff_tree_generic<S1: ByteSource, S2: ByteSource>(
                     start = stop;
                 }
                 if !failed && changed > 0 {
-                    diffs.push(format!("~ branch {bpath}: {changed}/{entries} string entries differ"));
+                    diffs.push(format!(
+                        "~ branch {bpath}: {changed}/{entries} string entries differ"
+                    ));
                 }
             }
             Shape::VectorString => {
@@ -3143,7 +3270,9 @@ fn diff_tree_generic<S1: ByteSource, S2: ByteSource>(
                     start = stop;
                 }
                 if !failed && changed > 0 {
-                    diffs.push(format!("~ branch {bpath}: {changed}/{entries} string-vector entries differ"));
+                    diffs.push(format!(
+                        "~ branch {bpath}: {changed}/{entries} string-vector entries differ"
+                    ));
                 }
             }
             Shape::Object { .. } | Shape::VectorObject { .. } => {
@@ -3176,7 +3305,9 @@ fn diff_tree_generic<S1: ByteSource, S2: ByteSource>(
                     start = stop;
                 }
                 if !failed && changed > 0 {
-                    diffs.push(format!("~ branch {bpath}: {changed}/{entries} object entries differ"));
+                    diffs.push(format!(
+                        "~ branch {bpath}: {changed}/{entries} object entries differ"
+                    ));
                 }
             }
             Shape::Unreadable { reason } => {
@@ -3275,7 +3406,10 @@ fn diff_rntuple(
                     }
                 };
                 if let Some(msg) = field_data_diff(&da, &db, tol) {
-                    first_diff = Some(format!("~ field {}: {msg} (entries {start}..{stop})", top.name));
+                    first_diff = Some(format!(
+                        "~ field {}: {msg} (entries {start}..{stop})",
+                        top.name
+                    ));
                     break;
                 }
                 start = stop;
@@ -3311,8 +3445,16 @@ fn diff_matching_object(
             let pb = file_b.profile(kb)?;
             diff_profile_common(
                 1,
-                [&pa.histogram.x_axis, &pa.histogram.y_axis, &pa.histogram.z_axis],
-                [&pb.histogram.x_axis, &pb.histogram.y_axis, &pb.histogram.z_axis],
+                [
+                    &pa.histogram.x_axis,
+                    &pa.histogram.y_axis,
+                    &pa.histogram.z_axis,
+                ],
+                [
+                    &pb.histogram.x_axis,
+                    &pb.histogram.y_axis,
+                    &pb.histogram.z_axis,
+                ],
                 pa.histogram.entries,
                 pb.histogram.entries,
                 &pa.bins,
@@ -3328,8 +3470,16 @@ fn diff_matching_object(
             let pb = file_b.profile2d(kb)?;
             diff_profile_common(
                 2,
-                [&pa.histogram.x_axis, &pa.histogram.y_axis, &pa.histogram.z_axis],
-                [&pb.histogram.x_axis, &pb.histogram.y_axis, &pb.histogram.z_axis],
+                [
+                    &pa.histogram.x_axis,
+                    &pa.histogram.y_axis,
+                    &pa.histogram.z_axis,
+                ],
+                [
+                    &pb.histogram.x_axis,
+                    &pb.histogram.y_axis,
+                    &pb.histogram.z_axis,
+                ],
                 pa.histogram.entries,
                 pb.histogram.entries,
                 &pa.bins,
@@ -3345,8 +3495,16 @@ fn diff_matching_object(
             let pb = file_b.profile3d(kb)?;
             diff_profile_common(
                 3,
-                [&pa.histogram.x_axis, &pa.histogram.y_axis, &pa.histogram.z_axis],
-                [&pb.histogram.x_axis, &pb.histogram.y_axis, &pb.histogram.z_axis],
+                [
+                    &pa.histogram.x_axis,
+                    &pa.histogram.y_axis,
+                    &pa.histogram.z_axis,
+                ],
+                [
+                    &pb.histogram.x_axis,
+                    &pb.histogram.y_axis,
+                    &pb.histogram.z_axis,
+                ],
                 pa.histogram.entries,
                 pb.histogram.entries,
                 &pa.bins,
@@ -3458,7 +3616,10 @@ fn diff_matching_object(
             diff_rntuple(file_a, file_b, ka, kb, tol, &mut diffs, &mut not_compared)?;
         }
         ObjectKind::RNTuple => {
-            not_compared.push(format!("pre-release RNTuple class {} cannot be compared", ka.class_name));
+            not_compared.push(format!(
+                "pre-release RNTuple class {} cannot be compared",
+                ka.class_name
+            ));
         }
         ObjectKind::Graph => {
             let ga = file_a.graph(ka)?;
@@ -3697,9 +3858,7 @@ fn parse_input_tree_spec(spec: &str) -> Result<(String, String), String> {
     };
     let tail = &spec[search_start..];
     let Some((tail_left, tree)) = tail.rsplit_once(':') else {
-        return Err(format!(
-            "invalid input '{spec}': expected <in.root>:<tree>"
-        ));
+        return Err(format!("invalid input '{spec}': expected <in.root>:<tree>"));
     };
     let split_idx = search_start + tail_left.len();
     let file = &spec[..split_idx];
@@ -3709,7 +3868,9 @@ fn parse_input_tree_spec(spec: &str) -> Result<(String, String), String> {
         ));
     }
     if file.is_empty() {
-        return Err(format!("invalid input '{spec}': empty file path before ':'"));
+        return Err(format!(
+            "invalid input '{spec}': empty file path before ':'"
+        ));
     }
     if tree.is_empty() {
         return Err(format!("invalid input '{spec}': empty tree path after ':'"));
@@ -3844,8 +4005,7 @@ fn cmd_to_rntuple(args: &[String], out: &mut impl Write) -> CliResult<u8> {
     let (out_spec, in_specs) = positionals
         .split_last()
         .expect("positionals has at least 2 items");
-    let (out_path, out_name) =
-        parse_output_ntuple_spec(out_spec).map_err(CliError::Usage)?;
+    let (out_path, out_name) = parse_output_ntuple_spec(out_spec).map_err(CliError::Usage)?;
 
     let mut inputs: Vec<(String, String)> = Vec::with_capacity(in_specs.len());
     for spec in in_specs {
@@ -3973,15 +4133,25 @@ mod tests {
         );
         assert_eq!(
             parse_input_tree_spec("root://cmseos.fnal.gov//store/data.root:Events").unwrap(),
-            ("root://cmseos.fnal.gov//store/data.root".into(), "Events".into())
+            (
+                "root://cmseos.fnal.gov//store/data.root".into(),
+                "Events".into()
+            )
         );
         assert_eq!(
-            parse_input_tree_spec("root://cmseos.fnal.gov:1094//store/data.root:dir/Events").unwrap(),
-            ("root://cmseos.fnal.gov:1094//store/data.root".into(), "dir/Events".into())
+            parse_input_tree_spec("root://cmseos.fnal.gov:1094//store/data.root:dir/Events")
+                .unwrap(),
+            (
+                "root://cmseos.fnal.gov:1094//store/data.root".into(),
+                "dir/Events".into()
+            )
         );
         assert_eq!(
             parse_input_tree_spec("https://eoscms.cern.ch:443/eos/data.root:Events").unwrap(),
-            ("https://eoscms.cern.ch:443/eos/data.root".into(), "Events".into())
+            (
+                "https://eoscms.cern.ch:443/eos/data.root".into(),
+                "Events".into()
+            )
         );
         assert!(parse_input_tree_spec("root://cmseos.fnal.gov:1094//store/data.root").is_err());
         assert!(parse_input_tree_spec("https://eoscms.cern.ch:443/eos/data.root").is_err());
@@ -4023,10 +4193,7 @@ mod tests {
 
     #[test]
     fn parse_compression_options() {
-        assert_eq!(
-            parse_compression_spec(None, None, None).unwrap(),
-            None
-        );
+        assert_eq!(parse_compression_spec(None, None, None).unwrap(), None);
         assert_eq!(
             parse_compression_spec(Some("none"), None, None).unwrap(),
             Some(Compression::None)
@@ -4075,13 +4242,20 @@ mod tests {
         // BrokenPipe on flush returns 0 cleanly.
         let mut err_bp = Vec::new();
         assert_eq!(
-            run(&["--version".into()], &mut FailFlushWriter(io::ErrorKind::BrokenPipe), &mut err_bp),
+            run(
+                &["--version".into()],
+                &mut FailFlushWriter(io::ErrorKind::BrokenPipe),
+                &mut err_bp
+            ),
             0
         );
         assert!(err_bp.is_empty());
 
         // Non-BrokenPipe flush failure under `diff --exit-code` exits 2 (not 1!).
-        let hist = format!("{}/tests/vectors/histograms.root", env!("CARGO_MANIFEST_DIR"));
+        let hist = format!(
+            "{}/tests/vectors/histograms.root",
+            env!("CARGO_MANIFEST_DIR")
+        );
         let mut err_io = Vec::new();
         assert_eq!(
             run(
@@ -4091,7 +4265,9 @@ mod tests {
             ),
             2
         );
-        assert!(String::from_utf8(err_io).unwrap().contains("simulated flush failure"));
+        assert!(String::from_utf8(err_io)
+            .unwrap()
+            .contains("simulated flush failure"));
     }
 
     #[test]
@@ -4100,17 +4276,37 @@ mod tests {
         use crate::write::{Column, Directory, Options, Tree as WriteTree};
 
         let n = 12_000usize;
-        let c0: Vec<f64> = (0..n).map(|i| (i as f64) * 0.25 + ((i * 73) % 97) as f64).collect();
-        let c1: Vec<f32> = (0..n).map(|i| (i as f32) * -0.5 + ((i * 31) % 89) as f32).collect();
-        let c2: Vec<i32> = (0..n).map(|i| (i as i32).wrapping_mul(2654435761u32 as i32)).collect();
-        let c3: Vec<u64> = (0..n).map(|i| (i as u64).wrapping_mul(6364136223846793005).wrapping_add(1)).collect();
-        let c4: Vec<i64> = (0..n).map(|i| -((i as i64).wrapping_mul(1442695040888963407))).collect();
-        let c5: Vec<u32> = (0..n).map(|i| (i as u32).wrapping_mul(1664525).wrapping_add(1013904223)).collect();
+        let c0: Vec<f64> = (0..n)
+            .map(|i| (i as f64) * 0.25 + ((i * 73) % 97) as f64)
+            .collect();
+        let c1: Vec<f32> = (0..n)
+            .map(|i| (i as f32) * -0.5 + ((i * 31) % 89) as f32)
+            .collect();
+        let c2: Vec<i32> = (0..n)
+            .map(|i| (i as i32).wrapping_mul(2654435761u32 as i32))
+            .collect();
+        let c3: Vec<u64> = (0..n)
+            .map(|i| (i as u64).wrapping_mul(6364136223846793005).wrapping_add(1))
+            .collect();
+        let c4: Vec<i64> = (0..n)
+            .map(|i| -((i as i64).wrapping_mul(1442695040888963407)))
+            .collect();
+        let c5: Vec<u32> = (0..n)
+            .map(|i| (i as u32).wrapping_mul(1664525).wrapping_add(1013904223))
+            .collect();
         let c6: Vec<Vec<f32>> = (0..n)
-            .map(|i| (0..(i % 4 + 1)).map(|k| i as f32 + 0.125 * k as f32).collect())
+            .map(|i| {
+                (0..(i % 4 + 1))
+                    .map(|k| i as f32 + 0.125 * k as f32)
+                    .collect()
+            })
             .collect();
         let c7: Vec<Vec<i32>> = (0..n)
-            .map(|i| (0..(i % 3 + 1)).map(|k| (i as i32) * 10 + k as i32).collect())
+            .map(|i| {
+                (0..(i % 3 + 1))
+                    .map(|k| (i as i32) * 10 + k as i32)
+                    .collect()
+            })
             .collect();
 
         let make_file = |bump_c1: bool| -> Vec<u8> {
@@ -4148,7 +4344,11 @@ mod tests {
         let ta = fa.tree("Events").unwrap();
         let mut basket_spans = Vec::new();
         for b in &ta.branches {
-            assert!(b.write_basket >= 3, "expected multiple baskets on {}", b.name);
+            assert!(
+                b.write_basket >= 3,
+                "expected multiple baskets on {}",
+                b.name
+            );
             for i in 0..b.write_basket as usize {
                 basket_spans.push((b.basket_seek[i] as u64, b.basket_bytes[i] as u64));
             }
@@ -4164,9 +4364,20 @@ mod tests {
         let mut not_compared = Vec::new();
         // Deliberately tiny unaligned batch size (100 entries across 8 branches > LRU cache 6)
         diff_tree_generic(&fa, &fb, "Events", 0.0, 100, &mut diffs, &mut not_compared).unwrap();
-        assert!(not_compared.is_empty(), "unexpected not_compared: {not_compared:?}");
-        assert_eq!(diffs.len(), 1, "expected exactly one diff on c1, got {diffs:?}");
-        assert!(diffs[0].contains("branch c1") && diffs[0].contains("1 value differ"), "got {:?}", diffs[0]);
+        assert!(
+            not_compared.is_empty(),
+            "unexpected not_compared: {not_compared:?}"
+        );
+        assert_eq!(
+            diffs.len(),
+            1,
+            "expected exactly one diff on c1, got {diffs:?}"
+        );
+        assert!(
+            diffs[0].contains("branch c1") && diffs[0].contains("1 value differ"),
+            "got {:?}",
+            diffs[0]
+        );
 
         let stats = fa.stats();
         let transferred = stats.bytes - before_bytes;
@@ -4177,7 +4388,10 @@ mod tests {
                 .iter()
                 .filter(|r| r.offset <= seek && r.offset + r.length >= end)
                 .count();
-            assert_eq!(hits, 1, "diff fetched basket {seek}..{end} {hits} times (expected 1)");
+            assert_eq!(
+                hits, 1,
+                "diff fetched basket {seek}..{end} {hits} times (expected 1)"
+            );
         }
         assert!(
             transferred <= exact_basket_bytes + u64::from(tree_key.nbytes) + 4096,

@@ -254,7 +254,9 @@ impl TestHttpsServer {
             for _ in 0..8 {
                 let v4 = TcpListener::bind("127.0.0.1:0").unwrap();
                 let port = v4.local_addr().unwrap().port();
-                if let Ok(v6) = TcpListener::bind(SocketAddr::from(([0u16, 0, 0, 0, 0, 0, 0, 1], port))) {
+                if let Ok(v6) =
+                    TcpListener::bind(SocketAddr::from(([0u16, 0, 0, 0, 0, 0, 0, 1], port)))
+                {
                     chosen = Some((v4, Some(v6)));
                     break;
                 }
@@ -332,7 +334,11 @@ impl TestHttpsServer {
             });
         }
 
-        Self { addr, addr_v6, state }
+        Self {
+            addr,
+            addr_v6,
+            state,
+        }
     }
 
     fn put_file(&self, path: &str, bytes: Vec<u8>) {

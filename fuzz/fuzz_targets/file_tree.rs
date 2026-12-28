@@ -8,7 +8,9 @@ use hep_root::RootFile;
 use libfuzzer_sys::fuzz_target;
 
 fuzz_target!(|data: &[u8]| {
-    let Ok(file) = RootFile::open(MemorySource(data.to_vec())) else { return };
+    let Ok(file) = RootFile::open(MemorySource(data.to_vec())) else {
+        return;
+    };
     let _ = file.streamer_infos();
     let _ = file.trees_listing();
     for key in file.keys().iter().take(16) {

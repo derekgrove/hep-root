@@ -17,8 +17,14 @@ use libfuzzer_sys::fuzz_target;
 fn infos() -> &'static [StreamerInfo] {
     static INFOS: OnceLock<Vec<StreamerInfo>> = OnceLock::new();
     INFOS.get_or_init(|| {
-        let path = concat!(env!("CARGO_MANIFEST_DIR"), "/../tests/vectors/roofit-6.38.root");
-        RootFile::open(LocalFile::open(path).unwrap()).unwrap().streamer_infos().unwrap()
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../tests/vectors/roofit-6.38.root"
+        );
+        RootFile::open(LocalFile::open(path).unwrap())
+            .unwrap()
+            .streamer_infos()
+            .unwrap()
     })
 }
 
@@ -46,17 +52,23 @@ fn read(which: u8, infos: &[StreamerInfo], object: &[u8], origin: u64) {
 }
 
 fuzz_target!(|data: &[u8]| {
-    let [selector, a, b, rest @ ..] = data else { return };
+    let [selector, a, b, rest @ ..] = data else {
+        return;
+    };
     let origin = u16::from_be_bytes([*a, *b]) as u64;
     match selector % 10 {
         4 => drop(parse_streamer_infos(rest, origin)),
         which @ 0..=3 => read(which, infos(), rest, origin),
         which => {
-            let [c, d, l0, l1, l2, l3, rest @ ..] = rest else { return };
+            let [c, d, l0, l1, l2, l3, rest @ ..] = rest else {
+                return;
+            };
             let record_origin = u16::from_be_bytes([*c, *d]) as u64;
             let len = (u32::from_be_bytes([*l0, *l1, *l2, *l3]) as usize).min(rest.len());
             let (record, object) = rest.split_at(len);
-            let Ok(infos) = parse_streamer_infos(record, record_origin) else { return };
+            let Ok(infos) = parse_streamer_infos(record, record_origin) else {
+                return;
+            };
             if which < 9 {
                 read(which - 5, &infos, object, origin);
             }

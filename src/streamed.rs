@@ -7,10 +7,19 @@ use crate::cursor::{Cursor, BYTE_COUNT_MASK, CLASS_MASK, MAP_OFFSET, NEW_CLASS_T
 use crate::error::{Error, Result};
 
 /// `n` values of `width` bytes each, read by `read`, after checking that the bytes are there.
-pub(crate) fn values<T>(c: &mut Cursor, n: usize, width: usize, what: &str, read: impl Fn(&mut Cursor) -> Result<T>) -> Result<Vec<T>> {
+pub(crate) fn values<T>(
+    c: &mut Cursor,
+    n: usize,
+    width: usize,
+    what: &str,
+    read: impl Fn(&mut Cursor) -> Result<T>,
+) -> Result<Vec<T>> {
     match n.checked_mul(width) {
         Some(bytes) if bytes <= c.remaining() => (0..n).map(|_| read(c)).collect(),
-        _ => Err(c.error(format!("{what}: {n} values of {width} bytes, {} bytes remain", c.remaining()))),
+        _ => Err(c.error(format!(
+            "{what}: {n} values of {width} bytes, {} bytes remain",
+            c.remaining()
+        ))),
     }
 }
 
@@ -42,7 +51,9 @@ pub(crate) fn tobject(c: &mut Cursor) -> Result<(u32, u32)> {
 /// `TNamed` with a byte count: returns (name, title, bits of its `TObject`).
 pub(crate) fn tnamed(c: &mut Cursor) -> Result<(String, String, u32)> {
     let header = c.version()?;
-    let end = header.end.ok_or_else(|| c.error("TNamed without a byte count"))?;
+    let end = header
+        .end
+        .ok_or_else(|| c.error("TNamed without a byte count"))?;
     let (_, bits) = tobject(c)?;
     let name = c.string()?;
     let title = c.string()?;
@@ -56,14 +67,19 @@ pub(crate) fn tnamed(c: &mut Cursor) -> Result<(String, String, u32)> {
 /// A version header that must carry a byte count; returns (version, end).
 pub(crate) fn counted_version(c: &mut Cursor, what: &str) -> Result<(u16, usize)> {
     let header = c.version()?;
-    let end = header.end.ok_or_else(|| c.error(format!("{what} without a byte count")))?;
+    let end = header
+        .end
+        .ok_or_else(|| c.error(format!("{what} without a byte count")))?;
     Ok((header.version, end))
 }
 
 /// Seek to `end` of a record, refusing a record whose members ran past it.
 pub(crate) fn finish(c: &mut Cursor, end: usize, what: &str) -> Result<()> {
     if c.pos() > end {
-        return Err(c.error(format!("{what} runs {} bytes past its byte count", c.pos() - end)));
+        return Err(c.error(format!(
+            "{what} runs {} bytes past its byte count",
+            c.pos() - end
+        )));
     }
     c.seek(end)
 }
@@ -72,7 +88,10 @@ pub(crate) fn finish(c: &mut Cursor, end: usize, what: &str) -> Result<()> {
 /// not the one written.
 pub(crate) fn exact(c: &mut Cursor, end: usize, class: &str, version: u16) -> Result<()> {
     if c.pos() < end {
-        return Err(c.error(format!("{class} version {version}: {} bytes left after its last member", end - c.pos())));
+        return Err(c.error(format!(
+            "{class} version {version}: {} bytes left after its last member",
+            end - c.pos()
+        )));
     }
     finish(c, end, class)
 }
@@ -83,7 +102,10 @@ pub(crate) enum Pointer {
     /// A reference to an object written earlier in the same buffer.
     Reference,
     /// A new object of `class`; the cursor is at its body, which ends at `end`.
-    Object { class: String, end: usize },
+    Object {
+        class: String,
+        end: usize,
+    },
 }
 
 /// An object pointer: a null tag, a reference to an object earlier in the buffer, or a byte count, a class tag
@@ -103,7 +125,11 @@ pub(crate) fn pointer(c: &mut Cursor) -> Result<Pointer> {
         });
     }
     let count = (first & !BYTE_COUNT_MASK) as usize;
-    let end = c.pos().checked_add(count).filter(|&end| end <= c.pos() + c.remaining()).ok_or_else(|| c.error(format!("object byte count {count} runs past the buffer")))?;
+    let end = c
+        .pos()
+        .checked_add(count)
+        .filter(|&end| end <= c.pos() + c.remaining())
+        .ok_or_else(|| c.error(format!("object byte count {count} runs past the buffer")))?;
     let tag = c.u32()?;
     let class = if tag == NEW_CLASS_TAG {
         c.cstring()?
@@ -113,7 +139,9 @@ pub(crate) fn pointer(c: &mut Cursor) -> Result<Pointer> {
         return Err(c.error(format!("object tag {tag:#x} after a byte count")));
     };
     if c.pos() > end {
-        return Err(c.error(format!("class name of {class} runs past its object's byte count")));
+        return Err(c.error(format!(
+            "class name of {class} runs past its object's byte count"
+        )));
     }
     Ok(Pointer::Object { class, end })
 }
@@ -126,19 +154,26 @@ const LONGEST_CLASS_NAME: usize = 4096;
 /// and the name after it.
 fn class_at(c: &Cursor, tag: u64) -> Result<String> {
     let origin = c.displacement() - c.pos() as u64;
-    let at = tag.checked_sub(MAP_OFFSET + origin).and_then(|at| usize::try_from(at).ok()).filter(|&at| at < c.pos());
+    let at = tag
+        .checked_sub(MAP_OFFSET + origin)
+        .and_then(|at| usize::try_from(at).ok())
+        .filter(|&at| at < c.pos());
     let Some(at) = at else {
         return Err(c.error(format!("class reference {tag} outside the bytes before it")));
     };
     let mut d = c.clone();
     d.seek(at)?;
     if d.u32()? != NEW_CLASS_TAG {
-        return Err(c.error(format!("class reference {tag} does not point to a class name")));
+        return Err(c.error(format!(
+            "class reference {tag} does not point to a class name"
+        )));
     }
     let window = d.bytes(d.remaining().min(LONGEST_CLASS_NAME + 1))?;
     match window.iter().position(|&b| b == 0) {
         Some(n) => Ok(String::from_utf8_lossy(&window[..n]).into_owned()),
-        None => Err(c.error(format!("class reference {tag}: no class name of at most {LONGEST_CLASS_NAME} bytes"))),
+        None => Err(c.error(format!(
+            "class reference {tag}: no class name of at most {LONGEST_CLASS_NAME} bytes"
+        ))),
     }
 }
 
@@ -201,7 +236,9 @@ mod tests {
     use super::*;
 
     fn record(version: u16, body: &[u8]) -> Vec<u8> {
-        let mut out = ((body.len() as u32 + 2) | BYTE_COUNT_MASK).to_be_bytes().to_vec();
+        let mut out = ((body.len() as u32 + 2) | BYTE_COUNT_MASK)
+            .to_be_bytes()
+            .to_vec();
         out.extend(version.to_be_bytes());
         out.extend(body);
         out
@@ -210,7 +247,14 @@ mod tests {
     /// A `TList` of one `TObjString` (`fUniqueID` 3, "lbl") whose option is `option`, as `TList::Streamer` of
     /// `version` writes it.
     fn list(version: u16, option: &[u8]) -> Vec<u8> {
-        let tobject = |unique_id: u32| [&1u16.to_be_bytes()[..], &unique_id.to_be_bytes(), &0u32.to_be_bytes()].concat();
+        let tobject = |unique_id: u32| {
+            [
+                &1u16.to_be_bytes()[..],
+                &unique_id.to_be_bytes(),
+                &0u32.to_be_bytes(),
+            ]
+            .concat()
+        };
         let string = record(1, &[tobject(3), vec![3], b"lbl".to_vec()].concat());
         let mut object = NEW_CLASS_TAG.to_be_bytes().to_vec();
         object.extend(b"TObjString\0");
@@ -232,13 +276,27 @@ mod tests {
 
     #[test]
     fn list_options_short_and_long() {
-        for (version, option) in [(5, vec![b'x'; 300]), (5, b"opt".to_vec()), (5, vec![]), (4, b"opt".to_vec()), (5, vec![b'y'; 254])] {
+        for (version, option) in [
+            (5, vec![b'x'; 300]),
+            (5, b"opt".to_vec()),
+            (5, vec![]),
+            (4, b"opt".to_vec()),
+            (5, vec![b'y'; 254]),
+        ] {
             let bytes = list(version, &option);
             let mut c = Cursor::new(&bytes, 0);
-            assert_eq!(object_strings(&mut c).unwrap(), [(3, "lbl".to_string())], "version {version}, option of {}", option.len());
+            assert_eq!(
+                object_strings(&mut c).unwrap(),
+                [(3, "lbl".to_string())],
+                "version {version}, option of {}",
+                option.len()
+            );
             assert!(c.at_end());
         }
         let bytes = list(3, b"");
-        assert!(matches!(object_strings(&mut Cursor::new(&bytes, 0)), Err(Error::Unsupported(_))));
+        assert!(matches!(
+            object_strings(&mut Cursor::new(&bytes, 0)),
+            Err(Error::Unsupported(_))
+        ));
     }
 }

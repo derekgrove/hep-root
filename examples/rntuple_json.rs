@@ -29,8 +29,16 @@ fn items(data: &FieldData, from: usize, to: usize) -> Vec<Value> {
             use hep_root::columns::Kind;
             let size = v.kind.size();
             // Values are little-endian.
-            let raw = |i: usize| -> u64 { v.bytes[i * size..(i + 1) * size].iter().rev().fold(0, |s, b| s << 8 | *b as u64) };
-            let signed = |i: usize| -> i64 { let shift = 64 - 8 * size as u32; ((raw(i) << shift) as i64) >> shift };
+            let raw = |i: usize| -> u64 {
+                v.bytes[i * size..(i + 1) * size]
+                    .iter()
+                    .rev()
+                    .fold(0, |s, b| s << 8 | *b as u64)
+            };
+            let signed = |i: usize| -> i64 {
+                let shift = 64 - 8 * size as u32;
+                ((raw(i) << shift) as i64) >> shift
+            };
             (from..to)
                 .map(|i| match v.kind {
                     Kind::Bool => json!(raw(i) != 0),
@@ -41,13 +49,23 @@ fn items(data: &FieldData, from: usize, to: usize) -> Vec<Value> {
                 })
                 .collect()
         }
-        FieldData::Strings { offsets, bytes } => {
-            (from..to).map(|i| json!(String::from_utf8_lossy(&bytes[offsets[i] as usize..offsets[i + 1] as usize]))).collect()
-        }
-        FieldData::Collection { offsets, items: inner } => {
-            (from..to).map(|i| Value::Array(items(inner, offsets[i] as usize, offsets[i + 1] as usize))).collect()
-        }
-        FieldData::Optional { valid, items: inner } => {
+        FieldData::Strings { offsets, bytes } => (from..to)
+            .map(|i| {
+                json!(String::from_utf8_lossy(
+                    &bytes[offsets[i] as usize..offsets[i + 1] as usize]
+                ))
+            })
+            .collect(),
+        FieldData::Collection {
+            offsets,
+            items: inner,
+        } => (from..to)
+            .map(|i| Value::Array(items(inner, offsets[i] as usize, offsets[i + 1] as usize)))
+            .collect(),
+        FieldData::Optional {
+            valid,
+            items: inner,
+        } => {
             let mut held = valid[..from].iter().filter(|v| **v).count();
             (from..to)
                 .map(|i| {
@@ -59,10 +77,24 @@ fn items(data: &FieldData, from: usize, to: usize) -> Vec<Value> {
                 })
                 .collect()
         }
-        FieldData::Array { size, items: inner } => (from..to).map(|i| Value::Array(items(inner, i * size, (i + 1) * size))).collect(),
+        FieldData::Array { size, items: inner } => (from..to)
+            .map(|i| Value::Array(items(inner, i * size, (i + 1) * size)))
+            .collect(),
         FieldData::Record { fields, .. } => {
-            let columns: Vec<(String, Vec<Value>)> = fields.iter().map(|(name, d)| (name.clone(), items(d, from, to))).collect();
-            (0..to - from).map(|i| Value::Object(columns.iter().map(|(n, v)| (n.clone(), v[i].clone())).collect::<Map<_, _>>())).collect()
+            let columns: Vec<(String, Vec<Value>)> = fields
+                .iter()
+                .map(|(name, d)| (name.clone(), items(d, from, to)))
+                .collect();
+            (0..to - from)
+                .map(|i| {
+                    Value::Object(
+                        columns
+                            .iter()
+                            .map(|(n, v)| (n.clone(), v[i].clone()))
+                            .collect::<Map<_, _>>(),
+                    )
+                })
+                .collect()
         }
         FieldData::Variant { tags, alternatives } => {
             let mut seen = vec![0usize; alternatives.len()];
@@ -82,13 +114,20 @@ fn items(data: &FieldData, from: usize, to: usize) -> Vec<Value> {
                 })
                 .collect()
         }
-        FieldData::Streamed(objs) => objs[from..to].iter().map(|s| streamed_object(s.root(), s.objects(), 0)).collect(),
+        FieldData::Streamed(objs) => objs[from..to]
+            .iter()
+            .map(|s| streamed_object(s.root(), s.objects(), 0))
+            .collect(),
         // `FieldData` can gain kinds in a later version of the crate.
         _ => vec![json!("a kind of field this example does not print"); to - from],
     }
 }
 
-fn streamed_object(obj: &hep_root::members::Object, pool: &[Option<hep_root::members::Object>], depth: usize) -> Value {
+fn streamed_object(
+    obj: &hep_root::members::Object,
+    pool: &[Option<hep_root::members::Object>],
+    depth: usize,
+) -> Value {
     if depth > 64 {
         return Value::Null;
     }
@@ -102,7 +141,11 @@ fn streamed_object(obj: &hep_root::members::Object, pool: &[Option<hep_root::mem
     Value::Object(m)
 }
 
-fn streamed_value(val: &hep_root::members::Value, pool: &[Option<hep_root::members::Object>], depth: usize) -> Value {
+fn streamed_value(
+    val: &hep_root::members::Value,
+    pool: &[Option<hep_root::members::Object>],
+    depth: usize,
+) -> Value {
     use hep_root::members::Value as MV;
     match val {
         MV::Null => Value::Null,
@@ -112,16 +155,25 @@ fn streamed_value(val: &hep_root::members::Value, pool: &[Option<hep_root::membe
         MV::Float(f) => num(*f),
         MV::Str(s) => json!(s),
         MV::Doubles(v) => Value::Array(v.iter().map(|&x| num(x)).collect()),
-        MV::Array(v) => Value::Array(v.iter().map(|x| streamed_value(x, pool, depth + 1)).collect()),
+        MV::Array(v) => Value::Array(
+            v.iter()
+                .map(|x| streamed_value(x, pool, depth + 1))
+                .collect(),
+        ),
         MV::Object(o) => streamed_object(o, pool, depth + 1),
-        MV::Pointer(idx) => pool.get(*idx).and_then(Option::as_ref).map_or(Value::Null, |o| streamed_object(o, pool, depth + 1)),
+        MV::Pointer(idx) => pool
+            .get(*idx)
+            .and_then(Option::as_ref)
+            .map_or(Value::Null, |o| streamed_object(o, pool, depth + 1)),
         _ => Value::Null,
     }
 }
 
 fn main() {
     let args: Vec<String> = std::env::args().collect();
-    let path = args.get(1).expect("usage: rntuple_json file.root [first last]");
+    let path = args
+        .get(1)
+        .expect("usage: rntuple_json file.root [first last]");
     let file = RootFile::open(LocalFile::open(path).expect("open")).expect("a ROOT file");
     let listing = file.trees_listing().expect("a listing");
     for name in listing.rntuples {
@@ -133,7 +185,9 @@ fn main() {
             }
             Ok(nt) => {
                 let first: u64 = args.get(2).map_or(0, |a| a.parse().expect("first"));
-                let last: u64 = args.get(3).map_or(nt.entries, |a| a.parse::<u64>().expect("last").min(nt.entries));
+                let last: u64 = args.get(3).map_or(nt.entries, |a| {
+                    a.parse::<u64>().expect("last").min(nt.entries)
+                });
                 line.insert("entries".into(), json!(nt.entries));
                 line.insert("clusters".into(), json!(nt.clusters.len()));
                 line.insert("first".into(), json!(first));
@@ -149,7 +203,10 @@ fn main() {
                 for field in nt.top_fields() {
                     match file.read_field(&nt, &field.name, first, last) {
                         Ok(data) => {
-                            values.insert(field.name.clone(), Value::Array(items(&data, 0, data.len())));
+                            values.insert(
+                                field.name.clone(),
+                                Value::Array(items(&data, 0, data.len())),
+                            );
                         }
                         Err(e) => {
                             errors.insert(field.name.clone(), json!(e.to_string()));

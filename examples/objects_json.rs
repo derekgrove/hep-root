@@ -42,11 +42,24 @@ fn axis(a: &Axis) -> Value {
 fn histogram(h: &AnyHistogram) -> Map<String, Value> {
     let mut m = Map::new();
     let (title, stats, option): (&str, Vec<f64>, _) = match h {
-        AnyHistogram::One(h) => (&h.title, vec![h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2], h.bin_error_option),
-        AnyHistogram::Two(h) => (&h.title, vec![h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2, h.tsumwy, h.tsumwy2, h.tsumwxy], h.bin_error_option),
+        AnyHistogram::One(h) => (
+            &h.title,
+            vec![h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2],
+            h.bin_error_option,
+        ),
+        AnyHistogram::Two(h) => (
+            &h.title,
+            vec![
+                h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2, h.tsumwy, h.tsumwy2, h.tsumwxy,
+            ],
+            h.bin_error_option,
+        ),
         AnyHistogram::Three(h) => (
             &h.title,
-            vec![h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2, h.tsumwy, h.tsumwy2, h.tsumwxy, h.tsumwz, h.tsumwz2, h.tsumwxz, h.tsumwyz],
+            vec![
+                h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2, h.tsumwy, h.tsumwy2, h.tsumwxy, h.tsumwz,
+                h.tsumwz2, h.tsumwxz, h.tsumwyz,
+            ],
             h.bin_error_option,
         ),
     };
@@ -54,7 +67,10 @@ fn histogram(h: &AnyHistogram) -> Map<String, Value> {
     m.insert("title".into(), json!(title));
     m.insert("dimension".into(), json!(h.dimension()));
     m.insert("entries".into(), num(h.entries()));
-    m.insert("axes".into(), Value::Array(h.axes().iter().map(|a| axis(a)).collect()));
+    m.insert(
+        "axes".into(),
+        Value::Array(h.axes().iter().map(|a| axis(a)).collect()),
+    );
     m.insert("contents".into(), nums(h.contents()));
     m.insert("sumw2".into(), nums(h.sumw2()));
     m.insert("stats".into(), nums(&stats));
@@ -67,9 +83,18 @@ fn profile(m: &mut Map<String, Value>, bins: &ProfileBins, range: [f64; 2], tsum
     m.insert("bin_entries".into(), nums(&bins.bin_entries));
     m.insert("bin_sumw2".into(), nums(&bins.bin_sumw2));
     m.insert("error_mode".into(), json!(format!("{:?}", bins.error_mode)));
-    m.insert("values".into(), Value::Array(cells.clone().map(|c| num(bins.content(c))).collect()));
-    m.insert("errors".into(), Value::Array(cells.clone().map(|c| num(bins.error(c))).collect()));
-    m.insert("effective_entries".into(), Value::Array(cells.map(|c| num(bins.effective_entries(c))).collect()));
+    m.insert(
+        "values".into(),
+        Value::Array(cells.clone().map(|c| num(bins.content(c))).collect()),
+    );
+    m.insert(
+        "errors".into(),
+        Value::Array(cells.clone().map(|c| num(bins.error(c))).collect()),
+    );
+    m.insert(
+        "effective_entries".into(),
+        Value::Array(cells.map(|c| num(bins.effective_entries(c))).collect()),
+    );
     m.insert("range".into(), nums(&range));
     m.insert("profile_stats".into(), nums(&tsum));
 }
@@ -106,9 +131,23 @@ fn object(file: &RootFile<LocalFile>, key: &Key) -> hep_root::Result<Option<Map<
             m.insert("statistic".into(), json!(format!("{:?}", e.statistic)));
             m.insert("confidence_level".into(), num(e.confidence_level));
             m.insert("beta".into(), nums(&[e.beta_alpha, e.beta_beta]));
-            m.insert("beta_bin_parameters".into(), Value::Array(e.beta_bin_parameters.iter().map(|&(a, b)| nums(&[a, b])).collect()));
+            m.insert(
+                "beta_bin_parameters".into(),
+                Value::Array(
+                    e.beta_bin_parameters
+                        .iter()
+                        .map(|&(a, b)| nums(&[a, b]))
+                        .collect(),
+                ),
+            );
             m.insert("weight".into(), num(e.weight));
-            let bits = [e.is_bayesian, e.posterior_mode, e.shortest_interval, e.uses_bin_prior, e.uses_weights];
+            let bits = [
+                e.is_bayesian,
+                e.posterior_mode,
+                e.shortest_interval,
+                e.uses_bin_prior,
+                e.uses_weights,
+            ];
             m.insert("bits".into(), json!(bits));
             m
         }
@@ -117,7 +156,14 @@ fn object(file: &RootFile<LocalFile>, key: &Key) -> hep_root::Result<Option<Map<
             let mut m = Map::new();
             m.insert("name".into(), json!(g.name));
             m.insert("title".into(), json!(g.title));
-            for (field, v) in [("x", &g.x), ("y", &g.y), ("ex_low", &g.ex_low), ("ex_high", &g.ex_high), ("ey_low", &g.ey_low), ("ey_high", &g.ey_high)] {
+            for (field, v) in [
+                ("x", &g.x),
+                ("y", &g.y),
+                ("ex_low", &g.ex_low),
+                ("ex_high", &g.ex_high),
+                ("ey_low", &g.ey_low),
+                ("ey_high", &g.ey_high),
+            ] {
                 m.insert(field.into(), nums(v));
             }
             m.insert("minimum".into(), num(g.minimum));
@@ -130,10 +176,15 @@ fn object(file: &RootFile<LocalFile>, key: &Key) -> hep_root::Result<Option<Map<
             m.insert("name".into(), json!(g.name));
             m.insert("title".into(), json!(g.title));
             for (field, v) in [
-                ("x", &g.x), ("y", &g.y), ("z", &g.z),
-                ("ex_low", &g.ex_low), ("ex_high", &g.ex_high),
-                ("ey_low", &g.ey_low), ("ey_high", &g.ey_high),
-                ("ez_low", &g.ez_low), ("ez_high", &g.ez_high),
+                ("x", &g.x),
+                ("y", &g.y),
+                ("z", &g.z),
+                ("ex_low", &g.ex_low),
+                ("ex_high", &g.ex_high),
+                ("ey_low", &g.ey_low),
+                ("ey_high", &g.ey_high),
+                ("ez_low", &g.ez_low),
+                ("ez_high", &g.ez_high),
             ] {
                 m.insert(field.into(), nums(v));
             }

@@ -41,9 +41,9 @@ pub(crate) fn parse_remote_options(opts: Option<&Bound<'_, PyDict>>) -> PyResult
         return Ok(out);
     };
     for key_obj in dict.keys() {
-        let key: String = key_obj.extract().map_err(|_| {
-            PyTypeError::new_err("storage_options keys must be strings")
-        })?;
+        let key: String = key_obj
+            .extract()
+            .map_err(|_| PyTypeError::new_err("storage_options keys must be strings"))?;
         if !KNOWN_REMOTE_OPTION_KEYS.contains(&key.as_str()) {
             return Err(PyValueError::new_err(format!(
                 "unknown storage_options key {key:?}"
@@ -94,7 +94,9 @@ pub(crate) fn parse_remote_options(opts: Option<&Bound<'_, PyDict>>) -> PyResult
         if !v.is_none() {
             let secs = v.extract::<f64>()?;
             if !secs.is_finite() || secs <= 0.0 {
-                return Err(PyValueError::new_err("storage_options['timeout'] must be > 0"));
+                return Err(PyValueError::new_err(
+                    "storage_options['timeout'] must be > 0",
+                ));
             }
             let dur = Duration::from_secs_f64(secs);
             read_t = dur;
@@ -105,7 +107,9 @@ pub(crate) fn parse_remote_options(opts: Option<&Bound<'_, PyDict>>) -> PyResult
         if !v.is_none() {
             let secs = v.extract::<f64>()?;
             if !secs.is_finite() || secs <= 0.0 {
-                return Err(PyValueError::new_err("storage_options['connect_timeout'] must be > 0"));
+                return Err(PyValueError::new_err(
+                    "storage_options['connect_timeout'] must be > 0",
+                ));
             }
             connect_t = Duration::from_secs_f64(secs);
         }
@@ -114,7 +118,9 @@ pub(crate) fn parse_remote_options(opts: Option<&Bound<'_, PyDict>>) -> PyResult
         if !v.is_none() {
             let secs = v.extract::<f64>()?;
             if !secs.is_finite() || secs <= 0.0 {
-                return Err(PyValueError::new_err("storage_options['read_timeout'] must be > 0"));
+                return Err(PyValueError::new_err(
+                    "storage_options['read_timeout'] must be > 0",
+                ));
             }
             read_t = Duration::from_secs_f64(secs);
         }
@@ -125,7 +131,9 @@ pub(crate) fn parse_remote_options(opts: Option<&Bound<'_, PyDict>>) -> PyResult
         if !v.is_none() {
             let secs = v.extract::<f64>()?;
             if !secs.is_finite() || secs <= 0.0 {
-                return Err(PyValueError::new_err("storage_options['operation_timeout'] must be > 0"));
+                return Err(PyValueError::new_err(
+                    "storage_options['operation_timeout'] must be > 0",
+                ));
             }
             out = out.with_operation_timeout(Duration::from_secs_f64(secs));
         }
@@ -272,7 +280,9 @@ impl PyFileLikeSource {
         } else if bound
             .getattr("fs")
             .is_ok_and(|fs| has_callable_attr(&fs, "cat_ranges"))
-            && bound.getattr("path").is_ok_and(|p| p.extract::<String>().is_ok())
+            && bound
+                .getattr("path")
+                .is_ok_and(|p| p.extract::<String>().is_ok())
         {
             RangeMode::FsspecCatRanges
         } else {
@@ -293,7 +303,12 @@ impl PyFileLikeSource {
         })
     }
 
-    fn read_single_seek(&self, py: Python<'_>, offset: u64, expected_len: usize) -> Result<Vec<u8>> {
+    fn read_single_seek(
+        &self,
+        py: Python<'_>,
+        offset: u64,
+        expected_len: usize,
+    ) -> Result<Vec<u8>> {
         let bound = self.obj.bind(py);
         bound
             .call_method1("seek", (offset,))
@@ -307,7 +322,10 @@ impl PyFileLikeSource {
             let chunk = extract_bytes_like(&raw).map_err(|e| {
                 Error::format(
                     offset + out.len() as u64,
-                    format!("read({remaining}) on {} returned non-bytes: {e}", self.description),
+                    format!(
+                        "read({remaining}) on {} returned non-bytes: {e}",
+                        self.description
+                    ),
                 )
             })?;
             if chunk.is_empty() {
@@ -407,7 +425,10 @@ impl PyFileLikeSource {
             let bytes = extract_bytes_like(&item).map_err(|e| {
                 Error::format(
                     offset,
-                    format!("range {idx} on {} returned non-bytes: {e}", self.description),
+                    format!(
+                        "range {idx} on {} returned non-bytes: {e}",
+                        self.description
+                    ),
                 )
             })?;
             if bytes.len() != expected_len {
@@ -443,7 +464,9 @@ impl ByteSource for PyFileLikeSource {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        let end = offset.checked_add(buf.len() as u64).filter(|&e| e <= self.len);
+        let end = offset
+            .checked_add(buf.len() as u64)
+            .filter(|&e| e <= self.len);
         if end.is_none() {
             return Err(Error::format(
                 offset,
@@ -476,7 +499,10 @@ impl ByteSource for PyFileLikeSource {
 
     fn read_ranges(&self, ranges: &[(u64, usize)]) -> Result<Vec<Vec<u8>>> {
         for &(offset, len) in ranges {
-            if offset.checked_add(len as u64).is_none_or(|end| end > self.len) {
+            if offset
+                .checked_add(len as u64)
+                .is_none_or(|end| end > self.len)
+            {
                 return Err(Error::format(
                     offset,
                     format!(

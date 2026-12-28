@@ -44,10 +44,8 @@ impl TempDir {
     fn new(tag: &str) -> Self {
         static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let id = NEXT_ID.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "hep-root-cli-{tag}-{}-{id}",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("hep-root-cli-{tag}-{}-{id}", std::process::id()));
         let _ = std::fs::remove_dir_all(&path);
         std::fs::create_dir_all(&path).expect("failed to create temp dir");
         TempDir(path)
@@ -85,13 +83,20 @@ fn version_and_help_flags() {
     for flag in ["--version", "-V"] {
         let out = run_cli(&[flag]);
         assert!(out.status.success(), "{flag} failed: {}", stderr_str(&out));
-        assert_eq!(stdout_str(&out).trim(), format!("hep-root {}", env!("CARGO_PKG_VERSION")));
+        assert_eq!(
+            stdout_str(&out).trim(),
+            format!("hep-root {}", env!("CARGO_PKG_VERSION"))
+        );
         assert!(stderr_str(&out).is_empty());
     }
 
     for args in [vec!["--help"], vec!["-h"], vec!["help"]] {
         let out = run_cli(&args);
-        assert!(out.status.success(), "{args:?} failed: {}", stderr_str(&out));
+        assert!(
+            out.status.success(),
+            "{args:?} failed: {}",
+            stderr_str(&out)
+        );
         let text = stdout_str(&out);
         for cmd in ["ls", "fit", "eff", "diff", "merge", "to-rntuple"] {
             assert!(text.contains(cmd), "main help missing '{cmd}':\n{text}");
@@ -125,7 +130,10 @@ fn ls_histograms_cycles_dir_and_recursive() {
     assert!(s.contains("TH1D"), "missing TH1D:\n{s}");
     assert!(s.contains("binA/sig;1"), "missing binA/sig;1:\n{s}");
     assert!(s.contains("binA/bkg;2"), "missing binA/bkg;2:\n{s}");
-    assert!(!s.contains("binA/bkg;1"), "old cycle binA/bkg;1 should be hidden:\n{s}");
+    assert!(
+        !s.contains("binA/bkg;1"),
+        "old cycle binA/bkg;1 should be hidden:\n{s}"
+    );
     assert!(s.contains("outer/inner/var;1"), "missing deep key:\n{s}");
 
     // --all-cycles shows both cycle 2 and cycle 1
@@ -141,8 +149,14 @@ fn ls_histograms_cycles_dir_and_recursive() {
     let s_dir = stdout_str(&out_dir);
     assert!(s_dir.contains("binA/sig;1"), "missing binA/sig;1:\n{s_dir}");
     assert!(s_dir.contains("binA/bkg;2"), "missing binA/bkg;2:\n{s_dir}");
-    assert!(!s_dir.contains("top;1"), "top;1 should not be in --dir binA:\n{s_dir}");
-    assert!(!s_dir.contains("binB/bkg"), "binB should not be in --dir binA:\n{s_dir}");
+    assert!(
+        !s_dir.contains("top;1"),
+        "top;1 should not be in --dir binA:\n{s_dir}"
+    );
+    assert!(
+        !s_dir.contains("binB/bkg"),
+        "binB should not be in --dir binA:\n{s_dir}"
+    );
 
     // --no-recursive lists only top directory keys
     let out_flat = run_cli(&["ls", &hist, "--no-recursive"]);
@@ -161,7 +175,11 @@ fn ls_histograms_cycles_dir_and_recursive() {
 #[test]
 fn ls_trees_rntuples_and_objects() {
     let out_tree = run_cli(&["ls", &fixture("tree_v05.root")]);
-    assert!(out_tree.status.success(), "stderr: {}", stderr_str(&out_tree));
+    assert!(
+        out_tree.status.success(),
+        "stderr: {}",
+        stderr_str(&out_tree)
+    );
     let st = stdout_str(&out_tree);
     assert!(st.contains("Events;1"), "missing Events;1:\n{st}");
     assert!(st.contains("TTree"), "missing TTree:\n{st}");
@@ -194,28 +212,58 @@ fn fit_auto_discovery_explicit_key_and_top() {
     let out = run_cli(&["fit", &roofit]);
     assert!(out.status.success(), "stderr: {}", stderr_str(&out));
     let s = stdout_str(&out);
-    assert!(s.contains("FitResult: fit"), "missing FitResult header:\n{s}");
-    assert!(s.contains("status:") && s.contains("0 (converged)"), "missing status:\n{s}");
-    assert!(s.contains("covQual:") && s.contains("3 (full accurate)"), "missing covQual:\n{s}");
-    assert!(s.contains("minNll:") && s.contains("-279.979983"), "missing minNll:\n{s}");
-    assert!(s.contains("edm:"), "missing edm:\n{s}");
-    assert!(s.contains("invalidNll:") && s.contains('0'), "missing invalidNll:\n{s}");
     assert!(
-        s.contains("statusHistory:") && s.contains("MINIMIZE=0") && s.contains("HESSE=0") && s.contains("MINOS=0"),
+        s.contains("FitResult: fit"),
+        "missing FitResult header:\n{s}"
+    );
+    assert!(
+        s.contains("status:") && s.contains("0 (converged)"),
+        "missing status:\n{s}"
+    );
+    assert!(
+        s.contains("covQual:") && s.contains("3 (full accurate)"),
+        "missing covQual:\n{s}"
+    );
+    assert!(
+        s.contains("minNll:") && s.contains("-279.979983"),
+        "missing minNll:\n{s}"
+    );
+    assert!(s.contains("edm:"), "missing edm:\n{s}");
+    assert!(
+        s.contains("invalidNll:") && s.contains('0'),
+        "missing invalidNll:\n{s}"
+    );
+    assert!(
+        s.contains("statusHistory:")
+            && s.contains("MINIMIZE=0")
+            && s.contains("HESSE=0")
+            && s.contains("MINOS=0"),
         "missing statusHistory:\n{s}"
     );
     // Asymmetric error on mean + pull table + correlations
-    assert!(s.contains("mean") && s.contains("-0.514304/+0.464757"), "missing mean asym error:\n{s}");
+    assert!(
+        s.contains("mean") && s.contains("-0.514304/+0.464757"),
+        "missing mean asym error:\n{s}"
+    );
     assert!(s.contains("Top pulls"), "missing top pulls:\n{s}");
-    assert!(s.contains("Top off-diagonal correlations"), "missing correlations:\n{s}");
-    assert!(s.contains("+0.8784"), "missing top correlation nbkg/tau:\n{s}");
+    assert!(
+        s.contains("Top off-diagonal correlations"),
+        "missing correlations:\n{s}"
+    );
+    assert!(
+        s.contains("+0.8784"),
+        "missing top correlation nbkg/tau:\n{s}"
+    );
 
     // Explicit key + --top 2
     let out_top = run_cli(&["fit", &roofit, "fit", "--top", "2"]);
     assert!(out_top.status.success(), "stderr: {}", stderr_str(&out_top));
     let st = stdout_str(&out_top);
     assert!(st.contains("top 2 of 6"), "expected top 2 pulls:\n{st}");
-    assert!(st.contains("top 2 of 15"), "expected top 2 correlations:\n{st}");
+    assert!(
+        st.contains("top 2 of 15"),
+        "expected top 2 correlations:\n{st}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -230,25 +278,51 @@ fn eff_explicit_and_auto_discovered() {
     let out = run_cli(&["eff", &objs, "eff/e1"]);
     assert!(out.status.success(), "stderr: {}", stderr_str(&out));
     let s = stdout_str(&out);
-    assert!(s.contains("Efficiency: e1 (key: eff/e1)"), "missing header:\n{s}");
-    assert!(s.contains("dimension:        1D"), "missing dimension:\n{s}");
+    assert!(
+        s.contains("Efficiency: e1 (key: eff/e1)"),
+        "missing header:\n{s}"
+    );
+    assert!(
+        s.contains("dimension:        1D"),
+        "missing dimension:\n{s}"
+    );
     assert!(s.contains("Wilson"), "missing Wilson statistic:\n{s}");
     assert!(s.contains("0.950000"), "missing confidence level:\n{s}");
-    assert!(s.contains("weighted:         false"), "missing weighted flag:\n{s}");
+    assert!(
+        s.contains("weighted:         false"),
+        "missing weighted flag:\n{s}"
+    );
     assert!(s.contains("[0, 1)"), "missing bin edge range:\n{s}");
-    assert!(s.contains("0.600000") && s.contains("-0.369276") && s.contains("+0.282379"), "missing exact interval:\n{s}");
+    assert!(
+        s.contains("0.600000") && s.contains("-0.369276") && s.contains("+0.282379"),
+        "missing exact interval:\n{s}"
+    );
 
     // --all-bins includes underflow and overflow
     let out_all = run_cli(&["eff", &objs, "eff/e1", "--all-bins"]);
     assert!(out_all.status.success());
     let sa = stdout_str(&out_all);
-    assert!(sa.contains("underflow") && sa.contains("overflow"), "missing UF/OF:\n{sa}");
+    assert!(
+        sa.contains("underflow") && sa.contains("overflow"),
+        "missing UF/OF:\n{sa}"
+    );
 
     // Auto-discover all TEfficiency keys (1D, 2D, 3D, weighted, deep)
     let out_auto = run_cli(&["eff", &objs]);
-    assert!(out_auto.status.success(), "stderr: {}", stderr_str(&out_auto));
+    assert!(
+        out_auto.status.success(),
+        "stderr: {}",
+        stderr_str(&out_auto)
+    );
     let sau = stdout_str(&out_auto);
-    for key in ["eff/e1", "eff/e1w", "eff/e2", "eff/e2w", "eff/e3", "deep/a/b/e"] {
+    for key in [
+        "eff/e1",
+        "eff/e1w",
+        "eff/e2",
+        "eff/e2w",
+        "eff/e3",
+        "deep/a/b/e",
+    ] {
         assert!(sau.contains(key), "auto-discovery missed {key}:\n{sau}");
     }
     assert!(sau.contains("dimension:        2D"));
@@ -271,15 +345,40 @@ fn diff_identical_and_workspace_files() {
     let rf1 = fixture("roofit-6.38.root");
     let rf2 = fixture("roofit_v06.root");
     let out_ws = run_cli(&["diff", &rf1, &rf2, "--exit-code"]);
-    assert_eq!(out_ws.status.code(), Some(1), "different files with --exit-code should exit 1");
+    assert_eq!(
+        out_ws.status.code(),
+        Some(1),
+        "different files with --exit-code should exit 1"
+    );
     let sw = stdout_str(&out_ws);
-    assert!(sw.contains("~ w (RooWorkspace):"), "missing workspace diff section:\n{sw}");
-    assert!(sw.contains("+ variable mass"), "missing added variable:\n{sw}");
-    assert!(sw.contains("- variable x"), "missing removed variable:\n{sw}");
-    assert!(sw.contains("+ category channel"), "missing added category:\n{sw}");
-    assert!(sw.contains("~ node model: class RooAddPdf -> RooProdPdf"), "missing changed node:\n{sw}");
-    assert!(sw.contains("+ dataset data_obs"), "missing added dataset:\n{sw}");
-    assert!(sw.contains("+ snapshot prefit"), "missing added snapshot:\n{sw}");
+    assert!(
+        sw.contains("~ w (RooWorkspace):"),
+        "missing workspace diff section:\n{sw}"
+    );
+    assert!(
+        sw.contains("+ variable mass"),
+        "missing added variable:\n{sw}"
+    );
+    assert!(
+        sw.contains("- variable x"),
+        "missing removed variable:\n{sw}"
+    );
+    assert!(
+        sw.contains("+ category channel"),
+        "missing added category:\n{sw}"
+    );
+    assert!(
+        sw.contains("~ node model: class RooAddPdf -> RooProdPdf"),
+        "missing changed node:\n{sw}"
+    );
+    assert!(
+        sw.contains("+ dataset data_obs"),
+        "missing added dataset:\n{sw}"
+    );
+    assert!(
+        sw.contains("+ snapshot prefit"),
+        "missing added snapshot:\n{sw}"
+    );
 }
 
 #[test]
@@ -295,7 +394,11 @@ fn diff_histograms_profiles_efficiencies_and_metadata() {
                 HistogramClass::TH1D,
                 "h1",
                 "h1",
-                Axis::Fixed { bins: 3, min: 0.0, max: 3.0 },
+                Axis::Fixed {
+                    bins: 3,
+                    min: 0.0,
+                    max: 3.0,
+                },
             )
             .with_values(&[1.0, 2.0, 3.0]),
         )
@@ -306,13 +409,29 @@ fn diff_histograms_profiles_efficiencies_and_metadata() {
                 HistogramClass::TH2F,
                 "h2_axes",
                 "h2",
-                Axis::Fixed { bins: 2, min: 0.0, max: 2.0 },
-                Axis::Fixed { bins: 2, min: 0.0, max: 2.0 },
+                Axis::Fixed {
+                    bins: 2,
+                    min: 0.0,
+                    max: 2.0,
+                },
+                Axis::Fixed {
+                    bins: 2,
+                    min: 0.0,
+                    max: 2.0,
+                },
             )
             .with_values(&[1.0, 2.0, 3.0, 4.0]),
         )
         .unwrap();
-    let mut prof_a = Profile::new("p1", "profile", Axis::Fixed { bins: 2, min: 0.0, max: 2.0 });
+    let mut prof_a = Profile::new(
+        "p1",
+        "profile",
+        Axis::Fixed {
+            bins: 2,
+            min: 0.0,
+            max: 2.0,
+        },
+    );
     prof_a.error_mode = ProfileErrorMode::Mean;
     prof_a.histogram.contents[1] = 10.0;
     prof_a.histogram.sumw2[1] = 100.0;
@@ -324,14 +443,22 @@ fn diff_histograms_profiles_efficiencies_and_metadata() {
         HistogramClass::TH1D,
         "e_passed",
         "passed",
-        Axis::Fixed { bins: 2, min: 0.0, max: 2.0 },
+        Axis::Fixed {
+            bins: 2,
+            min: 0.0,
+            max: 2.0,
+        },
     )
     .with_values(&[3.0, 4.0]);
     let total_a = Histogram::new(
         HistogramClass::TH1D,
         "e_total",
         "total",
-        Axis::Fixed { bins: 2, min: 0.0, max: 2.0 },
+        Axis::Fixed {
+            bins: 2,
+            min: 0.0,
+            max: 2.0,
+        },
     )
     .with_values(&[5.0, 5.0]);
     let mut eff_a = Efficiency::new("eff1", "eff", passed_a, total_a);
@@ -346,13 +473,21 @@ fn diff_histograms_profiles_efficiencies_and_metadata() {
                 HistogramClass::TH1F,
                 "only_a",
                 "only a",
-                Axis::Fixed { bins: 1, min: 0.0, max: 1.0 },
+                Axis::Fixed {
+                    bins: 1,
+                    min: 0.0,
+                    max: 1.0,
+                },
             )
             .with_values(&[1.0]),
         )
         .unwrap();
-    dir_a.add_obj_string("switched", ObjString::new("hello")).unwrap();
-    dir_a.write_file(&path_a, &write_opts(Compression::None)).unwrap();
+    dir_a
+        .add_obj_string("switched", ObjString::new("hello"))
+        .unwrap();
+    dir_a
+        .write_file(&path_a, &write_opts(Compression::None))
+        .unwrap();
 
     let mut dir_b = Directory::new();
     dir_b
@@ -361,7 +496,11 @@ fn diff_histograms_profiles_efficiencies_and_metadata() {
                 HistogramClass::TH1D,
                 "h1",
                 "h1",
-                Axis::Fixed { bins: 3, min: 0.0, max: 3.0 },
+                Axis::Fixed {
+                    bins: 3,
+                    min: 0.0,
+                    max: 3.0,
+                },
             )
             .with_values(&[1.0, 5.5, 3.0]),
         )
@@ -372,13 +511,29 @@ fn diff_histograms_profiles_efficiencies_and_metadata() {
                 HistogramClass::TH2F,
                 "h2_axes",
                 "h2",
-                Axis::Fixed { bins: 3, min: 0.0, max: 3.0 },
-                Axis::Fixed { bins: 2, min: 0.0, max: 2.0 },
+                Axis::Fixed {
+                    bins: 3,
+                    min: 0.0,
+                    max: 3.0,
+                },
+                Axis::Fixed {
+                    bins: 2,
+                    min: 0.0,
+                    max: 2.0,
+                },
             )
             .with_values(&[1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
         )
         .unwrap();
-    let mut prof_b = Profile::new("p1", "profile", Axis::Fixed { bins: 2, min: 0.0, max: 2.0 });
+    let mut prof_b = Profile::new(
+        "p1",
+        "profile",
+        Axis::Fixed {
+            bins: 2,
+            min: 0.0,
+            max: 2.0,
+        },
+    );
     prof_b.error_mode = ProfileErrorMode::Mean;
     prof_b.histogram.contents[1] = 16.0;
     prof_b.histogram.sumw2[1] = 256.0;
@@ -390,14 +545,22 @@ fn diff_histograms_profiles_efficiencies_and_metadata() {
         HistogramClass::TH1D,
         "e_passed",
         "passed",
-        Axis::Fixed { bins: 2, min: 0.0, max: 2.0 },
+        Axis::Fixed {
+            bins: 2,
+            min: 0.0,
+            max: 2.0,
+        },
     )
     .with_values(&[4.0, 4.0]);
     let total_b = Histogram::new(
         HistogramClass::TH1D,
         "e_total",
         "total",
-        Axis::Fixed { bins: 2, min: 0.0, max: 2.0 },
+        Axis::Fixed {
+            bins: 2,
+            min: 0.0,
+            max: 2.0,
+        },
     )
     .with_values(&[5.0, 5.0]);
     let mut eff_b = Efficiency::new("eff1", "eff", passed_b, total_b);
@@ -412,13 +575,19 @@ fn diff_histograms_profiles_efficiencies_and_metadata() {
                 HistogramClass::TH1F,
                 "only_b",
                 "only b",
-                Axis::Fixed { bins: 1, min: 0.0, max: 1.0 },
+                Axis::Fixed {
+                    bins: 1,
+                    min: 0.0,
+                    max: 1.0,
+                },
             )
             .with_values(&[2.0]),
         )
         .unwrap();
     dir_b.add_parameter(Parameter::i32("switched", 7)).unwrap();
-    dir_b.write_file(&path_b, &write_opts(Compression::None)).unwrap();
+    dir_b
+        .write_file(&path_b, &write_opts(Compression::None))
+        .unwrap();
 
     // Without --exit-code, returns 0 even when differences exist
     let out_no_ec = run_cli(&["diff", &path_a, &path_b]);
@@ -430,13 +599,36 @@ fn diff_histograms_profiles_efficiencies_and_metadata() {
     let s = stdout_str(&out);
     assert!(s.contains("- only_a (TH1F)"), "missing removed key:\n{s}");
     assert!(s.contains("+ only_b (TH1F)"), "missing added key:\n{s}");
-    assert!(s.contains("~ switched: class changed TObjString -> TParameter<int>"), "missing class change:\n{s}");
-    assert!(s.contains("~ h1 (TH1D):") && s.contains("max |diff| = 3.5") && s.contains("sum diff = +3.5"), "missing h1 diff:\n{s}");
-    assert!(s.contains("~ h2_axes (TH2F):") && s.contains("x-axis bins: 2 -> 3"), "missing h2 axis diff:\n{s}");
-    assert!(s.contains("~ p1 (TProfile):") && s.contains("bin means:"), "missing profile diff:\n{s}");
-    assert!(s.contains("~ eff1 (TEfficiency):") && s.contains("passed.bins:"), "missing efficiency diff:\n{s}");
-    assert!(s.contains("~ scale (TParameter<double>):") && s.contains("1.25 -> 2.5"), "missing param diff:\n{s}");
-    assert!(s.contains("~ tag (TObjString):") && s.contains("\"v1\" -> \"v2\""), "missing objstring diff:\n{s}");
+    assert!(
+        s.contains("~ switched: class changed TObjString -> TParameter<int>"),
+        "missing class change:\n{s}"
+    );
+    assert!(
+        s.contains("~ h1 (TH1D):")
+            && s.contains("max |diff| = 3.5")
+            && s.contains("sum diff = +3.5"),
+        "missing h1 diff:\n{s}"
+    );
+    assert!(
+        s.contains("~ h2_axes (TH2F):") && s.contains("x-axis bins: 2 -> 3"),
+        "missing h2 axis diff:\n{s}"
+    );
+    assert!(
+        s.contains("~ p1 (TProfile):") && s.contains("bin means:"),
+        "missing profile diff:\n{s}"
+    );
+    assert!(
+        s.contains("~ eff1 (TEfficiency):") && s.contains("passed.bins:"),
+        "missing efficiency diff:\n{s}"
+    );
+    assert!(
+        s.contains("~ scale (TParameter<double>):") && s.contains("1.25 -> 2.5"),
+        "missing param diff:\n{s}"
+    );
+    assert!(
+        s.contains("~ tag (TObjString):") && s.contains("\"v1\" -> \"v2\""),
+        "missing objstring diff:\n{s}"
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -458,15 +650,21 @@ fn merge_fast_copy_reencode_conflict_and_rntuple() {
                 HistogramClass::TH1D,
                 "h",
                 "h",
-                Axis::Fixed { bins: 2, min: 0.0, max: 2.0 },
+                Axis::Fixed {
+                    bins: 2,
+                    min: 0.0,
+                    max: 2.0,
+                },
             )
             .with_values(vals),
         )
         .unwrap();
-        root.add_obj_string("meta_tag", ObjString::new(tag)).unwrap();
+        root.add_obj_string("meta_tag", ObjString::new(tag))
+            .unwrap();
         root.add_tree(Tree::new("Events", vec![("x".into(), Column::F64(tree_x))]))
             .unwrap();
-        root.write_file(path, &write_opts(Compression::Lz4(1))).unwrap();
+        root.write_file(path, &write_opts(Compression::Lz4(1)))
+            .unwrap();
     };
 
     build_part(&p1, &[10.0, 20.0], vec![1.0, 2.0, 3.0], "runA");
@@ -487,13 +685,26 @@ fn merge_fast_copy_reencode_conflict_and_rntuple() {
         "--large-file-threshold",
         "4096",
     ]);
-    assert!(res_fast.status.success(), "stderr: {}", stderr_str(&res_fast));
+    assert!(
+        res_fast.status.success(),
+        "stderr: {}",
+        stderr_str(&res_fast)
+    );
     let sf = stdout_str(&res_fast);
-    assert!(sf.contains("Merged 2 files"), "missing merge summary:\n{sf}");
-    assert!(sf.contains("1 fast-copied, 0 re-encoded"), "expected fast copy:\n{sf}");
+    assert!(
+        sf.contains("Merged 2 files"),
+        "missing merge summary:\n{sf}"
+    );
+    assert!(
+        sf.contains("1 fast-copied, 0 re-encoded"),
+        "expected fast copy:\n{sf}"
+    );
 
     let rf = RootFile::open(LocalFile::open(&out_fast).unwrap()).unwrap();
-    assert!(rf.header().large(), "expected 64-bit file upgrade past 4096 bytes");
+    assert!(
+        rf.header().large(),
+        "expected 64-bit file upgrade past 4096 bytes"
+    );
     let h = rf.histogram_at("sub/h").unwrap();
     assert_eq!(h.values(), &[15.0, 27.5]);
     assert_eq!(rf.tree_entries("Events").unwrap(), 5);
@@ -511,19 +722,47 @@ fn merge_fast_copy_reencode_conflict_and_rntuple() {
         "3",
         "--no-fast-copy",
     ]);
-    assert!(res_reenc.status.success(), "stderr: {}", stderr_str(&res_reenc));
+    assert!(
+        res_reenc.status.success(),
+        "stderr: {}",
+        stderr_str(&res_reenc)
+    );
     let sr = stdout_str(&res_reenc);
-    assert!(sr.contains("0 fast-copied, 1 re-encoded"), "expected re-encoded tree:\n{sr}");
+    assert!(
+        sr.contains("0 fast-copied, 1 re-encoded"),
+        "expected re-encoded tree:\n{sr}"
+    );
 
     // Metadata conflict: error vs keep-first
     let out_err = tmp.str_path("merged_err.root");
-    let res_err = run_cli(&["merge", &out_err, &p1, &p2_conflict, "--on-conflict", "error"]);
-    assert!(!res_err.status.success(), "expected failure on metadata conflict");
+    let res_err = run_cli(&[
+        "merge",
+        &out_err,
+        &p1,
+        &p2_conflict,
+        "--on-conflict",
+        "error",
+    ]);
+    assert!(
+        !res_err.status.success(),
+        "expected failure on metadata conflict"
+    );
     assert!(!stderr_str(&res_err).is_empty());
 
     let out_keep = tmp.str_path("merged_keep.root");
-    let res_keep = run_cli(&["merge", &out_keep, &p1, &p2_conflict, "--on-conflict", "keep-first"]);
-    assert!(res_keep.status.success(), "stderr: {}", stderr_str(&res_keep));
+    let res_keep = run_cli(&[
+        "merge",
+        &out_keep,
+        &p1,
+        &p2_conflict,
+        "--on-conflict",
+        "keep-first",
+    ]);
+    assert!(
+        res_keep.status.success(),
+        "stderr: {}",
+        stderr_str(&res_keep)
+    );
     let rf_keep = RootFile::open(LocalFile::open(&out_keep).unwrap()).unwrap();
     assert_eq!(rf_keep.obj_string_at("meta_tag").unwrap().value, "runA");
 
@@ -582,7 +821,11 @@ fn to_rntuple_single_branches_skip_rvec_and_chain() {
         "2",
         "--rvec",
     ]);
-    assert!(res_rvec.status.success(), "stderr: {}", stderr_str(&res_rvec));
+    assert!(
+        res_rvec.status.success(),
+        "stderr: {}",
+        stderr_str(&res_rvec)
+    );
     let s = stdout_str(&res_rvec);
     assert!(s.contains("entries:  6"), "missing entries=6:\n{s}");
     assert!(s.contains("clusters: 3"), "missing clusters=3:\n{s}");
@@ -596,7 +839,10 @@ fn to_rntuple_single_branches_skip_rvec_and_chain() {
             .iter()
             .any(|f| f.type_name.starts_with("ROOT::VecOps::RVec<")),
         "expected RVec field type in {:?}",
-        nt.top_fields().iter().map(|f| &f.type_name).collect::<Vec<_>>()
+        nt.top_fields()
+            .iter()
+            .map(|f| &f.type_name)
+            .collect::<Vec<_>>()
     );
 
     // --branches + --skip-unsupported on tree_v05.root (ps is an unsupported branch)
@@ -609,7 +855,10 @@ fn to_rntuple_single_branches_skip_rvec_and_chain() {
         "--branches",
         "idx,ps,vvf",
     ]);
-    assert!(!res_fail.status.success(), "expected failure without --skip-unsupported");
+    assert!(
+        !res_fail.status.success(),
+        "expected failure without --skip-unsupported"
+    );
     assert!(!stderr_str(&res_fail).is_empty());
 
     let v05_out_skip = tmp.str_path("v05_skip.root");
@@ -625,16 +874,30 @@ fn to_rntuple_single_branches_skip_rvec_and_chain() {
         "--level",
         "3",
     ]);
-    assert!(res_skip.status.success(), "stderr: {}", stderr_str(&res_skip));
+    assert!(
+        res_skip.status.success(),
+        "stderr: {}",
+        stderr_str(&res_skip)
+    );
     let ss = stdout_str(&res_skip);
     assert!(ss.contains("entries:  10"), "missing entries=10:\n{ss}");
-    assert!(ss.contains("fields:   2 (idx, vvf)"), "missing converted fields:\n{ss}");
-    assert!(ss.contains("skipped:  1") && ss.contains("ps"), "missing skipped branch ps:\n{ss}");
+    assert!(
+        ss.contains("fields:   2 (idx, vvf)"),
+        "missing converted fields:\n{ss}"
+    );
+    assert!(
+        ss.contains("skipped:  1") && ss.contains("ps"),
+        "missing skipped branch ps:\n{ss}"
+    );
 
     let rf_skip = RootFile::open(LocalFile::open(&v05_out_skip).unwrap()).unwrap();
     let nt_skip = rf_skip.rntuple_at("Events").unwrap();
     assert_eq!(nt_skip.entries, 10);
-    let top_names: Vec<&str> = nt_skip.top_fields().iter().map(|f| f.name.as_str()).collect();
+    let top_names: Vec<&str> = nt_skip
+        .top_fields()
+        .iter()
+        .map(|f| f.name.as_str())
+        .collect();
     assert_eq!(top_names, vec!["idx", "vvf"]);
 
     // Multi-file chain conversion
@@ -652,9 +915,16 @@ fn to_rntuple_single_branches_skip_rvec_and_chain() {
         "--cluster-entries",
         "5",
     ]);
-    assert!(res_chain.status.success(), "stderr: {}", stderr_str(&res_chain));
+    assert!(
+        res_chain.status.success(),
+        "stderr: {}",
+        stderr_str(&res_chain)
+    );
     let sc = stdout_str(&res_chain);
-    assert!(sc.contains("Converted 2 files"), "missing chain summary:\n{sc}");
+    assert!(
+        sc.contains("Converted 2 files"),
+        "missing chain summary:\n{sc}"
+    );
     assert!(sc.contains("entries:  14"), "missing 14 entries:\n{sc}");
     assert!(sc.contains("clusters: 3"), "missing 3 clusters:\n{sc}");
 
@@ -687,9 +957,21 @@ fn error_handling_missing_files_and_bad_args() {
         &["diff", &hist],
         &["diff", &missing, &hist, "--exit-code"],
         &["merge", &tmp.str_path("o.root")],
-        &["merge", &tmp.str_path("o.root"), &hist, "--compression", "bzip2"],
+        &[
+            "merge",
+            &tmp.str_path("o.root"),
+            &hist,
+            "--compression",
+            "bzip2",
+        ],
         &["merge", &tmp.str_path("o.root"), &hist, "--level", "3"], // level without compression
-        &["merge", &tmp.str_path("o.root"), &hist, "--on-conflict", "bogus"],
+        &[
+            "merge",
+            &tmp.str_path("o.root"),
+            &hist,
+            "--on-conflict",
+            "bogus",
+        ],
         &["to-rntuple", &hist, &tmp.str_path("o.root")], // missing :tree
         &[
             "to-rntuple",
@@ -726,9 +1008,19 @@ fn merge_skip_unsupported_flag() {
 
     // Copy roofit-6.38.root (contains non-mergeable RooFit objects) and add a TH1D.
     std::fs::copy(fixture("roofit-6.38.root"), &mixed).unwrap();
-    let mut upd = hep_root::write::FileUpdater::open(&mixed, &write_opts(Compression::None)).unwrap();
-    let h = Histogram::new(HistogramClass::TH1D, "h_yield", "yield", Axis::Fixed { bins: 2, min: 0.0, max: 2.0 })
-        .with_values(&[3.0, 5.0]);
+    let mut upd =
+        hep_root::write::FileUpdater::open(&mixed, &write_opts(Compression::None)).unwrap();
+    let h = Histogram::new(
+        HistogramClass::TH1D,
+        "h_yield",
+        "yield",
+        Axis::Fixed {
+            bins: 2,
+            min: 0.0,
+            max: 2.0,
+        },
+    )
+    .with_values(&[3.0, 5.0]);
     upd.add_histogram("", &h).unwrap();
     upd.finish().unwrap();
 
@@ -740,7 +1032,10 @@ fn merge_skip_unsupported_flag() {
     let res_ok = run_cli(&["merge", &out_skip, &mixed, &mixed, "--skip-unsupported"]);
     assert!(res_ok.status.success(), "stderr: {}", stderr_str(&res_ok));
     let s = stdout_str(&res_ok);
-    assert!(s.contains("skipped:     5"), "expected skipped count in output:\n{s}");
+    assert!(
+        s.contains("skipped:     5"),
+        "expected skipped count in output:\n{s}"
+    );
     let rf = RootFile::open(LocalFile::open(&out_skip).unwrap()).unwrap();
     assert_eq!(rf.histogram_at("h_yield").unwrap().values(), &[6.0, 10.0]);
 }
@@ -765,13 +1060,19 @@ fn cli_library_run_entrypoint_captures_streams_and_exit_codes() {
 
     let (code, out, err) = run_mem(&["--version"]);
     assert_eq!(code, 0);
-    assert_eq!(out.trim(), format!("hep-root {}", env!("CARGO_PKG_VERSION")));
+    assert_eq!(
+        out.trim(),
+        format!("hep-root {}", env!("CARGO_PKG_VERSION"))
+    );
     assert!(err.is_empty());
 
     let (code_bad, out_bad, err_bad) = run_mem(&["unknown-subcmd"]);
     assert_eq!(code_bad, 2);
     assert!(out_bad.is_empty());
-    assert!(err_bad.contains("unknown subcommand"), "got stderr: {err_bad:?}");
+    assert!(
+        err_bad.contains("unknown subcommand"),
+        "got stderr: {err_bad:?}"
+    );
 
     let hist = fixture("histograms.root");
     let (code_same, out_same, err_same) = run_mem(&["diff", &hist, &hist, "--exit-code"]);
@@ -803,7 +1104,10 @@ fn diff_catches_tree_rntuple_graph_eff_raw_bytes_and_reports_not_compared() {
             vec![
                 ("x".into(), Column::F64(vec![1.0, f64::NAN, f_val])),
                 ("big".into(), Column::I64(vec![1i64 << 58, 0, i64_val])),
-                ("tag".into(), Column::StdString(vec!["same".into(), "mid".into(), s_val.into()])),
+                (
+                    "tag".into(),
+                    Column::StdString(vec!["same".into(), "mid".into(), s_val.into()]),
+                ),
                 (
                     "tags".into(),
                     Column::VectorString(vec![vec!["a".into()], vec![], vec![s_val.into()]]),
@@ -824,7 +1128,11 @@ fn diff_catches_tree_rntuple_graph_eff_raw_bytes_and_reports_not_compared() {
         g.ey_high[1] = 0.4;
         d.add_graph(g).unwrap();
 
-        let ax = Axis::Fixed { bins: 2, min: 0.0, max: 2.0 };
+        let ax = Axis::Fixed {
+            bins: 2,
+            min: 0.0,
+            max: 2.0,
+        };
         let mut eff = Efficiency::new(
             "eff",
             "eff",
@@ -835,7 +1143,8 @@ fn diff_catches_tree_rntuple_graph_eff_raw_bytes_and_reports_not_compared() {
         eff.beta_bin_parameters = vec![(1.0, 1.0), (beta_alpha_bin1, 2.0), (1.0, 1.0), (1.0, 1.0)];
         d.add_efficiency(eff).unwrap();
 
-        let mut h = Histogram::new(HistogramClass::TH1D, "hl", "labels", ax).with_values(&[1.0, 2.0]);
+        let mut h =
+            Histogram::new(HistogramClass::TH1D, "hl", "labels", ax).with_values(&[1.0, 2.0]);
         h.labels[0] = if reverse_labels {
             vec![(2, "mm".into()), (1, "ee".into())]
         } else {
@@ -847,35 +1156,76 @@ fn diff_catches_tree_rntuple_graph_eff_raw_bytes_and_reports_not_compared() {
 
     // Identical except reordered labels + tiny 1e-6 float delta (within --tol 1e-4) and NaN == NaN
     build_rich(&fa, 2.5, (1i64 << 58) + 1, "hello", 0.1, 1.5, false);
-    build_rich(&fb_same_tol, 2.5 + 1e-6, (1i64 << 58) + 1, "hello", 0.1, 1.5, true);
+    build_rich(
+        &fb_same_tol,
+        2.5 + 1e-6,
+        (1i64 << 58) + 1,
+        "hello",
+        0.1,
+        1.5,
+        true,
+    );
     let out_tol = run_cli(&["diff", &fa, &fb_same_tol, "--tol", "1e-4", "--exit-code"]);
-    assert_eq!(out_tol.status.code(), Some(0), "stdout:\n{}\nstderr:\n{}", stdout_str(&out_tol), stderr_str(&out_tol));
+    assert_eq!(
+        out_tol.status.code(),
+        Some(0),
+        "stdout:\n{}\nstderr:\n{}",
+        stdout_str(&out_tol),
+        stderr_str(&out_tol)
+    );
     assert!(stdout_str(&out_tol).contains("No differences found."));
 
     // Now differ in tree float, exact 64-bit integer (+1 above f64 precision!), tree string, graph ex_low, eff beta_bin_parameters
     build_rich(&fb, 9.5, (1i64 << 58) + 2, "world", 0.99, 4.5, false);
     let out_diff = run_cli(&["diff", &fa, &fb, "--exit-code"]);
-    assert_eq!(out_diff.status.code(), Some(1), "stdout:\n{}", stdout_str(&out_diff));
+    assert_eq!(
+        out_diff.status.code(),
+        Some(1),
+        "stdout:\n{}",
+        stdout_str(&out_diff)
+    );
     let sd = stdout_str(&out_diff);
-    assert!(sd.contains("~ branch x:") && sd.contains("max |diff| = 7"), "missing tree float diff:\n{sd}");
-    assert!(sd.contains("~ branch big: 1 value differ"), "missing exact 64-bit integer diff:\n{sd}");
-    assert!(sd.contains("~ branch tag: 1/3 string entries differ"), "missing tree string diff:\n{sd}");
-    assert!(sd.contains("~ branch tags: 1/3 string-vector entries differ"), "missing tree vector-string diff:\n{sd}");
-    assert!(sd.contains("~ g (TGraphAsymmErrors):") && sd.contains("ex_low:"), "missing graph error-bar diff:\n{sd}");
-    assert!(sd.contains("~ eff (TEfficiency):") && sd.contains("beta_bin_parameters:"), "missing eff beta prior diff:\n{sd}");
+    assert!(
+        sd.contains("~ branch x:") && sd.contains("max |diff| = 7"),
+        "missing tree float diff:\n{sd}"
+    );
+    assert!(
+        sd.contains("~ branch big: 1 value differ"),
+        "missing exact 64-bit integer diff:\n{sd}"
+    );
+    assert!(
+        sd.contains("~ branch tag: 1/3 string entries differ"),
+        "missing tree string diff:\n{sd}"
+    );
+    assert!(
+        sd.contains("~ branch tags: 1/3 string-vector entries differ"),
+        "missing tree vector-string diff:\n{sd}"
+    );
+    assert!(
+        sd.contains("~ g (TGraphAsymmErrors):") && sd.contains("ex_low:"),
+        "missing graph error-bar diff:\n{sd}"
+    );
+    assert!(
+        sd.contains("~ eff (TEfficiency):") && sd.contains("beta_bin_parameters:"),
+        "missing eff beta prior diff:\n{sd}"
+    );
 
     // 2. RNTuple value diff
     let rnt_a = tmp.str_path("rnt_a.root");
     let rnt_b = tmp.str_path("rnt_b.root");
     let write_rnt = |path: &str, v: i32, s: &str| {
-        let schema = RNTupleSchema::new().field("id", FieldSpec::I32).field("s", FieldSpec::String);
+        let schema = RNTupleSchema::new()
+            .field("id", FieldSpec::I32)
+            .field("s", FieldSpec::String);
         let mut opts = RNTupleWriteOptions::default();
         opts.compression = Compression::None;
         opts.time = Some(1_795_700_525);
         opts.uuid = Some([0x22; 16]);
         let mut w = RNTupleFileWriter::create(path, "NT", schema, opts).unwrap();
-        w.fill(&[EntryValue::I32(1), EntryValue::String("ok".into())]).unwrap();
-        w.fill(&[EntryValue::I32(v), EntryValue::String(s.into())]).unwrap();
+        w.fill(&[EntryValue::I32(1), EntryValue::String("ok".into())])
+            .unwrap();
+        w.fill(&[EntryValue::I32(v), EntryValue::String(s.into())])
+            .unwrap();
         w.finish().unwrap();
     };
     write_rnt(&rnt_a, 2, "alpha");
@@ -887,12 +1237,22 @@ fn diff_catches_tree_rntuple_graph_eff_raw_bytes_and_reports_not_compared() {
     let out_rnt_diff = run_cli(&["diff", &rnt_a, &rnt_b, "--exit-code"]);
     assert_eq!(out_rnt_diff.status.code(), Some(1));
     let sr = stdout_str(&out_rnt_diff);
-    assert!(sr.contains("~ NT (ROOT::RNTuple):") && sr.contains("~ field id:") && sr.contains("~ field s:"), "missing RNTuple value diff:\n{sr}");
+    assert!(
+        sr.contains("~ NT (ROOT::RNTuple):")
+            && sr.contains("~ field id:")
+            && sr.contains("~ field s:"),
+        "missing RNTuple value diff:\n{sr}"
+    );
 
     // 3. Raw-byte fallback on unhandled classes (both analysis_objects.root identical + synthetic TCustomRaw diff)
     let ao_a = fixture("analysis_objects.root");
     let out_ao_same = run_cli(&["diff", &ao_a, &ao_a, "--exit-code"]);
-    assert_eq!(out_ao_same.status.code(), Some(0), "stdout:\n{}", stdout_str(&out_ao_same));
+    assert_eq!(
+        out_ao_same.status.code(),
+        Some(0),
+        "stdout:\n{}",
+        stdout_str(&out_ao_same)
+    );
     assert!(stdout_str(&out_ao_same).contains("No differences found."));
 
     // Synthetic unhandled class ("TCustomRaw" via patching "TObjString") to exercise raw-byte equality & diff!
@@ -901,7 +1261,9 @@ fn diff_catches_tree_rntuple_graph_eff_raw_bytes_and_reports_not_compared() {
     let make_unhandled = |path: &str, payload: &str| {
         let mut d = Directory::new();
         d.add_obj_string("obj", ObjString::new(payload)).unwrap();
-        let mut bytes = d.to_bytes("r.root", &write_opts(Compression::None)).unwrap();
+        let mut bytes = d
+            .to_bytes("r.root", &write_opts(Compression::None))
+            .unwrap();
         // Replace key class name "TObjString" (10 bytes) with "TCustomRaw" (10 bytes) so classify() hits `_ =>` raw-byte fallback!
         for i in 0..bytes.len().saturating_sub(10) {
             if &bytes[i..i + 10] == b"TObjString" {
@@ -918,7 +1280,8 @@ fn diff_catches_tree_rntuple_graph_eff_raw_bytes_and_reports_not_compared() {
     let out_raw_diff = run_cli(&["diff", &raw_a, &raw_b, "--exit-code"]);
     assert_eq!(out_raw_diff.status.code(), Some(1));
     assert!(
-        stdout_str(&out_raw_diff).contains("~ obj (TCustomRaw):") && stdout_str(&out_raw_diff).contains("raw object bytes differ"),
+        stdout_str(&out_raw_diff).contains("~ obj (TCustomRaw):")
+            && stdout_str(&out_raw_diff).contains("raw object bytes differ"),
         "expected raw object bytes diff:\n{}",
         stdout_str(&out_raw_diff)
     );
@@ -936,19 +1299,36 @@ fn diff_catches_tree_rntuple_graph_eff_raw_bytes_and_reports_not_compared() {
             ],
         ))
         .unwrap();
-        let mut bytes = d.to_bytes("u.root", &write_opts(Compression::None)).unwrap();
+        let mut bytes = d
+            .to_bytes("u.root", &write_opts(Compression::None))
+            .unwrap();
         let pos = bytes.windows(8).position(|w| w == b"TBranch\0").unwrap();
         bytes[pos..pos + 8].copy_from_slice(b"TBrObjX\0");
         std::fs::write(&unread_path, bytes).unwrap();
     }
     let out_nc_ec = run_cli(&["diff", &unread_path, &unread_path, "--exit-code"]);
-    assert_eq!(out_nc_ec.status.code(), Some(2), "incomplete comparison must exit 2 under --exit-code:\n{}", stdout_str(&out_nc_ec));
+    assert_eq!(
+        out_nc_ec.status.code(),
+        Some(2),
+        "incomplete comparison must exit 2 under --exit-code:\n{}",
+        stdout_str(&out_nc_ec)
+    );
     let snc = stdout_str(&out_nc_ec);
-    assert!(!snc.contains("No differences found."), "must NOT print 'No differences found.':\n{snc}");
-    assert!(snc.contains("not compared") && snc.contains("Comparison incomplete"), "expected NotCompared report:\n{snc}");
+    assert!(
+        !snc.contains("No differences found."),
+        "must NOT print 'No differences found.':\n{snc}"
+    );
+    assert!(
+        snc.contains("not compared") && snc.contains("Comparison incomplete"),
+        "expected NotCompared report:\n{snc}"
+    );
 
     let out_nc_no_ec = run_cli(&["diff", &unread_path, &unread_path]);
-    assert_eq!(out_nc_no_ec.status.code(), Some(0), "without --exit-code, incomplete diff still exits 0");
+    assert_eq!(
+        out_nc_no_ec.status.code(),
+        Some(0),
+        "without --exit-code, incomplete diff still exits 0"
+    );
 }
 
 #[test]
@@ -987,33 +1367,46 @@ fn cli_merge_and_to_rntuple_threshold_filters_skip_and_inherit_compression() {
         &fixture("codecs-zstd.root"),
         &fixture("codecs-lzma.root"),
     ]);
-    assert!(res_inherit.status.success(), "stderr: {}", stderr_str(&res_inherit));
+    assert!(
+        res_inherit.status.success(),
+        "stderr: {}",
+        stderr_str(&res_inherit)
+    );
     assert!(
         stdout_str(&res_inherit).contains("2 fast-copied, 0 re-encoded"),
         "expected inherit fast-copy:\n{}",
         stdout_str(&res_inherit)
     );
     let rf_inh = RootFile::open(LocalFile::open(&out_inherit).unwrap()).unwrap();
-    assert_eq!(rf_inh.header().compress, 501, "expected inherited Zstd(1) from codecs-zstd.root");
+    assert_eq!(
+        rf_inh.header().compress,
+        501,
+        "expected inherited Zstd(1) from codecs-zstd.root"
+    );
     assert_eq!(rf_inh.tree_entries("Events").unwrap(), 14);
 
     // W2: explicit --compression none still re-encodes compressed inputs
     let zstd_in = tmp.str_path("zstd_in.root");
     {
         let mut d = Directory::new();
-        d.add_tree(Tree::new("Events", vec![("x".into(), Column::F64((0..200).map(|i| i as f64).collect()))]))
+        d.add_tree(Tree::new(
+            "Events",
+            vec![(
+                "x".into(),
+                Column::F64((0..200).map(|i| i as f64).collect()),
+            )],
+        ))
+        .unwrap();
+        d.write_file(&zstd_in, &write_opts(Compression::Zstd(3)))
             .unwrap();
-        d.write_file(&zstd_in, &write_opts(Compression::Zstd(3))).unwrap();
     }
     let out_none = tmp.str_path("none.root");
-    let res_none = run_cli(&[
-        "merge",
-        &out_none,
-        &zstd_in,
-        "--compression",
-        "none",
-    ]);
-    assert!(res_none.status.success(), "stderr: {}", stderr_str(&res_none));
+    let res_none = run_cli(&["merge", &out_none, &zstd_in, "--compression", "none"]);
+    assert!(
+        res_none.status.success(),
+        "stderr: {}",
+        stderr_str(&res_none)
+    );
     assert!(
         stdout_str(&res_none).contains("0 fast-copied, 1 re-encoded"),
         "expected re-encode under --compression none:\n{}",
@@ -1025,13 +1418,28 @@ fn cli_merge_and_to_rntuple_threshold_filters_skip_and_inherit_compression() {
     {
         let mut d = Directory::new();
         d.add_histogram(
-            Histogram::new(HistogramClass::TH1D, "h", "h", Axis::Fixed { bins: 1, min: 0.0, max: 1.0 })
-                .with_values(&[5.0]),
+            Histogram::new(
+                HistogramClass::TH1D,
+                "h",
+                "h",
+                Axis::Fixed {
+                    bins: 1,
+                    min: 0.0,
+                    max: 1.0,
+                },
+            )
+            .with_values(&[5.0]),
         )
         .unwrap();
-        d.add_tree(Tree::new("Events", vec![("x".into(), Column::I32(vec![1, 2]))])).unwrap();
-        d.add_tree(Tree::new("Runs", vec![("r".into(), Column::I32(vec![10]))])).unwrap();
-        d.write_file(&multi, &write_opts(Compression::None)).unwrap();
+        d.add_tree(Tree::new(
+            "Events",
+            vec![("x".into(), Column::I32(vec![1, 2]))],
+        ))
+        .unwrap();
+        d.add_tree(Tree::new("Runs", vec![("r".into(), Column::I32(vec![10]))]))
+            .unwrap();
+        d.write_file(&multi, &write_opts(Compression::None))
+            .unwrap();
     }
 
     let out_notrees = tmp.str_path("no_trees.root");
@@ -1042,14 +1450,28 @@ fn cli_merge_and_to_rntuple_threshold_filters_skip_and_inherit_compression() {
     assert!(rf_nt.key_at("Events").is_err());
 
     let out_inc = tmp.str_path("inc.root");
-    let res_inc = run_cli(&["merge", &out_inc, &multi, &multi, "--include-tree", "Events"]);
+    let res_inc = run_cli(&[
+        "merge",
+        &out_inc,
+        &multi,
+        &multi,
+        "--include-tree",
+        "Events",
+    ]);
     assert!(res_inc.status.success(), "stderr: {}", stderr_str(&res_inc));
     let rf_inc = RootFile::open(LocalFile::open(&out_inc).unwrap()).unwrap();
     assert_eq!(rf_inc.tree_entries("Events").unwrap(), 4);
     assert!(rf_inc.key_at("Runs").is_err());
 
     let out_exc = tmp.str_path("exc.root");
-    let res_exc = run_cli(&["merge", &out_exc, &multi, &multi, "--exclude-tree", "Events"]);
+    let res_exc = run_cli(&[
+        "merge",
+        &out_exc,
+        &multi,
+        &multi,
+        "--exclude-tree",
+        "Events",
+    ]);
     assert!(res_exc.status.success(), "stderr: {}", stderr_str(&res_exc));
     let rf_exc = RootFile::open(LocalFile::open(&out_exc).unwrap()).unwrap();
     assert!(rf_exc.key_at("Events").is_err());
@@ -1058,19 +1480,37 @@ fn cli_merge_and_to_rntuple_threshold_filters_skip_and_inherit_compression() {
     // F2 schema-agnostic fast-copy now merges tree_v05.root's nested-vector/split-struct Events tree directly!
     let v05_mix = tmp.str_path("v05_mix.root");
     std::fs::copy(fixture("tree_v05.root"), &v05_mix).unwrap();
-    let mut upd = hep_root::write::FileUpdater::open(&v05_mix, &write_opts(Compression::None)).unwrap();
+    let mut upd =
+        hep_root::write::FileUpdater::open(&v05_mix, &write_opts(Compression::None)).unwrap();
     upd.add_histogram(
         "",
-        &Histogram::new(HistogramClass::TH1D, "h", "h", Axis::Fixed { bins: 1, min: 0.0, max: 1.0 })
-            .with_values(&[4.0]),
+        &Histogram::new(
+            HistogramClass::TH1D,
+            "h",
+            "h",
+            Axis::Fixed {
+                bins: 1,
+                min: 0.0,
+                max: 1.0,
+            },
+        )
+        .with_values(&[4.0]),
     )
     .unwrap();
     upd.finish().unwrap();
 
     let out_v05_f2 = tmp.str_path("v05_f2.root");
     let res_v05_f2 = run_cli(&["merge", &out_v05_f2, &v05_mix, &v05_mix]);
-    assert!(res_v05_f2.status.success(), "stderr: {}", stderr_str(&res_v05_f2));
-    assert!(stdout_str(&res_v05_f2).contains("1 fast-copied"), "stdout:\n{}", stdout_str(&res_v05_f2));
+    assert!(
+        res_v05_f2.status.success(),
+        "stderr: {}",
+        stderr_str(&res_v05_f2)
+    );
+    assert!(
+        stdout_str(&res_v05_f2).contains("1 fast-copied"),
+        "stdout:\n{}",
+        stdout_str(&res_v05_f2)
+    );
     let rf_v05_f2 = RootFile::open(LocalFile::open(&out_v05_f2).unwrap()).unwrap();
     assert_eq!(rf_v05_f2.histogram_at("h").unwrap().values(), &[8.0]);
     assert_eq!(rf_v05_f2.tree_entries("Events").unwrap(), 20);
@@ -1078,9 +1518,20 @@ fn cli_merge_and_to_rntuple_threshold_filters_skip_and_inherit_compression() {
     // With --no-fast-copy, the re-encode path cannot rebuild nested-vector/split-struct branches,
     // so --skip-unsupported skips Events while merging the added histogram.
     let out_v05_skip = tmp.str_path("v05_skip.root");
-    let res_v05 = run_cli(&["merge", &out_v05_skip, &v05_mix, &v05_mix, "--no-fast-copy", "--skip-unsupported"]);
+    let res_v05 = run_cli(&[
+        "merge",
+        &out_v05_skip,
+        &v05_mix,
+        &v05_mix,
+        "--no-fast-copy",
+        "--skip-unsupported",
+    ]);
     assert!(res_v05.status.success(), "stderr: {}", stderr_str(&res_v05));
-    assert!(stdout_str(&res_v05).contains("skipped:     1"), "stdout:\n{}", stdout_str(&res_v05));
+    assert!(
+        stdout_str(&res_v05).contains("skipped:     1"),
+        "stdout:\n{}",
+        stdout_str(&res_v05)
+    );
     let rf_v05 = RootFile::open(LocalFile::open(&out_v05_skip).unwrap()).unwrap();
     assert_eq!(rf_v05.histogram_at("h").unwrap().values(), &[8.0]);
     assert!(rf_v05.key_at("Events").is_err());

@@ -29,7 +29,11 @@ use libfuzzer_sys::fuzz_target;
 const MAX_INPUT_BYTES: usize = 256 * 1024;
 
 fn run_convert(file: &RootFile<MemorySource>, tree_path: &str, opts: &ConvertOptions) {
-    let mut fw = match FileWriter::new(Cursor::new(Vec::new()), "fuzz_conv.root", &opts.write_options) {
+    let mut fw = match FileWriter::new(
+        Cursor::new(Vec::new()),
+        "fuzz_conv.root",
+        &opts.write_options,
+    ) {
         Ok(fw) => fw,
         Err(_) => return,
     };
@@ -38,9 +42,12 @@ fn run_convert(file: &RootFile<MemorySource>, tree_path: &str, opts: &ConvertOpt
     };
     let Ok(cursor) = fw.finish() else { return };
     let out_bytes = cursor.into_inner();
-    let dst = RootFile::open(MemorySource(out_bytes)).expect("converted RNTuple file must reopen cleanly");
+    let dst = RootFile::open(MemorySource(out_bytes))
+        .expect("converted RNTuple file must reopen cleanly");
     dst.set_decompression_threads(1);
-    let nt = dst.rntuple_at("fuzz_nt").expect("converted ROOT::RNTuple must open cleanly");
+    let nt = dst
+        .rntuple_at("fuzz_nt")
+        .expect("converted ROOT::RNTuple must open cleanly");
     assert_eq!(nt.entries, report.entries);
     assert_eq!(nt.clusters.len(), report.clusters);
 
@@ -67,7 +74,9 @@ fuzz_target!(|data: &[u8]| {
         return;
     }
     let [flags, rest @ ..] = data else { return };
-    let Ok(file) = RootFile::open(MemorySource(rest.to_vec())) else { return };
+    let Ok(file) = RootFile::open(MemorySource(rest.to_vec())) else {
+        return;
+    };
     file.set_decompression_threads(1);
 
     let compression = match (flags >> 2) & 3 {
@@ -101,7 +110,12 @@ fuzz_target!(|data: &[u8]| {
         }
     }
     if tree_paths.is_empty() {
-        for key in file.keys().iter().filter(|k| is_tree(&k.class_name)).take(4) {
+        for key in file
+            .keys()
+            .iter()
+            .filter(|k| is_tree(&k.class_name))
+            .take(4)
+        {
             tree_paths.push(key.name.clone());
         }
     }
@@ -120,7 +134,15 @@ fuzz_target!(|data: &[u8]| {
             UnsupportedBranchPolicy::Skip => UnsupportedBranchPolicy::Error,
             UnsupportedBranchPolicy::Error => UnsupportedBranchPolicy::Skip,
         };
-        run_convert(&file, &path, &base_opts.clone().with_unsupported_policy(first_policy));
-        run_convert(&file, &path, &base_opts.clone().with_unsupported_policy(second_policy));
+        run_convert(
+            &file,
+            &path,
+            &base_opts.clone().with_unsupported_policy(first_policy),
+        );
+        run_convert(
+            &file,
+            &path,
+            &base_opts.clone().with_unsupported_policy(second_policy),
+        );
     }
 });

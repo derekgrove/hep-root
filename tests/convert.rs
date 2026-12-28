@@ -7,18 +7,23 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use hep_root::columns::{self, Kind, Shape};
 use hep_root::convert::{
-    chain_to_rntuple, chain_to_rntuple_file, infer_rntuple_schema, tree_to_rntuple, tree_to_rntuple_file,
-    ConvertOptions, ConvertReport, JaggedContainer, UnsupportedBranchPolicy,
+    chain_to_rntuple, chain_to_rntuple_file, infer_rntuple_schema, tree_to_rntuple,
+    tree_to_rntuple_file, ConvertOptions, ConvertReport, JaggedContainer, UnsupportedBranchPolicy,
 };
 use hep_root::rntuple::{FieldData, FieldSpec, RNTuple};
 use hep_root::source::MemorySource;
-use hep_root::write::{BranchKind, BranchSpec, Column, Compression, Directory, FileWriter, Options, Tree as WriteTree};
+use hep_root::write::{
+    BranchKind, BranchSpec, Column, Compression, Directory, FileWriter, Options, Tree as WriteTree,
+};
 use hep_root::{ByteSource, Error, LocalFile, RootFile, Tree, TreeChain};
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 fn fixture_path(name: &str) -> PathBuf {
-    PathBuf::from(format!("{}/tests/vectors/{name}", env!("CARGO_MANIFEST_DIR")))
+    PathBuf::from(format!(
+        "{}/tests/vectors/{name}",
+        env!("CARGO_MANIFEST_DIR")
+    ))
 }
 
 fn open_fixture(name: &str) -> RootFile<LocalFile> {
@@ -51,7 +56,12 @@ fn convert_in_memory<S: ByteSource>(
     ntuple_name: Option<&str>,
     options: &ConvertOptions,
 ) -> (RootFile<MemorySource>, ConvertReport, Vec<u8>) {
-    let mut fw = FileWriter::new(Cursor::new(Vec::new()), "converted.root", &options.write_options).unwrap();
+    let mut fw = FileWriter::new(
+        Cursor::new(Vec::new()),
+        "converted.root",
+        &options.write_options,
+    )
+    .unwrap();
     let report = tree_to_rntuple(src, tree_path, &mut fw, dir, ntuple_name, options).unwrap();
     let bytes = fw.finish().unwrap().into_inner();
     let dst = open_bytes(bytes.clone());
@@ -61,10 +71,17 @@ fn convert_in_memory<S: ByteSource>(
 /// Reconstruct the expected nested `FieldData` from a `NestedValues` read from `TTree`.
 fn nested_to_expected(nv: hep_root::NestedValues) -> FieldData {
     let depth = nv.depth();
-    let mut data = FieldData::Values(hep_root::Values { kind: nv.kind, bytes: nv.bytes, counts: None });
+    let mut data = FieldData::Values(hep_root::Values {
+        kind: nv.kind,
+        bytes: nv.bytes,
+        counts: None,
+    });
     for level in (0..depth).rev() {
         let offsets = nv.offsets[level].iter().map(|&o| o as u64).collect();
-        data = FieldData::Collection { offsets, items: Box::new(data) };
+        data = FieldData::Collection {
+            offsets,
+            items: Box::new(data),
+        };
     }
     data
 }
@@ -99,7 +116,10 @@ fn string_vecs_to_expected(rows: Vec<Vec<String>>) -> FieldData {
     }
     FieldData::Collection {
         offsets: vec_offsets,
-        items: Box::new(FieldData::Strings { offsets: str_offsets, bytes }),
+        items: Box::new(FieldData::Strings {
+            offsets: str_offsets,
+            bytes,
+        }),
     }
 }
 
@@ -119,7 +139,10 @@ fn assert_tree_matches_rntuple<S1: ByteSource, S2: ByteSource>(
         let branch = src_tree
             .branch(branch_path)
             .unwrap_or_else(|| panic!("source branch {branch_path:?} missing"));
-        let idx = walk.iter().position(|(_, b)| std::ptr::eq(*b, branch)).unwrap();
+        let idx = walk
+            .iter()
+            .position(|(_, b)| std::ptr::eq(*b, branch))
+            .unwrap();
         let shape = &inv[idx].shape;
         let got = dst_file
             .read_field(nt, field_name, 0, nt.entries)
@@ -129,8 +152,15 @@ fn assert_tree_matches_rntuple<S1: ByteSource, S2: ByteSource>(
         match shape {
             Shape::Scalar => {
                 let vals = src_file.read_range(branch, 0, n).unwrap();
-                let want = FieldData::Values(hep_root::Values { kind: vals.kind, bytes: vals.bytes, counts: None });
-                assert_eq!(got, want, "scalar mismatch for {branch_path} -> {field_name}");
+                let want = FieldData::Values(hep_root::Values {
+                    kind: vals.kind,
+                    bytes: vals.bytes,
+                    counts: None,
+                });
+                assert_eq!(
+                    got, want,
+                    "scalar mismatch for {branch_path} -> {field_name}"
+                );
             }
             Shape::Fixed(size) => {
                 let vals = src_file.read_range(branch, 0, n).unwrap();
@@ -142,7 +172,10 @@ fn assert_tree_matches_rntuple<S1: ByteSource, S2: ByteSource>(
                         counts: None,
                     })),
                 };
-                assert_eq!(got, want, "fixed array mismatch for {branch_path} -> {field_name}");
+                assert_eq!(
+                    got, want,
+                    "fixed array mismatch for {branch_path} -> {field_name}"
+                );
             }
             Shape::Jagged { .. } | Shape::Vector(_) => {
                 let vals = src_file.read_range(branch, 0, n).unwrap();
@@ -161,7 +194,10 @@ fn assert_tree_matches_rntuple<S1: ByteSource, S2: ByteSource>(
                         counts: None,
                     })),
                 };
-                assert_eq!(got, want, "jagged/vector mismatch for {branch_path} -> {field_name}");
+                assert_eq!(
+                    got, want,
+                    "jagged/vector mismatch for {branch_path} -> {field_name}"
+                );
             }
             Shape::JaggedFixed { len, .. } => {
                 let vals = src_file.read_range(branch, 0, n).unwrap();
@@ -184,22 +220,34 @@ fn assert_tree_matches_rntuple<S1: ByteSource, S2: ByteSource>(
                         })),
                     }),
                 };
-                assert_eq!(got, want, "jagged fixed mismatch for {branch_path} -> {field_name}");
+                assert_eq!(
+                    got, want,
+                    "jagged fixed mismatch for {branch_path} -> {field_name}"
+                );
             }
             Shape::NestedVector { .. } => {
                 let nv = src_file.read_nested_range(branch, 0, n).unwrap();
                 let want = nested_to_expected(nv);
-                assert_eq!(got, want, "nested vector mismatch for {branch_path} -> {field_name}");
+                assert_eq!(
+                    got, want,
+                    "nested vector mismatch for {branch_path} -> {field_name}"
+                );
             }
             Shape::String => {
                 let rows = src_file.read_strings(branch, 0, n).unwrap();
                 let want = strings_to_expected(rows);
-                assert_eq!(got, want, "string mismatch for {branch_path} -> {field_name}");
+                assert_eq!(
+                    got, want,
+                    "string mismatch for {branch_path} -> {field_name}"
+                );
             }
             Shape::VectorString => {
                 let rows = src_file.read_string_vectors(branch, 0, n).unwrap();
                 let want = string_vecs_to_expected(rows);
-                assert_eq!(got, want, "string vector mismatch for {branch_path} -> {field_name}");
+                assert_eq!(
+                    got, want,
+                    "string vector mismatch for {branch_path} -> {field_name}"
+                );
             }
             other => panic!("unexpected shape {other:?} for {branch_path}"),
         }
@@ -221,8 +269,12 @@ fn convert_tree_v05_nested_vectors_strings_packed_floats_and_split_branches() {
         .with_cluster_entries(4)
         .with_page_size(128);
 
-    let (schema, inferred_fields, inferred_skipped) = infer_rntuple_schema(&src, &tree, &opts).unwrap();
-    assert!(inferred_skipped.is_empty(), "tree_v05 should skip nothing: {inferred_skipped:?}");
+    let (schema, inferred_fields, inferred_skipped) =
+        infer_rntuple_schema(&src, &tree, &opts).unwrap();
+    assert!(
+        inferred_skipped.is_empty(),
+        "tree_v05 should skip nothing: {inferred_skipped:?}"
+    );
     assert_eq!(schema.description, tree.title);
     assert_eq!(schema.fields.len(), inferred_fields.len());
 
@@ -235,7 +287,10 @@ fn convert_tree_v05_nested_vectors_strings_packed_floats_and_split_branches() {
     let nt = dst.rntuple_at("Events").unwrap();
     assert_eq!(nt.entries, 10);
     assert_eq!(nt.clusters.len(), 3);
-    assert_eq!(nt.clusters.iter().map(|c| c.entries).collect::<Vec<_>>(), vec![4, 4, 2]);
+    assert_eq!(
+        nt.clusters.iter().map(|c| c.entries).collect::<Vec<_>>(),
+        vec![4, 4, 2]
+    );
     assert_eq!(nt.description, tree.title);
 
     // Every leaf branch of tree_v05.root, including split struct ps/*, split collection items/*,
@@ -281,16 +336,29 @@ fn convert_tree_v05_nested_vectors_strings_packed_floats_and_split_branches() {
     let rvec_opts = ConvertOptions::default()
         .with_jagged_container(JaggedContainer::RVec)
         .with_description("custom description");
-    let (dst_rv, report_rv, _) = convert_in_memory(&src, "Events", "sub", Some("EventsRVec"), &rvec_opts);
+    let (dst_rv, report_rv, _) =
+        convert_in_memory(&src, "Events", "sub", Some("EventsRVec"), &rvec_opts);
     assert_eq!(report_rv.entries, 10);
     assert_eq!(report_rv.clusters, 1);
     let nt_rv = dst_rv.rntuple_at("sub/EventsRVec").unwrap();
     assert_eq!(nt_rv.description, "custom description");
-    assert_eq!(nt_rv.field("items_pt").unwrap().type_name, "ROOT::VecOps::RVec<float>");
-    assert_eq!(nt_rv.field("items_pair_d32[2]").unwrap().type_name, "ROOT::VecOps::RVec<std::array<double,2>>");
+    assert_eq!(
+        nt_rv.field("items_pt").unwrap().type_name,
+        "ROOT::VecOps::RVec<float>"
+    );
+    assert_eq!(
+        nt_rv.field("items_pair_d32[2]").unwrap().type_name,
+        "ROOT::VecOps::RVec<std::array<double,2>>"
+    );
     // Nested numeric vectors and string vectors use std::vector
-    assert_eq!(nt_rv.field("vvf").unwrap().type_name, "std::vector<std::vector<float>>");
-    assert_eq!(nt_rv.field("vs_std").unwrap().type_name, "std::vector<std::string>");
+    assert_eq!(
+        nt_rv.field("vvf").unwrap().type_name,
+        "std::vector<std::vector<float>>"
+    );
+    assert_eq!(
+        nt_rv.field("vs_std").unwrap().type_name,
+        "std::vector<std::string>"
+    );
     assert_tree_matches_rntuple(&src, &tree, &dst_rv, &nt_rv, pairs);
 }
 
@@ -302,7 +370,8 @@ fn convert_stl_vectors_all_eleven_kinds_and_nested_dir() {
     let opts = ConvertOptions::default()
         .with_batch_entries(2)
         .with_cluster_entries(3);
-    let (dst, report, _) = convert_in_memory(&src, "ntuple/Events", "converted/ntuple", None, &opts);
+    let (dst, report, _) =
+        convert_in_memory(&src, "ntuple/Events", "converted/ntuple", None, &opts);
     assert_eq!(report.entries, 6);
     assert_eq!(report.clusters, 2);
     assert!(report.branches_skipped.is_empty());
@@ -320,14 +389,25 @@ fn convert_stl_vectors_all_eleven_kinds_and_nested_dir() {
     // Check RVec mode converts all 1D vector<T> and counted jagged c_pt[nC] to RVec<T>
     let rvec_opts = ConvertOptions::default().with_jagged_container(JaggedContainer::RVec);
     let (schema, _, _) = infer_rntuple_schema(&src, &tree, &rvec_opts).unwrap();
-    let spec_of = |name: &str| schema.fields.iter().find(|(n, _)| n == name).unwrap().1.clone();
+    let spec_of = |name: &str| {
+        schema
+            .fields
+            .iter()
+            .find(|(n, _)| n == name)
+            .unwrap()
+            .1
+            .clone()
+    };
     assert_eq!(spec_of("jet_pt"), FieldSpec::rvec(FieldSpec::F32));
     assert_eq!(spec_of("mu_tight"), FieldSpec::rvec(FieldSpec::Bool));
     assert_eq!(spec_of("i8"), FieldSpec::rvec(FieldSpec::I8));
     assert_eq!(spec_of("u8"), FieldSpec::rvec(FieldSpec::U8));
     assert_eq!(spec_of("c_pt"), FieldSpec::rvec(FieldSpec::F32));
     assert_eq!(spec_of("pv"), FieldSpec::array(3, FieldSpec::F32));
-    assert_eq!(spec_of("jet_const"), FieldSpec::vector(FieldSpec::vector(FieldSpec::F32)));
+    assert_eq!(
+        spec_of("jet_const"),
+        FieldSpec::vector(FieldSpec::vector(FieldSpec::F32))
+    );
     assert_eq!(spec_of("label"), FieldSpec::String);
     assert_eq!(spec_of("tags"), FieldSpec::vector(FieldSpec::String));
 }
@@ -336,7 +416,9 @@ fn convert_stl_vectors_all_eleven_kinds_and_nested_dir() {
 fn convert_scalar_strings_preserves_unicode_long_and_embedded_nuls() {
     let src = open_fixture("scalar_strings.root");
     let tree = src.tree_at("MetaData").unwrap();
-    let opts = ConvertOptions::default().with_batch_entries(2).with_cluster_entries(2);
+    let opts = ConvertOptions::default()
+        .with_batch_entries(2)
+        .with_cluster_entries(2);
     let (dst, report, _) = convert_in_memory(&src, "MetaData", "", None, &opts);
     assert_eq!(report.entries, 5);
     assert_eq!(report.clusters, 3);
@@ -359,9 +441,18 @@ fn convert_uproot_flat_and_multiple_trees_into_one_file_writer() {
     let t_events = src.tree_at("ntuple/Events").unwrap();
 
     let opts = ConvertOptions::default().with_jagged_container(JaggedContainer::RVec);
-    let mut fw = FileWriter::new(Cursor::new(Vec::new()), "multi.root", &opts.write_options).unwrap();
+    let mut fw =
+        FileWriter::new(Cursor::new(Vec::new()), "multi.root", &opts.write_options).unwrap();
     let r1 = tree_to_rntuple(&src, "analysis", &mut fw, "", None, &opts).unwrap();
-    let r2 = tree_to_rntuple(&src, "ntuple/Events", &mut fw, "ntuple", Some("EventsNT"), &opts).unwrap();
+    let r2 = tree_to_rntuple(
+        &src,
+        "ntuple/Events",
+        &mut fw,
+        "ntuple",
+        Some("EventsNT"),
+        &opts,
+    )
+    .unwrap();
     let bytes = fw.finish().unwrap().into_inner();
     let dst = open_bytes(bytes);
 
@@ -369,11 +460,19 @@ fn convert_uproot_flat_and_multiple_trees_into_one_file_writer() {
     assert_eq!(r2.entries, 4);
 
     let nt1 = dst.rntuple_at("analysis").unwrap();
-    let pairs1: Vec<(&str, &str)> = r1.fields_converted.iter().map(|s| (s.as_str(), s.as_str())).collect();
+    let pairs1: Vec<(&str, &str)> = r1
+        .fields_converted
+        .iter()
+        .map(|s| (s.as_str(), s.as_str()))
+        .collect();
     assert_tree_matches_rntuple(&src, &t_analysis, &dst, &nt1, &pairs1);
 
     let nt2 = dst.rntuple_at("ntuple/EventsNT").unwrap();
-    let pairs2: Vec<(&str, &str)> = r2.fields_converted.iter().map(|s| (s.as_str(), s.as_str())).collect();
+    let pairs2: Vec<(&str, &str)> = r2
+        .fields_converted
+        .iter()
+        .map(|s| (s.as_str(), s.as_str()))
+        .collect();
     assert_tree_matches_rntuple(&src, &t_events, &dst, &nt2, &pairs2);
 }
 
@@ -400,7 +499,11 @@ fn convert_codecs_lz4_all_four_output_codecs_and_empty_tree() {
 
         let nt = dst.rntuple_at("Events").unwrap();
         assert_eq!(nt.clusters.len(), 3);
-        let pairs: Vec<(&str, &str)> = report.fields_converted.iter().map(|s| (s.as_str(), s.as_str())).collect();
+        let pairs: Vec<(&str, &str)> = report
+            .fields_converted
+            .iter()
+            .map(|s| (s.as_str(), s.as_str()))
+            .collect();
         assert_tree_matches_rntuple(&src, &tree, &dst, &nt, &pairs);
     }
 
@@ -440,7 +543,8 @@ fn convert_embedded_basket_multi_cluster_multi_page_and_file_helper() {
         .with_page_size(256)
         .with_write_options(write_opts);
 
-    let report = tree_to_rntuple_file(&input, "Events", &output, Some("EventsConverted"), &opts).unwrap();
+    let report =
+        tree_to_rntuple_file(&input, "Events", &output, Some("EventsConverted"), &opts).unwrap();
     assert_eq!(report.entries, 100);
     assert_eq!(report.clusters, 5); // 23 + 23 + 23 + 23 + 8
     assert_eq!(report.fields_converted, vec!["x", "n", "pt", "xyz", "ids"]);
@@ -451,13 +555,22 @@ fn convert_embedded_basket_multi_cluster_multi_page_and_file_helper() {
     assert_eq!(dst.header().uuid, [0x42; 16]);
     let nt = dst.rntuple_at("EventsConverted").unwrap();
     assert_eq!(nt.clusters.len(), 5);
-    assert_eq!(nt.clusters.iter().map(|c| c.entries).collect::<Vec<_>>(), vec![23, 23, 23, 23, 8]);
+    assert_eq!(
+        nt.clusters.iter().map(|c| c.entries).collect::<Vec<_>>(),
+        vec![23, 23, 23, 23, 8]
+    );
     assert_tree_matches_rntuple(
         &src,
         &tree,
         &dst,
         &nt,
-        &[("x", "x"), ("n", "n"), ("pt", "pt"), ("xyz", "xyz"), ("ids", "ids")],
+        &[
+            ("x", "x"),
+            ("n", "n"),
+            ("pt", "pt"),
+            ("xyz", "xyz"),
+            ("ids", "ids"),
+        ],
     );
 }
 
@@ -471,7 +584,13 @@ fn branch_subset_preserves_order_and_handles_missing_and_duplicates() {
     let tree = src.tree_at("Events").unwrap();
 
     // Subset in custom order, mixing top-level, split-struct path, and split-collection member
-    let opts = ConvertOptions::default().with_branches(["idx", "items.pt", "ps/f16_range12", "s_std", "vvvi"]);
+    let opts = ConvertOptions::default().with_branches([
+        "idx",
+        "items.pt",
+        "ps/f16_range12",
+        "s_std",
+        "vvvi",
+    ]);
     let (dst, report, _) = convert_in_memory(&src, "Events", "", None, &opts);
     assert_eq!(
         report.fields_converted,
@@ -504,7 +623,10 @@ fn branch_subset_preserves_order_and_handles_missing_and_duplicates() {
     // Duplicate selection collides cleanly
     let dup_opts = ConvertOptions::default().with_branches(["idx", "idx"]);
     let err = infer_rntuple_schema(&src, &tree, &dup_opts).unwrap_err();
-    assert!(matches!(err, Error::Unsupported(ref m) if m.contains("collision")), "got {err:?}");
+    assert!(
+        matches!(err, Error::Unsupported(ref m) if m.contains("collision")),
+        "got {err:?}"
+    );
 }
 
 #[test]
@@ -542,7 +664,10 @@ fn unsupported_branch_policy_error_vs_skip() {
     let src2 = open_fixture("tree_v05.root");
     let tree2 = src2.tree_at("Events").unwrap();
     let mixed_err = ConvertOptions::default().with_branches(["idx", "ps", "vvf"]);
-    assert!(matches!(infer_rntuple_schema(&src2, &tree2, &mixed_err), Err(Error::Unsupported(_))));
+    assert!(matches!(
+        infer_rntuple_schema(&src2, &tree2, &mixed_err),
+        Err(Error::Unsupported(_))
+    ));
 
     let mixed_skip = mixed_err.with_unsupported_policy(UnsupportedBranchPolicy::Skip);
     let (dst2, report2, _) = convert_in_memory(&src2, "Events", "", None, &mixed_skip);
@@ -550,7 +675,13 @@ fn unsupported_branch_policy_error_vs_skip() {
     assert_eq!(report2.branches_skipped.len(), 1);
     assert_eq!(report2.branches_skipped[0].0, "ps");
     let nt2 = dst2.rntuple_at("Events").unwrap();
-    assert_tree_matches_rntuple(&src2, &tree2, &dst2, &nt2, &[("idx", "idx"), ("vvf", "vvf")]);
+    assert_tree_matches_rntuple(
+        &src2,
+        &tree2,
+        &dst2,
+        &nt2,
+        &[("idx", "idx"), ("vvf", "vvf")],
+    );
 }
 
 #[test]
@@ -587,14 +718,20 @@ fn invalid_options_rejected_before_creating_output_file() {
         tree_to_rntuple_file(&input, "Events", &output, None, &bad_batch),
         Err(Error::Unsupported(_))
     ));
-    assert!(!Path::new(&output).exists(), "output file must not be created on invalid batch_entries");
+    assert!(
+        !Path::new(&output).exists(),
+        "output file must not be created on invalid batch_entries"
+    );
 
     let bad_page = ConvertOptions::default().with_page_size(0);
     assert!(matches!(
         tree_to_rntuple_file(&input, "Events", &output, None, &bad_page),
         Err(Error::Unsupported(_))
     ));
-    assert!(!Path::new(&output).exists(), "output file must not be created on invalid page_size");
+    assert!(
+        !Path::new(&output).exists(),
+        "output file must not be created on invalid page_size"
+    );
 }
 
 // ===========================================================================
@@ -609,17 +746,29 @@ fn make_synthetic_tree_bytes(
     reverse_order: bool,
 ) -> Vec<u8> {
     let mut specs = vec![
-        BranchSpec { name: "id".into(), kind: BranchKind::Scalar(Kind::I32) },
-        BranchSpec { name: "pt".into(), kind: BranchKind::Scalar(Kind::F32) },
-        BranchSpec { name: "tag".into(), kind: BranchKind::StdString },
+        BranchSpec {
+            name: "id".into(),
+            kind: BranchKind::Scalar(Kind::I32),
+        },
+        BranchSpec {
+            name: "pt".into(),
+            kind: BranchKind::Scalar(Kind::F32),
+        },
+        BranchSpec {
+            name: "tag".into(),
+            kind: BranchKind::StdString,
+        },
     ];
     let mut cols = vec![Column::I32(ids), Column::F32(pts), Column::StdString(tags)];
     if reverse_order {
         specs.reverse();
         cols.reverse();
     }
-    let mut fw = FileWriter::new(Cursor::new(Vec::new()), "part.root", &Options::default()).unwrap();
-    let mut tw = fw.create_tree("", name, "synthetic chain part", specs).unwrap();
+    let mut fw =
+        FileWriter::new(Cursor::new(Vec::new()), "part.root", &Options::default()).unwrap();
+    let mut tw = fw
+        .create_tree("", name, "synthetic chain part", specs)
+        .unwrap();
     tw.fill_batch(&cols).unwrap();
     tw.finish().unwrap();
     fw.finish().unwrap().into_inner()
@@ -639,7 +788,8 @@ fn chain_to_rntuple_real_fixtures_and_file_helper() {
         .with_compression(Compression::Lz4(4))
         .with_batch_entries(4)
         .with_cluster_entries(5);
-    let report = chain_to_rntuple_file(&inputs, "Events", &output, Some("ChainedEvents"), &opts).unwrap();
+    let report =
+        chain_to_rntuple_file(&inputs, "Events", &output, Some("ChainedEvents"), &opts).unwrap();
     assert_eq!(report.entries, 21); // 7 * 3
     assert_eq!(report.clusters, 5); // 5 + 5 + 5 + 5 + 1
     assert!(report.branches_skipped.is_empty());
@@ -650,7 +800,10 @@ fn chain_to_rntuple_real_fixtures_and_file_helper() {
     let nt = dst.rntuple_at("ChainedEvents").unwrap();
     assert_eq!(nt.entries, 21);
     assert_eq!(nt.clusters.len(), 5);
-    assert_eq!(nt.clusters.iter().map(|c| c.entries).collect::<Vec<_>>(), vec![5, 5, 5, 5, 1]);
+    assert_eq!(
+        nt.clusters.iter().map(|c| c.entries).collect::<Vec<_>>(),
+        vec![5, 5, 5, 5, 1]
+    );
 
     // Compare every field against TreeChain reads
     for field_name in &report.fields_converted {
@@ -680,15 +833,34 @@ fn chain_to_rntuple_real_fixtures_and_file_helper() {
 
 #[test]
 fn chain_to_rntuple_handles_empty_middle_file_and_reordered_branches() {
-    let b0 = make_synthetic_tree_bytes("Events", vec![1, 2, 3], vec![1.5, 2.5, 3.5], vec!["a".into(), "b".into(), "c".into()], false);
+    let b0 = make_synthetic_tree_bytes(
+        "Events",
+        vec![1, 2, 3],
+        vec![1.5, 2.5, 3.5],
+        vec!["a".into(), "b".into(), "c".into()],
+        false,
+    );
     let b1 = make_synthetic_tree_bytes("Events", vec![], vec![], vec![], false);
-    let b2 = make_synthetic_tree_bytes("Events", vec![4, 5], vec![4.5, 5.5], vec!["d".into(), "e".into()], true);
+    let b2 = make_synthetic_tree_bytes(
+        "Events",
+        vec![4, 5],
+        vec![4.5, 5.5],
+        vec!["d".into(), "e".into()],
+        true,
+    );
 
-    let chain = TreeChain::open(vec![MemorySource(b0), MemorySource(b1), MemorySource(b2)], "Events").unwrap();
+    let chain = TreeChain::open(
+        vec![MemorySource(b0), MemorySource(b1), MemorySource(b2)],
+        "Events",
+    )
+    .unwrap();
     assert_eq!(chain.entries(), 5);
 
-    let opts = ConvertOptions::default().with_batch_entries(2).with_cluster_entries(3);
-    let mut fw = FileWriter::new(Cursor::new(Vec::new()), "chained.root", &opts.write_options).unwrap();
+    let opts = ConvertOptions::default()
+        .with_batch_entries(2)
+        .with_cluster_entries(3);
+    let mut fw =
+        FileWriter::new(Cursor::new(Vec::new()), "chained.root", &opts.write_options).unwrap();
     let report = chain_to_rntuple(&chain, &mut fw, "out", None, &opts).unwrap();
     let bytes = fw.finish().unwrap().into_inner();
     assert_eq!(report.entries, 5);
@@ -700,19 +872,41 @@ fn chain_to_rntuple_handles_empty_middle_file_and_reordered_branches() {
     assert_eq!(nt.entries, 5);
     assert_eq!(nt.clusters.len(), 2);
 
-    let got_ids = dst.read_field(&nt, "id", 0, 5).unwrap().into_values().unwrap().to_i32_vec().unwrap();
+    let got_ids = dst
+        .read_field(&nt, "id", 0, 5)
+        .unwrap()
+        .into_values()
+        .unwrap()
+        .to_i32_vec()
+        .unwrap();
     assert_eq!(got_ids, vec![1, 2, 3, 4, 5]);
-    let got_pts = dst.read_field(&nt, "pt", 0, 5).unwrap().into_values().unwrap().to_f32_vec().unwrap();
+    let got_pts = dst
+        .read_field(&nt, "pt", 0, 5)
+        .unwrap()
+        .into_values()
+        .unwrap()
+        .to_f32_vec()
+        .unwrap();
     assert_eq!(got_pts, vec![1.5, 2.5, 3.5, 4.5, 5.5]);
     let got_tags = dst.read_field(&nt, "tag", 0, 5).unwrap();
-    assert_eq!(got_tags, strings_to_expected(vec!["a".into(), "b".into(), "c".into(), "d".into(), "e".into()]));
+    assert_eq!(
+        got_tags,
+        strings_to_expected(vec![
+            "a".into(),
+            "b".into(),
+            "c".into(),
+            "d".into(),
+            "e".into()
+        ])
+    );
 }
 
 #[test]
 fn chain_to_rntuple_rejects_empty_chain_and_schema_mismatches() {
     // 1. Empty chain
     let empty_chain: TreeChain<MemorySource> = TreeChain::from_files(vec![], "Events").unwrap();
-    let mut fw = FileWriter::new(Cursor::new(Vec::new()), "empty.root", &Options::default()).unwrap();
+    let mut fw =
+        FileWriter::new(Cursor::new(Vec::new()), "empty.root", &Options::default()).unwrap();
     assert!(matches!(
         chain_to_rntuple(&empty_chain, &mut fw, "", None, &ConvertOptions::default()),
         Err(Error::Unsupported(_))
@@ -721,16 +915,30 @@ fn chain_to_rntuple_rejects_empty_chain_and_schema_mismatches() {
     let out = temp_root_path("empty_chain");
     let _guard = TempFileGuard(out.clone());
     assert!(matches!(
-        chain_to_rntuple_file(&empty_paths, "Events", &out, None, &ConvertOptions::default()),
+        chain_to_rntuple_file(
+            &empty_paths,
+            "Events",
+            &out,
+            None,
+            &ConvertOptions::default()
+        ),
         Err(Error::Unsupported(_))
     ));
     assert!(!out.exists());
 
     // 2. Type mismatch across files (id: i32 vs id: i64)
     let mut d0 = Directory::new();
-    d0.add_tree(WriteTree::new("Events", vec![("id".into(), Column::I32(vec![1, 2]))])).unwrap();
+    d0.add_tree(WriteTree::new(
+        "Events",
+        vec![("id".into(), Column::I32(vec![1, 2]))],
+    ))
+    .unwrap();
     let mut d1 = Directory::new();
-    d1.add_tree(WriteTree::new("Events", vec![("id".into(), Column::I64(vec![3, 4]))])).unwrap();
+    d1.add_tree(WriteTree::new(
+        "Events",
+        vec![("id".into(), Column::I64(vec![3, 4]))],
+    ))
+    .unwrap();
     let chain = TreeChain::open(
         vec![
             MemorySource(d0.to_bytes("f0.root", &Options::default()).unwrap()),
@@ -739,9 +947,17 @@ fn chain_to_rntuple_rejects_empty_chain_and_schema_mismatches() {
         "Events",
     )
     .unwrap();
-    let mut fw = FileWriter::new(Cursor::new(Vec::new()), "mismatch.root", &Options::default()).unwrap();
+    let mut fw = FileWriter::new(
+        Cursor::new(Vec::new()),
+        "mismatch.root",
+        &Options::default(),
+    )
+    .unwrap();
     let err = chain_to_rntuple(&chain, &mut fw, "", None, &ConvertOptions::default()).unwrap_err();
-    assert!(matches!(err, Error::Unsupported(ref m) if m.contains("schema mismatch")), "got {err:?}");
+    assert!(
+        matches!(err, Error::Unsupported(ref m) if m.contains("schema mismatch")),
+        "got {err:?}"
+    );
 
     // 3. Extra/missing branch across files
     let mut d2 = Directory::new();
@@ -761,7 +977,12 @@ fn chain_to_rntuple_rejects_empty_chain_and_schema_mismatches() {
         "Events",
     )
     .unwrap();
-    let mut fw2 = FileWriter::new(Cursor::new(Vec::new()), "mismatch2.root", &Options::default()).unwrap();
+    let mut fw2 = FileWriter::new(
+        Cursor::new(Vec::new()),
+        "mismatch2.root",
+        &Options::default(),
+    )
+    .unwrap();
     assert!(matches!(
         chain_to_rntuple(&chain2, &mut fw2, "", None, &ConvertOptions::default()),
         Err(Error::Unsupported(_))
@@ -781,7 +1002,10 @@ fn deterministic_output_with_fixed_time_and_uuid() {
     let (_, r1, bytes1) = convert_in_memory(&src, "Events", "", None, &opts);
     let (_, r2, bytes2) = convert_in_memory(&src, "Events", "", None, &opts);
     assert_eq!(r1, r2);
-    assert_eq!(bytes1, bytes2, "fixed time + uuid must produce byte-for-byte identical output");
+    assert_eq!(
+        bytes1, bytes2,
+        "fixed time + uuid must produce byte-for-byte identical output"
+    );
 }
 
 #[test]
@@ -800,10 +1024,7 @@ fn convert_single_cluster_when_cluster_entries_zero_and_no_checksums() {
     assert_eq!(nt.clusters.len(), 1);
     assert_eq!(nt.clusters[0].entries, 100);
     assert!(
-        nt.clusters[0]
-            .pages(0)
-            .iter()
-            .all(|p| !p.checksum),
+        nt.clusters[0].pages(0).iter().all(|p| !p.checksum),
         "checksums=false must omit page checksums"
     );
     assert_tree_matches_rntuple(
@@ -811,7 +1032,13 @@ fn convert_single_cluster_when_cluster_entries_zero_and_no_checksums() {
         &tree,
         &dst,
         &nt,
-        &[("x", "x"), ("n", "n"), ("pt", "pt"), ("xyz", "xyz"), ("ids", "ids")],
+        &[
+            ("x", "x"),
+            ("n", "n"),
+            ("pt", "pt"),
+            ("xyz", "xyz"),
+            ("ids", "ids"),
+        ],
     );
 }
 
@@ -847,7 +1074,9 @@ fn convert_all_eleven_kinds_as_fixed_and_counted_arrays() {
                 Kind::U16 => out.extend_from_slice(&(60_000u16 + i as u16).to_le_bytes()),
                 Kind::I32 => out.extend_from_slice(&((i as i32) * -100_000 + 13).to_le_bytes()),
                 Kind::U32 => out.extend_from_slice(&(4_000_000_000u32 + i as u32).to_le_bytes()),
-                Kind::I64 => out.extend_from_slice(&((i as i64) * -10_000_000_000 + 17).to_le_bytes()),
+                Kind::I64 => {
+                    out.extend_from_slice(&((i as i64) * -10_000_000_000 + 17).to_le_bytes())
+                }
                 Kind::U64 => out.extend_from_slice(&((1u64 << 50) + i as u64).to_le_bytes()),
                 Kind::F32 => out.extend_from_slice(&((i as f32) * 1.25 - 3.5).to_le_bytes()),
                 Kind::F64 => out.extend_from_slice(&((i as f64) * -0.375 + 2.5).to_le_bytes()),
@@ -856,15 +1085,28 @@ fn convert_all_eleven_kinds_as_fixed_and_counted_arrays() {
         out
     };
 
-    let mut specs = vec![BranchSpec { name: "cnt".into(), kind: BranchKind::Scalar(Kind::I32) }];
+    let mut specs = vec![BranchSpec {
+        name: "cnt".into(),
+        kind: BranchKind::Scalar(Kind::I32),
+    }];
     let mut cols = vec![Column::I32(n_cnt)];
     for &(tag, kind) in &kinds {
-        specs.push(BranchSpec { name: format!("arr_{tag}"), kind: BranchKind::FixedArray { kind, len: 3 } });
-        cols.push(Column::FixedArray { kind, len: 3, values: make_bytes(kind, n * 3) });
+        specs.push(BranchSpec {
+            name: format!("arr_{tag}"),
+            kind: BranchKind::FixedArray { kind, len: 3 },
+        });
+        cols.push(Column::FixedArray {
+            kind,
+            len: 3,
+            values: make_bytes(kind, n * 3),
+        });
 
         specs.push(BranchSpec {
             name: format!("jag_{tag}"),
-            kind: BranchKind::CountedArray { kind, counter: "cnt".into() },
+            kind: BranchKind::CountedArray {
+                kind,
+                counter: "cnt".into(),
+            },
         });
         cols.push(Column::Counted {
             kind,
@@ -874,7 +1116,12 @@ fn convert_all_eleven_kinds_as_fixed_and_counted_arrays() {
         });
     }
 
-    let mut fw = FileWriter::new(Cursor::new(Vec::new()), "all_kinds.root", &Options::default()).unwrap();
+    let mut fw = FileWriter::new(
+        Cursor::new(Vec::new()),
+        "all_kinds.root",
+        &Options::default(),
+    )
+    .unwrap();
     let mut tw = fw.create_tree("", "Events", "all 11 kinds", specs).unwrap();
     tw.fill_batch(&cols).unwrap();
     tw.finish().unwrap();
@@ -891,7 +1138,11 @@ fn convert_all_eleven_kinds_as_fixed_and_counted_arrays() {
     assert_eq!(report.fields_converted.len(), 1 + kinds.len() * 2);
 
     let nt = dst.rntuple_at("Events").unwrap();
-    let pairs: Vec<(&str, &str)> = report.fields_converted.iter().map(|s| (s.as_str(), s.as_str())).collect();
+    let pairs: Vec<(&str, &str)> = report
+        .fields_converted
+        .iter()
+        .map(|s| (s.as_str(), s.as_str()))
+        .collect();
     assert_tree_matches_rntuple(&src, &tree, &dst, &nt, &pairs);
 }
 
@@ -914,22 +1165,40 @@ fn convert_streaming_10k_entries_across_many_batches_and_clusters() {
     }
 
     let specs = vec![
-        BranchSpec { name: "id".into(), kind: BranchKind::Scalar(Kind::I32) },
-        BranchSpec { name: "weight".into(), kind: BranchKind::Scalar(Kind::F64) },
-        BranchSpec { name: "pts".into(), kind: BranchKind::Vector(Kind::F32) },
-        BranchSpec { name: "label".into(), kind: BranchKind::StdString },
+        BranchSpec {
+            name: "id".into(),
+            kind: BranchKind::Scalar(Kind::I32),
+        },
+        BranchSpec {
+            name: "weight".into(),
+            kind: BranchKind::Scalar(Kind::F64),
+        },
+        BranchSpec {
+            name: "pts".into(),
+            kind: BranchKind::Vector(Kind::F32),
+        },
+        BranchSpec {
+            name: "label".into(),
+            kind: BranchKind::StdString,
+        },
     ];
     let cols = vec![
         Column::I32(ids),
         Column::F64(weights),
-        Column::Vector { kind: Kind::F32, counts: v_counts, values: v_bytes },
+        Column::Vector {
+            kind: Kind::F32,
+            counts: v_counts,
+            values: v_bytes,
+        },
         Column::StdString(labels),
     ];
 
     let mut wopts = Options::default();
     wopts.basket_size = 4096;
     let mut fw = FileWriter::new(Cursor::new(Vec::new()), "big.root", &wopts).unwrap();
-    let mut tw = fw.create_tree("", "Events", "10k streaming test", specs).unwrap();
+    let mut tw = fw
+        .create_tree("", "Events", "10k streaming test", specs)
+        .unwrap();
     tw.fill_batch(&cols).unwrap();
     tw.finish().unwrap();
     let src = open_bytes(fw.finish().unwrap().into_inner());
@@ -946,13 +1215,21 @@ fn convert_streaming_10k_entries_across_many_batches_and_clusters() {
 
     let nt = dst.rntuple_at("Events").unwrap();
     assert_eq!(nt.clusters.len(), 4);
-    assert_eq!(nt.clusters.iter().map(|c| c.entries).collect::<Vec<_>>(), vec![2500, 2500, 2500, 2500]);
+    assert_eq!(
+        nt.clusters.iter().map(|c| c.entries).collect::<Vec<_>>(),
+        vec![2500, 2500, 2500, 2500]
+    );
     assert_tree_matches_rntuple(
         &src,
         &tree,
         &dst,
         &nt,
-        &[("id", "id"), ("weight", "weight"), ("pts", "pts"), ("label", "label")],
+        &[
+            ("id", "id"),
+            ("weight", "weight"),
+            ("pts", "pts"),
+            ("label", "label"),
+        ],
     );
 }
 
@@ -971,11 +1248,19 @@ fn convert_atomic_replacement_same_input_refusal_and_threshold_validation() {
     let out = dir.join("target_out.root");
 
     let mut d1 = Directory::new();
-    d1.add_tree(WriteTree::new("Events", vec![("x".into(), Column::I32(vec![10, 20]))])).unwrap();
+    d1.add_tree(WriteTree::new(
+        "Events",
+        vec![("x".into(), Column::I32(vec![10, 20]))],
+    ))
+    .unwrap();
     d1.write_file(&in1, &Options::default()).unwrap();
 
     let mut d2 = Directory::new();
-    d2.add_tree(WriteTree::new("Events", vec![("x".into(), Column::I32(vec![30, 40]))])).unwrap();
+    d2.add_tree(WriteTree::new(
+        "Events",
+        vec![("x".into(), Column::I32(vec![30, 40]))],
+    ))
+    .unwrap();
     d2.write_file(&in2, &Options::default()).unwrap();
 
     let orig_in1 = std::fs::read(&in1).unwrap();
@@ -990,19 +1275,41 @@ fn convert_atomic_replacement_same_input_refusal_and_threshold_validation() {
     };
 
     // 1. tree_to_rntuple_file refuses output == input (direct path and file:// URL)
-    let err = tree_to_rntuple_file(&in1, "Events", &in1, None, &ConvertOptions::default()).unwrap_err();
-    assert!(matches!(err, Error::Unsupported(_)), "expected Unsupported, got {err:?}");
-    assert_eq!(std::fs::read(&in1).unwrap(), orig_in1, "input must remain untouched");
+    let err =
+        tree_to_rntuple_file(&in1, "Events", &in1, None, &ConvertOptions::default()).unwrap_err();
+    assert!(
+        matches!(err, Error::Unsupported(_)),
+        "expected Unsupported, got {err:?}"
+    );
+    assert_eq!(
+        std::fs::read(&in1).unwrap(),
+        orig_in1,
+        "input must remain untouched"
+    );
     assert_eq!(count_tmp_files(&dir), 0);
 
     let file_url = format!("file://{}", in1.display());
-    let err_url = tree_to_rntuple_file(&file_url, "Events", &in1, None, &ConvertOptions::default()).unwrap_err();
-    assert!(matches!(err_url, Error::Unsupported(_)), "expected Unsupported for file:// same input, got {err_url:?}");
+    let err_url = tree_to_rntuple_file(&file_url, "Events", &in1, None, &ConvertOptions::default())
+        .unwrap_err();
+    assert!(
+        matches!(err_url, Error::Unsupported(_)),
+        "expected Unsupported for file:// same input, got {err_url:?}"
+    );
     assert_eq!(std::fs::read(&in1).unwrap(), orig_in1);
 
     // 2. chain_to_rntuple_file refuses output == any input
-    let err_chain = chain_to_rntuple_file(&[&in1, &in2], "Events", &in2, None, &ConvertOptions::default()).unwrap_err();
-    assert!(matches!(err_chain, Error::Unsupported(_)), "expected Unsupported, got {err_chain:?}");
+    let err_chain = chain_to_rntuple_file(
+        &[&in1, &in2],
+        "Events",
+        &in2,
+        None,
+        &ConvertOptions::default(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_chain, Error::Unsupported(_)),
+        "expected Unsupported, got {err_chain:?}"
+    );
     assert_eq!(std::fs::read(&in2).unwrap(), orig_in2);
     assert_eq!(count_tmp_files(&dir), 0);
 
@@ -1011,8 +1318,12 @@ fn convert_atomic_replacement_same_input_refusal_and_threshold_validation() {
     {
         let link = dir.join("alias_to_in1.root");
         std::os::unix::fs::symlink(&in1, &link).unwrap();
-        let err_sym = tree_to_rntuple_file(&in1, "Events", &link, None, &ConvertOptions::default()).unwrap_err();
-        assert!(matches!(err_sym, Error::Unsupported(_)), "expected symlink same-input refusal, got {err_sym:?}");
+        let err_sym = tree_to_rntuple_file(&in1, "Events", &link, None, &ConvertOptions::default())
+            .unwrap_err();
+        assert!(
+            matches!(err_sym, Error::Unsupported(_)),
+            "expected symlink same-input refusal, got {err_sym:?}"
+        );
         assert_eq!(std::fs::read(&in1).unwrap(), orig_in1);
         let _ = std::fs::remove_file(&link);
     }
@@ -1020,8 +1331,13 @@ fn convert_atomic_replacement_same_input_refusal_and_threshold_validation() {
     // 4. Failing conversion leaves existing output untouched and leaves no .tmp files
     let sentinel = b"existing-output-must-survive".to_vec();
     std::fs::write(&out, &sentinel).unwrap();
-    let err_missing = tree_to_rntuple_file(&in1, "NoSuchTree", &out, None, &ConvertOptions::default()).unwrap_err();
-    assert!(matches!(err_missing, Error::KeyNotFound(_)), "got {err_missing:?}");
+    let err_missing =
+        tree_to_rntuple_file(&in1, "NoSuchTree", &out, None, &ConvertOptions::default())
+            .unwrap_err();
+    assert!(
+        matches!(err_missing, Error::KeyNotFound(_)),
+        "got {err_missing:?}"
+    );
     assert_eq!(std::fs::read(&out).unwrap(), sentinel);
     assert_eq!(count_tmp_files(&dir), 0);
 
@@ -1030,26 +1346,44 @@ fn convert_atomic_replacement_same_input_refusal_and_threshold_validation() {
     bad_wopts.large_file_threshold = hep_root::write::MAX_FILE_SIZE + 1;
     let bad_opts = ConvertOptions::default().with_write_options(bad_wopts);
     let err_thresh = tree_to_rntuple_file(&in1, "Events", &out, None, &bad_opts).unwrap_err();
-    assert!(matches!(err_thresh, Error::Unsupported(_)), "expected threshold error, got {err_thresh:?}");
+    assert!(
+        matches!(err_thresh, Error::Unsupported(_)),
+        "expected threshold error, got {err_thresh:?}"
+    );
     assert_eq!(std::fs::read(&out).unwrap(), sentinel);
     assert_eq!(count_tmp_files(&dir), 0);
 
     // 6. Successful conversion atomically replaces existing output & records target filename (not temp name)
-    let rep = chain_to_rntuple_file(&[&in1, &in2], "Events", &out, None, &ConvertOptions::default()).unwrap();
+    let rep = chain_to_rntuple_file(
+        &[&in1, &in2],
+        "Events",
+        &out,
+        None,
+        &ConvertOptions::default(),
+    )
+    .unwrap();
     assert_eq!(rep.entries, 4);
     assert_eq!(count_tmp_files(&dir), 0);
 
     let rf = RootFile::open(LocalFile::open(&out).unwrap()).unwrap();
     let nt = rf.rntuple_at("Events").unwrap();
     assert_eq!(nt.entries, 4);
-    let vals = rf.read_field(&nt, "x", 0, 4).unwrap().into_values().unwrap().to_i32_vec().unwrap();
+    let vals = rf
+        .read_field(&nt, "x", 0, 4)
+        .unwrap()
+        .into_values()
+        .unwrap()
+        .to_i32_vec()
+        .unwrap();
     assert_eq!(vals, vec![10, 20, 30, 40]);
 
     // Verify the top TFile key inside the output file recorded "target_out.root", NOT a temp filename.
     let raw = std::fs::read(&out).unwrap();
     let header_window = &raw[..raw.len().min(512)];
     assert!(
-        header_window.windows(b"target_out.root".len()).any(|w| w == b"target_out.root"),
+        header_window
+            .windows(b"target_out.root".len())
+            .any(|w| w == b"target_out.root"),
         "expected TFile top key to record target_out.root"
     );
     assert!(
@@ -1065,17 +1399,37 @@ fn tree_to_rntuple_streams_via_branch_batches_fetching_each_basket_once() {
     // 8 branches (> DEFAULT_BASKET_CACHE = 6), 16 KiB baskets (> 8 KiB coalescing gap),
     // and small unaligned batch_entries = 100: BranchBatches must fetch each on-disk basket ONCE!
     let n = 20_000usize;
-    let c0: Vec<f64> = (0..n).map(|i| (i as f64) * 0.25 + ((i * 73) % 97) as f64).collect();
-    let c1: Vec<f32> = (0..n).map(|i| (i as f32) * -0.5 + ((i * 31) % 89) as f32).collect();
-    let c2: Vec<i32> = (0..n).map(|i| (i as i32).wrapping_mul(2654435761u32 as i32)).collect();
-    let c3: Vec<u64> = (0..n).map(|i| (i as u64).wrapping_mul(6364136223846793005).wrapping_add(1)).collect();
-    let c4: Vec<i64> = (0..n).map(|i| -((i as i64).wrapping_mul(1442695040888963407))).collect();
-    let c5: Vec<u32> = (0..n).map(|i| (i as u32).wrapping_mul(1664525).wrapping_add(1013904223)).collect();
+    let c0: Vec<f64> = (0..n)
+        .map(|i| (i as f64) * 0.25 + ((i * 73) % 97) as f64)
+        .collect();
+    let c1: Vec<f32> = (0..n)
+        .map(|i| (i as f32) * -0.5 + ((i * 31) % 89) as f32)
+        .collect();
+    let c2: Vec<i32> = (0..n)
+        .map(|i| (i as i32).wrapping_mul(2654435761u32 as i32))
+        .collect();
+    let c3: Vec<u64> = (0..n)
+        .map(|i| (i as u64).wrapping_mul(6364136223846793005).wrapping_add(1))
+        .collect();
+    let c4: Vec<i64> = (0..n)
+        .map(|i| -((i as i64).wrapping_mul(1442695040888963407)))
+        .collect();
+    let c5: Vec<u32> = (0..n)
+        .map(|i| (i as u32).wrapping_mul(1664525).wrapping_add(1013904223))
+        .collect();
     let c6: Vec<Vec<f32>> = (0..n)
-        .map(|i| (0..(i % 4 + 1)).map(|k| i as f32 + 0.125 * k as f32).collect())
+        .map(|i| {
+            (0..(i % 4 + 1))
+                .map(|k| i as f32 + 0.125 * k as f32)
+                .collect()
+        })
         .collect();
     let c7: Vec<Vec<i32>> = (0..n)
-        .map(|i| (0..(i % 3 + 1)).map(|k| (i as i32) * 10 + k as i32).collect())
+        .map(|i| {
+            (0..(i % 3 + 1))
+                .map(|k| (i as i32) * 10 + k as i32)
+                .collect()
+        })
         .collect();
 
     let mut dir = Directory::new();
@@ -1102,7 +1456,11 @@ fn tree_to_rntuple_streams_via_branch_batches_fetching_each_basket_once() {
     let tree = src.tree("Events").unwrap();
     let mut basket_spans = Vec::new();
     for b in &tree.branches {
-        assert!(b.write_basket >= 4, "expected multiple baskets on {}", b.name);
+        assert!(
+            b.write_basket >= 4,
+            "expected multiple baskets on {}",
+            b.name
+        );
         for i in 0..b.write_basket as usize {
             basket_spans.push((b.basket_seek[i] as u64, b.basket_bytes[i] as u64));
         }
@@ -1130,7 +1488,10 @@ fn tree_to_rntuple_streams_via_branch_batches_fetching_each_basket_once() {
             .iter()
             .filter(|r| r.offset <= seek && r.offset + r.length >= end)
             .count();
-        assert_eq!(hits, 1, "convert fetched basket {seek}..{end} {hits} times (expected 1)");
+        assert_eq!(
+            hits, 1,
+            "convert fetched basket {seek}..{end} {hits} times (expected 1)"
+        );
     }
     // Total bytes transferred during tree_to_rntuple equals the TTree metadata key + exact basket sum.
     assert!(
@@ -1141,6 +1502,22 @@ fn tree_to_rntuple_streams_via_branch_batches_fetching_each_basket_once() {
 
     let nt = dst.rntuple_at("Events").unwrap();
     assert_eq!(nt.entries, n as u64);
-    assert_eq!(dst.read_field(&nt, "c0", 0, n as u64).unwrap().into_values().unwrap().to_f64_vec().unwrap(), c0);
-    assert_eq!(dst.read_field(&nt, "c2", 0, n as u64).unwrap().into_values().unwrap().to_i32_vec().unwrap(), c2);
+    assert_eq!(
+        dst.read_field(&nt, "c0", 0, n as u64)
+            .unwrap()
+            .into_values()
+            .unwrap()
+            .to_f64_vec()
+            .unwrap(),
+        c0
+    );
+    assert_eq!(
+        dst.read_field(&nt, "c2", 0, n as u64)
+            .unwrap()
+            .into_values()
+            .unwrap()
+            .to_i32_vec()
+            .unwrap(),
+        c2
+    );
 }

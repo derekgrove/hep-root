@@ -158,7 +158,10 @@ where
             ordered[idx] = Some(value);
         }
     }
-    Ok(ordered.into_iter().map(|slot| slot.expect("every input item processed")).collect())
+    Ok(ordered
+        .into_iter()
+        .map(|slot| slot.expect("every input item processed"))
+        .collect())
 }
 
 type PoolTask = Box<dyn FnOnce() + Send + 'static>;
@@ -176,7 +179,13 @@ struct OwnedPool {
 
 impl OwnedPool {
     fn new() -> Self {
-        OwnedPool { queue: Mutex::new(PoolQueue { tasks: VecDeque::new(), spawned: 0 }), cv: Condvar::new() }
+        OwnedPool {
+            queue: Mutex::new(PoolQueue {
+                tasks: VecDeque::new(),
+                spawned: 0,
+            }),
+            cv: Condvar::new(),
+        }
     }
 
     fn worker_loop(&'static self) {
@@ -198,7 +207,8 @@ impl OwnedPool {
         let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
         let target = n_helpers.min(MAX_DECOMP_THREADS - 1);
         while q.spawned < target {
-            let builder = std::thread::Builder::new().name(format!("hep-root-worker-{}", q.spawned));
+            let builder =
+                std::thread::Builder::new().name(format!("hep-root-worker-{}", q.spawned));
             match builder.spawn(move || self.worker_loop()) {
                 Ok(_) => q.spawned += 1,
                 Err(_) => break,
@@ -264,7 +274,8 @@ where
             let Some((idx, item)) = next else {
                 break;
             };
-            let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.f)(idx, item)));
+            let outcome =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.f)(idx, item)));
             let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
             g.in_flight -= 1;
             let mut stop = false;
@@ -354,7 +365,11 @@ where
         }
         g.exhausted = true;
         g.iter = Vec::new().into_iter().enumerate();
-        (g.panicked.take(), g.earliest_err.take(), std::mem::take(&mut g.done))
+        (
+            g.panicked.take(),
+            g.earliest_err.take(),
+            std::mem::take(&mut g.done),
+        )
     };
 
     if let Some(payload) = panicked {
@@ -368,7 +383,10 @@ where
     for (idx, value) in done {
         ordered[idx] = Some(value);
     }
-    Ok(ordered.into_iter().map(|slot| slot.expect("every input item processed")).collect())
+    Ok(ordered
+        .into_iter()
+        .map(|slot| slot.expect("every input item processed"))
+        .collect())
 }
 
 #[cfg(test)]
@@ -384,18 +402,22 @@ mod tests {
         assert_eq!(effective_threads(1), 1);
         assert_eq!(effective_threads(4), 4);
         assert_eq!(effective_threads(MAX_DECOMP_THREADS), MAX_DECOMP_THREADS);
-        assert_eq!(effective_threads(MAX_DECOMP_THREADS + 50), MAX_DECOMP_THREADS);
+        assert_eq!(
+            effective_threads(MAX_DECOMP_THREADS + 50),
+            MAX_DECOMP_THREADS
+        );
     }
 
     #[test]
     fn small_inputs_stay_on_calling_thread() {
         let caller = std::thread::current().id();
         // Below byte threshold: runs inline even with setting = 4.
-        let ids = try_map_indexed::<_, _, (), _>(4, PARALLEL_MIN_BYTES - 1, vec![1, 2, 3, 4], |i, x| {
-            assert_eq!(std::thread::current().id(), caller);
-            Ok((i, x * 2))
-        })
-        .unwrap();
+        let ids =
+            try_map_indexed::<_, _, (), _>(4, PARALLEL_MIN_BYTES - 1, vec![1, 2, 3, 4], |i, x| {
+                assert_eq!(std::thread::current().id(), caller);
+                Ok((i, x * 2))
+            })
+            .unwrap();
         assert_eq!(ids, vec![(0, 2), (1, 4), (2, 6), (3, 8)]);
 
         // Single item: runs inline even above byte threshold.
@@ -407,15 +429,18 @@ mod tests {
         assert_eq!(one, vec![43]);
 
         // Empty input.
-        let empty = try_map_indexed::<usize, usize, (), _>(4, PARALLEL_MIN_BYTES * 4, vec![], |_, x| Ok(x)).unwrap();
+        let empty =
+            try_map_indexed::<usize, usize, (), _>(4, PARALLEL_MIN_BYTES * 4, vec![], |_, x| Ok(x))
+                .unwrap();
         assert!(empty.is_empty());
 
         // Single-threaded setting = 1: runs inline even above byte threshold.
-        let seq = try_map_indexed::<_, _, (), _>(1, PARALLEL_MIN_BYTES * 4, vec![10, 20, 30], |_, x| {
-            assert_eq!(std::thread::current().id(), caller);
-            Ok(x)
-        })
-        .unwrap();
+        let seq =
+            try_map_indexed::<_, _, (), _>(1, PARALLEL_MIN_BYTES * 4, vec![10, 20, 30], |_, x| {
+                assert_eq!(std::thread::current().id(), caller);
+                Ok(x)
+            })
+            .unwrap();
         assert_eq!(seq, vec![10, 20, 30]);
     }
 
@@ -436,49 +461,78 @@ mod tests {
         let started = AtomicUsize::new(0);
         let items: Vec<usize> = (0..200).collect();
         // Index 2 fails slowly; index 3 fails immediately. Index 2 MUST win every time.
-        let err = try_map_indexed(4, PARALLEL_MIN_BYTES, items, |idx, _| -> std::result::Result<usize, usize> {
-            started.fetch_add(1, Ordering::Relaxed);
-            match idx {
-                2 => {
-                    // Spin briefly so another worker grabs and fails index 3 first.
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                    Err(2)
+        let err = try_map_indexed(
+            4,
+            PARALLEL_MIN_BYTES,
+            items,
+            |idx, _| -> std::result::Result<usize, usize> {
+                started.fetch_add(1, Ordering::Relaxed);
+                match idx {
+                    2 => {
+                        // Spin briefly so another worker grabs and fails index 3 first.
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        Err(2)
+                    }
+                    3 | 5 | 7 => Err(idx),
+                    _ => Ok(idx),
                 }
-                3 | 5 | 7 => Err(idx),
-                _ => Ok(idx),
-            }
-        })
+            },
+        )
         .unwrap_err();
         assert_eq!(err, 2);
         // Early stop should prevent processing the entire tail of 200 items.
-        assert!(started.load(Ordering::Relaxed) < 100, "started={}", started.load(Ordering::Relaxed));
+        assert!(
+            started.load(Ordering::Relaxed) < 100,
+            "started={}",
+            started.load(Ordering::Relaxed)
+        );
     }
 
     #[test]
     fn owned_small_inputs_stay_on_calling_thread() {
         let caller = std::thread::current().id();
-        let ids = try_map_indexed_owned::<_, _, (), _>(4, PARALLEL_MIN_BYTES - 1, vec![1, 2, 3, 4], move |i, x| {
-            assert_eq!(std::thread::current().id(), caller);
-            Ok((i, x * 2))
-        })
+        let ids = try_map_indexed_owned::<_, _, (), _>(
+            4,
+            PARALLEL_MIN_BYTES - 1,
+            vec![1, 2, 3, 4],
+            move |i, x| {
+                assert_eq!(std::thread::current().id(), caller);
+                Ok((i, x * 2))
+            },
+        )
         .unwrap();
         assert_eq!(ids, vec![(0, 2), (1, 4), (2, 6), (3, 8)]);
 
-        let one = try_map_indexed_owned::<_, _, (), _>(4, PARALLEL_MIN_BYTES * 4, vec![42], move |_, x| {
-            assert_eq!(std::thread::current().id(), caller);
-            Ok(x + 1)
-        })
+        let one = try_map_indexed_owned::<_, _, (), _>(
+            4,
+            PARALLEL_MIN_BYTES * 4,
+            vec![42],
+            move |_, x| {
+                assert_eq!(std::thread::current().id(), caller);
+                Ok(x + 1)
+            },
+        )
         .unwrap();
         assert_eq!(one, vec![43]);
 
-        let empty =
-            try_map_indexed_owned::<usize, usize, (), _>(4, PARALLEL_MIN_BYTES * 4, vec![], |_, x| Ok(x)).unwrap();
+        let empty = try_map_indexed_owned::<usize, usize, (), _>(
+            4,
+            PARALLEL_MIN_BYTES * 4,
+            vec![],
+            |_, x| Ok(x),
+        )
+        .unwrap();
         assert!(empty.is_empty());
 
-        let seq = try_map_indexed_owned::<_, _, (), _>(1, PARALLEL_MIN_BYTES * 4, vec![10, 20, 30], move |_, x| {
-            assert_eq!(std::thread::current().id(), caller);
-            Ok(x)
-        })
+        let seq = try_map_indexed_owned::<_, _, (), _>(
+            1,
+            PARALLEL_MIN_BYTES * 4,
+            vec![10, 20, 30],
+            move |_, x| {
+                assert_eq!(std::thread::current().id(), caller);
+                Ok(x)
+            },
+        )
         .unwrap();
         assert_eq!(seq, vec![10, 20, 30]);
     }
@@ -488,10 +542,15 @@ mod tests {
         let mut all_seen: HashSet<std::thread::ThreadId> = HashSet::new();
         for wave in 0..8usize {
             let items: Vec<usize> = (0..64).collect();
-            let out = try_map_indexed_owned::<_, _, (), _>(4, PARALLEL_MIN_BYTES, items, move |idx, val| {
-                assert_eq!(idx, val);
-                Ok((val * val + wave, std::thread::current().id()))
-            })
+            let out = try_map_indexed_owned::<_, _, (), _>(
+                4,
+                PARALLEL_MIN_BYTES,
+                items,
+                move |idx, val| {
+                    assert_eq!(idx, val);
+                    Ok((val * val + wave, std::thread::current().id()))
+                },
+            )
             .unwrap();
             for (idx, (v, tid)) in out.into_iter().enumerate() {
                 assert_eq!(v, idx * idx + wave);
@@ -500,7 +559,11 @@ mod tests {
         }
         // Across 8 waves with setting=4, the reusable pool keeps total distinct worker IDs bounded
         // (1 caller + at most MAX_DECOMP_THREADS-1 pool threads, far below 8 * 4 fresh OS threads).
-        assert!(all_seen.len() <= MAX_DECOMP_THREADS, "too many distinct threads: {}", all_seen.len());
+        assert!(
+            all_seen.len() <= MAX_DECOMP_THREADS,
+            "too many distinct threads: {}",
+            all_seen.len()
+        );
     }
 
     #[test]
@@ -508,20 +571,29 @@ mod tests {
         let started = Arc::new(AtomicUsize::new(0));
         let started_c = Arc::clone(&started);
         let items: Vec<usize> = (0..200).collect();
-        let err = try_map_indexed_owned(4, PARALLEL_MIN_BYTES, items, move |idx, _| -> std::result::Result<usize, usize> {
-            started_c.fetch_add(1, Ordering::Relaxed);
-            match idx {
-                2 => {
-                    std::thread::sleep(std::time::Duration::from_millis(20));
-                    Err(2)
+        let err = try_map_indexed_owned(
+            4,
+            PARALLEL_MIN_BYTES,
+            items,
+            move |idx, _| -> std::result::Result<usize, usize> {
+                started_c.fetch_add(1, Ordering::Relaxed);
+                match idx {
+                    2 => {
+                        std::thread::sleep(std::time::Duration::from_millis(20));
+                        Err(2)
+                    }
+                    3 | 5 | 7 => Err(idx),
+                    _ => Ok(idx),
                 }
-                3 | 5 | 7 => Err(idx),
-                _ => Ok(idx),
-            }
-        })
+            },
+        )
         .unwrap_err();
         assert_eq!(err, 2);
-        assert!(started.load(Ordering::Relaxed) < 100, "started={}", started.load(Ordering::Relaxed));
+        assert!(
+            started.load(Ordering::Relaxed) < 100,
+            "started={}",
+            started.load(Ordering::Relaxed)
+        );
     }
 
     #[test]
@@ -531,12 +603,22 @@ mod tests {
             .map(|t| {
                 std::thread::spawn(move || {
                     let outer: Vec<usize> = (0..8).collect();
-                    let res = try_map_indexed_owned::<_, _, (), _>(4, PARALLEL_MIN_BYTES, outer, move |i, v| {
-                        let inner: Vec<usize> = (0..8).map(|j| t * 100 + i * 10 + j + v).collect();
-                        let inner_out =
-                            try_map_indexed_owned::<_, _, (), _>(4, PARALLEL_MIN_BYTES, inner, |_, x| Ok(x * 2))?;
-                        Ok(inner_out.into_iter().sum::<usize>())
-                    })
+                    let res = try_map_indexed_owned::<_, _, (), _>(
+                        4,
+                        PARALLEL_MIN_BYTES,
+                        outer,
+                        move |i, v| {
+                            let inner: Vec<usize> =
+                                (0..8).map(|j| t * 100 + i * 10 + j + v).collect();
+                            let inner_out = try_map_indexed_owned::<_, _, (), _>(
+                                4,
+                                PARALLEL_MIN_BYTES,
+                                inner,
+                                |_, x| Ok(x * 2),
+                            )?;
+                            Ok(inner_out.into_iter().sum::<usize>())
+                        },
+                    )
                     .unwrap();
                     assert_eq!(res.len(), 8);
                 })
@@ -550,18 +632,28 @@ mod tests {
     #[test]
     fn owned_parallel_propagates_panic_and_keeps_pool_healthy() {
         let panicked = std::panic::catch_unwind(|| {
-            let _ = try_map_indexed_owned::<_, _, (), _>(4, PARALLEL_MIN_BYTES, (0..16).collect(), |idx, v| {
-                if idx == 3 {
-                    panic!("deliberate worker panic");
-                }
-                Ok(v + 1)
-            });
+            let _ = try_map_indexed_owned::<_, _, (), _>(
+                4,
+                PARALLEL_MIN_BYTES,
+                (0..16).collect(),
+                |idx, v| {
+                    if idx == 3 {
+                        panic!("deliberate worker panic");
+                    }
+                    Ok(v + 1)
+                },
+            );
         });
         assert!(panicked.is_err());
 
         // Subsequent parallel batch on the same global pool must still succeed cleanly.
-        let ok = try_map_indexed_owned::<_, _, (), _>(4, PARALLEL_MIN_BYTES, (0..32).collect(), |_, v| Ok(v * 3))
-            .unwrap();
+        let ok = try_map_indexed_owned::<_, _, (), _>(
+            4,
+            PARALLEL_MIN_BYTES,
+            (0..32).collect(),
+            |_, v| Ok(v * 3),
+        )
+        .unwrap();
         let expected: Vec<usize> = (0..32).map(|v| v * 3).collect();
         assert_eq!(ok, expected);
     }

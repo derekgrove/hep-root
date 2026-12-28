@@ -243,7 +243,8 @@ impl PyFileWriter {
         large_file_threshold: Option<u64>,
         time: Option<u64>,
     ) -> PyResult<Self> {
-        let opts = convert::build_options(compression, level, basket_size, large_file_threshold, time)?;
+        let opts =
+            convert::build_options(compression, level, basket_size, large_file_threshold, time)?;
         let p = path.clone();
         let fw = py
             .detach(move || FileWriter::create(&p, &opts))
@@ -485,7 +486,8 @@ impl PyFileWriter {
         checksums: Option<bool>,
     ) -> PyResult<()> {
         let (schema, _) = convert::build_rntuple_schema(fields, description)?;
-        let opts = build_rntuple_options(compression, level, page_size, cluster_entries, checksums)?;
+        let opts =
+            build_rntuple_options(compression, level, page_size, cluster_entries, checksums)?;
         let iter: Py<PyIterator> = batches.try_iter()?.unbind();
         let mut fw = self
             .inner
@@ -554,7 +556,8 @@ impl PyFileUpdater {
         large_file_threshold: Option<u64>,
         time: Option<u64>,
     ) -> PyResult<Self> {
-        let opts = convert::build_options(compression, level, basket_size, large_file_threshold, time)?;
+        let opts =
+            convert::build_options(compression, level, basket_size, large_file_threshold, time)?;
         let p = path.clone();
         let upd = py
             .detach(move || FileUpdater::open(&p, &opts))
@@ -798,7 +801,8 @@ impl PyFileUpdater {
         checksums: Option<bool>,
     ) -> PyResult<()> {
         let (schema, _) = convert::build_rntuple_schema(fields, description)?;
-        let opts = build_rntuple_options(compression, level, page_size, cluster_entries, checksums)?;
+        let opts =
+            build_rntuple_options(compression, level, page_size, cluster_entries, checksums)?;
         let iter: Py<PyIterator> = batches.try_iter()?.unbind();
         let mut upd = self
             .inner
@@ -872,7 +876,8 @@ impl PyRNTupleWriter {
         checksums: Option<bool>,
     ) -> PyResult<Self> {
         let (schema, specs) = convert::build_rntuple_schema(fields, description)?;
-        let opts = build_rntuple_options(compression, level, page_size, cluster_entries, checksums)?;
+        let opts =
+            build_rntuple_options(compression, level, page_size, cluster_entries, checksums)?;
         let p = path.clone();
         let writer = py
             .detach(move || RNTupleFileWriter::create(&p, &name, schema, opts))
@@ -950,7 +955,9 @@ fn merge_files<'py>(
     let mut opts = MergeOptions::new()
         .with_compression(comp)
         .with_metadata_conflict(convert::parse_metadata_conflict(metadata_conflict)?)
-        .with_unsupported_policy(convert::parse_unsupported_object_policy(unsupported_policy)?)
+        .with_unsupported_policy(convert::parse_unsupported_object_policy(
+            unsupported_policy,
+        )?)
         .with_fast_tree_copy(fast_tree_copy);
     if let Some(bs) = basket_size {
         opts = opts.with_basket_size(bs);

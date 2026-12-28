@@ -87,13 +87,22 @@ pub enum FieldSpec {
     /// `ROOT::VecOps::RVec<T>`.
     RVec(Box<FieldSpec>),
     /// `std::array<T, size>` (`size` must be at least 1).
-    Array { size: usize, item: Box<FieldSpec> },
+    Array {
+        size: usize,
+        item: Box<FieldSpec>,
+    },
     /// `std::optional<T>`.
     Optional(Box<FieldSpec>),
     /// A record: struct/class, `std::pair`, `std::tuple`, or untyped record (`type_name` empty).
-    Record { type_name: String, fields: Vec<(String, FieldSpec)> },
+    Record {
+        type_name: String,
+        fields: Vec<(String, FieldSpec)>,
+    },
     /// Any field specification paired with an explicit [`ColumnEncoding`] for its own primary column.
-    Encoded { spec: Box<FieldSpec>, encoding: ColumnEncoding },
+    Encoded {
+        spec: Box<FieldSpec>,
+        encoding: ColumnEncoding,
+    },
     /// Any field specification annotated with an optional `description` and/or `type_alias` recorded
     /// in the RNTuple header schema.
     Annotated {
@@ -108,12 +117,19 @@ impl FieldSpec {
     pub fn with_encoding(self, encoding: ColumnEncoding) -> FieldSpec {
         match self {
             FieldSpec::Encoded { spec, .. } => FieldSpec::Encoded { spec, encoding },
-            FieldSpec::Annotated { spec, description, type_alias } => FieldSpec::Annotated {
+            FieldSpec::Annotated {
+                spec,
+                description,
+                type_alias,
+            } => FieldSpec::Annotated {
                 spec: Box::new(spec.with_encoding(encoding)),
                 description,
                 type_alias,
             },
-            other => FieldSpec::Encoded { spec: Box::new(other), encoding },
+            other => FieldSpec::Encoded {
+                spec: Box::new(other),
+                encoding,
+            },
         }
     }
 
@@ -121,8 +137,18 @@ impl FieldSpec {
     pub fn with_description(self, description: impl Into<String>) -> FieldSpec {
         let description = description.into();
         match self {
-            FieldSpec::Annotated { spec, type_alias, .. } => FieldSpec::Annotated { spec, description, type_alias },
-            other => FieldSpec::Annotated { spec: Box::new(other), description, type_alias: String::new() },
+            FieldSpec::Annotated {
+                spec, type_alias, ..
+            } => FieldSpec::Annotated {
+                spec,
+                description,
+                type_alias,
+            },
+            other => FieldSpec::Annotated {
+                spec: Box::new(other),
+                description,
+                type_alias: String::new(),
+            },
         }
     }
 
@@ -131,8 +157,18 @@ impl FieldSpec {
     pub fn with_type_alias(self, type_alias: impl Into<String>) -> FieldSpec {
         let type_alias = type_alias.into();
         match self {
-            FieldSpec::Annotated { spec, description, .. } => FieldSpec::Annotated { spec, description, type_alias },
-            other => FieldSpec::Annotated { spec: Box::new(other), description: String::new(), type_alias },
+            FieldSpec::Annotated {
+                spec, description, ..
+            } => FieldSpec::Annotated {
+                spec,
+                description,
+                type_alias,
+            },
+            other => FieldSpec::Annotated {
+                spec: Box::new(other),
+                description: String::new(),
+                type_alias,
+            },
         }
     }
 
@@ -148,7 +184,10 @@ impl FieldSpec {
 
     /// `std::array<item, size>`.
     pub fn array(size: usize, item: FieldSpec) -> FieldSpec {
-        FieldSpec::Array { size, item: Box::new(item) }
+        FieldSpec::Array {
+            size,
+            item: Box::new(item),
+        }
     }
 
     /// `std::optional<item>`.
@@ -157,7 +196,10 @@ impl FieldSpec {
     }
 
     /// A named or untyped record (`type_name` may be empty for an untyped ROOT `RRecordField`).
-    pub fn record(type_name: impl Into<String>, fields: Vec<(impl Into<String>, FieldSpec)>) -> FieldSpec {
+    pub fn record(
+        type_name: impl Into<String>,
+        fields: Vec<(impl Into<String>, FieldSpec)>,
+    ) -> FieldSpec {
         FieldSpec::Record {
             type_name: type_name.into(),
             fields: fields.into_iter().map(|(n, s)| (n.into(), s)).collect(),
@@ -171,7 +213,11 @@ impl FieldSpec {
 
     /// `std::pair<first, second>` (members `_0` and `_1`).
     pub fn pair(first: FieldSpec, second: FieldSpec) -> FieldSpec {
-        let type_name = format!("std::pair<{},{}>", first.cpp_type_name(), second.cpp_type_name());
+        let type_name = format!(
+            "std::pair<{},{}>",
+            first.cpp_type_name(),
+            second.cpp_type_name()
+        );
         FieldSpec::Record {
             type_name,
             fields: vec![("_0".into(), first), ("_1".into(), second)],
@@ -182,7 +228,11 @@ impl FieldSpec {
     pub fn tuple(items: Vec<FieldSpec>) -> FieldSpec {
         let inner: Vec<String> = items.iter().map(FieldSpec::cpp_type_name).collect();
         let type_name = format!("std::tuple<{}>", inner.join(","));
-        let fields = items.into_iter().enumerate().map(|(i, s)| (format!("_{i}"), s)).collect();
+        let fields = items
+            .into_iter()
+            .enumerate()
+            .map(|(i, s)| (format!("_{i}"), s))
+            .collect();
         FieldSpec::Record { type_name, fields }
     }
 
@@ -205,22 +255,40 @@ impl FieldSpec {
             FieldSpec::String => "std::string".into(),
             FieldSpec::Vector(item) => {
                 let inner = item.cpp_type_name();
-                if inner.is_empty() { String::new() } else { format!("std::vector<{inner}>") }
+                if inner.is_empty() {
+                    String::new()
+                } else {
+                    format!("std::vector<{inner}>")
+                }
             }
             FieldSpec::RVec(item) => {
                 let inner = item.cpp_type_name();
-                if inner.is_empty() { String::new() } else { format!("ROOT::VecOps::RVec<{inner}>") }
+                if inner.is_empty() {
+                    String::new()
+                } else {
+                    format!("ROOT::VecOps::RVec<{inner}>")
+                }
             }
             FieldSpec::Array { size, item } => {
                 let inner = item.cpp_type_name();
-                if inner.is_empty() { String::new() } else { format!("std::array<{inner},{size}>") }
+                if inner.is_empty() {
+                    String::new()
+                } else {
+                    format!("std::array<{inner},{size}>")
+                }
             }
             FieldSpec::Optional(item) => {
                 let inner = item.cpp_type_name();
-                if inner.is_empty() { String::new() } else { format!("std::optional<{inner}>") }
+                if inner.is_empty() {
+                    String::new()
+                } else {
+                    format!("std::optional<{inner}>")
+                }
             }
             FieldSpec::Record { type_name, .. } => type_name.clone(),
-            FieldSpec::Encoded { spec, .. } | FieldSpec::Annotated { spec, .. } => spec.cpp_type_name(),
+            FieldSpec::Encoded { spec, .. } | FieldSpec::Annotated { spec, .. } => {
+                spec.cpp_type_name()
+            }
         }
     }
 }
@@ -396,49 +464,79 @@ pub enum EntryValue {
 }
 
 impl From<bool> for EntryValue {
-    fn from(v: bool) -> Self { EntryValue::Bool(v) }
+    fn from(v: bool) -> Self {
+        EntryValue::Bool(v)
+    }
 }
 impl From<i8> for EntryValue {
-    fn from(v: i8) -> Self { EntryValue::I8(v) }
+    fn from(v: i8) -> Self {
+        EntryValue::I8(v)
+    }
 }
 impl From<u8> for EntryValue {
-    fn from(v: u8) -> Self { EntryValue::U8(v) }
+    fn from(v: u8) -> Self {
+        EntryValue::U8(v)
+    }
 }
 impl From<i16> for EntryValue {
-    fn from(v: i16) -> Self { EntryValue::I16(v) }
+    fn from(v: i16) -> Self {
+        EntryValue::I16(v)
+    }
 }
 impl From<u16> for EntryValue {
-    fn from(v: u16) -> Self { EntryValue::U16(v) }
+    fn from(v: u16) -> Self {
+        EntryValue::U16(v)
+    }
 }
 impl From<i32> for EntryValue {
-    fn from(v: i32) -> Self { EntryValue::I32(v) }
+    fn from(v: i32) -> Self {
+        EntryValue::I32(v)
+    }
 }
 impl From<u32> for EntryValue {
-    fn from(v: u32) -> Self { EntryValue::U32(v) }
+    fn from(v: u32) -> Self {
+        EntryValue::U32(v)
+    }
 }
 impl From<i64> for EntryValue {
-    fn from(v: i64) -> Self { EntryValue::I64(v) }
+    fn from(v: i64) -> Self {
+        EntryValue::I64(v)
+    }
 }
 impl From<u64> for EntryValue {
-    fn from(v: u64) -> Self { EntryValue::U64(v) }
+    fn from(v: u64) -> Self {
+        EntryValue::U64(v)
+    }
 }
 impl From<f32> for EntryValue {
-    fn from(v: f32) -> Self { EntryValue::F32(v) }
+    fn from(v: f32) -> Self {
+        EntryValue::F32(v)
+    }
 }
 impl From<f64> for EntryValue {
-    fn from(v: f64) -> Self { EntryValue::F64(v) }
+    fn from(v: f64) -> Self {
+        EntryValue::F64(v)
+    }
 }
 impl From<String> for EntryValue {
-    fn from(v: String) -> Self { EntryValue::String(v) }
+    fn from(v: String) -> Self {
+        EntryValue::String(v)
+    }
 }
 impl From<&str> for EntryValue {
-    fn from(v: &str) -> Self { EntryValue::String(v.to_string()) }
+    fn from(v: &str) -> Self {
+        EntryValue::String(v.to_string())
+    }
 }
 impl<T: Into<EntryValue>> From<Vec<T>> for EntryValue {
-    fn from(v: Vec<T>) -> Self { EntryValue::List(v.into_iter().map(Into::into).collect()) }
+    fn from(v: Vec<T>) -> Self {
+        EntryValue::List(v.into_iter().map(Into::into).collect())
+    }
 }
 impl<T: Into<EntryValue>> From<Option<T>> for EntryValue {
-    fn from(v: Option<T>) -> Self { EntryValue::Option(v.map(|x| Box::new(x.into()))) }
+    fn from(v: Option<T>) -> Self {
+        EntryValue::Option(v.map(|x| Box::new(x.into())))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -452,12 +550,31 @@ const FIELD_REPETITIVE: u16 = 0x01;
 
 #[derive(Debug, Clone)]
 enum NodeKind {
-    Leaf { col: usize, kind: Kind, is_byte: bool, is_char: bool },
-    String { idx_col: usize, char_col: usize },
-    Collection { idx_col: usize, item: usize },
-    Optional { idx_col: usize, item: usize },
-    Array { size: usize, item: usize },
-    Record { children: Vec<usize> },
+    Leaf {
+        col: usize,
+        kind: Kind,
+        is_byte: bool,
+        is_char: bool,
+    },
+    String {
+        idx_col: usize,
+        char_col: usize,
+    },
+    Collection {
+        idx_col: usize,
+        item: usize,
+    },
+    Optional {
+        idx_col: usize,
+        item: usize,
+    },
+    Array {
+        size: usize,
+        item: usize,
+    },
+    Record {
+        children: Vec<usize>,
+    },
 }
 
 #[derive(Debug, Clone)]
@@ -508,7 +625,10 @@ fn leaf_info(spec: &FieldSpec) -> Option<(Kind, bool, bool, ColumnType, ColumnTy
     })
 }
 
-fn resolve_index_column(encoding: ColumnEncoding, field_name: &str) -> Result<ColumnType, WriteError> {
+fn resolve_index_column(
+    encoding: ColumnEncoding,
+    field_name: &str,
+) -> Result<ColumnType, WriteError> {
     let ct = match encoding {
         ColumnEncoding::Default => ColumnType::SplitIndex64,
         ColumnEncoding::Plain => ColumnType::Index64,
@@ -526,8 +646,13 @@ fn check_rntuple_identifier(kind: &str, name: &str) -> Result<(), WriteError> {
     if name.is_empty() {
         return Err(WriteError::Invalid(format!("{kind} with an empty name")));
     }
-    if let Some(bad) = name.chars().find(|&c| matches!(c, '.' | '/' | '\\' | ' ') || c.is_ascii_control()) {
-        return Err(WriteError::Invalid(format!("{kind} {name:?}: names cannot contain {bad:?}")));
+    if let Some(bad) = name
+        .chars()
+        .find(|&c| matches!(c, '.' | '/' | '\\' | ' ') || c.is_ascii_control())
+    {
+        return Err(WriteError::Invalid(format!(
+            "{kind} {name:?}: names cannot contain {bad:?}"
+        )));
     }
     Ok(())
 }
@@ -549,7 +674,9 @@ impl CompiledSchema {
         for (name, spec) in &schema.fields {
             check_field_name(name)?;
             if !seen.insert(name.as_str()) {
-                return Err(WriteError::Invalid(format!("duplicate top-level RNTuple field {name:?}")));
+                return Err(WriteError::Invalid(format!(
+                    "duplicate top-level RNTuple field {name:?}"
+                )));
             }
             let id = out.compile_field(name, spec, None, 1)?;
             out.top_fields.push(id);
@@ -558,15 +685,27 @@ impl CompiledSchema {
     }
 
     fn push_column(&mut self, field: u32, column_type: ColumnType) -> Result<usize, WriteError> {
-        let bits = column_type
-            .fixed_bits()
-            .ok_or_else(|| WriteError::Invalid(format!("column type {column_type:?} does not have a fixed bit width")))?;
+        let bits = column_type.fixed_bits().ok_or_else(|| {
+            WriteError::Invalid(format!(
+                "column type {column_type:?} does not have a fixed bit width"
+            ))
+        })?;
         let id = self.columns.len();
-        self.columns.push(CompiledColumn { column_type, bits, field });
+        self.columns.push(CompiledColumn {
+            column_type,
+            bits,
+            field,
+        });
         Ok(id)
     }
 
-    fn compile_field(&mut self, name: &str, mut spec: &FieldSpec, parent: Option<u32>, depth: usize) -> Result<usize, WriteError> {
+    fn compile_field(
+        &mut self,
+        name: &str,
+        mut spec: &FieldSpec,
+        parent: Option<u32>,
+        depth: usize,
+    ) -> Result<usize, WriteError> {
         if depth > MAX_FIELD_DEPTH {
             return Err(WriteError::Invalid(format!("RNTuple field {name:?} is nested {depth} deep, exceeding MAX_FIELD_DEPTH ({MAX_FIELD_DEPTH})")));
         }
@@ -575,14 +714,23 @@ impl CompiledSchema {
         let mut type_alias = String::new();
         loop {
             match spec {
-                FieldSpec::Encoded { spec: inner, encoding: enc } => {
+                FieldSpec::Encoded {
+                    spec: inner,
+                    encoding: enc,
+                } => {
                     if encoding.is_some() {
-                        return Err(WriteError::Invalid(format!("RNTuple field {name:?}: nested FieldSpec::Encoded is not supported")));
+                        return Err(WriteError::Invalid(format!(
+                            "RNTuple field {name:?}: nested FieldSpec::Encoded is not supported"
+                        )));
                     }
                     encoding = Some(*enc);
                     spec = inner.as_ref();
                 }
-                FieldSpec::Annotated { spec: inner, description: desc, type_alias: alias } => {
+                FieldSpec::Annotated {
+                    spec: inner,
+                    description: desc,
+                    type_alias: alias,
+                } => {
                     if description.is_empty() && !desc.is_empty() {
                         description = desc.clone();
                     }
@@ -596,7 +744,8 @@ impl CompiledSchema {
         }
         let encoding = encoding.unwrap_or(ColumnEncoding::Default);
 
-        let id = u32::try_from(self.fields.len()).map_err(|_| WriteError::Invalid("too many RNTuple fields".into()))?;
+        let id = u32::try_from(self.fields.len())
+            .map_err(|_| WriteError::Invalid("too many RNTuple fields".into()))?;
         let parent_id = parent.unwrap_or(id);
         let type_name = spec.cpp_type_name();
 
@@ -622,7 +771,12 @@ impl CompiledSchema {
                 type_alias,
                 description,
                 repetitions: 0,
-                node: NodeKind::Leaf { col, kind, is_byte, is_char },
+                node: NodeKind::Leaf {
+                    col,
+                    kind,
+                    is_byte,
+                    is_char,
+                },
             });
             return Ok(id as usize);
         }
@@ -658,7 +812,10 @@ impl CompiledSchema {
                     node: NodeKind::Collection { idx_col, item: 0 },
                 });
                 let child = self.compile_field("_0", item, Some(id), depth + 1)?;
-                self.fields[id as usize].node = NodeKind::Collection { idx_col, item: child };
+                self.fields[id as usize].node = NodeKind::Collection {
+                    idx_col,
+                    item: child,
+                };
                 Ok(id as usize)
             }
             FieldSpec::Optional(item) => {
@@ -681,7 +838,10 @@ impl CompiledSchema {
                     node: NodeKind::Optional { idx_col, item: 0 },
                 });
                 let child = self.compile_field("_0", item, Some(id), depth + 1)?;
-                self.fields[id as usize].node = NodeKind::Optional { idx_col, item: child };
+                self.fields[id as usize].node = NodeKind::Optional {
+                    idx_col,
+                    item: child,
+                };
                 Ok(id as usize)
             }
             FieldSpec::Array { size, item } => {
@@ -689,7 +849,9 @@ impl CompiledSchema {
                     return Err(WriteError::Invalid(format!("field {name:?}: Array has no column of its own; apply ColumnEncoding to its item FieldSpec")));
                 }
                 if *size == 0 {
-                    return Err(WriteError::Invalid(format!("field {name:?}: Array size must be at least 1")));
+                    return Err(WriteError::Invalid(format!(
+                        "field {name:?}: Array size must be at least 1"
+                    )));
                 }
                 self.fields.push(CompiledField {
                     parent: parent_id,
@@ -699,10 +861,16 @@ impl CompiledSchema {
                     type_alias,
                     description,
                     repetitions: *size as u64,
-                    node: NodeKind::Array { size: *size, item: 0 },
+                    node: NodeKind::Array {
+                        size: *size,
+                        item: 0,
+                    },
                 });
                 let child = self.compile_field("_0", item, Some(id), depth + 1)?;
-                self.fields[id as usize].node = NodeKind::Array { size: *size, item: child };
+                self.fields[id as usize].node = NodeKind::Array {
+                    size: *size,
+                    item: child,
+                };
                 Ok(id as usize)
             }
             FieldSpec::Record { fields, .. } => {
@@ -717,16 +885,25 @@ impl CompiledSchema {
                     type_alias,
                     description,
                     repetitions: 0,
-                    node: NodeKind::Record { children: Vec::new() },
+                    node: NodeKind::Record {
+                        children: Vec::new(),
+                    },
                 });
                 let mut seen = HashSet::new();
                 let mut children = Vec::with_capacity(fields.len());
                 for (member_name, member_spec) in fields {
                     check_field_name(member_name)?;
                     if !seen.insert(member_name.as_str()) {
-                        return Err(WriteError::Invalid(format!("field {name:?}: duplicate record member {member_name:?}")));
+                        return Err(WriteError::Invalid(format!(
+                            "field {name:?}: duplicate record member {member_name:?}"
+                        )));
                     }
-                    children.push(self.compile_field(member_name, member_spec, Some(id), depth + 1)?);
+                    children.push(self.compile_field(
+                        member_name,
+                        member_spec,
+                        Some(id),
+                        depth + 1,
+                    )?);
                 }
                 self.fields[id as usize].node = NodeKind::Record { children };
                 Ok(id as usize)
@@ -795,7 +972,9 @@ impl LeBuf {
         let total = (self.0.len() as u64)
             .checked_add(16)
             .filter(|&t| t < (1u64 << 48))
-            .ok_or_else(|| WriteError::Invalid("RNTuple envelope exceeds 48-bit length limit".into()))?;
+            .ok_or_else(|| {
+                WriteError::Invalid("RNTuple envelope exceeds 48-bit length limit".into())
+            })?;
         let mut out = Vec::with_capacity(total as usize);
         out.extend_from_slice(&((total << 16) | kind as u64).to_le_bytes());
         out.extend_from_slice(&self.0);
@@ -810,15 +989,41 @@ impl LeBuf {
 struct BeBuf(Vec<u8>);
 
 impl BeBuf {
-    fn len(&self) -> usize { self.0.len() }
-    fn u8(&mut self, v: u8) -> &mut Self { self.0.push(v); self }
-    fn i16(&mut self, v: i16) -> &mut Self { self.0.extend_from_slice(&v.to_be_bytes()); self }
-    fn u16(&mut self, v: u16) -> &mut Self { self.0.extend_from_slice(&v.to_be_bytes()); self }
-    fn i32(&mut self, v: i32) -> &mut Self { self.0.extend_from_slice(&v.to_be_bytes()); self }
-    fn u32(&mut self, v: u32) -> &mut Self { self.0.extend_from_slice(&v.to_be_bytes()); self }
-    fn i64(&mut self, v: i64) -> &mut Self { self.0.extend_from_slice(&v.to_be_bytes()); self }
-    fn u64(&mut self, v: u64) -> &mut Self { self.0.extend_from_slice(&v.to_be_bytes()); self }
-    fn bytes(&mut self, b: &[u8]) -> &mut Self { self.0.extend_from_slice(b); self }
+    fn len(&self) -> usize {
+        self.0.len()
+    }
+    fn u8(&mut self, v: u8) -> &mut Self {
+        self.0.push(v);
+        self
+    }
+    fn i16(&mut self, v: i16) -> &mut Self {
+        self.0.extend_from_slice(&v.to_be_bytes());
+        self
+    }
+    fn u16(&mut self, v: u16) -> &mut Self {
+        self.0.extend_from_slice(&v.to_be_bytes());
+        self
+    }
+    fn i32(&mut self, v: i32) -> &mut Self {
+        self.0.extend_from_slice(&v.to_be_bytes());
+        self
+    }
+    fn u32(&mut self, v: u32) -> &mut Self {
+        self.0.extend_from_slice(&v.to_be_bytes());
+        self
+    }
+    fn i64(&mut self, v: i64) -> &mut Self {
+        self.0.extend_from_slice(&v.to_be_bytes());
+        self
+    }
+    fn u64(&mut self, v: u64) -> &mut Self {
+        self.0.extend_from_slice(&v.to_be_bytes());
+        self
+    }
+    fn bytes(&mut self, b: &[u8]) -> &mut Self {
+        self.0.extend_from_slice(b);
+        self
+    }
     fn tstring(&mut self, s: &str) -> &mut Self {
         let b = s.as_bytes();
         if b.len() < 255 {
@@ -859,10 +1064,26 @@ fn key_len_64(class: &str, name: &str, title: &str) -> usize {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn key_header_64(nbytes: i32, objlen: i32, seek: u64, pdir: u64, class: &str, name: &str, title: &str, dt: u32) -> Vec<u8> {
+fn key_header_64(
+    nbytes: i32,
+    objlen: i32,
+    seek: u64,
+    pdir: u64,
+    class: &str,
+    name: &str,
+    title: &str,
+    dt: u32,
+) -> Vec<u8> {
     let kl = key_len_64(class, name, title) as i16;
     let mut b = BeBuf::default();
-    b.i32(nbytes).i16(1004).i32(objlen).u32(dt).i16(kl).i16(1).i64(seek as i64).i64(pdir as i64);
+    b.i32(nbytes)
+        .i16(1004)
+        .i32(objlen)
+        .u32(dt)
+        .i16(kl)
+        .i16(1)
+        .i64(seek as i64)
+        .i64(pdir as i64);
     b.tstring(class).tstring(name).tstring(title);
     b.0
 }
@@ -978,7 +1199,10 @@ impl ColumnBuffer {
             (1, page_size.saturating_mul(8).clamp(1, i32::MAX as usize))
         } else {
             let elem_bytes = (spec.bits as usize / 8).max(1);
-            (elem_bytes, (page_size / elem_bytes).clamp(1, i32::MAX as usize))
+            (
+                elem_bytes,
+                (page_size / elem_bytes).clamp(1, i32::MAX as usize),
+            )
         };
         ColumnBuffer {
             spec,
@@ -1010,7 +1234,8 @@ impl ColumnBuffer {
 
     #[inline]
     fn cluster_uncompressed_bytes(&self) -> u64 {
-        self.cluster_flushed_bytes.saturating_add(self.buffered_uncompressed_bytes())
+        self.cluster_flushed_bytes
+            .saturating_add(self.buffered_uncompressed_bytes())
     }
 
     #[inline]
@@ -1018,7 +1243,8 @@ impl ColumnBuffer {
         if self.is_bit {
             self.bytes.push((v != 0) as u8);
         } else {
-            self.bytes.extend_from_slice(&v.to_le_bytes()[..self.elem_size]);
+            self.bytes
+                .extend_from_slice(&v.to_le_bytes()[..self.elem_size]);
         }
     }
 
@@ -1027,7 +1253,8 @@ impl ColumnBuffer {
         if self.is_bit {
             self.bytes.push((v != 0) as u8);
         } else {
-            self.bytes.extend_from_slice(&v.to_le_bytes()[..self.elem_size]);
+            self.bytes
+                .extend_from_slice(&v.to_le_bytes()[..self.elem_size]);
         }
     }
 
@@ -1099,7 +1326,11 @@ impl ColumnBuffer {
         self.cluster_first_element = self.total_elements;
         self.cluster_offset = 0;
         self.cluster_flushed_bytes = 0;
-        WrittenColumn { first_element, compression, pages }
+        WrittenColumn {
+            first_element,
+            compression,
+            pages,
+        }
     }
 }
 
@@ -1150,7 +1381,12 @@ pub(crate) struct RNTupleWriter<S: RBlobSink> {
 
 impl<S: RBlobSink> RNTupleWriter<S> {
     #[allow(dead_code)]
-    pub(crate) fn new(sink: S, name: impl Into<String>, schema: RNTupleSchema, options: RNTupleWriteOptions) -> Result<Self, WriteError> {
+    pub(crate) fn new(
+        sink: S,
+        name: impl Into<String>,
+        schema: RNTupleSchema,
+        options: RNTupleWriteOptions,
+    ) -> Result<Self, WriteError> {
         let name = name.into();
         let (compiled, compression_setting) = validate_writer_inputs(&name, &schema, &options)?;
         Self::from_compiled(sink, name, compiled, compression_setting, options)
@@ -1169,7 +1405,11 @@ impl<S: RBlobSink> RNTupleWriter<S> {
         let nbytes_header = packed_header.len() as u64;
         let seek_header = sink.write_rblob(&packed_header, header_bytes.len())?;
 
-        let columns = compiled.columns.iter().map(|c| ColumnBuffer::new(c.clone(), options.page_size)).collect();
+        let columns = compiled
+            .columns
+            .iter()
+            .map(|c| ColumnBuffer::new(c.clone(), options.page_size))
+            .collect();
         Ok(RNTupleWriter {
             sink,
             name,
@@ -1209,9 +1449,9 @@ impl<S: RBlobSink> RNTupleWriter<S> {
     }
 
     fn cluster_uncompressed_bytes(&self) -> u64 {
-        self.columns
-            .iter()
-            .fold(0u64, |acc, c| acc.saturating_add(c.cluster_uncompressed_bytes()))
+        self.columns.iter().fold(0u64, |acc, c| {
+            acc.saturating_add(c.cluster_uncompressed_bytes())
+        })
     }
 
     fn should_commit_cluster(&self) -> bool {
@@ -1238,10 +1478,14 @@ impl<S: RBlobSink> RNTupleWriter<S> {
                 .iter()
                 .map(|p| p.native.len())
                 .fold(0usize, usize::saturating_add);
-            let compressed: Vec<CompressedPage> =
-                crate::parallel::try_map_indexed(threads, total_bytes, wave, |_, page| -> Result<CompressedPage, WriteError> {
+            let compressed: Vec<CompressedPage> = crate::parallel::try_map_indexed(
+                threads,
+                total_bytes,
+                wave,
+                |_, page| -> Result<CompressedPage, WriteError> {
                     debug_assert!(page.n_el > 0 && page.n_el <= i32::MAX as usize);
-                    let raw = encode_native(page.column_type, &page.native, page.n_el).map_err(WriteError::Invalid)?;
+                    let raw = encode_native(page.column_type, &page.native, page.n_el)
+                        .map_err(WriteError::Invalid)?;
                     let raw_len = raw.len();
                     let body = pack(&raw, compression, 0);
                     let body_size = body.len() as u64;
@@ -1262,20 +1506,27 @@ impl<S: RBlobSink> RNTupleWriter<S> {
                         uncompressed_len,
                         blob,
                     })
-                })?;
+                },
+            )?;
             for cp in compressed {
                 let offset = self.sink.write_rblob(&cp.blob, cp.uncompressed_len)?;
                 let col = &mut self.columns[cp.col_idx];
                 col.pages.push(Page {
                     elements: cp.n_el as u32,
                     checksum: checksums,
-                    locator: Locator { offset, size: cp.body_size },
+                    locator: Locator {
+                        offset,
+                        size: cp.body_size,
+                    },
                 });
-                col.cluster_flushed_bytes = col.cluster_flushed_bytes.saturating_add(cp.raw_len as u64);
-                col.total_elements = col
-                    .total_elements
-                    .checked_add(cp.n_el as u64)
-                    .ok_or_else(|| WriteError::Invalid("RNTuple column element count overflow".into()))?;
+                col.cluster_flushed_bytes =
+                    col.cluster_flushed_bytes.saturating_add(cp.raw_len as u64);
+                col.total_elements =
+                    col.total_elements
+                        .checked_add(cp.n_el as u64)
+                        .ok_or_else(|| {
+                            WriteError::Invalid("RNTuple column element count overflow".into())
+                        })?;
             }
         }
         Ok(())
@@ -1362,22 +1613,26 @@ impl<S: RBlobSink> RNTupleWriter<S> {
             return Ok(());
         }
         let mut opt_cursors = vec![0usize; self.schema.fields.len()];
-        let opt_prefix: Vec<Vec<usize>> = if self.options.cluster_bytes > 0 && self.schema.has_optional {
-            let mut prefix = vec![Vec::new(); self.schema.fields.len()];
-            for (&fid, data) in self.schema.top_fields.iter().zip(columns) {
-                build_optional_prefix(&self.schema, fid, data, &mut prefix);
-            }
-            prefix
-        } else {
-            Vec::new()
-        };
+        let opt_prefix: Vec<Vec<usize>> =
+            if self.options.cluster_bytes > 0 && self.schema.has_optional {
+                let mut prefix = vec![Vec::new(); self.schema.fields.len()];
+                for (&fid, data) in self.schema.top_fields.iter().zip(columns) {
+                    build_optional_prefix(&self.schema, fid, data, &mut prefix);
+                }
+                prefix
+            } else {
+                Vec::new()
+            };
         let res = (|| -> Result<(), WriteError> {
             let mut pos = 0usize;
             while pos < n {
                 let max_take = if self.options.cluster_entries == 0 {
                     n - pos
                 } else {
-                    let rem = self.options.cluster_entries.saturating_sub(self.cluster_entries_written);
+                    let rem = self
+                        .options
+                        .cluster_entries
+                        .saturating_sub(self.cluster_entries_written);
                     let rem_usize = usize::try_from(rem).unwrap_or(usize::MAX).max(1);
                     (n - pos).min(rem_usize)
                 };
@@ -1388,13 +1643,19 @@ impl<S: RBlobSink> RNTupleWriter<S> {
                     let cur = self.cluster_uncompressed_bytes();
                     let rem_bytes = limit.saturating_sub(cur);
                     let slice_bytes = |end: usize| -> u64 {
-                        self.schema
-                            .top_fields
-                            .iter()
-                            .zip(columns)
-                            .fold(0u64, |acc, (&fid, data)| {
-                                acc.saturating_add(range_uncompressed_bytes(&self.schema, &opt_prefix, fid, data, pos, end))
-                            })
+                        self.schema.top_fields.iter().zip(columns).fold(
+                            0u64,
+                            |acc, (&fid, data)| {
+                                acc.saturating_add(range_uncompressed_bytes(
+                                    &self.schema,
+                                    &opt_prefix,
+                                    fid,
+                                    data,
+                                    pos,
+                                    end,
+                                ))
+                            },
+                        )
                     };
                     if rem_bytes == 0 {
                         1
@@ -1414,7 +1675,15 @@ impl<S: RBlobSink> RNTupleWriter<S> {
                     }
                 };
                 for (&fid, data) in self.schema.top_fields.iter().zip(columns) {
-                    append_field_data_range(&self.schema, &mut self.columns, &mut opt_cursors, fid, data, pos, pos + take)?;
+                    append_field_data_range(
+                        &self.schema,
+                        &mut self.columns,
+                        &mut opt_cursors,
+                        fid,
+                        data,
+                        pos,
+                        pos + take,
+                    )?;
                 }
                 self.flush_full_pages_all()?;
                 self.cluster_entries_written += take as u64;
@@ -1436,7 +1705,11 @@ impl<S: RBlobSink> RNTupleWriter<S> {
     ///
     /// Commits any currently open buffered cluster first. `columns` must match the writer's
     /// physical column count in column ID order.
-    pub(crate) fn append_sealed_cluster(&mut self, entries: u64, columns: &[SealedColumn]) -> Result<(), WriteError> {
+    pub(crate) fn append_sealed_cluster(
+        &mut self,
+        entries: u64,
+        columns: &[SealedColumn],
+    ) -> Result<(), WriteError> {
         self.check_not_poisoned()?;
         if columns.len() != self.columns.len() {
             return Err(WriteError::Invalid(format!(
@@ -1456,7 +1729,9 @@ impl<S: RBlobSink> RNTupleWriter<S> {
             return Ok(());
         }
         if entries >= (1u64 << 56) {
-            return Err(WriteError::Invalid("cluster entry count exceeds 56-bit Format 1.0 limit".into()));
+            return Err(WriteError::Invalid(
+                "cluster entry count exceeds 56-bit Format 1.0 limit".into(),
+            ));
         }
         // Validate all sealed pages and element/entry counts before mutating state.
         let pending_first = self
@@ -1489,9 +1764,12 @@ impl<S: RBlobSink> RNTupleWriter<S> {
                         sp.payload.len()
                     )));
                 }
-                projected_elems = projected_elems
-                    .checked_add(sp.elements as u64)
-                    .ok_or_else(|| WriteError::Invalid("RNTuple column element count overflow".into()))?;
+                projected_elems =
+                    projected_elems
+                        .checked_add(sp.elements as u64)
+                        .ok_or_else(|| {
+                            WriteError::Invalid("RNTuple column element count overflow".into())
+                        })?;
             }
         }
 
@@ -1518,12 +1796,17 @@ impl<S: RBlobSink> RNTupleWriter<S> {
                     written_pages.push(Page {
                         elements: sp.elements,
                         checksum: sp.checksum,
-                        locator: Locator { offset, size: body_size },
+                        locator: Locator {
+                            offset,
+                            size: body_size,
+                        },
                     });
                     col_buf.total_elements = col_buf
                         .total_elements
                         .checked_add(sp.elements as u64)
-                        .ok_or_else(|| WriteError::Invalid("RNTuple column element count overflow".into()))?;
+                        .ok_or_else(|| {
+                            WriteError::Invalid("RNTuple column element count overflow".into())
+                        })?;
                 }
                 col_buf.cluster_first_element = col_buf.total_elements;
                 col_buf.cluster_offset = 0;
@@ -1543,7 +1826,9 @@ impl<S: RBlobSink> RNTupleWriter<S> {
             self.current_cluster_first_entry = self
                 .current_cluster_first_entry
                 .checked_add(entries)
-                .ok_or_else(|| WriteError::Invalid("total RNTuple entry count overflows u64".into()))?;
+                .ok_or_else(|| {
+                    WriteError::Invalid("total RNTuple entry count overflows u64".into())
+                })?;
             Ok(())
         })();
         if res.is_err() {
@@ -1572,7 +1857,11 @@ impl<S: RBlobSink> RNTupleWriter<S> {
                 .cluster_entries_written
                 .checked_add(count)
                 .filter(|&n| n < (1u64 << 56))
-                .ok_or_else(|| WriteError::Invalid("cluster entry count exceeds 56-bit Format 1.0 limit".into()))?;
+                .ok_or_else(|| {
+                    WriteError::Invalid(
+                        "cluster entry count exceeds 56-bit Format 1.0 limit".into(),
+                    )
+                })?;
             self.cluster_entries_written = new_written;
             return Ok(());
         }
@@ -1587,13 +1876,21 @@ impl<S: RBlobSink> RNTupleWriter<S> {
         }
         let res = (|| -> Result<(), WriteError> {
             while count > 0 {
-                let rem = self.options.cluster_entries.saturating_sub(self.cluster_entries_written).max(1);
+                let rem = self
+                    .options
+                    .cluster_entries
+                    .saturating_sub(self.cluster_entries_written)
+                    .max(1);
                 let take = count.min(rem);
                 self.cluster_entries_written = self
                     .cluster_entries_written
                     .checked_add(take)
                     .filter(|&n| n < (1u64 << 56))
-                    .ok_or_else(|| WriteError::Invalid("cluster entry count exceeds 56-bit Format 1.0 limit".into()))?;
+                    .ok_or_else(|| {
+                        WriteError::Invalid(
+                            "cluster entry count exceeds 56-bit Format 1.0 limit".into(),
+                        )
+                    })?;
                 count -= take;
                 if self.cluster_entries_written >= self.options.cluster_entries {
                     self.commit_cluster()?;
@@ -1614,18 +1911,30 @@ impl<S: RBlobSink> RNTupleWriter<S> {
             return Ok(());
         }
         if self.cluster_entries_written >= (1u64 << 56) {
-            return Err(WriteError::Invalid("cluster entry count exceeds 56-bit Format 1.0 limit".into()));
+            return Err(WriteError::Invalid(
+                "cluster entry count exceeds 56-bit Format 1.0 limit".into(),
+            ));
         }
         let res = (|| -> Result<(), WriteError> {
             self.flush_all_pages()?;
-            let written_cols = self.columns.iter_mut().map(|c| c.take_cluster_column(self.compression_setting)).collect();
+            let written_cols = self
+                .columns
+                .iter_mut()
+                .map(|c| c.take_cluster_column(self.compression_setting))
+                .collect();
             let first_entry = self.current_cluster_first_entry;
             let entries = self.cluster_entries_written;
-            self.pending_clusters.push(PendingCluster { first_entry, entries, columns: written_cols });
+            self.pending_clusters.push(PendingCluster {
+                first_entry,
+                entries,
+                columns: written_cols,
+            });
             self.current_cluster_first_entry = self
                 .current_cluster_first_entry
                 .checked_add(entries)
-                .ok_or_else(|| WriteError::Invalid("total RNTuple entry count overflows u64".into()))?;
+                .ok_or_else(|| {
+                    WriteError::Invalid("total RNTuple entry count overflows u64".into())
+                })?;
             self.cluster_entries_written = 0;
             Ok(())
         })();
@@ -1647,7 +1956,8 @@ impl<S: RBlobSink> RNTupleWriter<S> {
             let clusters = std::mem::take(&mut self.pending_clusters);
             let min_entry = clusters[0].first_entry;
             let entry_span: u64 = clusters.iter().map(|c| c.entries).sum();
-            let n_clusters = u32::try_from(clusters.len()).map_err(|_| WriteError::Invalid("too many clusters in one group".into()))?;
+            let n_clusters = u32::try_from(clusters.len())
+                .map_err(|_| WriteError::Invalid("too many clusters in one group".into()))?;
             let (pl_bytes, _) = encode_page_list(self.header_checksum, &clusters)?;
             let pl_len = pl_bytes.len() as u64;
             let packed = pack(&pl_bytes, self.options.compression, 0);
@@ -1658,7 +1968,10 @@ impl<S: RBlobSink> RNTupleWriter<S> {
                 entry_span,
                 clusters: n_clusters,
                 page_list_length: pl_len,
-                page_list: Locator { offset: pl_offset, size: pl_size },
+                page_list: Locator {
+                    offset: pl_offset,
+                    size: pl_size,
+                },
             });
             Ok(())
         })();
@@ -1696,17 +2009,30 @@ impl<S: RBlobSink> RNTupleWriter<S> {
 // Envelope & anchor encoders
 // ---------------------------------------------------------------------------
 
-fn encode_header(name: &str, schema: &CompiledSchema, options: &RNTupleWriteOptions) -> Result<(Vec<u8>, u64), WriteError> {
+fn encode_header(
+    name: &str,
+    schema: &CompiledSchema,
+    options: &RNTupleWriteOptions,
+) -> Result<(Vec<u8>, u64), WriteError> {
     let mut w = LeBuf::default();
     w.u64(0); // feature flags: none (format 1.0)
-    w.string(name).string(&schema.description).string(&options.writer_id);
+    w.string(name)
+        .string(&schema.description)
+        .string(&options.writer_id);
     // 1. Fields list frame
     w.list(schema.fields.len() as u32, |w| {
         for f in &schema.fields {
-            let flags = if f.repetitions > 0 { FIELD_REPETITIVE } else { 0 };
+            let flags = if f.repetitions > 0 {
+                FIELD_REPETITIVE
+            } else {
+                0
+            };
             w.record(|w| {
                 w.u32(0).u32(0).u32(f.parent).u16(f.structure).u16(flags);
-                w.string(&f.name).string(&f.type_name).string(&f.type_alias).string(&f.description);
+                w.string(&f.name)
+                    .string(&f.type_name)
+                    .string(&f.type_alias)
+                    .string(&f.description);
                 if f.repetitions > 0 {
                     w.u64(f.repetitions);
                 }
@@ -1717,7 +2043,11 @@ fn encode_header(name: &str, schema: &CompiledSchema, options: &RNTupleWriteOpti
     w.list(schema.columns.len() as u32, |w| {
         for c in &schema.columns {
             w.record(|w| {
-                w.u16(c.column_type.code()).u16(c.bits).u32(c.field).u16(0).u16(0);
+                w.u16(c.column_type.code())
+                    .u16(c.bits)
+                    .u32(c.field)
+                    .u16(0)
+                    .u16(0);
             });
         }
     });
@@ -1728,7 +2058,10 @@ fn encode_header(name: &str, schema: &CompiledSchema, options: &RNTupleWriteOpti
     w.finish_envelope(HEADER)
 }
 
-fn encode_page_list(header_checksum: u64, clusters: &[PendingCluster]) -> Result<(Vec<u8>, u64), WriteError> {
+fn encode_page_list(
+    header_checksum: u64,
+    clusters: &[PendingCluster],
+) -> Result<(Vec<u8>, u64), WriteError> {
     let mut w = LeBuf::default();
     w.u64(header_checksum);
     // Cluster summaries
@@ -1746,7 +2079,11 @@ fn encode_page_list(header_checksum: u64, clusters: &[PendingCluster]) -> Result
                 for col in &c.columns {
                     w.list(col.pages.len() as u32, |w| {
                         for page in &col.pages {
-                            let signed_el = if page.checksum { -(page.elements as i32) } else { page.elements as i32 };
+                            let signed_el = if page.checksum {
+                                -(page.elements as i32)
+                            } else {
+                                page.elements as i32
+                            };
                             w.i32(signed_el).locator(page.locator);
                         }
                         w.i64(col.first_element as i64).u32(col.compression);
@@ -1758,19 +2095,29 @@ fn encode_page_list(header_checksum: u64, clusters: &[PendingCluster]) -> Result
     w.finish_envelope(PAGE_LIST)
 }
 
-fn encode_footer(header_checksum: u64, groups: &[CommittedGroup]) -> Result<(Vec<u8>, u64), WriteError> {
+fn encode_footer(
+    header_checksum: u64,
+    groups: &[CommittedGroup],
+) -> Result<(Vec<u8>, u64), WriteError> {
     let mut w = LeBuf::default();
     w.u64(0); // feature flags: none
     w.u64(header_checksum);
     // Empty schema extension record frame (4 empty list frames, matching ROOT 6.38)
     w.record(|w| {
-        w.list(0, |_| {}).list(0, |_| {}).list(0, |_| {}).list(0, |_| {});
+        w.list(0, |_| {})
+            .list(0, |_| {})
+            .list(0, |_| {})
+            .list(0, |_| {});
     });
     // Cluster groups list frame
     w.list(groups.len() as u32, |w| {
         for g in groups {
             w.record(|w| {
-                w.u64(g.min_entry).u64(g.entry_span).u32(g.clusters).u64(g.page_list_length).locator(g.page_list);
+                w.u64(g.min_entry)
+                    .u64(g.entry_span)
+                    .u32(g.clusters)
+                    .u64(g.page_list_length)
+                    .locator(g.page_list);
             });
         }
     });
@@ -1838,33 +2185,69 @@ fn check_int_fits_column(ct: ColumnType, v: i128, field_name: &str) -> Result<()
 fn validate_entry(schema: &CompiledSchema, fid: usize, val: &EntryValue) -> Result<(), WriteError> {
     let f = &schema.fields[fid];
     match &f.node {
-        NodeKind::Leaf { col, kind, is_byte, is_char } => {
+        NodeKind::Leaf {
+            col,
+            kind,
+            is_byte,
+            is_char,
+        } => {
             let ct = schema.columns[*col].column_type;
             match (kind, *is_byte, *is_char, val) {
                 (Kind::Bool, _, _, EntryValue::Bool(_)) => Ok(()),
-                (Kind::U8, true, _, EntryValue::Byte(v) | EntryValue::U8(v)) => check_int_fits_column(ct, *v as i128, &f.name),
-                (Kind::I8, _, true, EntryValue::Char(v) | EntryValue::I8(v)) => check_int_fits_column(ct, *v as i128, &f.name),
-                (Kind::I8, _, false, EntryValue::I8(v)) => check_int_fits_column(ct, *v as i128, &f.name),
-                (Kind::U8, false, _, EntryValue::U8(v)) => check_int_fits_column(ct, *v as i128, &f.name),
-                (Kind::I16, _, _, EntryValue::I16(v)) => check_int_fits_column(ct, *v as i128, &f.name),
-                (Kind::U16, _, _, EntryValue::U16(v)) => check_int_fits_column(ct, *v as i128, &f.name),
-                (Kind::I32, _, _, EntryValue::I32(v)) => check_int_fits_column(ct, *v as i128, &f.name),
-                (Kind::U32, _, _, EntryValue::U32(v)) => check_int_fits_column(ct, *v as i128, &f.name),
-                (Kind::I64, _, _, EntryValue::I64(v)) => check_int_fits_column(ct, *v as i128, &f.name),
-                (Kind::U64, _, _, EntryValue::U64(v)) => check_int_fits_column(ct, *v as i128, &f.name),
+                (Kind::U8, true, _, EntryValue::Byte(v) | EntryValue::U8(v)) => {
+                    check_int_fits_column(ct, *v as i128, &f.name)
+                }
+                (Kind::I8, _, true, EntryValue::Char(v) | EntryValue::I8(v)) => {
+                    check_int_fits_column(ct, *v as i128, &f.name)
+                }
+                (Kind::I8, _, false, EntryValue::I8(v)) => {
+                    check_int_fits_column(ct, *v as i128, &f.name)
+                }
+                (Kind::U8, false, _, EntryValue::U8(v)) => {
+                    check_int_fits_column(ct, *v as i128, &f.name)
+                }
+                (Kind::I16, _, _, EntryValue::I16(v)) => {
+                    check_int_fits_column(ct, *v as i128, &f.name)
+                }
+                (Kind::U16, _, _, EntryValue::U16(v)) => {
+                    check_int_fits_column(ct, *v as i128, &f.name)
+                }
+                (Kind::I32, _, _, EntryValue::I32(v)) => {
+                    check_int_fits_column(ct, *v as i128, &f.name)
+                }
+                (Kind::U32, _, _, EntryValue::U32(v)) => {
+                    check_int_fits_column(ct, *v as i128, &f.name)
+                }
+                (Kind::I64, _, _, EntryValue::I64(v)) => {
+                    check_int_fits_column(ct, *v as i128, &f.name)
+                }
+                (Kind::U64, _, _, EntryValue::U64(v)) => {
+                    check_int_fits_column(ct, *v as i128, &f.name)
+                }
                 (Kind::F32, _, _, EntryValue::F32(_)) => Ok(()),
                 (Kind::F64, _, _, EntryValue::F64(x)) => {
-                    if matches!(ct, ColumnType::Real32 | ColumnType::SplitReal32) && (*x as f32).classify() != x.classify() {
-                        return Err(WriteError::Invalid(format!("field {:?}: double {x:e} cannot be narrowed to {ct:?}", f.name)));
+                    if matches!(ct, ColumnType::Real32 | ColumnType::SplitReal32)
+                        && (*x as f32).classify() != x.classify()
+                    {
+                        return Err(WriteError::Invalid(format!(
+                            "field {:?}: double {x:e} cannot be narrowed to {ct:?}",
+                            f.name
+                        )));
                     }
                     Ok(())
                 }
-                _ => Err(WriteError::Invalid(format!("field {:?} ({}): unexpected value {val:?}", f.name, f.type_name))),
+                _ => Err(WriteError::Invalid(format!(
+                    "field {:?} ({}): unexpected value {val:?}",
+                    f.name, f.type_name
+                ))),
             }
         }
         NodeKind::String { .. } => match val {
             EntryValue::String(_) => Ok(()),
-            _ => Err(WriteError::Invalid(format!("field {:?} (std::string): expected EntryValue::String", f.name))),
+            _ => Err(WriteError::Invalid(format!(
+                "field {:?} (std::string): expected EntryValue::String",
+                f.name
+            ))),
         },
         NodeKind::Collection { item, .. } => match val {
             EntryValue::List(items) => {
@@ -1873,12 +2256,18 @@ fn validate_entry(schema: &CompiledSchema, fid: usize, val: &EntryValue) -> Resu
                 }
                 Ok(())
             }
-            _ => Err(WriteError::Invalid(format!("field {:?} ({}): expected EntryValue::List", f.name, f.type_name))),
+            _ => Err(WriteError::Invalid(format!(
+                "field {:?} ({}): expected EntryValue::List",
+                f.name, f.type_name
+            ))),
         },
         NodeKind::Optional { item, .. } => match val {
             EntryValue::Option(Some(inner)) => validate_entry(schema, *item, inner),
             EntryValue::Option(None) => Ok(()),
-            _ => Err(WriteError::Invalid(format!("field {:?} ({}): expected EntryValue::Option", f.name, f.type_name))),
+            _ => Err(WriteError::Invalid(format!(
+                "field {:?} ({}): expected EntryValue::Option",
+                f.name, f.type_name
+            ))),
         },
         NodeKind::Array { size, item } => match val {
             EntryValue::List(items) => {
@@ -1895,7 +2284,10 @@ fn validate_entry(schema: &CompiledSchema, fid: usize, val: &EntryValue) -> Resu
                 }
                 Ok(())
             }
-            _ => Err(WriteError::Invalid(format!("field {:?} ({}): expected EntryValue::List of length {size}", f.name, f.type_name))),
+            _ => Err(WriteError::Invalid(format!(
+                "field {:?} ({}): expected EntryValue::List of length {size}",
+                f.name, f.type_name
+            ))),
         },
         NodeKind::Record { children } => match val {
             EntryValue::Record(members) => {
@@ -1913,17 +2305,27 @@ fn validate_entry(schema: &CompiledSchema, fid: usize, val: &EntryValue) -> Resu
                 }
                 Ok(())
             }
-            _ => Err(WriteError::Invalid(format!("field {:?} ({}): expected EntryValue::Record", f.name, f.type_name))),
+            _ => Err(WriteError::Invalid(format!(
+                "field {:?} ({}): expected EntryValue::Record",
+                f.name, f.type_name
+            ))),
         },
     }
 }
 
-fn push_index_offset(col: &mut ColumnBuffer, count: u64, field_name: &str) -> Result<(), WriteError> {
-    let new_offset = col
-        .cluster_offset
-        .checked_add(count)
-        .ok_or_else(|| WriteError::Invalid(format!("field {field_name:?}: cluster offset overflow")))?;
-    if matches!(col.spec.column_type, ColumnType::Index32 | ColumnType::SplitIndex32) && new_offset > u32::MAX as u64 {
+fn push_index_offset(
+    col: &mut ColumnBuffer,
+    count: u64,
+    field_name: &str,
+) -> Result<(), WriteError> {
+    let new_offset = col.cluster_offset.checked_add(count).ok_or_else(|| {
+        WriteError::Invalid(format!("field {field_name:?}: cluster offset overflow"))
+    })?;
+    if matches!(
+        col.spec.column_type,
+        ColumnType::Index32 | ColumnType::SplitIndex32
+    ) && new_offset > u32::MAX as u64
+    {
         return Err(WriteError::Invalid(format!(
             "field {field_name:?}: cluster offset {new_offset} exceeds 32-bit index column limit",
         )));
@@ -1933,7 +2335,12 @@ fn push_index_offset(col: &mut ColumnBuffer, count: u64, field_name: &str) -> Re
     Ok(())
 }
 
-fn append_entry(schema: &CompiledSchema, cols: &mut [ColumnBuffer], fid: usize, val: &EntryValue) -> Result<(), WriteError> {
+fn append_entry(
+    schema: &CompiledSchema,
+    cols: &mut [ColumnBuffer],
+    fid: usize,
+    val: &EntryValue,
+) -> Result<(), WriteError> {
     let f = &schema.fields[fid];
     match &f.node {
         NodeKind::Leaf { col, .. } => {
@@ -1955,14 +2362,18 @@ fn append_entry(schema: &CompiledSchema, cols: &mut [ColumnBuffer], fid: usize, 
             Ok(())
         }
         NodeKind::String { idx_col, char_col } => {
-            let EntryValue::String(s) = val else { unreachable!("validated") };
+            let EntryValue::String(s) = val else {
+                unreachable!("validated")
+            };
             let bytes = s.as_bytes();
             push_index_offset(&mut cols[*idx_col], bytes.len() as u64, &f.name)?;
             cols[*char_col].bytes.extend_from_slice(bytes);
             Ok(())
         }
         NodeKind::Collection { idx_col, item } => {
-            let EntryValue::List(items) = val else { unreachable!("validated") };
+            let EntryValue::List(items) = val else {
+                unreachable!("validated")
+            };
             push_index_offset(&mut cols[*idx_col], items.len() as u64, &f.name)?;
             for el in items {
                 append_entry(schema, cols, *item, el)?;
@@ -1970,7 +2381,9 @@ fn append_entry(schema: &CompiledSchema, cols: &mut [ColumnBuffer], fid: usize, 
             Ok(())
         }
         NodeKind::Optional { idx_col, item } => {
-            let EntryValue::Option(opt) = val else { unreachable!("validated") };
+            let EntryValue::Option(opt) = val else {
+                unreachable!("validated")
+            };
             match opt {
                 Some(inner) => {
                     push_index_offset(&mut cols[*idx_col], 1, &f.name)?;
@@ -1983,14 +2396,18 @@ fn append_entry(schema: &CompiledSchema, cols: &mut [ColumnBuffer], fid: usize, 
             Ok(())
         }
         NodeKind::Array { item, .. } => {
-            let EntryValue::List(items) = val else { unreachable!("validated") };
+            let EntryValue::List(items) = val else {
+                unreachable!("validated")
+            };
             for el in items {
                 append_entry(schema, cols, *item, el)?;
             }
             Ok(())
         }
         NodeKind::Record { children } => {
-            let EntryValue::Record(members) = val else { unreachable!("validated") };
+            let EntryValue::Record(members) = val else {
+                unreachable!("validated")
+            };
             for (&cid, member) in children.iter().zip(members) {
                 append_entry(schema, cols, cid, member)?;
             }
@@ -2003,16 +2420,28 @@ fn append_entry(schema: &CompiledSchema, cols: &mut [ColumnBuffer], fid: usize, 
 // FieldData batch validation & ranged appending
 // ---------------------------------------------------------------------------
 
-fn validate_offsets(offsets: &[u64], max_items: usize, field_name: &str, exact_end: bool) -> Result<(), WriteError> {
+fn validate_offsets(
+    offsets: &[u64],
+    max_items: usize,
+    field_name: &str,
+    exact_end: bool,
+) -> Result<(), WriteError> {
     let Some(&first) = offsets.first() else {
-        return Err(WriteError::Invalid(format!("field {field_name:?}: FieldData offsets cannot be empty")));
+        return Err(WriteError::Invalid(format!(
+            "field {field_name:?}: FieldData offsets cannot be empty"
+        )));
     };
     if first != 0 {
-        return Err(WriteError::Invalid(format!("field {field_name:?}: FieldData offsets must start at 0, got {first}")));
+        return Err(WriteError::Invalid(format!(
+            "field {field_name:?}: FieldData offsets must start at 0, got {first}"
+        )));
     }
     for w in offsets.windows(2) {
         if w[1] < w[0] {
-            return Err(WriteError::Invalid(format!("field {field_name:?}: FieldData offsets decrease ({} then {})", w[0], w[1])));
+            return Err(WriteError::Invalid(format!(
+                "field {field_name:?}: FieldData offsets decrease ({} then {})",
+                w[0], w[1]
+            )));
         }
     }
     let last = *offsets.last().unwrap();
@@ -2036,22 +2465,65 @@ fn kind_always_fits_column(kind: Kind, ct: ColumnType) -> bool {
     match kind {
         Kind::Bool => matches!(
             ct,
-            Bit | Byte | Char | Int8 | UInt8 | Int16 | UInt16 | Int32 | UInt32 | Int64 | UInt64
-                | SplitInt16 | SplitUInt16 | SplitInt32 | SplitUInt32 | SplitInt64 | SplitUInt64
+            Bit | Byte
+                | Char
+                | Int8
+                | UInt8
+                | Int16
+                | UInt16
+                | Int32
+                | UInt32
+                | Int64
+                | UInt64
+                | SplitInt16
+                | SplitUInt16
+                | SplitInt32
+                | SplitUInt32
+                | SplitInt64
+                | SplitUInt64
         ),
-        Kind::I8 => matches!(ct, Char | Int8 | Int16 | Int32 | Int64 | SplitInt16 | SplitInt32 | SplitInt64),
+        Kind::I8 => matches!(
+            ct,
+            Char | Int8 | Int16 | Int32 | Int64 | SplitInt16 | SplitInt32 | SplitInt64
+        ),
         Kind::U8 => matches!(
             ct,
-            Byte | UInt8 | Int16 | UInt16 | Int32 | UInt32 | Int64 | UInt64
-                | SplitInt16 | SplitUInt16 | SplitInt32 | SplitUInt32 | SplitInt64 | SplitUInt64
+            Byte | UInt8
+                | Int16
+                | UInt16
+                | Int32
+                | UInt32
+                | Int64
+                | UInt64
+                | SplitInt16
+                | SplitUInt16
+                | SplitInt32
+                | SplitUInt32
+                | SplitInt64
+                | SplitUInt64
         ),
-        Kind::I16 => matches!(ct, Int16 | Int32 | Int64 | SplitInt16 | SplitInt32 | SplitInt64),
+        Kind::I16 => matches!(
+            ct,
+            Int16 | Int32 | Int64 | SplitInt16 | SplitInt32 | SplitInt64
+        ),
         Kind::U16 => matches!(
             ct,
-            UInt16 | Int32 | UInt32 | Int64 | UInt64 | SplitUInt16 | SplitInt32 | SplitUInt32 | SplitInt64 | SplitUInt64
+            UInt16
+                | Int32
+                | UInt32
+                | Int64
+                | UInt64
+                | SplitUInt16
+                | SplitInt32
+                | SplitUInt32
+                | SplitInt64
+                | SplitUInt64
         ),
         Kind::I32 => matches!(ct, Int32 | Int64 | SplitInt32 | SplitInt64),
-        Kind::U32 => matches!(ct, UInt32 | Int64 | UInt64 | SplitUInt32 | SplitInt64 | SplitUInt64),
+        Kind::U32 => matches!(
+            ct,
+            UInt32 | Int64 | UInt64 | SplitUInt32 | SplitInt64 | SplitUInt64
+        ),
         Kind::I64 => matches!(ct, Int64 | SplitInt64),
         Kind::U64 => matches!(ct, UInt64 | SplitUInt64),
         Kind::F32 => matches!(ct, Real32 | SplitReal32 | Real64 | SplitReal64),
@@ -2078,7 +2550,12 @@ fn kind_matches_column_bytes(kind: Kind, ct: ColumnType) -> bool {
     )
 }
 
-fn build_optional_prefix(schema: &CompiledSchema, fid: usize, data: &FieldData, out: &mut [Vec<usize>]) {
+fn build_optional_prefix(
+    schema: &CompiledSchema,
+    fid: usize,
+    data: &FieldData,
+    out: &mut [Vec<usize>],
+) {
     let f = &schema.fields[fid];
     match (&f.node, data) {
         (NodeKind::Collection { item, .. }, FieldData::Collection { items, .. }) => {
@@ -2124,19 +2601,30 @@ fn range_uncompressed_bytes(
             packed_len((to - from) as u64, schema.columns[*col].bits).unwrap_or(u64::MAX)
         }
         (NodeKind::String { idx_col, .. }, FieldData::Strings { offsets, .. }) => {
-            let idx_bytes = ((to - from) as u64).saturating_mul(schema.columns[*idx_col].bits as u64 / 8);
+            let idx_bytes =
+                ((to - from) as u64).saturating_mul(schema.columns[*idx_col].bits as u64 / 8);
             let char_bytes = offsets[to].saturating_sub(offsets[from]);
             idx_bytes.saturating_add(char_bytes)
         }
         (NodeKind::Collection { idx_col, item }, FieldData::Collection { offsets, items }) => {
-            let idx_bytes = ((to - from) as u64).saturating_mul(schema.columns[*idx_col].bits as u64 / 8);
-            let item_bytes = range_uncompressed_bytes(schema, opt_prefix, *item, items, offsets[from] as usize, offsets[to] as usize);
+            let idx_bytes =
+                ((to - from) as u64).saturating_mul(schema.columns[*idx_col].bits as u64 / 8);
+            let item_bytes = range_uncompressed_bytes(
+                schema,
+                opt_prefix,
+                *item,
+                items,
+                offsets[from] as usize,
+                offsets[to] as usize,
+            );
             idx_bytes.saturating_add(item_bytes)
         }
         (NodeKind::Optional { idx_col, item }, FieldData::Optional { items, .. }) => {
-            let idx_bytes = ((to - from) as u64).saturating_mul(schema.columns[*idx_col].bits as u64 / 8);
+            let idx_bytes =
+                ((to - from) as u64).saturating_mul(schema.columns[*idx_col].bits as u64 / 8);
             let p = &opt_prefix[fid];
-            let item_bytes = range_uncompressed_bytes(schema, opt_prefix, *item, items, p[from], p[to]);
+            let item_bytes =
+                range_uncompressed_bytes(schema, opt_prefix, *item, items, p[from], p[to]);
             idx_bytes.saturating_add(item_bytes)
         }
         (NodeKind::Array { size, item }, FieldData::Array { items, .. }) => {
@@ -2146,13 +2634,19 @@ fn range_uncompressed_bytes(
             .iter()
             .zip(fields)
             .fold(0u64, |acc, (&cid, (_, mdata))| {
-                acc.saturating_add(range_uncompressed_bytes(schema, opt_prefix, cid, mdata, from, to))
+                acc.saturating_add(range_uncompressed_bytes(
+                    schema, opt_prefix, cid, mdata, from, to,
+                ))
             }),
         _ => 0,
     }
 }
 
-fn validate_field_data(schema: &CompiledSchema, fid: usize, data: &FieldData) -> Result<(), WriteError> {
+fn validate_field_data(
+    schema: &CompiledSchema,
+    fid: usize,
+    data: &FieldData,
+) -> Result<(), WriteError> {
     let f = &schema.fields[fid];
     match (&f.node, data) {
         (NodeKind::Leaf { col, kind, .. }, FieldData::Values(v)) => {
@@ -2194,32 +2688,56 @@ fn validate_field_data(schema: &CompiledSchema, fid: usize, data: &FieldData) ->
                 }
                 Kind::I16 => {
                     for c in v.bytes.chunks_exact(2) {
-                        check_int_fits_column(ct, i16::from_le_bytes(c.try_into().unwrap()) as i128, &f.name)?;
+                        check_int_fits_column(
+                            ct,
+                            i16::from_le_bytes(c.try_into().unwrap()) as i128,
+                            &f.name,
+                        )?;
                     }
                 }
                 Kind::U16 => {
                     for c in v.bytes.chunks_exact(2) {
-                        check_int_fits_column(ct, u16::from_le_bytes(c.try_into().unwrap()) as i128, &f.name)?;
+                        check_int_fits_column(
+                            ct,
+                            u16::from_le_bytes(c.try_into().unwrap()) as i128,
+                            &f.name,
+                        )?;
                     }
                 }
                 Kind::I32 => {
                     for c in v.bytes.chunks_exact(4) {
-                        check_int_fits_column(ct, i32::from_le_bytes(c.try_into().unwrap()) as i128, &f.name)?;
+                        check_int_fits_column(
+                            ct,
+                            i32::from_le_bytes(c.try_into().unwrap()) as i128,
+                            &f.name,
+                        )?;
                     }
                 }
                 Kind::U32 => {
                     for c in v.bytes.chunks_exact(4) {
-                        check_int_fits_column(ct, u32::from_le_bytes(c.try_into().unwrap()) as i128, &f.name)?;
+                        check_int_fits_column(
+                            ct,
+                            u32::from_le_bytes(c.try_into().unwrap()) as i128,
+                            &f.name,
+                        )?;
                     }
                 }
                 Kind::I64 => {
                     for c in v.bytes.chunks_exact(8) {
-                        check_int_fits_column(ct, i64::from_le_bytes(c.try_into().unwrap()) as i128, &f.name)?;
+                        check_int_fits_column(
+                            ct,
+                            i64::from_le_bytes(c.try_into().unwrap()) as i128,
+                            &f.name,
+                        )?;
                     }
                 }
                 Kind::U64 => {
                     for c in v.bytes.chunks_exact(8) {
-                        check_int_fits_column(ct, u64::from_le_bytes(c.try_into().unwrap()) as i128, &f.name)?;
+                        check_int_fits_column(
+                            ct,
+                            u64::from_le_bytes(c.try_into().unwrap()) as i128,
+                            &f.name,
+                        )?;
                     }
                 }
                 Kind::F64 => {
@@ -2227,7 +2745,10 @@ fn validate_field_data(schema: &CompiledSchema, fid: usize, data: &FieldData) ->
                         for c in v.bytes.chunks_exact(8) {
                             let x = f64::from_le_bytes(c.try_into().unwrap());
                             if (x as f32).classify() != x.classify() {
-                                return Err(WriteError::Invalid(format!("field {:?}: double {x:e} cannot be narrowed to {ct:?}", f.name)));
+                                return Err(WriteError::Invalid(format!(
+                                    "field {:?}: double {x:e} cannot be narrowed to {ct:?}",
+                                    f.name
+                                )));
                             }
                         }
                     }
@@ -2253,7 +2774,13 @@ fn validate_field_data(schema: &CompiledSchema, fid: usize, data: &FieldData) ->
             }
             validate_field_data(schema, *item, items)
         }
-        (NodeKind::Array { size, item }, FieldData::Array { size: got_size, items }) => {
+        (
+            NodeKind::Array { size, item },
+            FieldData::Array {
+                size: got_size,
+                items,
+            },
+        ) => {
             if got_size != size {
                 return Err(WriteError::Invalid(format!(
                     "field {:?}: FieldData::Array has size {got_size}, schema expects {size}",
@@ -2394,7 +2921,9 @@ fn append_field_data_range(
             }
             let byte_start = offsets[from] as usize;
             let byte_end = offsets[to] as usize;
-            cols[*char_col].bytes.extend_from_slice(&bytes[byte_start..byte_end]);
+            cols[*char_col]
+                .bytes
+                .extend_from_slice(&bytes[byte_start..byte_end]);
             Ok(())
         }
         (NodeKind::Collection { idx_col, item }, FieldData::Collection { offsets, items }) => {
@@ -2413,10 +2942,26 @@ fn append_field_data_range(
                 present += v as usize;
             }
             opt_cursors[fid] = item_from + present;
-            append_field_data_range(schema, cols, opt_cursors, *item, items, item_from, item_from + present)
+            append_field_data_range(
+                schema,
+                cols,
+                opt_cursors,
+                *item,
+                items,
+                item_from,
+                item_from + present,
+            )
         }
         (NodeKind::Array { size, item }, FieldData::Array { items, .. }) => {
-            append_field_data_range(schema, cols, opt_cursors, *item, items, from * *size, to * *size)
+            append_field_data_range(
+                schema,
+                cols,
+                opt_cursors,
+                *item,
+                items,
+                from * *size,
+                to * *size,
+            )
         }
         (NodeKind::Record { children }, FieldData::Record { fields, .. }) => {
             for (&cid, (_, mdata)) in children.iter().zip(fields) {
@@ -2445,14 +2990,36 @@ impl<W: Write + Seek> FileBlobSink<W> {
         Ok(())
     }
 
-    fn write_key_64(&mut self, class: &str, name: &str, title: &str, payload: &[u8], uncompressed_len: usize) -> Result<(u64, Vec<u8>), WriteError> {
+    fn write_key_64(
+        &mut self,
+        class: &str,
+        name: &str,
+        title: &str,
+        payload: &[u8],
+        uncompressed_len: usize,
+    ) -> Result<(u64, Vec<u8>), WriteError> {
         let kl = key_len_64(class, name, title);
-        let nbytes = i32::try_from(kl + payload.len())
-            .map_err(|_| WriteError::Invalid(format!("{class} {name:?}: key record exceeds 32-bit TKey size")))?;
-        let objlen = i32::try_from(uncompressed_len)
-            .map_err(|_| WriteError::Invalid(format!("{class} {name:?}: object length {uncompressed_len} exceeds i32::MAX")))?;
+        let nbytes = i32::try_from(kl + payload.len()).map_err(|_| {
+            WriteError::Invalid(format!(
+                "{class} {name:?}: key record exceeds 32-bit TKey size"
+            ))
+        })?;
+        let objlen = i32::try_from(uncompressed_len).map_err(|_| {
+            WriteError::Invalid(format!(
+                "{class} {name:?}: object length {uncompressed_len} exceeds i32::MAX"
+            ))
+        })?;
         let seek = self.pos;
-        let hdr = key_header_64(nbytes, objlen, seek, BEGIN as u64, class, name, title, self.dt);
+        let hdr = key_header_64(
+            nbytes,
+            objlen,
+            seek,
+            BEGIN as u64,
+            class,
+            name,
+            title,
+            self.dt,
+        );
         self.write_all_advance(&hdr)?;
         self.write_all_advance(payload)?;
         Ok((seek, hdr))
@@ -2516,7 +3083,11 @@ fn validate_file_writer_inputs(
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_secs())
     }))?;
-    Ok(ValidatedFileWriterInputs { compiled, compression_setting, dt })
+    Ok(ValidatedFileWriterInputs {
+        compiled,
+        compression_setting,
+        dt,
+    })
 }
 
 impl RNTupleFileWriter<BufWriter<std::fs::File>> {
@@ -2531,7 +3102,10 @@ impl RNTupleFileWriter<BufWriter<std::fs::File>> {
         options: RNTupleWriteOptions,
     ) -> Result<Self, WriteError> {
         let path = path.as_ref();
-        let file_name = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+        let file_name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
         let name = name.into();
         let validated = validate_file_writer_inputs(&file_name, &name, &schema, &options)?;
         let file = std::fs::File::create(path)
@@ -2540,7 +3114,11 @@ impl RNTupleFileWriter<BufWriter<std::fs::File>> {
     }
 }
 
-fn validate_writer_inputs(name: &str, schema: &RNTupleSchema, options: &RNTupleWriteOptions) -> Result<(CompiledSchema, u32), WriteError> {
+fn validate_writer_inputs(
+    name: &str,
+    schema: &RNTupleSchema,
+    options: &RNTupleWriteOptions,
+) -> Result<(CompiledSchema, u32), WriteError> {
     check_rntuple_identifier("RNTuple", name)?;
     let compression_setting = options.compression.setting()? as u32;
     if options.page_size == 0 || options.page_size > MAX_PAGE_SIZE {
@@ -2575,7 +3153,11 @@ impl<W: Write + Seek> RNTupleFileWriter<W> {
         validated: ValidatedFileWriterInputs,
         options: RNTupleWriteOptions,
     ) -> Result<Self, WriteError> {
-        let ValidatedFileWriterInputs { compiled, compression_setting, dt } = validated;
+        let ValidatedFileWriterInputs {
+            compiled,
+            compression_setting,
+            dt,
+        } = validated;
         let compress_setting = compression_setting as i32;
         let uuid = options.uuid.unwrap_or_else(random_uuid);
 
@@ -2587,8 +3169,13 @@ impl<W: Write + Seek> RNTupleFileWriter<W> {
         writer.write_all(&vec![0u8; header_and_top])?;
 
         let compression = options.compression;
-        let sink = FileBlobSink { writer, pos: header_and_top as u64, dt };
-        let inner = RNTupleWriter::from_compiled(sink, name, compiled, compression_setting, options)?;
+        let sink = FileBlobSink {
+            writer,
+            pos: header_and_top as u64,
+            dt,
+        };
+        let inner =
+            RNTupleWriter::from_compiled(sink, name, compiled, compression_setting, options)?;
         Ok(RNTupleFileWriter {
             inner,
             file_name,
@@ -2622,7 +3209,11 @@ impl<W: Write + Seek> RNTupleFileWriter<W> {
     ///
     /// Commits any currently open buffered cluster first. `columns` must match the schema's
     /// physical columns in column ID order.
-    pub fn append_sealed_cluster(&mut self, entries: u64, columns: &[SealedColumn]) -> Result<(), WriteError> {
+    pub fn append_sealed_cluster(
+        &mut self,
+        entries: u64,
+        columns: &[SealedColumn],
+    ) -> Result<(), WriteError> {
         self.inner.append_sealed_cluster(entries, columns)
     }
 
@@ -2654,12 +3245,14 @@ impl<W: Write + Seek> RNTupleFileWriter<W> {
         let (anchor, mut sink) = inner.finish_anchor()?;
 
         // 1. ROOT::RNTuple anchor key (uncompressed, 78 bytes)
-        let (_, anchor_key_hdr) = sink.write_key_64("ROOT::RNTuple", &ntuple_name, "", &anchor, anchor.len())?;
+        let (_, anchor_key_hdr) =
+            sink.write_key_64("ROOT::RNTuple", &ntuple_name, "", &anchor, anchor.len())?;
 
         // 2. Top directory KeysList (1 key: the RNTuple anchor)
         let mut keys_body = BeBuf::default();
         keys_body.i32(1).bytes(&anchor_key_hdr);
-        let (seek_keys, _) = sink.write_key_64("TFile", &file_name, "", &keys_body.0, keys_body.len())?;
+        let (seek_keys, _) =
+            sink.write_key_64("TFile", &file_name, "", &keys_body.0, keys_body.len())?;
         let nbytes_keys = (sink.pos - seek_keys) as u32;
 
         // 3. StreamerInfo (TList containing ROOT::RNTuple v2)
@@ -2667,7 +3260,13 @@ impl<W: Write + Seek> RNTupleFileWriter<W> {
         debug_assert_eq!(si_kl, 72);
         let si_raw = rntuple_streamer_info(si_kl);
         let si_packed = pack(&si_raw, compression, COMPRESS_ABOVE);
-        let (seek_info, _) = sink.write_key_64("TList", "StreamerInfo", "Doubly linked list", &si_packed, si_raw.len())?;
+        let (seek_info, _) = sink.write_key_64(
+            "TList",
+            "StreamerInfo",
+            "Doubly linked list",
+            &si_packed,
+            si_raw.len(),
+        )?;
         let nbytes_info = (sink.pos - seek_info) as u32;
 
         // 4. FreeSegments (choose 32-bit vs 64-bit TFile layout based on final file size)
@@ -2677,7 +3276,10 @@ impl<W: Write + Seek> RNTupleFileWriter<W> {
         let mut free_body = BeBuf::default();
         if large {
             let end = seek_free + free_kl as u64 + 18;
-            free_body.i16(1001).i64(end as i64).i64((end + START_BIG_FILE) as i64);
+            free_body
+                .i16(1001)
+                .i64(end as i64)
+                .i64((end + START_BIG_FILE) as i64);
         } else {
             let end = seek_free + free_kl as u64 + 10;
             free_body.i16(1).i32(end as i32).i32(START_BIG_FILE as i32);
@@ -2688,7 +3290,16 @@ impl<W: Write + Seek> RNTupleFileWriter<W> {
 
         // 5. Rewrite top TFile key + TDirectory record at offset BEGIN (100)
         sink.writer.seek(SeekFrom::Start(BEGIN as u64))?;
-        let top_key = key_header_64((top_kl + top_rec) as i32, top_rec as i32, BEGIN as u64, 0, "TFile", &file_name, "", dt);
+        let top_key = key_header_64(
+            (top_kl + top_rec) as i32,
+            top_rec as i32,
+            BEGIN as u64,
+            0,
+            "TFile",
+            &file_name,
+            "",
+            dt,
+        );
         let mut top_body = BeBuf::default();
         top_body.tstring(&file_name).tstring("");
         if large {
@@ -2788,9 +3399,16 @@ fn datime(secs: u64) -> Result<u32, WriteError> {
     let month = if mp < 10 { mp + 3 } else { mp - 9 };
     let year = yoe + era * 400 + if month <= 2 { 1 } else { 0 };
     if !(1995..=2058).contains(&year) {
-        return Err(WriteError::Invalid(format!("time {secs} falls in {year}; a TDatime holds the years 1995 to 2058")));
+        return Err(WriteError::Invalid(format!(
+            "time {secs} falls in {year}; a TDatime holds the years 1995 to 2058"
+        )));
     }
-    Ok((((year - 1995) << 26) | (month << 22) | (day << 17) | ((rem / 3600) << 12) | ((rem % 3600 / 60) << 6) | (rem % 60)) as u32)
+    Ok((((year - 1995) << 26)
+        | (month << 22)
+        | (day << 17)
+        | ((rem / 3600) << 12)
+        | ((rem % 3600 / 60) << 6)
+        | (rem % 60)) as u32)
 }
 
 /// A random version-4 UUID from the standard library's randomly keyed hasher.
@@ -2826,14 +3444,24 @@ mod tests {
             64,
         );
         col.cluster_offset = u32::MAX as u64 - 2;
-        assert!(matches!(push_index_offset(&mut col, 5, "v"), Err(WriteError::Invalid(_))));
-        assert_eq!(col.cluster_offset, u32::MAX as u64 - 2, "cluster_offset must remain unchanged on error");
+        assert!(matches!(
+            push_index_offset(&mut col, 5, "v"),
+            Err(WriteError::Invalid(_))
+        ));
+        assert_eq!(
+            col.cluster_offset,
+            u32::MAX as u64 - 2,
+            "cluster_offset must remain unchanged on error"
+        );
         assert_eq!(col.len(), 0);
 
         // Exact boundary u32::MAX succeeds, then +1 fails without mutating cluster_offset.
         push_index_offset(&mut col, 2, "v").unwrap();
         assert_eq!(col.cluster_offset, u32::MAX as u64);
-        assert!(matches!(push_index_offset(&mut col, 1, "v"), Err(WriteError::Invalid(_))));
+        assert!(matches!(
+            push_index_offset(&mut col, 1, "v"),
+            Err(WriteError::Invalid(_))
+        ));
         assert_eq!(col.cluster_offset, u32::MAX as u64);
         assert_eq!(col.len(), 1);
     }

@@ -63,11 +63,23 @@ fn data_hist(dh: &DataHist) -> Value {
         .axes
         .iter()
         .map(|a| match a {
-            DataHistAxis::Real { name, title, bins, min, max, edges, uniform } => json!({
+            DataHistAxis::Real {
+                name,
+                title,
+                bins,
+                min,
+                max,
+                edges,
+                uniform,
+            } => json!({
                 "kind": "real", "name": name, "title": title, "bins": bins,
                 "min": num(*min), "max": num(*max), "edges": nums(edges), "uniform": uniform,
             }),
-            DataHistAxis::Category { name, title, states } => json!({
+            DataHistAxis::Category {
+                name,
+                title,
+                states,
+            } => json!({
                 "kind": "category", "name": name, "title": title, "states": states,
             }),
         })
@@ -195,7 +207,11 @@ fn workspace(w: &Workspace) -> Value {
             })
             .collect::<Vec<_>>()
     };
-    let nodes = |n: &[hep_root::Node]| n.iter().map(|n| json!({"class": n.class_name, "name": n.name, "title": n.title})).collect::<Vec<_>>();
+    let nodes = |n: &[hep_root::Node]| {
+        n.iter()
+            .map(|n| json!({"class": n.class_name, "name": n.name, "title": n.title}))
+            .collect::<Vec<_>>()
+    };
     json!({
         "name": w.name, "title": w.title, "nodes": nodes(&w.nodes), "variables": variables(&w.variables),
         "categories": w.categories.iter().map(|c| json!({"name": c.name, "title": c.title, "states": c.states, "index": c.index})).collect::<Vec<_>>(),
@@ -228,7 +244,10 @@ fn walk(file: &RootFile<LocalFile>, prefix: &str, keys: &[Key], out: &mut Vec<(S
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let args: Vec<String> = std::env::args().skip(1).collect();
-    let path = args.iter().find(|a| !a.starts_with("--")).ok_or("usage: roofit_json [--infos] file.root")?;
+    let path = args
+        .iter()
+        .find(|a| !a.starts_with("--"))
+        .ok_or("usage: roofit_json [--infos] file.root")?;
     let file = RootFile::open(LocalFile::open(path)?)?;
     if args.iter().any(|a| a == "--infos") {
         match file.streamer_infos() {
@@ -257,7 +276,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                             d
                         })
                         .collect();
-                    println!("{}", json!({"class": info.class, "version": info.version, "checksum": info.checksum, "elements": elements}));
+                    println!(
+                        "{}",
+                        json!({"class": info.class, "version": info.version, "checksum": info.checksum, "elements": elements})
+                    );
                 }
             }
             Err(e) => println!("{}", json!({"error": e.to_string()})),
@@ -277,7 +299,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             ObjectKind::FormulaVar => file.formula_var(&key).map(|f| formula_var(&f)),
             ObjectKind::ModelConfig => file.model_config(&key).map(|m| model_config(&m)),
             ObjectKind::HypoTestResult => file.hypo_test_result(&key).map(|r| hypo_test_result(&r)),
-            ObjectKind::HypoTestInverterResult => file.hypo_test_inverter_result(&key).map(|r| hypo_test_inverter_result(&r)),
+            ObjectKind::HypoTestInverterResult => file
+                .hypo_test_inverter_result(&key)
+                .map(|r| hypo_test_inverter_result(&r)),
             _ => continue,
         };
         let line = match read {

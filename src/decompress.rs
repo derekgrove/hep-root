@@ -13,7 +13,10 @@ fn u24(bytes: &[u8]) -> usize {
 }
 
 fn failure(algorithm: &str, message: impl std::fmt::Display) -> Error {
-    Error::Compression { algorithm: algorithm.to_string(), message: message.to_string() }
+    Error::Compression {
+        algorithm: algorithm.to_string(),
+        message: message.to_string(),
+    }
 }
 
 /// Decompress `body` (the bytes following a `TKey` header) into exactly
@@ -28,15 +31,30 @@ pub fn decompress(body: &[u8], object_len: usize) -> Result<Vec<u8>> {
     let mut pos: usize = 0;
     while out.len() < object_len {
         let Some(header_end) = pos.checked_add(HEADER).filter(|&end| end <= body.len()) else {
-            return Err(failure("?", format!("block header truncated at {pos} ({} of {object_len} bytes produced)", out.len())));
+            return Err(failure(
+                "?",
+                format!(
+                    "block header truncated at {pos} ({} of {object_len} bytes produced)",
+                    out.len()
+                ),
+            ));
         };
         let header = &body[pos..header_end];
         let algorithm = &header[0..2];
         let compressed = u24(&header[3..6]);
         let uncompressed = u24(&header[6..9]);
         let start = header_end;
-        let Some(end) = start.checked_add(compressed).filter(|&end| end <= body.len()) else {
-            return Err(failure(&String::from_utf8_lossy(algorithm), format!("block claims {compressed} bytes, {} available", body.len() - start)));
+        let Some(end) = start
+            .checked_add(compressed)
+            .filter(|&end| end <= body.len())
+        else {
+            return Err(failure(
+                &String::from_utf8_lossy(algorithm),
+                format!(
+                    "block claims {compressed} bytes, {} available",
+                    body.len() - start
+                ),
+            ));
         };
         let remaining = object_len - out.len();
         if uncompressed > remaining {
@@ -47,11 +65,24 @@ pub fn decompress(body: &[u8], object_len: usize) -> Result<Vec<u8>> {
         }
         match algorithm {
             b"ZL" | b"L4" | b"ZS" | b"XZ" => {}
-            b"CS" => return Err(Error::Unsupported("legacy 'CS' (old zlib) compression".into())),
-            other => return Err(Error::Unsupported(format!("compression algorithm {:?}", String::from_utf8_lossy(other)))),
+            b"CS" => {
+                return Err(Error::Unsupported(
+                    "legacy 'CS' (old zlib) compression".into(),
+                ))
+            }
+            other => {
+                return Err(Error::Unsupported(format!(
+                    "compression algorithm {:?}",
+                    String::from_utf8_lossy(other)
+                )))
+            }
         }
         let block = &body[start..end];
-        let lz4_payload = if algorithm == b"L4" { Some(verify_lz4_checksum(block)?) } else { None };
+        let lz4_payload = if algorithm == b"L4" {
+            Some(verify_lz4_checksum(block)?)
+        } else {
+            None
+        };
         let before = out.len();
         let target_len = before + uncompressed;
         if out.capacity() < target_len {
@@ -77,7 +108,13 @@ pub fn decompress(body: &[u8], object_len: usize) -> Result<Vec<u8>> {
         pos = end;
     }
     if out.len() != object_len {
-        return Err(failure("?", format!("produced {} bytes, object length is {object_len}", out.len())));
+        return Err(failure(
+            "?",
+            format!(
+                "produced {} bytes, object length is {object_len}",
+                out.len()
+            ),
+        ));
     }
     Ok(out)
 }
@@ -95,7 +132,9 @@ pub fn decompress_prefix(body: &[u8], want: usize) -> Result<Option<Vec<u8>>> {
     let mut out = Vec::new();
     // A stream cut short ends in an error; what it produced before that is still the object's start.
     let _ = match algorithm {
-        b"ZL" => flate2::read::ZlibDecoder::new(block).take(want).read_to_end(&mut out),
+        b"ZL" => flate2::read::ZlibDecoder::new(block)
+            .take(want)
+            .read_to_end(&mut out),
         b"ZS" => match ruzstd::decoding::StreamingDecoder::new(block) {
             Ok(decoder) => decoder.take(want).read_to_end(&mut out),
             Err(_) => return Ok(None),
@@ -130,7 +169,11 @@ fn read_exact_eof(mut reader: impl Read, dst: &mut [u8], algorithm: &str) -> Res
             Ok(n) => {
                 return Err(failure(
                     algorithm,
-                    format!("block produced at least {} bytes, header says {}", dst.len() + n, dst.len()),
+                    format!(
+                        "block produced at least {} bytes, header says {}",
+                        dst.len() + n,
+                        dst.len()
+                    ),
                 ));
             }
             Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -153,21 +196,29 @@ fn verify_lz4_checksum(block: &[u8]) -> Result<&[u8]> {
     let expected = u64::from_be_bytes(checksum.try_into().unwrap());
     let actual = xxhash_rust::xxh64::xxh64(payload, 0);
     if expected != actual {
-        return Err(failure("lz4", format!("xxhash64 mismatch: stored {expected:016x}, computed {actual:016x}")));
+        return Err(failure(
+            "lz4",
+            format!("xxhash64 mismatch: stored {expected:016x}, computed {actual:016x}"),
+        ));
     }
     Ok(payload)
 }
 
 fn lz4_into(payload: &[u8], dst: &mut [u8]) -> Result<()> {
-    let n = lz4_flex::block::decompress_into(payload, dst).map_err(|error| failure("lz4", error))?;
+    let n =
+        lz4_flex::block::decompress_into(payload, dst).map_err(|error| failure("lz4", error))?;
     if n != dst.len() {
-        return Err(failure("lz4", format!("block produced {n} bytes, header says {}", dst.len())));
+        return Err(failure(
+            "lz4",
+            format!("block produced {n} bytes, header says {}", dst.len()),
+        ));
     }
     Ok(())
 }
 
 fn zstd_into(block: &[u8], dst: &mut [u8]) -> Result<()> {
-    let decoder = ruzstd::decoding::StreamingDecoder::new(block).map_err(|error| failure("zstd", error))?;
+    let decoder =
+        ruzstd::decoding::StreamingDecoder::new(block).map_err(|error| failure("zstd", error))?;
     read_exact_eof(decoder, dst, "zstd")
 }
 
@@ -194,15 +245,32 @@ fn xz_into(block: &[u8], dst: &mut [u8]) -> Result<()> {
             break;
         }
         if !step.made_progress() {
-            let why = if read == block.len() { "is cut short" } else { "holds more than the block header says" };
-            return Err(failure("xz", format!("the stream {why} ({read} of {} bytes read, {written} of {} produced)", block.len(), dst.len())));
+            let why = if read == block.len() {
+                "is cut short"
+            } else {
+                "holds more than the block header says"
+            };
+            return Err(failure(
+                "xz",
+                format!(
+                    "the stream {why} ({read} of {} bytes read, {written} of {} produced)",
+                    block.len(),
+                    dst.len()
+                ),
+            ));
         }
     }
     if read != block.len() {
-        return Err(failure("xz", format!("{} bytes follow the end of the stream", block.len() - read)));
+        return Err(failure(
+            "xz",
+            format!("{} bytes follow the end of the stream", block.len() - read),
+        ));
     }
     if written != dst.len() {
-        return Err(failure("xz", format!("block produced {written} bytes, header says {}", dst.len())));
+        return Err(failure(
+            "xz",
+            format!("block produced {written} bytes, header says {}", dst.len()),
+        ));
     }
     Ok(())
 }
@@ -218,7 +286,11 @@ mod tests {
         out.push(0);
         let c = compressed.len();
         out.extend_from_slice(&[c as u8, (c >> 8) as u8, (c >> 16) as u8]);
-        out.extend_from_slice(&[uncompressed as u8, (uncompressed >> 8) as u8, (uncompressed >> 16) as u8]);
+        out.extend_from_slice(&[
+            uncompressed as u8,
+            (uncompressed >> 8) as u8,
+            (uncompressed >> 16) as u8,
+        ]);
         out.extend_from_slice(compressed);
         out
     }
@@ -226,7 +298,8 @@ mod tests {
     #[test]
     fn zlib_round_trip() {
         let data: Vec<u8> = (0..5000u32).map(|i| (i % 251) as u8).collect();
-        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
         encoder.write_all(&data).unwrap();
         let compressed = encoder.finish().unwrap();
         let body = block(b"ZL", &compressed, data.len());
@@ -237,13 +310,18 @@ mod tests {
     fn lz4_round_trip_with_checksum() {
         let data: Vec<u8> = (0..5000u32).map(|i| (i % 13) as u8).collect();
         let compressed = lz4_flex::block::compress(&data);
-        let mut payload = xxhash_rust::xxh64::xxh64(&compressed, 0).to_be_bytes().to_vec();
+        let mut payload = xxhash_rust::xxh64::xxh64(&compressed, 0)
+            .to_be_bytes()
+            .to_vec();
         payload.extend_from_slice(&compressed);
         let body = block(b"L4", &payload, data.len());
         assert_eq!(decompress(&body, data.len()).unwrap(), data);
         let mut corrupt = body.clone();
         corrupt[HEADER + 3] ^= 1;
-        assert!(matches!(decompress(&corrupt, data.len()), Err(Error::Compression { .. })));
+        assert!(matches!(
+            decompress(&corrupt, data.len()),
+            Err(Error::Compression { .. })
+        ));
     }
 
     #[test]
@@ -252,7 +330,8 @@ mod tests {
         let b: Vec<u8> = vec![2; 200];
         let mut body = Vec::new();
         for part in [&a, &b] {
-            let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+            let mut encoder =
+                flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
             encoder.write_all(part).unwrap();
             body.extend(block(b"ZL", &encoder.finish().unwrap(), part.len()));
         }
@@ -264,16 +343,28 @@ mod tests {
     #[test]
     fn zstd_and_xz_vectors() {
         let plain = include_bytes!("../tests/vectors/block.bin");
-        let zst = block(b"ZS", include_bytes!("../tests/vectors/block.zst"), plain.len());
+        let zst = block(
+            b"ZS",
+            include_bytes!("../tests/vectors/block.zst"),
+            plain.len(),
+        );
         assert_eq!(decompress(&zst, plain.len()).unwrap(), plain);
-        let xz = block(b"XZ", include_bytes!("../tests/vectors/block.xz"), plain.len());
+        let xz = block(
+            b"XZ",
+            include_bytes!("../tests/vectors/block.xz"),
+            plain.len(),
+        );
         assert_eq!(decompress(&xz, plain.len()).unwrap(), plain);
     }
 
     /// The message of the error decompressing an XZ `stream` in a block that says it holds `uncompressed` bytes.
     fn xz_error(stream: &[u8], uncompressed: usize) -> String {
         match decompress(&block(b"XZ", stream, uncompressed), uncompressed) {
-            Err(Error::Compression { algorithm, message }) if algorithm == "xz" || algorithm == "XZ" => message,
+            Err(Error::Compression { algorithm, message })
+                if algorithm == "xz" || algorithm == "XZ" =>
+            {
+                message
+            }
             other => panic!("an xz error expected, not {other:?}"),
         }
     }
@@ -282,8 +373,15 @@ mod tests {
     fn xz_with_each_integrity_check() {
         let plain = include_bytes!("../tests/vectors/block.bin");
         // CRC32 as ROOT writes, CRC64 as Python's lzma and the xz program write, and SHA-256.
-        for stream in [&include_bytes!("../tests/vectors/block-crc32.xz")[..], include_bytes!("../tests/vectors/block.xz"), include_bytes!("../tests/vectors/block-sha256.xz")] {
-            assert_eq!(decompress(&block(b"XZ", stream, plain.len()), plain.len()).unwrap(), plain);
+        for stream in [
+            &include_bytes!("../tests/vectors/block-crc32.xz")[..],
+            include_bytes!("../tests/vectors/block.xz"),
+            include_bytes!("../tests/vectors/block-sha256.xz"),
+        ] {
+            assert_eq!(
+                decompress(&block(b"XZ", stream, plain.len()), plain.len()).unwrap(),
+                plain
+            );
             // A changed byte of the content fails the check.
             let mut changed = stream.to_vec();
             changed[40] ^= 1;
@@ -304,7 +402,10 @@ mod tests {
         assert!(xz_error(&longer, plain.len()).contains("1 bytes follow the end of the stream"));
         // More content than the block says, and less.
         assert!(xz_error(stream, plain.len() - 1).contains("holds more than the block header says"));
-        assert!(matches!(decompress(&block(b"XZ", stream, plain.len() + 1), plain.len() + 1), Err(Error::Compression { .. })));
+        assert!(matches!(
+            decompress(&block(b"XZ", stream, plain.len() + 1), plain.len() + 1),
+            Err(Error::Compression { .. })
+        ));
         // 64 MiB of zeros in a block that says 100 bytes, and in one that says the most a block can.
         let zeros = include_bytes!("../tests/vectors/zeros.xz");
         assert!(xz_error(zeros, 100).contains("holds more than the block header says"));
@@ -323,9 +424,18 @@ mod tests {
         // is refused: the dictionary byte of the block header (after the 12-byte stream header: its size, flags,
         // filter 0x21 with one byte of properties) is changed and the header's CRC32 set again.
         let mut stream = include_bytes!("../tests/vectors/block-crc32.xz").to_vec();
-        assert_eq!(stream[12..17], [0x02, 0x00, 0x21, 0x01, 22], "an 8 MiB dictionary in a 12-byte block header");
+        assert_eq!(
+            stream[12..17],
+            [0x02, 0x00, 0x21, 0x01, 22],
+            "an 8 MiB dictionary in a 12-byte block header"
+        );
         // 28 is 64 MiB, 29 is 96 MiB, 39 is 3 GiB, and 40 (4 GiB less one byte) is a size the decoder does not know.
-        for (byte, refusal) in [(28, None), (29, Some("declares a dictionary of 100663296 bytes")), (39, Some("declares a dictionary of 3221225472 bytes")), (40, Some(""))] {
+        for (byte, refusal) in [
+            (28, None),
+            (29, Some("declares a dictionary of 100663296 bytes")),
+            (39, Some("declares a dictionary of 3221225472 bytes")),
+            (40, Some("")),
+        ] {
             stream[16] = byte;
             let mut crc = flate2::Crc::new();
             crc.update(&stream[12..20]);
@@ -333,7 +443,9 @@ mod tests {
             let read = decompress(&block(b"XZ", &stream, plain.len()), plain.len());
             match (refusal, read) {
                 (None, Ok(read)) => assert_eq!(read, plain),
-                (Some(why), Err(Error::Compression { message, .. })) => assert!(message.contains(why), "{message}"),
+                (Some(why), Err(Error::Compression { message, .. })) => {
+                    assert!(message.contains(why), "{message}")
+                }
                 (_, other) => panic!("dictionary byte {byte}: {other:?}"),
             }
         }
@@ -343,7 +455,8 @@ mod tests {
     #[test]
     fn wrong_length_is_an_error() {
         let data = vec![7u8; 100];
-        let mut encoder = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
+        let mut encoder =
+            flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::default());
         encoder.write_all(&data).unwrap();
         let compressed = encoder.finish().unwrap();
         let body = block(b"ZL", &compressed, 100);
@@ -365,7 +478,9 @@ mod tests {
         assert!(decompress(&block(b"ZS", zst_raw, 0xff_ffff), 100).is_err());
         // LZ4 block with wrong declared uncompressed length.
         let lz4_comp = lz4_flex::block::compress(&data);
-        let mut lz4_payload = xxhash_rust::xxh64::xxh64(&lz4_comp, 0).to_be_bytes().to_vec();
+        let mut lz4_payload = xxhash_rust::xxh64::xxh64(&lz4_comp, 0)
+            .to_be_bytes()
+            .to_vec();
         lz4_payload.extend_from_slice(&lz4_comp);
         assert!(decompress(&block(b"L4", &lz4_payload, 99), 99).is_err());
         assert!(decompress(&block(b"L4", &lz4_payload, 101), 101).is_err());

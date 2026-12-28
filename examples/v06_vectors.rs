@@ -27,7 +27,9 @@ use hep_root::write::{
     Axis, BranchKind, BranchSpec, Column, Compression, Efficiency, FileWriter, Graph, Histogram,
     HistogramClass, Named, ObjString, Options, Parameter, Profile,
 };
-use hep_root::{merge_files, EfficiencyStatistic, MergeOptions, MetadataConflictPolicy, ProfileErrorMode};
+use hep_root::{
+    merge_files, EfficiencyStatistic, MergeOptions, MetadataConflictPolicy, ProfileErrorMode,
+};
 
 const FIXED_TIME: u64 = 1_795_700_600;
 
@@ -36,7 +38,9 @@ fn fixture_path(name: &str) -> PathBuf {
     if rel.exists() {
         rel
     } else {
-        Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/vectors").join(name)
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/vectors")
+            .join(name)
     }
 }
 
@@ -63,9 +67,21 @@ fn tree_specs() -> Vec<BranchSpec> {
         BranchSpec::new("ev_u64", BranchKind::Scalar(Kind::U64)),
         BranchSpec::new("ev_f32", BranchKind::Scalar(Kind::F32)),
         BranchSpec::new("ev_f64", BranchKind::Scalar(Kind::F64)),
-        BranchSpec::new("vtx", BranchKind::FixedArray { kind: Kind::F64, len: 3 }),
+        BranchSpec::new(
+            "vtx",
+            BranchKind::FixedArray {
+                kind: Kind::F64,
+                len: 3,
+            },
+        ),
         BranchSpec::new("nJet", BranchKind::Scalar(Kind::I32)),
-        BranchSpec::new("Jet_pt", BranchKind::CountedArray { kind: Kind::F32, counter: "nJet".into() }),
+        BranchSpec::new(
+            "Jet_pt",
+            BranchKind::CountedArray {
+                kind: Kind::F32,
+                counter: "nJet".into(),
+            },
+        ),
         BranchSpec::new("vec_f32", BranchKind::Vector(Kind::F32)),
         BranchSpec::new("s_std", BranchKind::StdString),
         BranchSpec::new("s_tstr", BranchKind::TString),
@@ -85,8 +101,16 @@ fn tree_batch(start: usize, count: usize) -> Vec<Column> {
         Column::Bool(idx.iter().map(|&i| i % 3 == 0).collect()),
         Column::I8(idx.iter().map(|&i| ((i % 100) as i8) - 50).collect()),
         Column::U8(idx.iter().map(|&i| (i % 251) as u8).collect()),
-        Column::I16(idx.iter().map(|&i| (i as i16).wrapping_mul(-11) + 7).collect()),
-        Column::U16(idx.iter().map(|&i| (i as u16).wrapping_mul(17) + 3).collect()),
+        Column::I16(
+            idx.iter()
+                .map(|&i| (i as i16).wrapping_mul(-11) + 7)
+                .collect(),
+        ),
+        Column::U16(
+            idx.iter()
+                .map(|&i| (i as u16).wrapping_mul(17) + 3)
+                .collect(),
+        ),
         Column::I32(idx.iter().map(|&i| i as i32 * 10 - 500).collect()),
         Column::U32(idx.iter().map(|&i| i as u32 * 1_000 + 42).collect()),
         Column::I64(idx.iter().map(|&i| i as i64 * -100_000 + 9).collect()),
@@ -98,22 +122,42 @@ fn tree_batch(start: usize, count: usize) -> Vec<Column> {
         Column::counted_f32(
             "nJet",
             idx.iter()
-                .map(|&i| (0..(i % 5)).map(|j| 20.0 + i as f32 + 0.5 * j as f32).collect())
+                .map(|&i| {
+                    (0..(i % 5))
+                        .map(|j| 20.0 + i as f32 + 0.5 * j as f32)
+                        .collect()
+                })
                 .collect(),
         ),
         Column::vec_f32(
             idx.iter()
-                .map(|&i| (0..(i % 4)).map(|j| 5.0 + i as f32 * 0.25 + j as f32).collect())
+                .map(|&i| {
+                    (0..(i % 4))
+                        .map(|j| 5.0 + i as f32 * 0.25 + j as f32)
+                        .collect()
+                })
                 .collect(),
         ),
         Column::StdString(
             idx.iter()
-                .map(|&i| if i % 7 == 0 { String::new() } else { format!("evt_{i}") })
+                .map(|&i| {
+                    if i % 7 == 0 {
+                        String::new()
+                    } else {
+                        format!("evt_{i}")
+                    }
+                })
                 .collect(),
         ),
         Column::TString(
             idx.iter()
-                .map(|&i| if i == 11 { "L".repeat(280) } else { format!("ts_{i}") })
+                .map(|&i| {
+                    if i == 11 {
+                        "L".repeat(280)
+                    } else {
+                        format!("ts_{i}")
+                    }
+                })
                 .collect(),
         ),
         Column::VectorString(
@@ -146,7 +190,11 @@ fn write_merge_part(path: &Path, part_idx: usize) -> Result<(), Box<dyn std::err
         HistogramClass::TH1F,
         "h1f_fixed",
         "TH1F fixed with sumw2",
-        Axis::Fixed { bins: 4, min: 0.0, max: 4.0 },
+        Axis::Fixed {
+            bins: 4,
+            min: 0.0,
+            max: 4.0,
+        },
     )
     .with_values(&[1.0 * k, 2.5 * k, 4.0 * k, 1.5 * k])
     .with_variances(&[0.5 * k, 1.25 * k, 2.0 * k, 0.75 * k]);
@@ -171,7 +219,11 @@ fn write_merge_part(path: &Path, part_idx: usize) -> Result<(), Box<dyn std::err
         HistogramClass::TH1D,
         "h1d_mixed_sumw2",
         "TH1D mixed sumw2 presence",
-        Axis::Fixed { bins: 3, min: 0.0, max: 3.0 },
+        Axis::Fixed {
+            bins: 3,
+            min: 0.0,
+            max: 3.0,
+        },
     );
     h1d_mix.contents = vec![0.5 * k, 2.0 * k, 4.0 * k, 6.0 * k, 1.0 * k];
     if part_idx == 1 {
@@ -180,8 +232,16 @@ fn write_merge_part(path: &Path, part_idx: usize) -> Result<(), Box<dyn std::err
     fw.add_histogram("histos", &h1d_mix)?;
 
     // TH2F fixed bins with fSumw2 in nested directory
-    let ax2_x = Axis::Fixed { bins: 2, min: 0.0, max: 2.0 };
-    let ax2_y = Axis::Fixed { bins: 3, min: -1.5, max: 1.5 };
+    let ax2_x = Axis::Fixed {
+        bins: 2,
+        min: 0.0,
+        max: 2.0,
+    };
+    let ax2_y = Axis::Fixed {
+        bins: 3,
+        min: -1.5,
+        max: 1.5,
+    };
     let mut h2f = Histogram::new_2d(
         HistogramClass::TH2F,
         "h2f_nested",
@@ -308,9 +368,18 @@ fn write_merge_part(path: &Path, part_idx: usize) -> Result<(), Box<dyn std::err
 
     // --- TEfficiency (1D and 2D) ---
     fw.mkdir("effs")?;
-    let ax_eff = Axis::Fixed { bins: 3, min: 0.0, max: 3.0 };
-    let e1_pass = Histogram::new(HistogramClass::TH1D, "eff1d_passed", "passed", ax_eff.clone())
-        .with_values(&[2.0 * k, 5.0 * k, 8.0 * k]);
+    let ax_eff = Axis::Fixed {
+        bins: 3,
+        min: 0.0,
+        max: 3.0,
+    };
+    let e1_pass = Histogram::new(
+        HistogramClass::TH1D,
+        "eff1d_passed",
+        "passed",
+        ax_eff.clone(),
+    )
+    .with_values(&[2.0 * k, 5.0 * k, 8.0 * k]);
     let e1_tot = Histogram::new(HistogramClass::TH1D, "eff1d_total", "total", ax_eff)
         .with_values(&[4.0 * k, 8.0 * k, 10.0 * k]);
     let mut eff1 = Efficiency::new("eff1d", "1D trigger efficiency", e1_pass, e1_tot);
@@ -408,13 +477,22 @@ fn rntuple_schema() -> RNTupleSchema {
     let rec = FieldSpec::untyped_record(vec![("x", FieldSpec::F64), ("tag", FieldSpec::String)]);
     RNTupleSchema::new()
         .with_description("v0.6.0 multi-cluster RNTuple merge oracle")
-        .field("id", FieldSpec::I32.with_encoding(ColumnEncoding::Explicit(ColumnType::SplitInt32)))
-        .field("pt", FieldSpec::F32.with_encoding(ColumnEncoding::Explicit(ColumnType::SplitReal32)))
+        .field(
+            "id",
+            FieldSpec::I32.with_encoding(ColumnEncoding::Explicit(ColumnType::SplitInt32)),
+        )
+        .field(
+            "pt",
+            FieldSpec::F32.with_encoding(ColumnEncoding::Explicit(ColumnType::SplitReal32)),
+        )
         .field("energy", FieldSpec::F64)
         .field("flag", FieldSpec::Bool)
         .field("label", FieldSpec::String)
         .field("weights", FieldSpec::vector(FieldSpec::F64))
-        .field("nested", FieldSpec::vector(FieldSpec::vector(FieldSpec::I32)))
+        .field(
+            "nested",
+            FieldSpec::vector(FieldSpec::vector(FieldSpec::I32)),
+        )
         .field("arr", FieldSpec::array(3, FieldSpec::F32))
         .field("opt", FieldSpec::optional(FieldSpec::F64))
         .field("rec", rec)
@@ -430,7 +508,11 @@ fn rntuple_row(i: usize) -> Vec<EntryValue> {
         EntryValue::F32(i as f32 + 0.25),
         EntryValue::F32(-(i as f32) * 0.5),
     ]);
-    let opt = if i % 2 == 1 { Some(i as f64 * 1.25) } else { None };
+    let opt = if i % 2 == 1 {
+        Some(i as f64 * 1.25)
+    } else {
+        None
+    };
     let rec = EntryValue::Record(vec![
         EntryValue::F64(i as f64 * 0.75 - 2.0),
         EntryValue::from(format!("rec_{i}")),
@@ -440,7 +522,11 @@ fn rntuple_row(i: usize) -> Vec<EntryValue> {
         EntryValue::F32(15.0 + i as f32 * 0.5),
         EntryValue::F64(100.0 + i as f64 * 1.125),
         EntryValue::Bool(i.is_multiple_of(3)),
-        EntryValue::from(if i.is_multiple_of(5) { String::new() } else { format!("rnt_{i}") }),
+        EntryValue::from(if i.is_multiple_of(5) {
+            String::new()
+        } else {
+            format!("rnt_{i}")
+        }),
         EntryValue::from(weights),
         EntryValue::from(nested),
         arr,

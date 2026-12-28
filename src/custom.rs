@@ -27,7 +27,15 @@ use crate::members::{Object, Reader, Value};
 use crate::streamed::{count, counted_version, exact};
 
 pub(crate) fn is_custom(class: &str) -> bool {
-    matches!(class, "RooRealVar" | "RooLinkedList" | "RooRefArray" | "RooWorkspace::CodeRepo" | "RooAbsBinning" | "TBasket")
+    matches!(
+        class,
+        "RooRealVar"
+            | "RooLinkedList"
+            | "RooRefArray"
+            | "RooWorkspace::CodeRepo"
+            | "RooAbsBinning"
+            | "TBasket"
+    )
 }
 
 pub(crate) fn read(r: &mut Reader, c: &mut Cursor, class: &str) -> Result<Object> {
@@ -56,21 +64,37 @@ pub(crate) fn read(r: &mut Reader, c: &mut Cursor, class: &str) -> Result<Object
             object.bases.push(r.class(c, "RooAbsBinning")?);
             object.members.push(("_xlo".into(), Value::Float(c.f64()?)));
             object.members.push(("_xhi".into(), Value::Float(c.f64()?)));
-            object.members.push(("_ownBoundLo".into(), Value::Bool(c.u8()? != 0)));
-            object.members.push(("_ownBoundHi".into(), Value::Bool(c.u8()? != 0)));
-            object.members.push(("_nbins".into(), Value::Int(c.i32()? as i64)));
-            object.members.push(("_boundaries".into(), Value::Object(Box::new(r.class(c, "TList")?))));
+            object
+                .members
+                .push(("_ownBoundLo".into(), Value::Bool(c.u8()? != 0)));
+            object
+                .members
+                .push(("_ownBoundHi".into(), Value::Bool(c.u8()? != 0)));
+            object
+                .members
+                .push(("_nbins".into(), Value::Int(c.i32()? as i64)));
+            object.members.push((
+                "_boundaries".into(),
+                Value::Object(Box::new(r.class(c, "TList")?)),
+            ));
             exact(c, end, class, 1)?;
             Ok(object)
         }
         "RooMappedCategory::Entry" if !r.has_info(class) => {
             let (version, end) = counted_version(c, class)?;
             if version != 1 {
-                return Err(Error::Unsupported(format!("{class} version {version} without a streamer info")));
+                return Err(Error::Unsupported(format!(
+                    "{class} version {version} without a streamer info"
+                )));
             }
             let mut object = Object::new(class, 1);
-            object.members.push(("_expr".into(), Value::Str(c.string()?)));
-            object.members.push(("_cat".into(), Value::Object(Box::new(r.class(c, "RooCatType")?))));
+            object
+                .members
+                .push(("_expr".into(), Value::Str(c.string()?)));
+            object.members.push((
+                "_cat".into(),
+                Value::Object(Box::new(r.class(c, "RooCatType")?)),
+            ));
             exact(c, end, class, version)?;
             Ok(object)
         }
@@ -87,9 +111,15 @@ fn real_var(r: &mut Reader, c: &mut Cursor) -> Result<Object> {
     let mut object = Object::new("RooRealVar", version as i32);
     object.bases.push(r.class(c, "RooAbsRealLValue")?);
     if version == 1 {
-        object.members.push(("fitMin".into(), Value::Float(c.f64()?)));
-        object.members.push(("fitMax".into(), Value::Float(c.f64()?)));
-        object.members.push(("fitBins".into(), Value::Int(c.i32()? as i64)));
+        object
+            .members
+            .push(("fitMin".into(), Value::Float(c.f64()?)));
+        object
+            .members
+            .push(("fitMax".into(), Value::Float(c.f64()?)));
+        object
+            .members
+            .push(("fitBins".into(), Value::Int(c.i32()? as i64)));
     }
     for name in ["_error", "_asymErrLo", "_asymErrHi"] {
         object.members.push((name.into(), Value::Float(c.f64()?)));
@@ -103,7 +133,9 @@ fn real_var(r: &mut Reader, c: &mut Cursor) -> Result<Object> {
         object.members.push(("_sharedProp".into(), shared));
     } else if version >= 4 {
         let shared = r.class(c, "RooRealVarSharedProperties")?;
-        object.members.push(("_sharedProp".into(), Value::Object(Box::new(shared))));
+        object
+            .members
+            .push(("_sharedProp".into(), Value::Object(Box::new(shared))));
     }
     exact(c, end, "RooRealVar", version)?;
     Ok(object)
@@ -113,18 +145,27 @@ fn linked_list(r: &mut Reader, c: &mut Cursor) -> Result<Object> {
     let header = c.version()?;
     let version = header.version;
     if !(1..=3).contains(&version) {
-        return Err(Error::Unsupported(format!("RooLinkedList version {version}")));
+        return Err(Error::Unsupported(format!(
+            "RooLinkedList version {version}"
+        )));
     }
     let mut object = Object::new("RooLinkedList", version as i32);
     object.bases.push(r.tobject(c)?);
     let n = count(c, "RooLinkedList")?;
     if n > c.remaining() / 4 {
-        return Err(c.error(format!("RooLinkedList of {n} objects, {} bytes remain", c.remaining())));
+        return Err(c.error(format!(
+            "RooLinkedList of {n} objects, {} bytes remain",
+            c.remaining()
+        )));
     }
     let objects = (0..n).map(|_| r.pointer(c)).collect::<Result<Vec<_>>>()?;
-    object.members.push(("objects".into(), Value::Array(objects)));
+    object
+        .members
+        .push(("objects".into(), Value::Array(objects)));
     if version > 1 {
-        object.members.push(("_name".into(), Value::Str(c.string()?)));
+        object
+            .members
+            .push(("_name".into(), Value::Str(c.string()?)));
     }
     if let Some(end) = header.end {
         exact(c, end, "RooLinkedList", version)?;
@@ -138,7 +179,11 @@ fn category(r: &mut Reader, c: &mut Cursor) -> Result<Object> {
     match version {
         1 | 2 => {
             object.bases.push(r.class(c, "RooAbsCategoryLValue")?);
-            let shared = if version == 1 { r.pointer(c)? } else { Value::Object(Box::new(r.class(c, "RooCategorySharedProperties")?)) };
+            let shared = if version == 1 {
+                r.pointer(c)?
+            } else {
+                Value::Object(Box::new(r.class(c, "RooCategorySharedProperties")?))
+            };
             object.members.push(("_sharedProp".into(), shared));
             exact(c, end, "RooCategory", version as u16)?;
             Ok(object)
@@ -157,11 +202,18 @@ fn code_repo(c: &mut Cursor) -> Result<Object> {
         return Err(Error::Unsupported(format!("{class} version {version}")));
     }
     let mut object = Object::new(class, version as i32);
-    let maps: &[(&str, usize)] = if version == 2 { &[("classes", 3), ("relations", 2), ("headers", 2)] } else { &[("classes", 3), ("relations", 2)] };
+    let maps: &[(&str, usize)] = if version == 2 {
+        &[("classes", 3), ("relations", 2), ("headers", 2)]
+    } else {
+        &[("classes", 3), ("relations", 2)]
+    };
     for &(name, strings) in maps {
         let n = count(c, class)?;
         if n > c.remaining() {
-            return Err(c.error(format!("{class}: {n} entries, {} bytes remain", c.remaining())));
+            return Err(c.error(format!(
+                "{class}: {n} entries, {} bytes remain",
+                c.remaining()
+            )));
         }
         let mut names = Vec::with_capacity(n);
         for _ in 0..n {
@@ -179,10 +231,16 @@ fn code_repo(c: &mut Cursor) -> Result<Object> {
 fn abs_binning(r: &mut Reader, c: &mut Cursor) -> Result<Object> {
     let (version, end) = counted_version(c, "RooAbsBinning")?;
     if !(1..=2).contains(&version) {
-        return Err(Error::Unsupported(format!("RooAbsBinning version {version}")));
+        return Err(Error::Unsupported(format!(
+            "RooAbsBinning version {version}"
+        )));
     }
     let mut object = Object::new("RooAbsBinning", version as i32);
-    object.bases.push(if version == 1 { r.tobject(c)? } else { r.tnamed(c)? });
+    object.bases.push(if version == 1 {
+        r.tobject(c)?
+    } else {
+        r.tnamed(c)?
+    });
     object.bases.push(r.class(c, "RooPrintable")?);
     exact(c, end, "RooAbsBinning", version)?;
     Ok(object)
@@ -224,14 +282,20 @@ fn basket(r: &mut Reader, c: &mut Cursor) -> Result<Object> {
             let n = count(c, "TBasket offsets")?;
             let byte_len = n.checked_mul(4).ok_or_else(|| c.error("TBasket offsets"))?;
             if byte_len > c.remaining() {
-                return Err(c.error(format!("TBasket offsets of {byte_len} bytes, {} remain", c.remaining())));
+                return Err(c.error(format!(
+                    "TBasket offsets of {byte_len} bytes, {} remain",
+                    c.remaining()
+                )));
             }
             r.charge(c, byte_len)?;
             entry_offsets = Some(c.bytes(byte_len)?.to_vec());
         }
         if flag > 40 {
             let n = count(c, "TBasket displacements")?;
-            c.skip(n.checked_mul(4).ok_or_else(|| c.error("TBasket displacements"))?)?;
+            c.skip(
+                n.checked_mul(4)
+                    .ok_or_else(|| c.error("TBasket displacements"))?,
+            )?;
         }
     }
     let mut buffer = None;
@@ -242,18 +306,31 @@ fn basket(r: &mut Reader, c: &mut Cursor) -> Result<Object> {
             count(c, "TBasket buffer")?
         };
         if n > c.remaining() {
-            return Err(c.error(format!("TBasket buffer of {n} bytes, {} remain", c.remaining())));
+            return Err(c.error(format!(
+                "TBasket buffer of {n} bytes, {} remain",
+                c.remaining()
+            )));
         }
         r.charge(c, n)?;
         buffer = Some(c.bytes(n)?.to_vec());
     }
     let mut object = Object::new("TBasket", version as i32);
-    object.members.push(("fKeylen".into(), Value::Int(key_len as i64)));
-    object.members.push(("fNevBuf".into(), Value::Int(nev_buf as i64)));
-    object.members.push(("fLast".into(), Value::Int(last as i64)));
-    object.members.push(("fFlag".into(), Value::Int(raw_flag as i64)));
+    object
+        .members
+        .push(("fKeylen".into(), Value::Int(key_len as i64)));
+    object
+        .members
+        .push(("fNevBuf".into(), Value::Int(nev_buf as i64)));
+    object
+        .members
+        .push(("fLast".into(), Value::Int(last as i64)));
+    object
+        .members
+        .push(("fFlag".into(), Value::Int(raw_flag as i64)));
     if let Some(offsets) = entry_offsets {
-        object.members.push(("fEntryOffset".into(), Value::Bytes(offsets)));
+        object
+            .members
+            .push(("fEntryOffset".into(), Value::Bytes(offsets)));
     }
     if let Some(buf) = buffer {
         object.members.push(("fBuffer".into(), Value::Bytes(buf)));

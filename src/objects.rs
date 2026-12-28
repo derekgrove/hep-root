@@ -1,13 +1,20 @@
 //! What a key holds, by its class name, for an explorer listing a file; and the `RootFile` accessors of every
 //! object kind besides trees and one-dimensional histograms (`histogram2d`, `profile`, `efficiency`, `graph`, ...).
 
-use crate::analysis::{is_collection, is_matrix, is_nd_histogram, is_parameter, is_sparse_histogram, is_vector};
+use crate::analysis::{
+    is_collection, is_matrix, is_nd_histogram, is_parameter, is_sparse_histogram, is_vector,
+};
 use crate::efficiency::{parse_efficiency, Efficiency};
 use crate::error::{Error, Result};
 use crate::file::{is_rntuple, is_tree, Key, RootFile};
 use crate::graph::{is_graph, is_graph2d, parse_graph, parse_graph2d, Graph, Graph2D};
-use crate::histogram::{histogram_dimension, parse_histogram, parse_histogram2d, parse_histogram3d, AnyHistogram, Histogram2D, Histogram3D};
-use crate::profile::{parse_profile, parse_profile2d, parse_profile3d, Profile, Profile2D, Profile3D};
+use crate::histogram::{
+    histogram_dimension, parse_histogram, parse_histogram2d, parse_histogram3d, AnyHistogram,
+    Histogram2D, Histogram3D,
+};
+use crate::profile::{
+    parse_profile, parse_profile2d, parse_profile3d, Profile, Profile2D, Profile3D,
+};
 use crate::source::ByteSource;
 
 /// The kind of object behind a key's class name.
@@ -80,10 +87,43 @@ pub enum ObjectKind {
 
 /// Classes recognised but not read; every other class whose name starts with `Roo` (RooFit) is too.
 const NOT_READ: &[&str] = &[
-    "TCanvas", "TPad", "TF1", "TF2", "TF3", "TF12", "TFormula", "TH2Poly", "TProfile2Poly", "TH1K", "THStack",
-    "TMultiGraph", "TGraphBentErrors", "TGraphMultiErrors", "TGraphPolar", "TGraphPolargram", "TGraphTime", "TCutG",
-    "TLegend", "TPaveText", "TLatex", "TText", "TLine", "TArrow", "TBox", "TEllipse", "TSpline3", "TSpline5",
-    "TClonesArray", "TProcessID", "TEntryList", "TEventList", "TChain", "TStyle", "TColor", "TGeoManager", "TKey",
+    "TCanvas",
+    "TPad",
+    "TF1",
+    "TF2",
+    "TF3",
+    "TF12",
+    "TFormula",
+    "TH2Poly",
+    "TProfile2Poly",
+    "TH1K",
+    "THStack",
+    "TMultiGraph",
+    "TGraphBentErrors",
+    "TGraphMultiErrors",
+    "TGraphPolar",
+    "TGraphPolargram",
+    "TGraphTime",
+    "TCutG",
+    "TLegend",
+    "TPaveText",
+    "TLatex",
+    "TText",
+    "TLine",
+    "TArrow",
+    "TBox",
+    "TEllipse",
+    "TSpline3",
+    "TSpline5",
+    "TClonesArray",
+    "TProcessID",
+    "TEntryList",
+    "TEventList",
+    "TChain",
+    "TStyle",
+    "TColor",
+    "TGeoManager",
+    "TKey",
 ];
 
 /// The kind of object behind a key's class name.
@@ -158,8 +198,13 @@ impl<S: ByteSource> RootFile<S> {
     fn parsed<T>(&self, key: &Key, parse: fn(&str, &[u8], u64) -> Result<T>) -> Result<T> {
         let (object, origin) = self.read_object(key)?;
         parse(&key.class_name, &object, origin).map_err(|e| match e {
-            Error::Format { offset, message } => Error::format(offset, format!("{} {}: {message}", key.class_name, key.name)),
-            Error::Unsupported(message) => Error::Unsupported(format!("{} {}: {message}", key.class_name, key.name)),
+            Error::Format { offset, message } => Error::format(
+                offset,
+                format!("{} {}: {message}", key.class_name, key.name),
+            ),
+            Error::Unsupported(message) => {
+                Error::Unsupported(format!("{} {}: {message}", key.class_name, key.name))
+            }
             other => other,
         })
     }
@@ -285,8 +330,14 @@ mod tests {
         assert_eq!(classify("RooHistPdf"), ObjectKind::HistPdf);
         assert_eq!(classify("RooFormulaVar"), ObjectKind::FormulaVar);
         assert_eq!(classify("RooStats::ModelConfig"), ObjectKind::ModelConfig);
-        assert_eq!(classify("RooStats::HypoTestResult"), ObjectKind::HypoTestResult);
-        assert_eq!(classify("RooStats::HypoTestInverterResult"), ObjectKind::HypoTestInverterResult);
+        assert_eq!(
+            classify("RooStats::HypoTestResult"),
+            ObjectKind::HypoTestResult
+        );
+        assert_eq!(
+            classify("RooStats::HypoTestInverterResult"),
+            ObjectKind::HypoTestInverterResult
+        );
         assert_eq!(classify("TParameter<double>"), ObjectKind::Parameter);
         assert_eq!(classify("TParameter<Long64_t>"), ObjectKind::Parameter);
         assert_eq!(classify("TParameter<bool>"), ObjectKind::Parameter);
@@ -304,10 +355,26 @@ mod tests {
         assert_eq!(classify("THnSparseD"), ObjectKind::SparseHistogram);
         assert_eq!(classify("THnT<double>"), ObjectKind::NdHistogram);
         assert_eq!(classify("THnD"), ObjectKind::NdHistogram);
-        for class in ["RooRealVar", "RooGaussian", "TCanvas", "TF1", "TH2Poly", "TH1K"] {
+        for class in [
+            "RooRealVar",
+            "RooGaussian",
+            "TCanvas",
+            "TF1",
+            "TH2Poly",
+            "TH1K",
+        ] {
             assert_eq!(classify(class), ObjectKind::NotRead, "{class}");
         }
-        for class in ["TH1", "TH4D", "TH1X", "TH12D", "", "MyClass", "TGraph2", "TProfile1D"] {
+        for class in [
+            "TH1",
+            "TH4D",
+            "TH1X",
+            "TH12D",
+            "",
+            "MyClass",
+            "TGraph2",
+            "TProfile1D",
+        ] {
             assert_eq!(classify(class), ObjectKind::Unknown, "{class}");
         }
     }

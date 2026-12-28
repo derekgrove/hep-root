@@ -78,7 +78,9 @@ fuzz_target!(|data: &[u8]| {
                 .map(|k| k.name.clone())
         });
     let Some(tree_path) = tree_path else { return };
-    let Ok(first_tree) = opened[0].tree_at(&tree_path) else { return };
+    let Ok(first_tree) = opened[0].tree_at(&tree_path) else {
+        return;
+    };
 
     let branch_objs: Vec<&hep_root::Branch> = first_tree
         .walk()
@@ -132,9 +134,11 @@ fuzz_target!(|data: &[u8]| {
     let max_open = if (flags & 4) != 0 { 2 } else { 1 };
     let openers = raw_bufs
         .into_iter()
-        .map(|buf| -> Box<dyn Fn() -> hep_root::Result<MemorySource> + Send + Sync> {
-            Box::new(move || Ok(MemorySource(buf.clone())))
-        })
+        .map(
+            |buf| -> Box<dyn Fn() -> hep_root::Result<MemorySource> + Send + Sync> {
+                Box::new(move || Ok(MemorySource(buf.clone())))
+            },
+        )
         .collect();
     let lazy = LazyTreeChain::from_openers(openers, &tree_path, max_open);
     lazy.set_decompression_threads(1);

@@ -38,9 +38,11 @@ fn split_files(mode: u8, rest: &[u8]) -> Vec<&[u8]> {
             let Some((len_bytes, body)) = rest.split_at_checked(8) else {
                 return Vec::new();
             };
-            let len0 = (u32::from_be_bytes(len_bytes[0..4].try_into().unwrap()) as usize).min(body.len());
+            let len0 =
+                (u32::from_be_bytes(len_bytes[0..4].try_into().unwrap()) as usize).min(body.len());
             let (a, tail) = body.split_at(len0);
-            let len1 = (u32::from_be_bytes(len_bytes[4..8].try_into().unwrap()) as usize).min(tail.len());
+            let len1 =
+                (u32::from_be_bytes(len_bytes[4..8].try_into().unwrap()) as usize).min(tail.len());
             let (b, c) = tail.split_at(len1);
             vec![a, b, c]
         }
@@ -91,14 +93,20 @@ fuzz_target!(|data: &[u8]| {
         opts = opts.with_large_file_threshold(4096);
     }
 
-    let Ok((cursor, report)) = merge_sources(&opened, Cursor::new(Vec::new()), "fuzz_merged.root", &opts) else {
+    let Ok((cursor, report)) =
+        merge_sources(&opened, Cursor::new(Vec::new()), "fuzz_merged.root", &opts)
+    else {
         return;
     };
     assert_eq!(report.files_merged, opened.len());
-    assert_eq!(report.trees_merged, report.trees_fast_copied + report.trees_reencoded);
+    assert_eq!(
+        report.trees_merged,
+        report.trees_fast_copied + report.trees_reencoded
+    );
 
     let merged_bytes = cursor.into_inner();
-    let reopened = RootFile::open(MemorySource(merged_bytes)).expect("merged output must reopen cleanly");
+    let reopened =
+        RootFile::open(MemorySource(merged_bytes)).expect("merged output must reopen cleanly");
     let _ = reopened.keys();
     let _ = reopened.trees_listing();
 });

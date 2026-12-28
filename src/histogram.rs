@@ -58,7 +58,10 @@ use std::ops::RangeInclusive;
 use crate::cursor::Cursor;
 use crate::error::{Error, Result};
 use crate::special::{lgamma, normal_quantile};
-use crate::streamed::{array_f64, count, counted_f64, counted_version, exact, finish, object_strings, pointer, skip_pointer, tnamed, values, Pointer};
+use crate::streamed::{
+    array_f64, count, counted_f64, counted_version, exact, finish, object_strings, pointer,
+    skip_pointer, tnamed, values, Pointer,
+};
 
 /// Maximum uniform bin count accepted on an unused axis (e.g. `y`/`z` of a `TH1`/`TProfile` or
 /// `z` of a `TH2`/`TProfile2D`) when `fXbins` is empty; ROOT defaults unused axes to 1 bin.
@@ -105,7 +108,10 @@ pub struct Axis {
 impl Axis {
     /// The label of `bin` (1 to `bins`), if it has one.
     pub fn label(&self, bin: usize) -> Option<&str> {
-        self.labels.iter().find(|(b, _)| *b == bin).map(|(_, l)| l.as_str())
+        self.labels
+            .iter()
+            .find(|(b, _)| *b == bin)
+            .map(|(_, l)| l.as_str())
     }
 
     /// The `bins + 1` bin edges: `edges` for a variable-width axis, otherwise `min + i * (max - min) / bins`, as
@@ -118,7 +124,9 @@ impl Axis {
             return Vec::new();
         }
         let width = (self.max - self.min) / self.bins as f64;
-        (0..=self.bins).map(|i| self.min + i as f64 * width).collect()
+        (0..=self.bins)
+            .map(|i| self.min + i as f64 * width)
+            .collect()
     }
 
     /// The 1-based bin index containing `x`, matching ROOT's `TAxis::FindFixBin`:
@@ -326,7 +334,11 @@ fn build_projected_1d(
     let [tsumw, tsumw2, tsumwx, tsumwx2] =
         exact_stats.unwrap_or_else(|| stats_from_bins_1d(&out_axis, &contents, &sumw2));
     let entries = if !sumw2.is_empty() {
-        if tsumw2 > 0.0 { tsumw * tsumw / tsumw2 } else { 0.0 }
+        if tsumw2 > 0.0 {
+            tsumw * tsumw / tsumw2
+        } else {
+            0.0
+        }
     } else {
         contents.iter().sum()
     };
@@ -375,7 +387,11 @@ fn build_projected_2d(
     let [tsumw, tsumw2, tsumwx, tsumwx2, tsumwy, tsumwy2, tsumwxy] =
         exact_stats.unwrap_or_else(|| stats_from_bins_2d(&x_axis, &y_axis, &contents, &sumw2));
     let entries = if !sumw2.is_empty() {
-        if tsumw2 > 0.0 { tsumw * tsumw / tsumw2 } else { 0.0 }
+        if tsumw2 > 0.0 {
+            tsumw * tsumw / tsumw2
+        } else {
+            0.0
+        }
     } else {
         contents.iter().sum()
     };
@@ -471,9 +487,7 @@ fn gamma_cornish_fisher_delta(a: f64, z: f64) -> f64 {
     let z3 = z2 * z;
     let z4 = z2 * z2;
     let z5 = z4 * z;
-    s * z
-        + (z2 - 1.0) / 3.0
-        + (z3 - 7.0 * z) / (36.0 * s)
+    s * z + (z2 - 1.0) / 3.0 + (z3 - 7.0 * z) / (36.0 * s)
         - (3.0 * z4 + 7.0 * z2 - 16.0) / (810.0 * a)
         + (9.0 * z5 + 256.0 * z3 - 433.0 * z) / (38_880.0 * a * s)
 }
@@ -494,7 +508,11 @@ fn gamma_quantile_pq(p: f64, q: f64, a: f64) -> f64 {
         return if p <= 0.5 { -(-p).ln_1p() } else { -q.ln() };
     }
     let use_lower = p <= 0.5;
-    let z = if use_lower { normal_quantile(p, 1.0) } else { -normal_quantile(q, 1.0) };
+    let z = if use_lower {
+        normal_quantile(p, 1.0)
+    } else {
+        -normal_quantile(q, 1.0)
+    };
     if a >= 1e5 {
         if z.is_finite() && z.abs() <= 0.02 * a.sqrt() {
             return (a + gamma_cornish_fisher_delta(a, z)).max(0.0);
@@ -760,7 +778,11 @@ impl Histogram1D {
     /// The mean of the histogram, matching ROOT's `TH1::GetMean`.
     pub fn mean(&self) -> f64 {
         let [sumw, _, sumwx, _] = self.effective_stats();
-        if sumw == 0.0 { 0.0 } else { sumwx / sumw }
+        if sumw == 0.0 {
+            0.0
+        } else {
+            sumwx / sumw
+        }
     }
 
     /// The standard deviation of the histogram, matching ROOT's `TH1::GetStdDev`.
@@ -771,7 +793,11 @@ impl Histogram1D {
         }
         let mean = sumwx / sumw;
         let rms2 = sumwx2 / sumw - mean * mean;
-        if rms2 > 0.0 { rms2.sqrt() } else { 0.0 }
+        if rms2 > 0.0 {
+            rms2.sqrt()
+        } else {
+            0.0
+        }
     }
 
     /// Merge consecutive groups of `group` in-range bins into a new histogram, matching ROOT's
@@ -789,7 +815,10 @@ impl Histogram1D {
             )));
         }
         let expected_cells = self.bins.checked_add(2).ok_or_else(|| {
-            Error::format(0, format!("histogram {} bin count {} overflows", self.name, self.bins))
+            Error::format(
+                0,
+                format!("histogram {} bin count {} overflows", self.name, self.bins),
+            )
         })?;
         if self.contents.len() != expected_cells {
             return Err(Error::format(
@@ -852,7 +881,11 @@ impl Histogram1D {
         };
 
         let mut new_contents = vec![0.0; new_bins + 2];
-        let mut new_sumw2 = if has_sumw2 { vec![0.0; new_bins + 2] } else { Vec::new() };
+        let mut new_sumw2 = if has_sumw2 {
+            vec![0.0; new_bins + 2]
+        } else {
+            Vec::new()
+        };
         // Underflow is preserved.
         new_contents[0] = self.contents[0];
         if has_sumw2 {
@@ -877,7 +910,11 @@ impl Histogram1D {
         }
         // Overflow: any trailing remainder bins plus the original overflow bin.
         let mut ov_c = self.contents[self.bins + 1];
-        let mut ov_w2 = if has_sumw2 { self.sumw2[self.bins + 1] } else { 0.0 };
+        let mut ov_w2 = if has_sumw2 {
+            self.sumw2[self.bins + 1]
+        } else {
+            0.0
+        };
         for b in (used_bins + 1)..=self.bins {
             ov_c += self.contents[b];
             if has_sumw2 {
@@ -979,14 +1016,20 @@ pub struct Histogram2D {
 impl Histogram2D {
     /// The cell of x bin `ix` and y bin `iy` (0 to `bins + 1` on each axis): `ix + (nx + 2) * iy`.
     pub fn cell(&self, ix: usize, iy: usize) -> Option<usize> {
-        let (nx, ny) = (self.x_axis.bins.saturating_add(2), self.y_axis.bins.saturating_add(2));
+        let (nx, ny) = (
+            self.x_axis.bins.saturating_add(2),
+            self.y_axis.bins.saturating_add(2),
+        );
         (ix < nx && iy < ny).then(|| nx.checked_mul(iy)?.checked_add(ix))?
     }
 
     /// The squared error of a cell with the `Normal` bin error option: its sum of squared weights, or the
     /// absolute content without `fSumw2`.
     pub fn variance(&self, cell: usize) -> f64 {
-        self.sumw2.get(cell).copied().unwrap_or_else(|| self.contents.get(cell).map_or(0.0, |v| v.abs()))
+        self.sumw2
+            .get(cell)
+            .copied()
+            .unwrap_or_else(|| self.contents.get(cell).map_or(0.0, |v| v.abs()))
     }
 
     /// The 1-based `(ix, iy)` bin indices containing `(x, y)`, matching `Axis::find_bin` on each axis.
@@ -1038,7 +1081,11 @@ impl Histogram2D {
         let n_cells = nx.checked_add(2).unwrap_or(0);
         let has_sumw2 = !self.sumw2.is_empty();
         let mut contents = vec![0.0; n_cells];
-        let mut sumw2 = if has_sumw2 { vec![0.0; n_cells] } else { Vec::new() };
+        let mut sumw2 = if has_sumw2 {
+            vec![0.0; n_cells]
+        } else {
+            Vec::new()
+        };
         let yr = clamp_bin_range(y_bins, self.y_axis.bins.saturating_add(2));
         if let Some(ref yr) = yr {
             for iy in yr.clone() {
@@ -1081,7 +1128,11 @@ impl Histogram2D {
         let n_cells = ny.checked_add(2).unwrap_or(0);
         let has_sumw2 = !self.sumw2.is_empty();
         let mut contents = vec![0.0; n_cells];
-        let mut sumw2 = if has_sumw2 { vec![0.0; n_cells] } else { Vec::new() };
+        let mut sumw2 = if has_sumw2 {
+            vec![0.0; n_cells]
+        } else {
+            Vec::new()
+        };
         let xr = clamp_bin_range(x_bins, self.x_axis.bins.saturating_add(2));
         if let Some(ref xr) = xr {
             for iy in 0..n_cells {
@@ -1152,18 +1203,32 @@ pub struct Histogram3D {
 impl Histogram3D {
     /// The cell of bins `(ix, iy, iz)` (0 to `bins + 1` on each axis): `ix + (nx + 2) * (iy + (ny + 2) * iz)`.
     pub fn cell(&self, ix: usize, iy: usize, iz: usize) -> Option<usize> {
-        let (nx, ny, nz) = (self.x_axis.bins.saturating_add(2), self.y_axis.bins.saturating_add(2), self.z_axis.bins.saturating_add(2));
-        (ix < nx && iy < ny && iz < nz).then(|| nx.checked_mul(ny.checked_mul(iz)?.checked_add(iy)?)?.checked_add(ix))?
+        let (nx, ny, nz) = (
+            self.x_axis.bins.saturating_add(2),
+            self.y_axis.bins.saturating_add(2),
+            self.z_axis.bins.saturating_add(2),
+        );
+        (ix < nx && iy < ny && iz < nz).then(|| {
+            nx.checked_mul(ny.checked_mul(iz)?.checked_add(iy)?)?
+                .checked_add(ix)
+        })?
     }
 
     /// The squared error of a cell with the `Normal` bin error option, as `Histogram2D::variance`.
     pub fn variance(&self, cell: usize) -> f64 {
-        self.sumw2.get(cell).copied().unwrap_or_else(|| self.contents.get(cell).map_or(0.0, |v| v.abs()))
+        self.sumw2
+            .get(cell)
+            .copied()
+            .unwrap_or_else(|| self.contents.get(cell).map_or(0.0, |v| v.abs()))
     }
 
     /// The 1-based `(ix, iy, iz)` bin indices containing `(x, y, z)`, matching `Axis::find_bin` on each axis.
     pub fn find_bin(&self, x: f64, y: f64, z: f64) -> (usize, usize, usize) {
-        (self.x_axis.find_bin(x), self.y_axis.find_bin(y), self.z_axis.find_bin(z))
+        (
+            self.x_axis.find_bin(x),
+            self.y_axis.find_bin(y),
+            self.z_axis.find_bin(z),
+        )
     }
 
     /// The sum of cell contents over `x_bins` × `y_bins` × `z_bins`, each clamped safely to `0..=bins + 1`.
@@ -1219,7 +1284,11 @@ impl Histogram3D {
         let n_cells = self.x_axis.bins.checked_add(2).unwrap_or(0);
         let has_sumw2 = !self.sumw2.is_empty();
         let mut contents = vec![0.0; n_cells];
-        let mut sumw2 = if has_sumw2 { vec![0.0; n_cells] } else { Vec::new() };
+        let mut sumw2 = if has_sumw2 {
+            vec![0.0; n_cells]
+        } else {
+            Vec::new()
+        };
         let yr = clamp_bin_range(y_bins, self.y_axis.bins.saturating_add(2));
         let zr = clamp_bin_range(z_bins, self.z_axis.bins.saturating_add(2));
         if let (Some(ref yr), Some(ref zr)) = (&yr, &zr) {
@@ -1267,7 +1336,11 @@ impl Histogram3D {
         let n_cells = self.y_axis.bins.checked_add(2).unwrap_or(0);
         let has_sumw2 = !self.sumw2.is_empty();
         let mut contents = vec![0.0; n_cells];
-        let mut sumw2 = if has_sumw2 { vec![0.0; n_cells] } else { Vec::new() };
+        let mut sumw2 = if has_sumw2 {
+            vec![0.0; n_cells]
+        } else {
+            Vec::new()
+        };
         let xr = clamp_bin_range(x_bins, self.x_axis.bins.saturating_add(2));
         let zr = clamp_bin_range(z_bins, self.z_axis.bins.saturating_add(2));
         if let (Some(ref xr), Some(ref zr)) = (&xr, &zr) {
@@ -1315,7 +1388,11 @@ impl Histogram3D {
         let n_cells = self.z_axis.bins.checked_add(2).unwrap_or(0);
         let has_sumw2 = !self.sumw2.is_empty();
         let mut contents = vec![0.0; n_cells];
-        let mut sumw2 = if has_sumw2 { vec![0.0; n_cells] } else { Vec::new() };
+        let mut sumw2 = if has_sumw2 {
+            vec![0.0; n_cells]
+        } else {
+            Vec::new()
+        };
         let xr = clamp_bin_range(x_bins, self.x_axis.bins.saturating_add(2));
         let yr = clamp_bin_range(y_bins, self.y_axis.bins.saturating_add(2));
         if let (Some(ref xr), Some(ref yr)) = (&xr, &yr) {
@@ -1364,7 +1441,11 @@ impl Histogram3D {
         let n_cells = nx_cells.checked_mul(ny_cells).unwrap_or(0);
         let has_sumw2 = !self.sumw2.is_empty();
         let mut contents = vec![0.0; n_cells];
-        let mut sumw2 = if has_sumw2 { vec![0.0; n_cells] } else { Vec::new() };
+        let mut sumw2 = if has_sumw2 {
+            vec![0.0; n_cells]
+        } else {
+            Vec::new()
+        };
         let zr = clamp_bin_range(z_bins, self.z_axis.bins.saturating_add(2));
         if let Some(ref zr) = zr {
             if n_cells > 0 {
@@ -1419,7 +1500,11 @@ impl Histogram3D {
         let n_cells = nx_cells.checked_mul(nz_cells).unwrap_or(0);
         let has_sumw2 = !self.sumw2.is_empty();
         let mut contents = vec![0.0; n_cells];
-        let mut sumw2 = if has_sumw2 { vec![0.0; n_cells] } else { Vec::new() };
+        let mut sumw2 = if has_sumw2 {
+            vec![0.0; n_cells]
+        } else {
+            Vec::new()
+        };
         let yr = clamp_bin_range(y_bins, self.y_axis.bins.saturating_add(2));
         if let Some(ref yr) = yr {
             if n_cells > 0 {
@@ -1474,7 +1559,11 @@ impl Histogram3D {
         let n_cells = ny_cells.checked_mul(nz_cells).unwrap_or(0);
         let has_sumw2 = !self.sumw2.is_empty();
         let mut contents = vec![0.0; n_cells];
-        let mut sumw2 = if has_sumw2 { vec![0.0; n_cells] } else { Vec::new() };
+        let mut sumw2 = if has_sumw2 {
+            vec![0.0; n_cells]
+        } else {
+            Vec::new()
+        };
         let xr = clamp_bin_range(x_bins, self.x_axis.bins.saturating_add(2));
         if let Some(ref xr) = xr {
             if n_cells > 0 {
@@ -1633,23 +1722,37 @@ pub(crate) enum Layout {
 impl Layout {
     /// The layout of the record at the cursor: `Geant4` when its version has no byte count.
     pub(crate) fn of(c: &Cursor) -> Result<Layout> {
-        Ok(if c.clone().version()?.end.is_some() { Layout::Root } else { Layout::Geant4 })
+        Ok(if c.clone().version()?.end.is_some() {
+            Layout::Root
+        } else {
+            Layout::Geant4
+        })
     }
 }
 
 /// The version header of a histogram class's record: in the ROOT layout with a byte count, returning (version,
 /// end); in the Geant4 layout the version `geant4` without one, returning (version, `None`).
-pub(crate) fn record(c: &mut Cursor, class: &str, layout: Layout, geant4: u16) -> Result<(u16, Option<usize>)> {
+pub(crate) fn record(
+    c: &mut Cursor,
+    class: &str,
+    layout: Layout,
+    geant4: u16,
+) -> Result<(u16, Option<usize>)> {
     if layout == Layout::Root {
         let (version, end) = counted_version(c, class)?;
         return Ok((version, Some(end)));
     }
     let header = c.version()?;
     if header.end.is_some() {
-        return Err(c.error(format!("{class} with a byte count inside a histogram written without them (tools::wroot)")));
+        return Err(c.error(format!(
+            "{class} with a byte count inside a histogram written without them (tools::wroot)"
+        )));
     }
     if header.version != geant4 {
-        return Err(Error::Unsupported(format!("{class} class version {} without a byte count (tools::wroot writes version {geant4})", header.version)));
+        return Err(Error::Unsupported(format!(
+            "{class} class version {} without a byte count (tools::wroot writes version {geant4})",
+            header.version
+        )));
     }
     Ok((header.version, None))
 }
@@ -1703,7 +1806,10 @@ fn axis(c: &mut Cursor, layout: Layout) -> Result<Axis> {
     let max = c.f64()?;
     let edges = array_f64(c, "TAxis::fXbins")?;
     if !edges.is_empty() && bins.checked_add(1) != Some(edges.len()) {
-        return Err(c.error(format!("axis {name}: {} edges for {bins} bins", edges.len())));
+        return Err(c.error(format!(
+            "axis {name}: {} edges for {bins} bins",
+            edges.len()
+        )));
     }
     let mut labels = Vec::new();
     if layout == Layout::Geant4 {
@@ -1712,11 +1818,29 @@ fn axis(c: &mut Cursor, layout: Layout) -> Result<Axis> {
         let _time_display = c.u8()?;
         let _time_format = c.string()?;
         exact(c, end, "TAxis", version)?;
-        return Ok(Axis { name, title, bins, min, max, edges, labels, attributes });
+        return Ok(Axis {
+            name,
+            title,
+            bins,
+            min,
+            max,
+            edges,
+            labels,
+            attributes,
+        });
     }
     if version < 9 {
         finish(c, end, "TAxis")?;
-        return Ok(Axis { name, title, bins, min, max, edges, labels, attributes });
+        return Ok(Axis {
+            name,
+            title,
+            bins,
+            min,
+            max,
+            edges,
+            labels,
+            attributes,
+        });
     }
     let _first = c.i32()?;
     let _last = c.i32()?;
@@ -1736,7 +1860,16 @@ fn axis(c: &mut Cursor, layout: Layout) -> Result<Axis> {
         skip_pointer(c)?;
     }
     exact(c, end, "TAxis", version)?;
-    Ok(Axis { name, title, bins, min, max, edges, labels, attributes })
+    Ok(Axis {
+        name,
+        title,
+        bins,
+        min,
+        max,
+        edges,
+        labels,
+        attributes,
+    })
 }
 
 /// What the `TH1` base holds.
@@ -1755,7 +1888,9 @@ struct Th1 {
 fn th1(c: &mut Cursor, layout: Layout) -> Result<Th1> {
     let (version, end) = record(c, "TH1", layout, 3)?;
     if layout == Layout::Root && version < 6 {
-        return Err(Error::Unsupported(format!("TH1 class version {version} (written before ROOT 5.10)")));
+        return Err(Error::Unsupported(format!(
+            "TH1 class version {version} (written before ROOT 5.10)"
+        )));
     }
     if version > 8 {
         return Err(Error::Unsupported(format!("TH1 class version {version}")));
@@ -1779,14 +1914,26 @@ fn th1(c: &mut Cursor, layout: Layout) -> Result<Th1> {
     c.skip_versioned("TH1::fFunctions")?;
     // Version 3 ends with fFunctions.
     if layout == Layout::Geant4 {
-        return Ok(Th1 { name, title, cells, axes, entries, stats, sumw2, bin_error_option: BinErrorOption::Normal });
+        return Ok(Th1 {
+            name,
+            title,
+            cells,
+            axes,
+            entries,
+            stats,
+            sumw2,
+            bin_error_option: BinErrorOption::Normal,
+        });
     }
     let buffer_size = count(c, "TH1::fBufferSize")?;
     // fBuffer[0] is the number of fills held in the buffer: positive while they are not in the bins yet, minus that
     // number once TH1::BufferEmpty has filled them in and kept the buffer.
     if let Some(buffer) = counted_f64(c, buffer_size, "TH1::fBuffer")? {
         if buffer.first().is_some_and(|&n| n > 0.0) {
-            return Err(Error::Unsupported(format!("histogram {name} written with {} fills still in its buffer (TH1::SetBuffer)", buffer[0])));
+            return Err(Error::Unsupported(format!(
+                "histogram {name} written with {} fills still in its buffer (TH1::SetBuffer)",
+                buffer[0]
+            )));
         }
     }
     // Version 6 ends with fBuffer, version 7 adds fBinStatErrOpt and version 8 fStatOverflows.
@@ -1803,7 +1950,16 @@ fn th1(c: &mut Cursor, layout: Layout) -> Result<Th1> {
         let _stat_overflows = c.i32()?;
     }
     close(c, end, "TH1", version)?;
-    Ok(Th1 { name, title, cells, axes, entries, stats, sumw2, bin_error_option })
+    Ok(Th1 {
+        name,
+        title,
+        cells,
+        axes,
+        entries,
+        stats,
+        sumw2,
+        bin_error_option,
+    })
 }
 
 /// The `TArrayX` base after the histogram record: `fN`, then the contents of the kind the class name ends in.
@@ -1827,10 +1983,17 @@ fn contents(c: &mut Cursor, class: &str, cells: usize) -> Result<Vec<f64>> {
 /// The outer record of a `THnX` class: versions 1 to 3 for one-dimensional `C`, `S`, `I`, `F`, `D` kinds, 3 to 4
 /// for two and three dimensions (the same two bases in each), 0 for the `L` kinds; in the Geant4 layout 1 for `TH1F`
 /// and `TH1D`, 3 for `TH2F`, `TH2D`, `TH3F` and `TH3D`. Returns (version, end).
-pub(crate) fn outer(c: &mut Cursor, class: &str, dimension: usize, layout: Layout) -> Result<(u16, Option<usize>)> {
+pub(crate) fn outer(
+    c: &mut Cursor,
+    class: &str,
+    dimension: usize,
+    layout: Layout,
+) -> Result<(u16, Option<usize>)> {
     if layout == Layout::Geant4 {
         if !class.ends_with(['F', 'D']) {
-            return Err(Error::Unsupported(format!("{class} without a byte count (tools::wroot writes only F and D kinds)")));
+            return Err(Error::Unsupported(format!(
+                "{class} without a byte count (tools::wroot writes only F and D kinds)"
+            )));
         }
         return record(c, class, layout, if dimension == 1 { 1 } else { 3 });
     }
@@ -1843,7 +2006,9 @@ pub(crate) fn outer(c: &mut Cursor, class: &str, dimension: usize, layout: Layou
         3..=4
     };
     if !accepted.contains(&version) {
-        return Err(Error::Unsupported(format!("{class} class version {version}")));
+        return Err(Error::Unsupported(format!(
+            "{class} class version {version}"
+        )));
     }
     Ok((version, Some(end)))
 }
@@ -1857,18 +2022,35 @@ fn check_cells(c: &Cursor, th1: &Th1, dimension: usize) -> Result<()> {
             )));
         }
     }
-    let expected = th1.axes.iter().take(dimension).try_fold(1usize, |n, a| n.checked_mul(a.bins.checked_add(2)?));
+    let expected = th1
+        .axes
+        .iter()
+        .take(dimension)
+        .try_fold(1usize, |n, a| n.checked_mul(a.bins.checked_add(2)?));
     if expected != Some(th1.cells) {
-        return Err(c.error(format!("{} cells for axes of {:?} bins: not a {dimension}-dimensional histogram", th1.cells, th1.axes.iter().map(|a| a.bins).collect::<Vec<_>>())));
+        return Err(c.error(format!(
+            "{} cells for axes of {:?} bins: not a {dimension}-dimensional histogram",
+            th1.cells,
+            th1.axes.iter().map(|a| a.bins).collect::<Vec<_>>()
+        )));
     }
     if !th1.sumw2.is_empty() && th1.sumw2.len() != th1.cells {
-        return Err(c.error(format!("{} sums of squared weights for {} cells", th1.sumw2.len(), th1.cells)));
+        return Err(c.error(format!(
+            "{} sums of squared weights for {} cells",
+            th1.sumw2.len(),
+            th1.cells
+        )));
     }
     Ok(())
 }
 
 /// The `TH1` record and contents of a one-dimensional histogram of `class` (also a `TProfile`'s `TH1D` base).
-pub(crate) fn read_histogram1d(c: &mut Cursor, class: &str, content_class: &str, layout: Layout) -> Result<Histogram1D> {
+pub(crate) fn read_histogram1d(
+    c: &mut Cursor,
+    class: &str,
+    content_class: &str,
+    layout: Layout,
+) -> Result<Histogram1D> {
     let th1 = th1(c, layout)?;
     check_cells(c, &th1, 1)?;
     let contents = contents(c, content_class, th1.cells)?;
@@ -1898,7 +2080,12 @@ pub(crate) fn read_histogram1d(c: &mut Cursor, class: &str, content_class: &str,
 
 /// The `TH2` record (version 4 or 5, 3 in the Geant4 layout) and contents of a two-dimensional histogram (also a
 /// `TProfile2D`'s `TH2D` base).
-pub(crate) fn read_histogram2d(c: &mut Cursor, class: &str, content_class: &str, layout: Layout) -> Result<Histogram2D> {
+pub(crate) fn read_histogram2d(
+    c: &mut Cursor,
+    class: &str,
+    content_class: &str,
+    layout: Layout,
+) -> Result<Histogram2D> {
     let (version, end) = record(c, "TH2", layout, 3)?;
     if layout == Layout::Root && !(4..=5).contains(&version) {
         return Err(Error::Unsupported(format!("TH2 class version {version}")));
@@ -1941,9 +2128,20 @@ fn read_histogram3d(c: &mut Cursor, class: &str, layout: Layout) -> Result<Histo
     let th1 = th1(c, layout)?;
     let att3d = c.skip_versioned("TAtt3D")?;
     if att3d.version != 1 {
-        return Err(Error::Unsupported(format!("TAtt3D version {}", att3d.version)));
+        return Err(Error::Unsupported(format!(
+            "TAtt3D version {}",
+            att3d.version
+        )));
     }
-    let s = [c.f64()?, c.f64()?, c.f64()?, c.f64()?, c.f64()?, c.f64()?, c.f64()?];
+    let s = [
+        c.f64()?,
+        c.f64()?,
+        c.f64()?,
+        c.f64()?,
+        c.f64()?,
+        c.f64()?,
+        c.f64()?,
+    ];
     close(c, end, "TH3", version)?;
     check_cells(c, &th1, 3)?;
     let contents = contents(c, class, th1.cells)?;
@@ -1976,7 +2174,11 @@ fn read_histogram3d(c: &mut Cursor, class: &str, layout: Layout) -> Result<Histo
 
 /// A histogram of `class` read from the cursor's outer record on, in the layout of that record.
 pub(crate) fn read_histogram(c: &mut Cursor, class: &str) -> Result<(AnyHistogram, Layout)> {
-    let dimension = histogram_dimension(class).ok_or_else(|| c.error(format!("{class} is not a histogram (TH1, TH2 or TH3 of kind C, S, I, L, F or D)")))?;
+    let dimension = histogram_dimension(class).ok_or_else(|| {
+        c.error(format!(
+            "{class} is not a histogram (TH1, TH2 or TH3 of kind C, S, I, L, F or D)"
+        ))
+    })?;
     let layout = Layout::of(c)?;
     let (version, end) = outer(c, class, dimension, layout)?;
     let h = match dimension {
@@ -2009,7 +2211,9 @@ pub fn parse_histogram(class: &str, object: &[u8], origin: u64) -> Result<AnyHis
 pub fn parse_histogram1d(class: &str, object: &[u8], origin: u64) -> Result<Histogram1D> {
     let c = Cursor::new(object, origin);
     if !is_histogram1d(class) {
-        return Err(c.error(format!("{class} is not a one-dimensional histogram (TH1C, TH1S, TH1I, TH1L, TH1F or TH1D)")));
+        return Err(c.error(format!(
+            "{class} is not a one-dimensional histogram (TH1C, TH1S, TH1I, TH1L, TH1F or TH1D)"
+        )));
     }
     match parse_histogram(class, object, origin)? {
         AnyHistogram::One(h) => Ok(h),
@@ -2021,7 +2225,9 @@ pub fn parse_histogram1d(class: &str, object: &[u8], origin: u64) -> Result<Hist
 pub fn parse_histogram2d(class: &str, object: &[u8], origin: u64) -> Result<Histogram2D> {
     let c = Cursor::new(object, origin);
     if !is_histogram2d(class) {
-        return Err(c.error(format!("{class} is not a two-dimensional histogram (TH2C, TH2S, TH2I, TH2L, TH2F or TH2D)")));
+        return Err(c.error(format!(
+            "{class} is not a two-dimensional histogram (TH2C, TH2S, TH2I, TH2L, TH2F or TH2D)"
+        )));
     }
     match parse_histogram(class, object, origin)? {
         AnyHistogram::Two(h) => Ok(h),
@@ -2033,7 +2239,9 @@ pub fn parse_histogram2d(class: &str, object: &[u8], origin: u64) -> Result<Hist
 pub fn parse_histogram3d(class: &str, object: &[u8], origin: u64) -> Result<Histogram3D> {
     let c = Cursor::new(object, origin);
     if !is_histogram3d(class) {
-        return Err(c.error(format!("{class} is not a three-dimensional histogram (TH3C, TH3S, TH3I, TH3L, TH3F or TH3D)")));
+        return Err(c.error(format!(
+            "{class} is not a three-dimensional histogram (TH3C, TH3S, TH3I, TH3L, TH3F or TH3D)"
+        )));
     }
     match parse_histogram(class, object, origin)? {
         AnyHistogram::Three(h) => Ok(h),

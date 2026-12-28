@@ -49,7 +49,14 @@ impl Profile {
         let cells = histogram.contents.len();
         let mut histogram = histogram;
         histogram.sumw2 = vec![0.0; cells];
-        Profile { histogram, bin_entries: vec![0.0; cells], bin_sumw2: Vec::new(), error_mode: ProfileErrorMode::Mean, min: 0.0, max: 0.0 }
+        Profile {
+            histogram,
+            bin_entries: vec![0.0; cells],
+            bin_sumw2: Vec::new(),
+            error_mode: ProfileErrorMode::Mean,
+            min: 0.0,
+            max: 0.0,
+        }
     }
 
     /// An empty `TProfile` (every cell 0).
@@ -63,8 +70,21 @@ impl Profile {
     }
 
     /// An empty `TProfile3D`.
-    pub fn new_3d(name: impl Into<String>, title: impl Into<String>, x: Axis, y: Axis, z: Axis) -> Self {
-        Self::of(Histogram::new_3d(HistogramClass::TH3D, name, title, x, y, z))
+    pub fn new_3d(
+        name: impl Into<String>,
+        title: impl Into<String>,
+        x: Axis,
+        y: Axis,
+        z: Axis,
+    ) -> Self {
+        Self::of(Histogram::new_3d(
+            HistogramClass::TH3D,
+            name,
+            title,
+            x,
+            y,
+            z,
+        ))
     }
 
     /// The class name written in the key: `TProfile`, `TProfile2D`, or `TProfile3D`.
@@ -82,8 +102,18 @@ impl Profile {
     pub fn statistics(&self) -> (f64, Vec<f64>) {
         let h = &self.histogram;
         let s = h.stats.clone().unwrap_or_else(|| self.sums());
-        let (s0, s1) = (s.first().copied().unwrap_or(0.0), s.get(1).copied().unwrap_or(0.0));
-        (h.entries.unwrap_or(if s0 > 0.0 && s1 > 0.0 { s0 * s0 / s1 } else { s0.abs() }), s)
+        let (s0, s1) = (
+            s.first().copied().unwrap_or(0.0),
+            s.get(1).copied().unwrap_or(0.0),
+        );
+        (
+            h.entries.unwrap_or(if s0 > 0.0 && s1 > 0.0 {
+                s0 * s0 / s1
+            } else {
+                s0.abs()
+            }),
+            s,
+        )
     }
 
     fn sums(&self) -> Vec<f64> {
@@ -91,8 +121,21 @@ impl Profile {
         let dim = h.class.dimension();
         let [nx, ny, nz] = h.shape();
         let at = |v: &[f64], cell: usize| v.get(cell).copied().unwrap_or(0.0);
-        let center = |i: usize, bin: usize| if h.extendable(i) { 0.0 } else { h.axis(i).center(bin) };
-        let mut s = vec![0.0; match dim { 3 => 13, 2 => 9, _ => 6 }];
+        let center = |i: usize, bin: usize| {
+            if h.extendable(i) {
+                0.0
+            } else {
+                h.axis(i).center(bin)
+            }
+        };
+        let mut s = vec![
+            0.0;
+            match dim {
+                3 => 13,
+                2 => 9,
+                _ => 6,
+            }
+        ];
         if h.cells() != Some(h.contents.len()) {
             return s; // not checked yet, and without its cells: nothing is summed
         }
@@ -104,7 +147,11 @@ impl Profile {
                     for ix in 1..nx - 1 {
                         let cell = ix + nx * (iy + ny * iz);
                         let w = at(&self.bin_entries, cell);
-                        let w2 = if self.bin_sumw2.is_empty() { w } else { at(&self.bin_sumw2, cell) };
+                        let w2 = if self.bin_sumw2.is_empty() {
+                            w
+                        } else {
+                            at(&self.bin_sumw2, cell)
+                        };
                         let x = center(0, ix);
                         s[0] += w;
                         s[1] += w2;
@@ -130,7 +177,11 @@ impl Profile {
             for ix in 1..nx - 1 {
                 let cell = ix + nx * iy;
                 let w = at(&self.bin_entries, cell);
-                let w2 = if self.bin_sumw2.is_empty() { w } else { at(&self.bin_sumw2, cell) };
+                let w2 = if self.bin_sumw2.is_empty() {
+                    w
+                } else {
+                    at(&self.bin_sumw2, cell)
+                };
                 let x = center(0, ix);
                 s[0] += w;
                 s[1] += w2;
@@ -154,7 +205,10 @@ impl Profile {
     pub(crate) fn check(&self) -> Result<(), WriteError> {
         let h = &self.histogram;
         let what = format!("profile {:?}", h.name);
-        if !matches!(h.class, HistogramClass::TH1D | HistogramClass::TH2D | HistogramClass::TH3D) {
+        if !matches!(
+            h.class,
+            HistogramClass::TH1D | HistogramClass::TH2D | HistogramClass::TH3D
+        ) {
             return Err(WriteError::Invalid(format!(
                 "{what}: the base of a profile is a TH1D, TH2D, or TH3D, not a {}",
                 h.class.name()
@@ -168,17 +222,28 @@ impl Profile {
         h.check_as(self.class_name(), stat_count)?;
         let cells = h.contents.len();
         if h.sumw2.len() != cells {
-            return Err(WriteError::Invalid(format!("{what}: {} sums of weight times y squared (the base's sumw2) for {cells} cells", h.sumw2.len())));
+            return Err(WriteError::Invalid(format!(
+                "{what}: {} sums of weight times y squared (the base's sumw2) for {cells} cells",
+                h.sumw2.len()
+            )));
         }
         if self.bin_entries.len() != cells {
-            return Err(WriteError::Invalid(format!("{what}: {} bin entries for {cells} cells", self.bin_entries.len())));
+            return Err(WriteError::Invalid(format!(
+                "{what}: {} bin entries for {cells} cells",
+                self.bin_entries.len()
+            )));
         }
         if !self.bin_sumw2.is_empty() && self.bin_sumw2.len() != cells {
-            return Err(WriteError::Invalid(format!("{what}: {} sums of squared weights for {cells} cells; there are none or {cells}", self.bin_sumw2.len())));
+            return Err(WriteError::Invalid(format!(
+                "{what}: {} sums of squared weights for {cells} cells; there are none or {cells}",
+                self.bin_sumw2.len()
+            )));
         }
         let extra_bytes = (self.bin_entries.len() as u64 + self.bin_sumw2.len() as u64) * 8;
         let base_bytes = (cells as u64 * 2) * 8;
-        if base_bytes.saturating_add(extra_bytes).saturating_add(2048) > super::MAX_OBJECT_SIZE as u64 {
+        if base_bytes.saturating_add(extra_bytes).saturating_add(2048)
+            > super::MAX_OBJECT_SIZE as u64
+        {
             return Err(WriteError::Invalid(format!(
                 "{what}: its record would exceed the single-object limit ({} bytes)",
                 super::MAX_OBJECT_SIZE
@@ -206,7 +271,11 @@ impl Profile {
         b.versioned(version, |b| {
             self.histogram.write(b, &mut classes, entries, &s);
             b.array_d(&self.bin_entries);
-            b.i32(mode).f64(self.min).f64(self.max).f64(tail[0]).f64(tail[1]);
+            b.i32(mode)
+                .f64(self.min)
+                .f64(self.max)
+                .f64(tail[0])
+                .f64(tail[1]);
             b.array_d(&self.bin_sumw2);
         });
         b.0
@@ -220,8 +289,17 @@ impl From<&crate::Profile> for Profile {
     fn from(p: &crate::Profile) -> Self {
         let mut histogram = Histogram::from(&p.histogram);
         let h = &p.histogram;
-        histogram.stats = Some(vec![h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2, p.tsumwy, p.tsumwy2]);
-        Profile { histogram, bin_entries: p.bins.bin_entries.clone(), bin_sumw2: p.bins.bin_sumw2.clone(), error_mode: p.bins.error_mode, min: p.y_min, max: p.y_max }
+        histogram.stats = Some(vec![
+            h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2, p.tsumwy, p.tsumwy2,
+        ]);
+        Profile {
+            histogram,
+            bin_entries: p.bins.bin_entries.clone(),
+            bin_sumw2: p.bins.bin_sumw2.clone(),
+            error_mode: p.bins.error_mode,
+            min: p.y_min,
+            max: p.y_max,
+        }
     }
 }
 
@@ -231,8 +309,18 @@ impl From<&crate::Profile2D> for Profile {
     fn from(p: &crate::Profile2D) -> Self {
         let mut histogram = Histogram::from(&p.histogram);
         let h = &p.histogram;
-        histogram.stats = Some(vec![h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2, h.tsumwy, h.tsumwy2, h.tsumwxy, p.tsumwz, p.tsumwz2]);
-        Profile { histogram, bin_entries: p.bins.bin_entries.clone(), bin_sumw2: p.bins.bin_sumw2.clone(), error_mode: p.bins.error_mode, min: p.z_min, max: p.z_max }
+        histogram.stats = Some(vec![
+            h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2, h.tsumwy, h.tsumwy2, h.tsumwxy, p.tsumwz,
+            p.tsumwz2,
+        ]);
+        Profile {
+            histogram,
+            bin_entries: p.bins.bin_entries.clone(),
+            bin_sumw2: p.bins.bin_sumw2.clone(),
+            error_mode: p.bins.error_mode,
+            min: p.z_min,
+            max: p.z_max,
+        }
     }
 }
 
@@ -243,8 +331,8 @@ impl From<&crate::Profile3D> for Profile {
         let mut histogram = Histogram::from(&p.histogram);
         let h = &p.histogram;
         histogram.stats = Some(vec![
-            h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2, h.tsumwy, h.tsumwy2, h.tsumwxy, h.tsumwz, h.tsumwz2, h.tsumwxz,
-            h.tsumwyz, p.tsumwt, p.tsumwt2,
+            h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2, h.tsumwy, h.tsumwy2, h.tsumwxy, h.tsumwz,
+            h.tsumwz2, h.tsumwxz, h.tsumwyz, p.tsumwt, p.tsumwt2,
         ]);
         Profile {
             histogram,

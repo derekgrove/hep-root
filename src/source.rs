@@ -50,7 +50,11 @@ impl LocalFile {
         let path = path.as_ref();
         let file = File::open(path)?;
         let len = file.metadata()?.len();
-        Ok(LocalFile { file, len, path: path.display().to_string() })
+        Ok(LocalFile {
+            file,
+            len,
+            path: path.display().to_string(),
+        })
     }
 }
 
@@ -81,7 +85,10 @@ fn positioned_read(file: &File, offset: u64, buf: &mut [u8]) -> std::io::Result<
     while done < buf.len() {
         let n = file.seek_read(&mut buf[done..], offset + done as u64)?;
         if n == 0 {
-            return Err(std::io::Error::new(std::io::ErrorKind::UnexpectedEof, "short read"));
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::UnexpectedEof,
+                "short read",
+            ));
         }
         done += n;
     }
@@ -169,7 +176,11 @@ impl<S: ByteSource> Counting<S> {
 
     pub fn stats(&self) -> ReadStats {
         let ranges = if self.trace_enabled.load(Ordering::Acquire) {
-            self.trace.lock().expect("trace lock").clone().unwrap_or_default()
+            self.trace
+                .lock()
+                .expect("trace lock")
+                .clone()
+                .unwrap_or_default()
         } else {
             Vec::new()
         };
@@ -199,7 +210,10 @@ impl<S: ByteSource> ByteSource for Counting<S> {
         self.range_count.fetch_add(1, Ordering::Relaxed);
         if self.trace_enabled.load(Ordering::Acquire) {
             if let Some(ranges) = self.trace.lock().expect("trace lock").as_mut() {
-                ranges.push(ReadRange { offset, length: len });
+                ranges.push(ReadRange {
+                    offset,
+                    length: len,
+                });
             }
         }
         Ok(())
@@ -218,7 +232,10 @@ impl<S: ByteSource> ByteSource for Counting<S> {
         self.range_count.fetch_add(count, Ordering::Relaxed);
         if self.trace_enabled.load(Ordering::Acquire) {
             if let Some(trace) = self.trace.lock().expect("trace lock").as_mut() {
-                trace.extend(ranges.iter().map(|&(offset, len)| ReadRange { offset, length: len as u64 }));
+                trace.extend(ranges.iter().map(|&(offset, len)| ReadRange {
+                    offset,
+                    length: len as u64,
+                }));
             }
         }
         Ok(out)
@@ -236,13 +253,18 @@ pub fn joined(ranges: &[(u64, usize)], gap: u64) -> Vec<(u64, usize)> {
     for (at, len) in sorted {
         let end = at.saturating_add(len as u64);
         match out.last_mut() {
-            Some((first, last)) if at <= last.saturating_add(gap) && end.max(*last).saturating_sub(*first) <= MOST_JOINED => {
+            Some((first, last))
+                if at <= last.saturating_add(gap)
+                    && end.max(*last).saturating_sub(*first) <= MOST_JOINED =>
+            {
                 *last = end.max(*last);
             }
             _ => out.push((at, end)),
         }
     }
-    out.into_iter().map(|(first, last)| (first, (last - first) as usize)).collect()
+    out.into_iter()
+        .map(|(first, last)| (first, (last - first) as usize))
+        .collect()
 }
 
 /// Returns `true` if `location` is a remote storage URL (`root://`, `davs://`, `https://`, or `http://`).
@@ -293,14 +315,24 @@ impl ByteSource for MemorySource {
     }
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
-        let start = usize::try_from(offset).map_err(|_| Error::format(offset, "offset too large"))?;
-        let end = start.checked_add(buf.len()).filter(|end| *end <= self.0.len());
+        let start =
+            usize::try_from(offset).map_err(|_| Error::format(offset, "offset too large"))?;
+        let end = start
+            .checked_add(buf.len())
+            .filter(|end| *end <= self.0.len());
         match end {
             Some(end) => {
                 buf.copy_from_slice(&self.0[start..end]);
                 Ok(())
             }
-            None => Err(Error::format(offset, format!("read of {} bytes past end of {} bytes", buf.len(), self.0.len()))),
+            None => Err(Error::format(
+                offset,
+                format!(
+                    "read of {} bytes past end of {} bytes",
+                    buf.len(),
+                    self.0.len()
+                ),
+            )),
         }
     }
 
@@ -315,10 +347,16 @@ mod tests {
 
     #[test]
     fn ranges_are_joined_within_the_gap_and_never_past_the_most() {
-        assert_eq!(joined(&[(100, 10), (0, 10), (15, 5)], 10), [(0, 20), (100, 10)]);
+        assert_eq!(
+            joined(&[(100, 10), (0, 10), (15, 5)], 10),
+            [(0, 20), (100, 10)]
+        );
         assert_eq!(joined(&[(0, 10), (5, 10)], 0), [(0, 15)]);
         let half = (MOST_JOINED / 2) as usize;
-        assert_eq!(joined(&[(0, half), (half as u64, half), (2 * half as u64, 1)], 0).len(), 2);
+        assert_eq!(
+            joined(&[(0, half), (half as u64, half), (2 * half as u64, 1)], 0).len(),
+            2
+        );
         assert!(joined(&[], 8).is_empty());
     }
 
@@ -379,7 +417,16 @@ mod tests {
         assert_eq!(s2.bytes, 30);
         assert_eq!(
             s2.ranges,
-            vec![ReadRange { offset: 4, length: 2 }, ReadRange { offset: 20, length: 6 }]
+            vec![
+                ReadRange {
+                    offset: 4,
+                    length: 2
+                },
+                ReadRange {
+                    offset: 20,
+                    length: 6
+                }
+            ]
         );
 
         c.trace_ranges(false);
@@ -388,7 +435,10 @@ mod tests {
         assert_eq!(s3.requests, 6);
         assert_eq!(s3.range_count, 6);
         assert_eq!(s3.bytes, 31);
-        assert!(s3.ranges.is_empty(), "disabling tracing must clear recorded ranges");
+        assert!(
+            s3.ranges.is_empty(),
+            "disabling tracing must clear recorded ranges"
+        );
     }
 
     #[test]

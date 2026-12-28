@@ -4,8 +4,8 @@
 //! the one-, two- and three-dimensional efficiencies of `objects.root` (`efficiency_objects.txt`).
 
 use hep_root::efficiency::{
-    beta_central_interval, beta_mean, beta_mode, beta_shortest_interval, clopper_pearson, feldman_cousins, mid_p,
-    normal, parse_efficiency, wilson, MOST_FELDMAN_COUSINS,
+    beta_central_interval, beta_mean, beta_mode, beta_shortest_interval, clopper_pearson,
+    feldman_cousins, mid_p, normal, parse_efficiency, wilson, MOST_FELDMAN_COUSINS,
 };
 use hep_root::{AnyHistogram, Efficiency, EfficiencyStatistic, Error, LocalFile, RootFile};
 
@@ -20,18 +20,37 @@ const TOLERANCE: f64 = 1e-13;
 const SHORTEST_EDGES: f64 = 2e-8;
 
 fn open() -> RootFile<LocalFile> {
-    RootFile::open(LocalFile::open(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/objects.root")).unwrap()).unwrap()
+    RootFile::open(
+        LocalFile::open(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/vectors/objects.root"
+        ))
+        .unwrap(),
+    )
+    .unwrap()
 }
 
 fn statistic(option: &str) -> EfficiencyStatistic {
     use EfficiencyStatistic::*;
-    [ClopperPearson, Normal, Wilson, AgrestiCoull, FeldmanCousins, BayesianJeffrey, BayesianUniform, Bayesian, MidP][option.parse::<usize>().unwrap()]
+    [
+        ClopperPearson,
+        Normal,
+        Wilson,
+        AgrestiCoull,
+        FeldmanCousins,
+        BayesianJeffrey,
+        BayesianUniform,
+        Bayesian,
+        MidP,
+    ][option.parse::<usize>().unwrap()]
 }
 
 /// `e` with one bin: the cells of both histograms replaced by `[value]` (and `[sumw2]`).
 fn one_bin(e: &mut Efficiency, total: (f64, f64), passed: (f64, f64)) {
     for (h, (value, sumw2)) in [(&mut e.total, total), (&mut e.passed, passed)] {
-        let AnyHistogram::One(h) = h else { panic!("not one-dimensional") };
+        let AnyHistogram::One(h) = h else {
+            panic!("not one-dimensional")
+        };
         h.contents = vec![value];
         h.sumw2 = vec![sumw2];
     }
@@ -66,7 +85,10 @@ impl Differences {
     }
 
     fn check(&self, what: &str, tolerance: f64) {
-        println!("{what}: {} values, {} not identical, largest difference {:e} (relative {:e}) at {}", self.compared, self.different, self.largest, self.largest_relative, self.worst);
+        println!(
+            "{what}: {} values, {} not identical, largest difference {:e} (relative {:e}) at {}",
+            self.compared, self.different, self.largest, self.largest_relative, self.worst
+        );
         assert!(self.largest <= tolerance, "{what}: {}", self.worst);
     }
 }
@@ -74,9 +96,16 @@ impl Differences {
 #[test]
 fn intervals_on_a_grid_equal_root() {
     let template = open().efficiency_at("eff/e1").unwrap();
-    let (mut differences, mut shortest, mut lengths) = (Differences::default(), Differences::default(), Differences::default());
+    let (mut differences, mut shortest, mut lengths) = (
+        Differences::default(),
+        Differences::default(),
+        Differences::default(),
+    );
     let mut lines = 0;
-    for line in include_str!("vectors/efficiency_intervals.txt").lines().filter(|l| !l.starts_with('#')) {
+    for line in include_str!("vectors/efficiency_intervals.txt")
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+    {
         let w: Vec<&str> = line.split(' ').collect();
         let n: Vec<f64> = w[5..].iter().map(|v| v.parse().unwrap()).collect();
         let mut e = template.clone();
@@ -84,8 +113,19 @@ fn intervals_on_a_grid_equal_root() {
         e.confidence_level = w[1].parse().unwrap();
         let prior = (w[2].parse().unwrap(), w[3].parse().unwrap());
         let bits = w[4];
-        (e.is_bayesian, e.posterior_mode, e.shortest_interval, e.uses_weights, e.uses_bin_prior) =
-            (bits.contains('B'), bits.contains('M'), bits.contains('S'), bits.contains('W'), bits.contains('P'));
+        (
+            e.is_bayesian,
+            e.posterior_mode,
+            e.shortest_interval,
+            e.uses_weights,
+            e.uses_bin_prior,
+        ) = (
+            bits.contains('B'),
+            bits.contains('M'),
+            bits.contains('S'),
+            bits.contains('W'),
+            bits.contains('P'),
+        );
         if e.uses_bin_prior {
             // The bin's own prior; the global one must not be used.
             (e.beta_alpha, e.beta_beta, e.beta_bin_parameters) = (99.0, 99.0, vec![prior]);
@@ -93,9 +133,15 @@ fn intervals_on_a_grid_equal_root() {
             (e.beta_alpha, e.beta_beta, e.beta_bin_parameters) = (prior.0, prior.1, vec![]);
         }
         one_bin(&mut e, (n[0], n[2]), (n[1], n[3]));
-        let interval = e.interval(0).unwrap_or_else(|error| panic!("{line}: {error}"));
+        let interval = e
+            .interval(0)
+            .unwrap_or_else(|error| panic!("{line}: {error}"));
         differences.add(interval.efficiency, n[4], line);
-        let edges = if e.is_bayesian && e.shortest_interval { &mut shortest } else { &mut differences };
+        let edges = if e.is_bayesian && e.shortest_interval {
+            &mut shortest
+        } else {
+            &mut differences
+        };
         edges.add(interval.error_low, n[5], line);
         edges.add(interval.error_up, n[6], line);
         if e.is_bayesian && e.shortest_interval {
@@ -105,8 +151,14 @@ fn intervals_on_a_grid_equal_root() {
     }
     assert_eq!(lines, 979);
     differences.check("efficiency_intervals.txt", TOLERANCE);
-    shortest.check("efficiency_intervals.txt, shortest intervals' edges", SHORTEST_EDGES);
-    lengths.check("efficiency_intervals.txt, shortest intervals' lengths", TOLERANCE);
+    shortest.check(
+        "efficiency_intervals.txt, shortest intervals' edges",
+        SHORTEST_EDGES,
+    );
+    lengths.check(
+        "efficiency_intervals.txt, shortest intervals' lengths",
+        TOLERANCE,
+    );
 }
 
 #[test]
@@ -114,7 +166,10 @@ fn intervals_of_the_stored_efficiencies_equal_root() {
     let file = open();
     let mut differences = Differences::default();
     let mut paths = std::collections::BTreeSet::new();
-    for line in include_str!("vectors/efficiency_objects.txt").lines().filter(|l| !l.starts_with('#')) {
+    for line in include_str!("vectors/efficiency_objects.txt")
+        .lines()
+        .filter(|l| !l.starts_with('#'))
+    {
         let w: Vec<&str> = line.split(' ').collect();
         let e = file.efficiency_at(w[0]).unwrap();
         let interval = e.interval(w[1].parse().unwrap()).unwrap();
@@ -136,7 +191,8 @@ fn hand_checked_values() {
     // A uniform prior, 3 of 10: posterior Beta(4, 8), mean 1/3, mode 3/10.
     let mut e = open().efficiency_at("eff/e1").unwrap();
     one_bin(&mut e, (10.0, 0.0), (3.0, 0.0));
-    (e.statistic, e.is_bayesian, e.beta_alpha, e.beta_beta) = (EfficiencyStatistic::BayesianUniform, true, 1.0, 1.0);
+    (e.statistic, e.is_bayesian, e.beta_alpha, e.beta_beta) =
+        (EfficiencyStatistic::BayesianUniform, true, 1.0, 1.0);
     assert_eq!(e.interval(0).unwrap().efficiency, 4.0 / 12.0);
     e.posterior_mode = true;
     assert_eq!(e.interval(0).unwrap().efficiency, 0.3);
@@ -155,13 +211,21 @@ fn hand_checked_values() {
     let mut w = e.clone();
     (w.uses_weights, w.posterior_mode) = (true, false);
     one_bin(&mut w, (4.0, 0.0), (1.0, 0.0));
-    assert_eq!((w.interval(0).unwrap().efficiency, w.interval(0).unwrap().error_low), (0.25, 0.0));
+    assert_eq!(
+        (
+            w.interval(0).unwrap().efficiency,
+            w.interval(0).unwrap().error_low
+        ),
+        (0.25, 0.0)
+    );
 }
 
 #[test]
 fn bins_outside_and_too_many_events_for_feldman_cousins_are_errors() {
     let mut e = open().efficiency_at("eff/e1").unwrap();
-    assert!(matches!(e.interval(7), Err(Error::Interval(m)) if m == "TEfficiency e1: bin 7 outside its 7 cells"));
+    assert!(
+        matches!(e.interval(7), Err(Error::Interval(m)) if m == "TEfficiency e1: bin 7 outside its 7 cells")
+    );
     assert!(e.interval(6).is_ok());
     one_bin(&mut e, (1e6, 0.0), (5e5, 0.0));
     e.statistic = EfficiencyStatistic::FeldmanCousins;
@@ -179,7 +243,10 @@ fn nan_and_inf_efficiency_inputs_return_fast_and_preserve_edge_levels() {
     for bad in [f64::NAN, f64::INFINITY, f64::NEG_INFINITY] {
         // beta_shortest_interval
         let (lo, hi) = beta_shortest_interval(bad, 2.0, 2.0);
-        assert!(lo.is_nan() && hi.is_nan(), "beta_shortest_interval({bad}, 2, 2) = ({lo}, {hi})");
+        assert!(
+            lo.is_nan() && hi.is_nan(),
+            "beta_shortest_interval({bad}, 2, 2) = ({lo}, {hi})"
+        );
         let (lo, hi) = beta_shortest_interval(0.683, bad, 2.0);
         assert!(lo.is_nan() && hi.is_nan());
         let (lo, hi) = beta_shortest_interval(0.683, 2.0, bad);
@@ -203,11 +270,20 @@ fn nan_and_inf_efficiency_inputs_return_fast_and_preserve_edge_levels() {
 
         // mid_p must return (NaN, NaN) — NEVER (0.0, 0.0)!
         let (lo, hi) = mid_p(bad, 5.0, 0.683);
-        assert!(lo.is_nan() && hi.is_nan(), "mid_p({bad}, 5, 0.683) = ({lo}, {hi})");
+        assert!(
+            lo.is_nan() && hi.is_nan(),
+            "mid_p({bad}, 5, 0.683) = ({lo}, {hi})"
+        );
         let (lo, hi) = mid_p(10.0, bad, 0.683);
-        assert!(lo.is_nan() && hi.is_nan(), "mid_p(10, {bad}, 0.683) = ({lo}, {hi})");
+        assert!(
+            lo.is_nan() && hi.is_nan(),
+            "mid_p(10, {bad}, 0.683) = ({lo}, {hi})"
+        );
         let (lo, hi) = mid_p(10.0, 5.0, bad);
-        assert!(lo.is_nan() && hi.is_nan(), "mid_p(10, 5, {bad}) = ({lo}, {hi})");
+        assert!(
+            lo.is_nan() && hi.is_nan(),
+            "mid_p(10, 5, {bad}) = ({lo}, {hi})"
+        );
 
         // feldman_cousins must reject non-finite total/passed/level immediately even for large total
         assert!(feldman_cousins(bad, 5.0, 0.683).is_err());
@@ -221,7 +297,10 @@ fn nan_and_inf_efficiency_inputs_return_fast_and_preserve_edge_levels() {
         assert!(beta_mode(2.0, bad).is_nan());
     }
     let elapsed = start.elapsed();
-    assert!(elapsed < std::time::Duration::from_millis(10), "NaN/Inf efficiency calls took {elapsed:?}");
+    assert!(
+        elapsed < std::time::Duration::from_millis(10),
+        "NaN/Inf efficiency calls took {elapsed:?}"
+    );
 
     // Valid edge confidence levels 0.0 and 1.0 stay intact
     assert_eq!(clopper_pearson(10.0, 5.0, 1.0), (0.0, 1.0));
@@ -241,13 +320,22 @@ fn nan_and_inf_efficiency_inputs_return_fast_and_preserve_edge_levels() {
 fn feldman_cousins_large_n_avoids_likelihood_ratio_overflow() {
     // ROOT 6.38.04 reference at n=2000, x=1000, level=0.683: [0.488748, 0.511252]
     let (lo, hi) = feldman_cousins(2000.0, 1000.0, 0.683).unwrap();
-    assert!((lo - 0.488748).abs() < 1e-4 && (hi - 0.511252).abs() < 1e-4, "n=2000: [{lo}, {hi}]");
+    assert!(
+        (lo - 0.488748).abs() < 1e-4 && (hi - 0.511252).abs() < 1e-4,
+        "n=2000: [{lo}, {hi}]"
+    );
     // n=50_000, x=25_000, level=0.683: without log-space, (rho/rho_hat)^x overflows to +INF while
     // ((1-rho)/(1-rho_hat))^(n-x) is subnormal > 0, giving (+INF)*subnormal = +INF and corrupting the interval.
     // Analytic 1-sigma half-width for p=0.5, n=50000 is ~1.0006 * 0.5 / sqrt(50000) ≈ 0.002237.
     let (lo50, hi50) = feldman_cousins(50_000.0, 25_000.0, 0.683).unwrap();
-    assert!((lo50 - 0.49776).abs() < 1e-4 && (hi50 - 0.50224).abs() < 1e-4, "n=50000: [{lo50}, {hi50}]");
-    assert!((lo50 + hi50 - 1.0).abs() < 1e-6, "symmetric at x=n/2: [{lo50}, {hi50}]");
+    assert!(
+        (lo50 - 0.49776).abs() < 1e-4 && (hi50 - 0.50224).abs() < 1e-4,
+        "n=50000: [{lo50}, {hi50}]"
+    );
+    assert!(
+        (lo50 + hi50 - 1.0).abs() < 1e-6,
+        "symmetric at x=n/2: [{lo50}, {hi50}]"
+    );
 }
 
 #[test]
@@ -262,9 +350,13 @@ fn efficiency_pairs_handles_kbytecountvmask_memberwise_header() {
 
     // Locate the member-wise fBeta_bin_params header: 0x400a (10 | STREAMED_MEMBER_WISE) followed by 0x0000 0x00d7bed2.
     let needle = [0x40u8, 0x0a, 0x00, 0x00, 0x00, 0xd7, 0xbe, 0xd2];
-    let at = raw.windows(needle.len()).position(|w| w == needle).expect("find fBeta_bin_params header");
+    let at = raw
+        .windows(needle.len())
+        .position(|w| w == needle)
+        .expect("find fBeta_bin_params header");
     let vec_bcnt_pos = at - 4;
-    let old_vec_bcnt = u32::from_be_bytes(raw[vec_bcnt_pos..vec_bcnt_pos + 4].try_into().unwrap()) & !0x4000_0000;
+    let old_vec_bcnt =
+        u32::from_be_bytes(raw[vec_bcnt_pos..vec_bcnt_pos + 4].try_into().unwrap()) & !0x4000_0000;
     let old_outer_bcnt = u32::from_be_bytes(raw[0..4].try_into().unwrap()) & !0x4000_0000;
     let inner_payload_len = old_vec_bcnt - 2; // bytes after 0x400a (pair_ver + checksum + count + data)
 
@@ -275,7 +367,8 @@ fn efficiency_pairs_handles_kbytecountvmask_memberwise_header() {
     patched.extend_from_slice(&raw[..at + 2]);
     patched.extend_from_slice(&(0x4000_0000u32 | inner_payload_len).to_be_bytes());
     patched.extend_from_slice(&raw[at + 2..]);
-    patched[vec_bcnt_pos..vec_bcnt_pos + 4].copy_from_slice(&(0x4000_0000u32 | (old_vec_bcnt + 4)).to_be_bytes());
+    patched[vec_bcnt_pos..vec_bcnt_pos + 4]
+        .copy_from_slice(&(0x4000_0000u32 | (old_vec_bcnt + 4)).to_be_bytes());
     patched[0..4].copy_from_slice(&(0x4000_0000u32 | (old_outer_bcnt + 4)).to_be_bytes());
 
     let parsed = parse_efficiency("TEfficiency", &patched, origin - 4).unwrap();
@@ -283,7 +376,8 @@ fn efficiency_pairs_handles_kbytecountvmask_memberwise_header() {
 
     // Hostile kByteCountVMask claiming an inner byte count past the outer fBeta_bin_params end must fail.
     let mut bad_inner = patched.clone();
-    bad_inner[at + 2..at + 6].copy_from_slice(&(0x4000_0000u32 | (inner_payload_len + 100)).to_be_bytes());
+    bad_inner[at + 2..at + 6]
+        .copy_from_slice(&(0x4000_0000u32 | (inner_payload_len + 100)).to_be_bytes());
     assert!(parse_efficiency("TEfficiency", &bad_inner, origin - 4).is_err());
 
     // Case 2: 4-byte byte count before version 1 (no checksum)
@@ -292,7 +386,7 @@ fn efficiency_pairs_handles_kbytecountvmask_memberwise_header() {
     patched_v1.extend_from_slice(&(0x4000_0000u32 | (inner_payload_len - 4)).to_be_bytes());
     patched_v1.extend_from_slice(&1u16.to_be_bytes());
     patched_v1.extend_from_slice(&raw[at + 8..]); // skip old 0000 + 4B checksum
-    // Total length unchanged (removed 6B, added 6B)
+                                                  // Total length unchanged (removed 6B, added 6B)
     let parsed_v1 = parse_efficiency("TEfficiency", &patched_v1, origin).unwrap();
     assert_eq!(parsed_v1.beta_bin_parameters, orig.beta_bin_parameters);
 }

@@ -45,11 +45,17 @@ impl Compression {
         match self {
             Compression::None => Ok(0),
             Compression::Zlib(level @ 1..=9) => Ok(100 + level as i32),
-            Compression::Zlib(level) => Err(WriteError::Invalid(format!("zlib level {level}; it is 1 to 9"))),
+            Compression::Zlib(level) => Err(WriteError::Invalid(format!(
+                "zlib level {level}; it is 1 to 9"
+            ))),
             Compression::Lz4(level @ 1..=9) => Ok(400 + level as i32),
-            Compression::Lz4(level) => Err(WriteError::Invalid(format!("lz4 level {level}; it is 1 to 9"))),
+            Compression::Lz4(level) => Err(WriteError::Invalid(format!(
+                "lz4 level {level}; it is 1 to 9"
+            ))),
             Compression::Zstd(level @ 1..=22) => Ok(500 + level as i32),
-            Compression::Zstd(level) => Err(WriteError::Invalid(format!("zstd level {level}; it is 1 to 22"))),
+            Compression::Zstd(level) => Err(WriteError::Invalid(format!(
+                "zstd level {level}; it is 1 to 22"
+            ))),
         }
     }
 
@@ -83,7 +89,8 @@ pub(crate) fn pack<'a>(data: &'a [u8], compression: Compression, min_size: usize
         let (magic, payload) = match compression {
             Compression::None => return data.into(),
             Compression::Zlib(level) => {
-                let mut z = flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(level));
+                let mut z =
+                    flate2::write::ZlibEncoder::new(Vec::new(), flate2::Compression::new(level));
                 z.write_all(block).expect("writing to memory");
                 (b"ZL\x08", z.finish().expect("writing to memory"))
             }
@@ -96,7 +103,10 @@ pub(crate) fn pack<'a>(data: &'a [u8], compression: Compression, min_size: usize
                 (b"L4\x01", payload)
             }
             Compression::Zstd(_) => {
-                let compressed = ruzstd::encoding::compress_to_vec(block, ruzstd::encoding::CompressionLevel::Fastest);
+                let compressed = ruzstd::encoding::compress_to_vec(
+                    block,
+                    ruzstd::encoding::CompressionLevel::Fastest,
+                );
                 (b"ZS\x01", compressed)
             }
         };
@@ -128,9 +138,18 @@ mod tests {
     #[test]
     fn all_codecs_roundtrip_through_root_decompressor() {
         let data: Vec<u8> = (0..10_000u32).map(|i| ((i / 7) % 31) as u8).collect();
-        for codec in [Compression::Zlib(1), Compression::Zlib(6), Compression::Lz4(4), Compression::Zstd(1), Compression::Zstd(5)] {
+        for codec in [
+            Compression::Zlib(1),
+            Compression::Zlib(6),
+            Compression::Lz4(4),
+            Compression::Zstd(1),
+            Compression::Zstd(5),
+        ] {
             let packed = pack(&data, codec, COMPRESS_ABOVE);
-            assert!(packed.len() < data.len(), "{codec:?} did not shrink compressible input");
+            assert!(
+                packed.len() < data.len(),
+                "{codec:?} did not shrink compressible input"
+            );
             let unpacked = decompress(&packed, data.len()).unwrap();
             assert_eq!(unpacked, data, "{codec:?} round-trip mismatch");
         }

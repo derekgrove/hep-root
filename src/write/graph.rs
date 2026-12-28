@@ -66,19 +66,64 @@ pub struct Graph {
 }
 
 impl Graph {
-    fn with(class: GraphClass, name: String, title: String, x: Vec<f64>, y: Vec<f64>, errors: [Vec<f64>; 4]) -> Self {
+    fn with(
+        class: GraphClass,
+        name: String,
+        title: String,
+        x: Vec<f64>,
+        y: Vec<f64>,
+        errors: [Vec<f64>; 4],
+    ) -> Self {
         let [ex_low, ex_high, ey_low, ey_high] = errors;
-        Graph { class, name, title, x, y, ex_low, ex_high, ey_low, ey_high, minimum: -1111.0, maximum: -1111.0 }
+        Graph {
+            class,
+            name,
+            title,
+            x,
+            y,
+            ex_low,
+            ex_high,
+            ey_low,
+            ey_high,
+            minimum: -1111.0,
+            maximum: -1111.0,
+        }
     }
 
     /// A `TGraph` of these points.
-    pub fn new(name: impl Into<String>, title: impl Into<String>, x: Vec<f64>, y: Vec<f64>) -> Self {
-        Self::with(GraphClass::TGraph, name.into(), title.into(), x, y, Default::default())
+    pub fn new(
+        name: impl Into<String>,
+        title: impl Into<String>,
+        x: Vec<f64>,
+        y: Vec<f64>,
+    ) -> Self {
+        Self::with(
+            GraphClass::TGraph,
+            name.into(),
+            title.into(),
+            x,
+            y,
+            Default::default(),
+        )
     }
 
     /// A `TGraphErrors` of these points and their errors in x and y.
-    pub fn with_errors(name: impl Into<String>, title: impl Into<String>, x: Vec<f64>, y: Vec<f64>, ex: Vec<f64>, ey: Vec<f64>) -> Self {
-        Self::with(GraphClass::TGraphErrors, name.into(), title.into(), x, y, [ex.clone(), ex, ey.clone(), ey])
+    pub fn with_errors(
+        name: impl Into<String>,
+        title: impl Into<String>,
+        x: Vec<f64>,
+        y: Vec<f64>,
+        ex: Vec<f64>,
+        ey: Vec<f64>,
+    ) -> Self {
+        Self::with(
+            GraphClass::TGraphErrors,
+            name.into(),
+            title.into(),
+            x,
+            y,
+            [ex.clone(), ex, ey.clone(), ey],
+        )
     }
 
     /// A `TGraphAsymmErrors` of these points and their low and high errors in x and y.
@@ -93,7 +138,14 @@ impl Graph {
         ey_low: Vec<f64>,
         ey_high: Vec<f64>,
     ) -> Self {
-        Self::with(GraphClass::TGraphAsymmErrors, name.into(), title.into(), x, y, [ex_low, ex_high, ey_low, ey_high])
+        Self::with(
+            GraphClass::TGraphAsymmErrors,
+            name.into(),
+            title.into(),
+            x,
+            y,
+            [ex_low, ex_high, ey_low, ey_high],
+        )
     }
 
     pub(crate) fn check(&self) -> Result<(), WriteError> {
@@ -102,28 +154,53 @@ impl Graph {
         check_key(self.class.name(), &self.name, &self.title)?;
         let n = self.x.len();
         if self.y.len() != n {
-            return Err(WriteError::Invalid(format!("{what}: {n} x values and {} y values", self.y.len())));
+            return Err(WriteError::Invalid(format!(
+                "{what}: {n} x values and {} y values",
+                self.y.len()
+            )));
         }
         if n > i32::MAX as usize {
-            return Err(WriteError::Invalid(format!("{what}: {n} points do not fit a TGraph")));
+            return Err(WriteError::Invalid(format!(
+                "{what}: {n} points do not fit a TGraph"
+            )));
         }
-        let errors = [("ex_low", &self.ex_low), ("ex_high", &self.ex_high), ("ey_low", &self.ey_low), ("ey_high", &self.ey_high)];
+        let errors = [
+            ("ex_low", &self.ex_low),
+            ("ex_high", &self.ex_high),
+            ("ey_low", &self.ey_low),
+            ("ey_high", &self.ey_high),
+        ];
         for (field, e) in errors {
-            let expected = if self.class == GraphClass::TGraph { 0 } else { n };
+            let expected = if self.class == GraphClass::TGraph {
+                0
+            } else {
+                n
+            };
             if e.len() != expected {
-                return Err(WriteError::Invalid(format!("{what}: {} values in {field}; a {} with {n} points has {expected}", e.len(), self.class.name())));
+                return Err(WriteError::Invalid(format!(
+                    "{what}: {} values in {field}; a {} with {n} points has {expected}",
+                    e.len(),
+                    self.class.name()
+                )));
             }
         }
         if self.class == GraphClass::TGraphErrors {
             // NaN errors are compared by their bits, so a NaN is written as given
-            let same = |a: &[f64], b: &[f64]| a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits());
+            let same =
+                |a: &[f64], b: &[f64]| a.iter().zip(b).all(|(a, b)| a.to_bits() == b.to_bits());
             if !same(&self.ex_low, &self.ex_high) || !same(&self.ey_low, &self.ey_high) {
                 return Err(WriteError::Invalid(format!(
                     "{what}: a TGraphErrors has one error per point in x and one in y, but ex_low and ex_high (or ey_low and ey_high) differ; write a TGraphAsymmErrors"
                 )));
             }
         }
-        let arrays = if self.class == GraphClass::TGraphAsymmErrors { 6 } else if self.class == GraphClass::TGraphErrors { 4 } else { 2 };
+        let arrays = if self.class == GraphClass::TGraphAsymmErrors {
+            6
+        } else if self.class == GraphClass::TGraphErrors {
+            4
+        } else {
+            2
+        };
         let size = n as u64 * 8 * arrays + (self.name.len() + self.title.len()) as u64 + 1024;
         if size > MAX_OBJECT_SIZE as u64 {
             return Err(WriteError::Invalid(format!("{what}: its record would take about {size} bytes; an object holds at most {MAX_OBJECT_SIZE}")));
@@ -211,8 +288,24 @@ impl From<&crate::graph::Graph> for Graph {
             "TGraphAsymmErrors" => GraphClass::TGraphAsymmErrors,
             _ => GraphClass::TGraph,
         };
-        let errors = if class == GraphClass::TGraph { Default::default() } else { [g.ex_low.clone(), g.ex_high.clone(), g.ey_low.clone(), g.ey_high.clone()] };
-        let mut w = Graph::with(class, g.name.clone(), g.title.clone(), g.x.clone(), g.y.clone(), errors);
+        let errors = if class == GraphClass::TGraph {
+            Default::default()
+        } else {
+            [
+                g.ex_low.clone(),
+                g.ex_high.clone(),
+                g.ey_low.clone(),
+                g.ey_high.clone(),
+            ]
+        };
+        let mut w = Graph::with(
+            class,
+            g.name.clone(),
+            g.title.clone(),
+            g.x.clone(),
+            g.y.clone(),
+            errors,
+        );
         w.minimum = g.minimum;
         w.maximum = g.maximum;
         w

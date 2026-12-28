@@ -8,9 +8,14 @@
 use std::collections::HashMap;
 
 use hep_root::bulk::{NestedValues, Values};
-use hep_root::columns::{inventory, layout, nested_vector_info, nested_vector_values, Kind, Layout, Shape, MAX_VECTOR_DEPTH};
+use hep_root::columns::{
+    inventory, layout, nested_vector_info, nested_vector_values, Kind, Layout, Shape,
+    MAX_VECTOR_DEPTH,
+};
 use hep_root::cursor::{BYTE_COUNT_MASK, CLASS_MASK, MAP_OFFSET, NEW_CLASS_TAG};
-use hep_root::strings::{is_string, is_string_vector, value as string_value, vector_values as string_vector_values};
+use hep_root::strings::{
+    is_string, is_string_vector, value as string_value, vector_values as string_vector_values,
+};
 use hep_root::tree::{entries_from_start, parse_tree, Branch, Leaf};
 use hep_root::{Error, LocalFile, RootFile};
 
@@ -29,7 +34,11 @@ fn expected_vvf(e: usize) -> Vec<Vec<f32>> {
         1 => vec![vec![1.5, -2.25], vec![], vec![3.0]],
         2 => vec![vec![0.0]],
         _ => (0..e % 3)
-            .map(|i| (0..(e + i) % 4).map(|j| e as f32 + 0.25 * i as f32 - 0.5 * j as f32).collect())
+            .map(|i| {
+                (0..(e + i) % 4)
+                    .map(|j| e as f32 + 0.25 * i as f32 - 0.5 * j as f32)
+                    .collect()
+            })
             .collect(),
     }
 }
@@ -40,7 +49,11 @@ fn expected_vvi(e: usize) -> Vec<Vec<i32>> {
         1 => vec![vec![10, 20], vec![-5]],
         2 => vec![],
         _ => (0..e % 3)
-            .map(|i| (0..(e + i) % 4).map(|j| (e * 100 + i * 10 + j) as i32 - 50).collect())
+            .map(|i| {
+                (0..(e + i) % 4)
+                    .map(|j| (e * 100 + i * 10 + j) as i32 - 50)
+                    .collect()
+            })
             .collect(),
     }
 }
@@ -51,7 +64,11 @@ fn expected_vvb(e: usize) -> Vec<Vec<bool>> {
         1 => vec![vec![], vec![false, true, true]],
         2 => vec![],
         _ => (0..e % 3)
-            .map(|i| (0..(e + i) % 4).map(|j| (e + i + j).is_multiple_of(2)).collect())
+            .map(|i| {
+                (0..(e + i) % 4)
+                    .map(|j| (e + i + j).is_multiple_of(2))
+                    .collect()
+            })
             .collect(),
     }
 }
@@ -64,7 +81,11 @@ fn expected_vvvi(e: usize) -> Vec<Vec<Vec<i32>>> {
         _ => (0..e % 3)
             .map(|i| {
                 (0..(e + i) % 4)
-                    .map(|j| (0..j % 3).map(|k| (e * 10 + i * 3 + j + k) as i32).collect())
+                    .map(|j| {
+                        (0..j % 3)
+                            .map(|k| (e * 10 + i * 3 + j + k) as i32)
+                            .collect()
+                    })
                     .collect()
             })
             .collect(),
@@ -86,7 +107,15 @@ fn reconstruct_3d<T: Clone>(nested: &NestedValues, flat: &[T]) -> Vec<Vec<Vec<Ve
     let r1 = nested.level_ranges(1).unwrap();
     let r2 = nested.level_ranges(2).unwrap();
     r0.into_iter()
-        .map(|o0| o0.map(|i1| r1[i1].clone().map(|i2| flat[r2[i2].clone()].to_vec()).collect()).collect())
+        .map(|o0| {
+            o0.map(|i1| {
+                r1[i1]
+                    .clone()
+                    .map(|i2| flat[r2[i2].clone()].to_vec())
+                    .collect()
+            })
+            .collect()
+        })
         .collect()
 }
 
@@ -109,9 +138,19 @@ fn nested_numeric_vectors_depth_2_and_3_across_baskets() {
         let b = tree.branch(name).unwrap();
         assert_eq!(nested_vector_info(b), Some((kind, depth)), "{name}");
         assert_eq!(layout(b), Layout::NestedVector { depth }, "{name}");
-        assert_eq!(shape_of(name), Shape::NestedVector { kind, depth }, "{name}");
-        assert!(Kind::of(b).is_err(), "Kind::of must refuse nested vector {name}");
-        assert!(file.read_range(b, 0, 1).is_err(), "read_range must refuse nested vector {name}");
+        assert_eq!(
+            shape_of(name),
+            Shape::NestedVector { kind, depth },
+            "{name}"
+        );
+        assert!(
+            Kind::of(b).is_err(),
+            "Kind::of must refuse nested vector {name}"
+        );
+        assert!(
+            file.read_range(b, 0, 1).is_err(),
+            "read_range must refuse nested vector {name}"
+        );
         assert!(b.write_basket >= 2, "{name} should span multiple baskets");
     }
 
@@ -129,42 +168,71 @@ fn nested_numeric_vectors_depth_2_and_3_across_baskets() {
         assert!(nv_f.level_ranges(2).is_none());
         let flat_f = nv_f.to_f32_vec().unwrap();
         assert_eq!(nv_f.values().to_f32_vec().unwrap(), flat_f);
-        assert_eq!(nv_f.to_f64_lossy(), flat_f.iter().map(|&v| v as f64).collect::<Vec<_>>());
+        assert_eq!(
+            nv_f.to_f64_lossy(),
+            flat_f.iter().map(|&v| v as f64).collect::<Vec<_>>()
+        );
         assert!(nv_f.to_i32_vec().is_err());
         let want_f: Vec<_> = (first as usize..last as usize).map(expected_vvf).collect();
-        assert_eq!(reconstruct_2d(&nv_f, &flat_f), want_f, "vvf {first}..{last}");
+        assert_eq!(
+            reconstruct_2d(&nv_f, &flat_f),
+            want_f,
+            "vvf {first}..{last}"
+        );
 
         let nv_i = file.read_nested_range(b_vvi, first, last).unwrap();
         let flat_i = nv_i.to_i32_vec().unwrap();
         let want_i: Vec<_> = (first as usize..last as usize).map(expected_vvi).collect();
-        assert_eq!(reconstruct_2d(&nv_i, &flat_i), want_i, "vvi {first}..{last}");
+        assert_eq!(
+            reconstruct_2d(&nv_i, &flat_i),
+            want_i,
+            "vvi {first}..{last}"
+        );
 
         let nv_b = file.read_nested_range(b_vvb, first, last).unwrap();
         let flat_b = nv_b.to_bool_vec().unwrap();
         let want_b: Vec<_> = (first as usize..last as usize).map(expected_vvb).collect();
-        assert_eq!(reconstruct_2d(&nv_b, &flat_b), want_b, "vvb {first}..{last}");
+        assert_eq!(
+            reconstruct_2d(&nv_b, &flat_b),
+            want_b,
+            "vvb {first}..{last}"
+        );
 
         let nv_3 = file.read_nested_range(b_vvvi, first, last).unwrap();
         assert_eq!(nv_3.depth(), 3);
         let flat_3 = nv_3.to_i32_vec().unwrap();
         let want_3: Vec<_> = (first as usize..last as usize).map(expected_vvvi).collect();
-        assert_eq!(reconstruct_3d(&nv_3, &flat_3), want_3, "vvvi {first}..{last}");
+        assert_eq!(
+            reconstruct_3d(&nv_3, &flat_3),
+            want_3,
+            "vvvi {first}..{last}"
+        );
     }
 
     // Single-entry read_nested_values agrees with every entry
     for e in 0..10 {
         let nv = file.read_nested_values(b_vvf, e as i64).unwrap();
         assert_eq!(nv.entries(), 1);
-        assert_eq!(reconstruct_2d(&nv, &nv.to_f32_vec().unwrap()), vec![expected_vvf(e)]);
+        assert_eq!(
+            reconstruct_2d(&nv, &nv.to_f32_vec().unwrap()),
+            vec![expected_vvf(e)]
+        );
 
         let nv3 = file.read_nested_values(b_vvvi, e as i64).unwrap();
         assert_eq!(nv3.entries(), 1);
-        assert_eq!(reconstruct_3d(&nv3, &nv3.to_i32_vec().unwrap()), vec![expected_vvvi(e)]);
+        assert_eq!(
+            reconstruct_3d(&nv3, &nv3.to_i32_vec().unwrap()),
+            vec![expected_vvvi(e)]
+        );
     }
 
     // Non-nested branches refused by read_nested_values / read_nested_range
-    assert!(file.read_nested_values(tree.branch("idx").unwrap(), 0).is_err());
-    assert!(file.read_nested_range(tree.branch("vs_std").unwrap(), 0, 1).is_err());
+    assert!(file
+        .read_nested_values(tree.branch("idx").unwrap(), 0)
+        .is_err());
+    assert!(file
+        .read_nested_range(tree.branch("vs_std").unwrap(), 0, 1)
+        .is_err());
     assert!(file.read_nested_range(b_vvf, 0, 11).is_err());
     assert!(file.read_nested_range(b_vvf, 5, 4).is_err());
 
@@ -172,11 +240,16 @@ fn nested_numeric_vectors_depth_2_and_3_across_baskets() {
     let before = file.stats().requests;
     let _ = file.read_nested_range(b_vvf, 0, 10).unwrap();
     let requests = file.stats().requests - before;
-    assert!(requests < b_vvf.write_basket as u64, "expected coalesced reads for 10 baskets, did {requests}");
+    assert!(
+        requests < b_vvf.write_basket as u64,
+        "expected coalesced reads for 10 baskets, did {requests}"
+    );
 }
 
 fn wrap_stl_entry(version: u16, body: &[u8]) -> Vec<u8> {
-    let mut out = (BYTE_COUNT_MASK | (body.len() as u32 + 2)).to_be_bytes().to_vec();
+    let mut out = (BYTE_COUNT_MASK | (body.len() as u32 + 2))
+        .to_be_bytes()
+        .to_vec();
     out.extend_from_slice(&version.to_be_bytes());
     out.extend_from_slice(body);
     out
@@ -194,17 +267,130 @@ fn nested_vector_all_eleven_kinds_deep_nesting_and_hostile_inputs() {
         wrap_stl_entry(10, &body)
     };
 
-    assert_eq!(nested_vector_values(Kind::Bool, 2, &encode_2d(&[1, 0], 2)).unwrap().to_bool_vec().unwrap(), vec![true, false]);
-    assert_eq!(nested_vector_values(Kind::I8, 2, &encode_2d(&[0xff, 7], 2)).unwrap().to_i8_vec().unwrap(), vec![-1, 7]);
-    assert_eq!(nested_vector_values(Kind::U8, 2, &encode_2d(&[200, 5], 2)).unwrap().to_u8_vec().unwrap(), vec![200, 5]);
-    assert_eq!(nested_vector_values(Kind::I16, 2, &encode_2d(&[(-300i16).to_be_bytes(), 12i16.to_be_bytes()].concat(), 2)).unwrap().to_i16_vec().unwrap(), vec![-300, 12]);
-    assert_eq!(nested_vector_values(Kind::U16, 2, &encode_2d(&[60000u16.to_be_bytes(), 1u16.to_be_bytes()].concat(), 2)).unwrap().to_u16_vec().unwrap(), vec![60000, 1]);
-    assert_eq!(nested_vector_values(Kind::I32, 2, &encode_2d(&[(-70000i32).to_be_bytes(), 9i32.to_be_bytes()].concat(), 2)).unwrap().to_i32_vec().unwrap(), vec![-70000, 9]);
-    assert_eq!(nested_vector_values(Kind::U32, 2, &encode_2d(&[3_000_000_001u32.to_be_bytes(), 4u32.to_be_bytes()].concat(), 2)).unwrap().to_u32_vec().unwrap(), vec![3_000_000_001, 4]);
-    assert_eq!(nested_vector_values(Kind::I64, 2, &encode_2d(&[(-9_000_000_001i64).to_be_bytes(), 2i64.to_be_bytes()].concat(), 2)).unwrap().to_i64_vec().unwrap(), vec![-9_000_000_001, 2]);
-    assert_eq!(nested_vector_values(Kind::U64, 2, &encode_2d(&[10_000_000_001u64.to_be_bytes(), 0u64.to_be_bytes()].concat(), 2)).unwrap().to_u64_vec().unwrap(), vec![10_000_000_001, 0]);
-    assert_eq!(nested_vector_values(Kind::F32, 2, &encode_2d(&[1.25f32.to_be_bytes(), (-0.5f32).to_be_bytes()].concat(), 2)).unwrap().to_f32_vec().unwrap(), vec![1.25, -0.5]);
-    assert_eq!(nested_vector_values(Kind::F64, 2, &encode_2d(&[3.5f64.to_be_bytes(), (-1.75f64).to_be_bytes()].concat(), 2)).unwrap().to_f64_vec().unwrap(), vec![3.5, -1.75]);
+    assert_eq!(
+        nested_vector_values(Kind::Bool, 2, &encode_2d(&[1, 0], 2))
+            .unwrap()
+            .to_bool_vec()
+            .unwrap(),
+        vec![true, false]
+    );
+    assert_eq!(
+        nested_vector_values(Kind::I8, 2, &encode_2d(&[0xff, 7], 2))
+            .unwrap()
+            .to_i8_vec()
+            .unwrap(),
+        vec![-1, 7]
+    );
+    assert_eq!(
+        nested_vector_values(Kind::U8, 2, &encode_2d(&[200, 5], 2))
+            .unwrap()
+            .to_u8_vec()
+            .unwrap(),
+        vec![200, 5]
+    );
+    assert_eq!(
+        nested_vector_values(
+            Kind::I16,
+            2,
+            &encode_2d(&[(-300i16).to_be_bytes(), 12i16.to_be_bytes()].concat(), 2)
+        )
+        .unwrap()
+        .to_i16_vec()
+        .unwrap(),
+        vec![-300, 12]
+    );
+    assert_eq!(
+        nested_vector_values(
+            Kind::U16,
+            2,
+            &encode_2d(&[60000u16.to_be_bytes(), 1u16.to_be_bytes()].concat(), 2)
+        )
+        .unwrap()
+        .to_u16_vec()
+        .unwrap(),
+        vec![60000, 1]
+    );
+    assert_eq!(
+        nested_vector_values(
+            Kind::I32,
+            2,
+            &encode_2d(&[(-70000i32).to_be_bytes(), 9i32.to_be_bytes()].concat(), 2)
+        )
+        .unwrap()
+        .to_i32_vec()
+        .unwrap(),
+        vec![-70000, 9]
+    );
+    assert_eq!(
+        nested_vector_values(
+            Kind::U32,
+            2,
+            &encode_2d(
+                &[3_000_000_001u32.to_be_bytes(), 4u32.to_be_bytes()].concat(),
+                2
+            )
+        )
+        .unwrap()
+        .to_u32_vec()
+        .unwrap(),
+        vec![3_000_000_001, 4]
+    );
+    assert_eq!(
+        nested_vector_values(
+            Kind::I64,
+            2,
+            &encode_2d(
+                &[(-9_000_000_001i64).to_be_bytes(), 2i64.to_be_bytes()].concat(),
+                2
+            )
+        )
+        .unwrap()
+        .to_i64_vec()
+        .unwrap(),
+        vec![-9_000_000_001, 2]
+    );
+    assert_eq!(
+        nested_vector_values(
+            Kind::U64,
+            2,
+            &encode_2d(
+                &[10_000_000_001u64.to_be_bytes(), 0u64.to_be_bytes()].concat(),
+                2
+            )
+        )
+        .unwrap()
+        .to_u64_vec()
+        .unwrap(),
+        vec![10_000_000_001, 0]
+    );
+    assert_eq!(
+        nested_vector_values(
+            Kind::F32,
+            2,
+            &encode_2d(
+                &[1.25f32.to_be_bytes(), (-0.5f32).to_be_bytes()].concat(),
+                2
+            )
+        )
+        .unwrap()
+        .to_f32_vec()
+        .unwrap(),
+        vec![1.25, -0.5]
+    );
+    assert_eq!(
+        nested_vector_values(
+            Kind::F64,
+            2,
+            &encode_2d(
+                &[3.5f64.to_be_bytes(), (-1.75f64).to_be_bytes()].concat(),
+                2
+            )
+        )
+        .unwrap()
+        .to_f64_vec()
+        .unwrap(),
+        vec![3.5, -1.75]
+    );
 
     // Depth 4 test: [[[[99]]]]
     let mut d4_body = Vec::new();
@@ -214,7 +400,10 @@ fn nested_vector_all_eleven_kinds_deep_nesting_and_hostile_inputs() {
     d4_body.extend_from_slice(&99i32.to_be_bytes());
     let nv4 = nested_vector_values(Kind::I32, 4, &wrap_stl_entry(10, &d4_body)).unwrap();
     assert_eq!(nv4.depth(), 4);
-    assert_eq!(nv4.offsets, vec![vec![0, 1], vec![0, 1], vec![0, 1], vec![0, 1]]);
+    assert_eq!(
+        nv4.offsets,
+        vec![vec![0, 1], vec![0, 1], vec![0, 1], vec![0, 1]]
+    );
     assert_eq!(nv4.to_i32_vec().unwrap(), vec![99]);
     assert_eq!(nv4.level_counts(0), Some(vec![1]));
 
@@ -241,21 +430,55 @@ fn nested_vector_all_eleven_kinds_deep_nesting_and_hostile_inputs() {
         embedded_baskets: Vec::new(),
         kept_unread: None,
         branches: Vec::new(),
-        leaves: vec![Leaf { name: "v".into(), title: "v".into(), class: "TLeafElement".into(), len: 1, offset: 0, unsigned: false, element_type: -1, count: None, at: 0, leaf_count_at: None }],
+        leaves: vec![Leaf {
+            name: "v".into(),
+            title: "v".into(),
+            class: "TLeafElement".into(),
+            len: 1,
+            offset: 0,
+            unsigned: false,
+            element_type: -1,
+            count: None,
+            at: 0,
+            leaf_count_at: None,
+        }],
         element_type: 0,
         streamer_type: -1,
         checksum: 0,
         class_version: 0,
         element_id: -1,
     };
-    assert_eq!(nested_vector_info(&make_vec_branch("std::vector<std::vector<double>>")), Some((Kind::F64, 2)));
-    assert_eq!(nested_vector_info(&make_vec_branch("vector<vector<unsigned long> >")), Some((Kind::U64, 2)));
-    let max_cls = format!("{}int{}", "std::vector<".repeat(MAX_VECTOR_DEPTH), ">".repeat(MAX_VECTOR_DEPTH));
-    assert_eq!(nested_vector_info(&make_vec_branch(&max_cls)), Some((Kind::I32, MAX_VECTOR_DEPTH)));
-    let too_deep = format!("{}int{}", "std::vector<".repeat(MAX_VECTOR_DEPTH + 1), ">".repeat(MAX_VECTOR_DEPTH + 1));
+    assert_eq!(
+        nested_vector_info(&make_vec_branch("std::vector<std::vector<double>>")),
+        Some((Kind::F64, 2))
+    );
+    assert_eq!(
+        nested_vector_info(&make_vec_branch("vector<vector<unsigned long> >")),
+        Some((Kind::U64, 2))
+    );
+    let max_cls = format!(
+        "{}int{}",
+        "std::vector<".repeat(MAX_VECTOR_DEPTH),
+        ">".repeat(MAX_VECTOR_DEPTH)
+    );
+    assert_eq!(
+        nested_vector_info(&make_vec_branch(&max_cls)),
+        Some((Kind::I32, MAX_VECTOR_DEPTH))
+    );
+    let too_deep = format!(
+        "{}int{}",
+        "std::vector<".repeat(MAX_VECTOR_DEPTH + 1),
+        ">".repeat(MAX_VECTOR_DEPTH + 1)
+    );
     assert_eq!(nested_vector_info(&make_vec_branch(&too_deep)), None);
-    assert!(matches!(nested_vector_values(Kind::I32, 1, &[]), Err(Error::Unsupported(_))));
-    assert!(matches!(nested_vector_values(Kind::I32, MAX_VECTOR_DEPTH + 1, &[]), Err(Error::Unsupported(_))));
+    assert!(matches!(
+        nested_vector_values(Kind::I32, 1, &[]),
+        Err(Error::Unsupported(_))
+    ));
+    assert!(matches!(
+        nested_vector_values(Kind::I32, MAX_VECTOR_DEPTH + 1, &[]),
+        Err(Error::Unsupported(_))
+    ));
 
     // Hostile nested vector inputs: missing byte count, wrong byte count, memberwise flag, negative count, huge count, trailing bytes
     let good = encode_2d(&[1i32.to_be_bytes(), 2i32.to_be_bytes()].concat(), 2);
@@ -268,7 +491,10 @@ fn nested_vector_all_eleven_kinds_deep_nesting_and_hostile_inputs() {
     assert!(nested_vector_values(Kind::I32, 2, &trailing).is_err());
 
     let memberwise = wrap_stl_entry(0x400a, &0i32.to_be_bytes());
-    assert!(matches!(nested_vector_values(Kind::I32, 2, &memberwise), Err(Error::Unsupported(_))));
+    assert!(matches!(
+        nested_vector_values(Kind::I32, 2, &memberwise),
+        Err(Error::Unsupported(_))
+    ));
 
     let neg_outer = wrap_stl_entry(10, &(-1i32).to_be_bytes());
     assert!(nested_vector_values(Kind::I32, 2, &neg_outer).is_err());
@@ -317,9 +543,21 @@ fn strings_tleafc_bulk_and_string_vectors_across_baskets() {
     assert_eq!(shape_of("vs_tstr"), Shape::VectorString);
 
     // Scalar string APIs must still refuse string vectors with "scalar" in message
-    assert!(file.read_string(b_vs, 0).unwrap_err().to_string().contains("scalar"));
-    assert!(file.read_strings(b_vs, 0, 2).unwrap_err().to_string().contains("scalar"));
-    assert!(file.read_strings(b_vt, 0, 2).unwrap_err().to_string().contains("scalar"));
+    assert!(file
+        .read_string(b_vs, 0)
+        .unwrap_err()
+        .to_string()
+        .contains("scalar"));
+    assert!(file
+        .read_strings(b_vs, 0, 2)
+        .unwrap_err()
+        .to_string()
+        .contains("scalar"));
+    assert!(file
+        .read_strings(b_vt, 0, 2)
+        .unwrap_err()
+        .to_string()
+        .contains("scalar"));
 
     let long_str = "x".repeat(300);
     let nul_str = "a\0b".to_string();
@@ -374,7 +612,13 @@ fn strings_tleafc_bulk_and_string_vectors_across_baskets() {
     ];
     let want_vt: Vec<Vec<String>> = vec![
         vec![],
-        vec!["".into(), "alpha".into(), "μ-beta".into(), long_str.clone(), nul_str.clone()],
+        vec![
+            "".into(),
+            "alpha".into(),
+            "μ-beta".into(),
+            long_str.clone(),
+            nul_str.clone(),
+        ],
         vec!["solo".into()],
         vec!["".into(), "".into()],
         vec!["b1".into(), nul_str.clone(), "b3".into()],
@@ -388,11 +632,31 @@ fn strings_tleafc_bulk_and_string_vectors_across_baskets() {
     // Full and multi-basket sub-ranges
     for (first, last) in [(0, 10), (0, 4), (2, 7), (4, 10), (5, 5)] {
         let r = first as usize..last as usize;
-        assert_eq!(file.read_strings(b_std, first, last).unwrap(), want_std[r.clone()], "s_std {first}..{last}");
-        assert_eq!(file.read_strings(b_tstr, first, last).unwrap(), want_tstr[r.clone()], "s_tstr {first}..{last}");
-        assert_eq!(file.read_strings(b_cstr, first, last).unwrap(), want_cstr[r.clone()], "s_cstr {first}..{last}");
-        assert_eq!(file.read_string_vectors(b_vs, first, last).unwrap(), want_vs[r.clone()], "vs_std {first}..{last}");
-        assert_eq!(file.read_string_vectors(b_vt, first, last).unwrap(), want_vt[r.clone()], "vs_tstr {first}..{last}");
+        assert_eq!(
+            file.read_strings(b_std, first, last).unwrap(),
+            want_std[r.clone()],
+            "s_std {first}..{last}"
+        );
+        assert_eq!(
+            file.read_strings(b_tstr, first, last).unwrap(),
+            want_tstr[r.clone()],
+            "s_tstr {first}..{last}"
+        );
+        assert_eq!(
+            file.read_strings(b_cstr, first, last).unwrap(),
+            want_cstr[r.clone()],
+            "s_cstr {first}..{last}"
+        );
+        assert_eq!(
+            file.read_string_vectors(b_vs, first, last).unwrap(),
+            want_vs[r.clone()],
+            "vs_std {first}..{last}"
+        );
+        assert_eq!(
+            file.read_string_vectors(b_vt, first, last).unwrap(),
+            want_vt[r.clone()],
+            "vs_tstr {first}..{last}"
+        );
     }
 
     // Single-entry reads agree
@@ -432,7 +696,10 @@ fn strings_tleafc_bulk_and_string_vectors_across_baskets() {
     assert!(string_vector_values(b_vs, &[]).is_err());
     assert!(string_vector_values(b_vs, &wrap_stl_entry(10, &(-1i32).to_be_bytes())).is_err());
     assert!(string_vector_values(b_vs, &wrap_stl_entry(10, &i32::MAX.to_be_bytes())).is_err());
-    assert!(matches!(string_vector_values(b_vs, &wrap_stl_entry(0x400a, &0i32.to_be_bytes())), Err(Error::Unsupported(_))));
+    assert!(matches!(
+        string_vector_values(b_vs, &wrap_stl_entry(0x400a, &0i32.to_be_bytes())),
+        Err(Error::Unsupported(_))
+    ));
     let mut bad_utf8 = 1i32.to_be_bytes().to_vec();
     bad_utf8.extend_from_slice(&[1, 0xff]);
     assert!(string_vector_values(b_vs, &wrap_stl_entry(10, &bad_utf8)).is_err());
@@ -455,7 +722,9 @@ fn hdr(data: &[u8], at: usize) -> (u16, usize, usize) {
 }
 
 fn wrap_ver(version: u16, body: &[u8]) -> Vec<u8> {
-    let mut out = (BYTE_COUNT_MASK | (body.len() as u32 + 2)).to_be_bytes().to_vec();
+    let mut out = (BYTE_COUNT_MASK | (body.len() as u32 + 2))
+        .to_be_bytes()
+        .to_vec();
     out.extend_from_slice(&version.to_be_bytes());
     out.extend_from_slice(body);
     out
@@ -505,7 +774,13 @@ struct TreeRewriter<'a> {
 
 impl<'a> TreeRewriter<'a> {
     fn rewrite_tree(src: &'a [u8], origin: u64, vers: TreeVersions) -> Vec<u8> {
-        let mut rw = TreeRewriter { src, origin, vers, ref_map: HashMap::new(), classes: HashMap::new() };
+        let mut rw = TreeRewriter {
+            src,
+            origin,
+            vers,
+            ref_map: HashMap::new(),
+            classes: HashMap::new(),
+        };
         let (v, mut p, end) = hdr(src, 0);
         assert_eq!(v, 20);
         let mut body = Vec::new();
@@ -591,14 +866,23 @@ impl<'a> TreeRewriter<'a> {
         (wrap_ver(3, &body), end)
     }
 
-    fn rewrite_object_any(&mut self, at: usize, out_at: usize, rewrite_branches: bool) -> (Vec<u8>, usize) {
+    fn rewrite_object_any(
+        &mut self,
+        at: usize,
+        out_at: usize,
+        rewrite_branches: bool,
+    ) -> (Vec<u8>, usize) {
         let first = u32::from_be_bytes(self.src[at..at + 4].try_into().unwrap());
         if first == 0 {
             return (0u32.to_be_bytes().to_vec(), at + 4);
         }
         if first & BYTE_COUNT_MASK == 0 || first == NEW_CLASS_TAG {
             assert_eq!(first & CLASS_MASK, 0);
-            let mapped = self.ref_map.get(&(first as u64)).copied().unwrap_or(first as u64);
+            let mapped = self
+                .ref_map
+                .get(&(first as u64))
+                .copied()
+                .unwrap_or(first as u64);
             return ((mapped as u32).to_be_bytes().to_vec(), at + 4);
         }
         let obj_end = at + 4 + (first & !BYTE_COUNT_MASK) as usize;
@@ -611,8 +895,12 @@ impl<'a> TreeRewriter<'a> {
         let mut inner = Vec::new();
         let body_start;
         let class = if tag == NEW_CLASS_TAG {
-            let nul = self.src[tag_pos + 4..].iter().position(|&b| b == 0).unwrap();
-            let name = String::from_utf8_lossy(&self.src[tag_pos + 4..tag_pos + 4 + nul]).into_owned();
+            let nul = self.src[tag_pos + 4..]
+                .iter()
+                .position(|&b| b == 0)
+                .unwrap();
+            let name =
+                String::from_utf8_lossy(&self.src[tag_pos + 4..tag_pos + 4 + nul]).into_owned();
             let old_cls_ref = self.origin + tag_pos as u64 + MAP_OFFSET;
             let new_cls_ref = self.origin + (out_at + 4) as u64 + MAP_OFFSET;
             self.ref_map.insert(old_cls_ref, new_cls_ref);
@@ -624,7 +912,11 @@ impl<'a> TreeRewriter<'a> {
         } else {
             let old_cls_ref = (tag & !CLASS_MASK) as u64;
             let name = self.classes.get(&old_cls_ref).cloned().unwrap();
-            let new_cls_ref = self.ref_map.get(&old_cls_ref).copied().unwrap_or(old_cls_ref);
+            let new_cls_ref = self
+                .ref_map
+                .get(&old_cls_ref)
+                .copied()
+                .unwrap_or(old_cls_ref);
             inner.extend_from_slice(&((new_cls_ref as u32) | CLASS_MASK).to_be_bytes());
             body_start = tag_pos + 4;
             name
@@ -643,7 +935,9 @@ impl<'a> TreeRewriter<'a> {
                 inner.extend_from_slice(&self.src[body_start..obj_end]);
             }
         }
-        let mut out = (BYTE_COUNT_MASK | inner.len() as u32).to_be_bytes().to_vec();
+        let mut out = (BYTE_COUNT_MASK | inner.len() as u32)
+            .to_be_bytes()
+            .to_vec();
         out.extend_from_slice(&inner);
         (out, obj_end)
     }
@@ -736,7 +1030,11 @@ impl<'a> TreeRewriter<'a> {
         p += entry_len;
         // Rewrite fBasketSeek speedbump byte to vers.seek_flag (1 or 2)
         let orig_flag = self.src[p];
-        body.push(if orig_flag == 0 { 0 } else { self.vers.seek_flag });
+        body.push(if orig_flag == 0 {
+            0
+        } else {
+            self.vers.seek_flag
+        });
         p += 1;
         if orig_flag != 0 {
             body.extend_from_slice(&self.src[p..p + max_baskets * 8]);
@@ -786,15 +1084,47 @@ impl<'a> TreeRewriter<'a> {
 #[test]
 fn root5_ttree_v16_17_18_tbranch_v11_tbranchelement_v8_9_parse_and_read() {
     let cases = [
-        ("uproot_flat.root", "analysis", &["event", "weight", "Jet_pt"][..]),
-        ("stl_vectors.root", "ntuple/Events", &["jet_pt", "run", "evt"][..]),
-        ("tree_v05.root", "Events", &["idx", "ps/f16_range12", "ps/d32_range16"][..]),
+        (
+            "uproot_flat.root",
+            "analysis",
+            &["event", "weight", "Jet_pt"][..],
+        ),
+        (
+            "stl_vectors.root",
+            "ntuple/Events",
+            &["jet_pt", "run", "evt"][..],
+        ),
+        (
+            "tree_v05.root",
+            "Events",
+            &["idx", "ps/f16_range12", "ps/d32_range16"][..],
+        ),
     ];
     let layouts = [
-        TreeVersions { tree: 19, branch: 12, branch_element: 10, seek_flag: 1 },
-        TreeVersions { tree: 18, branch: 11, branch_element: 9, seek_flag: 2 },
-        TreeVersions { tree: 17, branch: 11, branch_element: 8, seek_flag: 1 },
-        TreeVersions { tree: 16, branch: 11, branch_element: 8, seek_flag: 2 },
+        TreeVersions {
+            tree: 19,
+            branch: 12,
+            branch_element: 10,
+            seek_flag: 1,
+        },
+        TreeVersions {
+            tree: 18,
+            branch: 11,
+            branch_element: 9,
+            seek_flag: 2,
+        },
+        TreeVersions {
+            tree: 17,
+            branch: 11,
+            branch_element: 8,
+            seek_flag: 1,
+        },
+        TreeVersions {
+            tree: 16,
+            branch: 11,
+            branch_element: 8,
+            seek_flag: 2,
+        },
     ];
 
     for (fixture, tree_path, check_branches) in cases {
@@ -805,9 +1135,17 @@ fn root5_ttree_v16_17_18_tbranch_v11_tbranchelement_v8_9_parse_and_read() {
 
         for vers in layouts {
             let rewritten = TreeRewriter::rewrite_tree(&orig_bytes, origin, vers);
-            assert_eq!(entries_from_start(&rewritten), Some(orig_tree.entries), "{fixture} v{}", vers.tree);
+            assert_eq!(
+                entries_from_start(&rewritten),
+                Some(orig_tree.entries),
+                "{fixture} v{}",
+                vers.tree
+            );
             let old_tree = parse_tree(&rewritten, origin).unwrap_or_else(|e| {
-                panic!("{fixture} TTree v{} TBranch v{} TBranchElement v{}: {e}", vers.tree, vers.branch, vers.branch_element)
+                panic!(
+                    "{fixture} TTree v{} TBranch v{} TBranchElement v{}: {e}",
+                    vers.tree, vers.branch, vers.branch_element
+                )
             });
             assert_eq!(old_tree.version, vers.tree);
             assert_eq!(old_tree.entries, orig_tree.entries);
@@ -843,17 +1181,44 @@ fn root5_ttree_v16_17_18_tbranch_v11_tbranchelement_v8_9_parse_and_read() {
         raw[4..6].copy_from_slice(&bad_tree.to_be_bytes());
         assert_eq!(entries_from_start(&raw), None);
         let err = parse_tree(&raw, origin).unwrap_err();
-        assert!(matches!(err, Error::Unsupported(ref msg) if msg.contains(&format!("TTree version {bad_tree}"))), "{err:?}");
+        assert!(
+            matches!(err, Error::Unsupported(ref msg) if msg.contains(&format!("TTree version {bad_tree}"))),
+            "{err:?}"
+        );
     }
     for bad_branch in [10u16, 14u16] {
-        let bad = TreeRewriter::rewrite_tree(&orig_bytes, origin, TreeVersions { tree: 18, branch: bad_branch, branch_element: 10, seek_flag: 1 });
+        let bad = TreeRewriter::rewrite_tree(
+            &orig_bytes,
+            origin,
+            TreeVersions {
+                tree: 18,
+                branch: bad_branch,
+                branch_element: 10,
+                seek_flag: 1,
+            },
+        );
         let err = parse_tree(&bad, origin).unwrap_err();
-        assert!(matches!(err, Error::Unsupported(ref msg) if msg.contains(&format!("TBranch version {bad_branch}"))), "{err:?}");
+        assert!(
+            matches!(err, Error::Unsupported(ref msg) if msg.contains(&format!("TBranch version {bad_branch}"))),
+            "{err:?}"
+        );
     }
     for bad_be in [7u16, 11u16] {
-        let bad = TreeRewriter::rewrite_tree(&orig_bytes, origin, TreeVersions { tree: 18, branch: 12, branch_element: bad_be, seek_flag: 1 });
+        let bad = TreeRewriter::rewrite_tree(
+            &orig_bytes,
+            origin,
+            TreeVersions {
+                tree: 18,
+                branch: 12,
+                branch_element: bad_be,
+                seek_flag: 1,
+            },
+        );
         let err = parse_tree(&bad, origin).unwrap_err();
-        assert!(matches!(err, Error::Unsupported(ref msg) if msg.contains(&format!("TBranchElement version {bad_be}"))), "{err:?}");
+        assert!(
+            matches!(err, Error::Unsupported(ref msg) if msg.contains(&format!("TBranchElement version {bad_be}"))),
+            "{err:?}"
+        );
     }
 }
 
@@ -862,25 +1227,172 @@ fn root5_ttree_v16_17_18_tbranch_v11_tbranchelement_v8_9_parse_and_read() {
 // ===========================================================================
 
 // Exact IEEE-754 bit patterns read back by ROOT 6.38.04 from tests/vectors/tree_v05.root.
-const F16_PLAIN: &[u32] = &[0xc0485000, 0xc0199800, 0xbfd5c000, 0xbf70a000, 0x00000000, 0x3f052000, 0x3fa00000, 0x3ffd7000, 0x402d7000, 0x405c2800];
-const F16_RANGE12: &[u32] = &[0xc0485000, 0xc019c000, 0xbfd5c000, 0xbf714000, 0x00000000, 0x3f048000, 0x3fa00000, 0x3ffdc000, 0x402d7000, 0x405c5000];
-const F16_PI: &[u32] = &[0xc0200000, 0xbff9999a, 0xbfb33333, 0xbf59999a, 0xbe99999a, 0x3e800000, 0x3f4ccccd, 0x3faccccd, 0x3ff33333, 0x401ccccd];
-const F16_TRUNC10: &[u32] = &[0xc06a6000, 0xc033c000, 0xbffa2000, 0xbf8cc000, 0x00000000, 0x3f1bc000, 0x3fbb4000, 0x40144000, 0x404ae000, 0x4080c000];
-const F16_TRUNC15: &[u32] = &[0xc06a6000, 0xc033b800, 0xbffa1800, 0xbf8cc800, 0x00000000, 0x3f1bc000, 0x3fbb3000, 0x40144000, 0x404af000, 0x4080c800];
+const F16_PLAIN: &[u32] = &[
+    0xc0485000, 0xc0199800, 0xbfd5c000, 0xbf70a000, 0x00000000, 0x3f052000, 0x3fa00000, 0x3ffd7000,
+    0x402d7000, 0x405c2800,
+];
+const F16_RANGE12: &[u32] = &[
+    0xc0485000, 0xc019c000, 0xbfd5c000, 0xbf714000, 0x00000000, 0x3f048000, 0x3fa00000, 0x3ffdc000,
+    0x402d7000, 0x405c5000,
+];
+const F16_PI: &[u32] = &[
+    0xc0200000, 0xbff9999a, 0xbfb33333, 0xbf59999a, 0xbe99999a, 0x3e800000, 0x3f4ccccd, 0x3faccccd,
+    0x3ff33333, 0x401ccccd,
+];
+const F16_TRUNC10: &[u32] = &[
+    0xc06a6000, 0xc033c000, 0xbffa2000, 0xbf8cc000, 0x00000000, 0x3f1bc000, 0x3fbb4000, 0x40144000,
+    0x404ae000, 0x4080c000,
+];
+const F16_TRUNC15: &[u32] = &[
+    0xc06a6000, 0xc033b800, 0xbffa1800, 0xbf8cc800, 0x00000000, 0x3f1bc000, 0x3fbb3000, 0x40144000,
+    0x404af000, 0x4080c800,
+];
 
-const D32_PLAIN: &[u64] = &[0xc03f4cccc0000000, 0xc038000000000000, 0xc030b33340000000, 0xc022ccccc0000000, 0x0000000000000000, 0x4014ccccc0000000, 0x4029000000000000, 0x4033ccccc0000000, 0x403b1999a0000000, 0x4041333340000000];
-const D32_RANGE16: &[u64] = &[0xc0090a5000000000, 0xc003335000000000, 0xbffab8a000000000, 0xbfee140000000000, 0x0000000000000000, 0x3fe0a40000000000, 0x3ff4000000000000, 0x3fffae0000000000, 0x4005ae0000000000, 0x400b850000000000];
-const D32_RANGE32: &[u64] = &[0xc03f4cccccab4cd0, 0xc038000000140000, 0xc030b333337cb334, 0xc022cccccc3accd0, 0x3e59000000000000, 0x4014cccccc44ccc0, 0x4028ffffff50fff8, 0x4033cccccd07cccc, 0x403b1999999f1998, 0x40413333331b3330];
-const D32_TWOPI: &[u64] = &[0xc00dfffdcc331c13, 0xc007666752342cd3, 0xc000ccca8fb66882, 0xbff466682b6ef288, 0xbfdcccba99cda790, 0x3fd7fff93629d260, 0x3ff33337d285fd3c, 0x400033326341eddc, 0x4006cccf25bfb22c, 0x400d66659fbea16c];
-const D32_TRUNC14: &[u64] = &[0xc00d4c0000000000, 0xc00676c000000000, 0xbfff434000000000, 0xbff198c000000000, 0x0000000000000000, 0x3fe3780000000000, 0x3ff7668000000000, 0x4002888000000000, 0x40095d8000000000, 0x4010198000000000];
-const D32_TRUNC15: &[u64] = &[0xc00d4bfb20000000, 0xc00676c8c0000000, 0xbfff432ca0000000, 0xbff198c7e0000000, 0x0000000000000000, 0x3fe3780340000000, 0x3ff7666660000000, 0x40028865a0000000, 0x40095d9800000000, 0x4010196520000000];
-const D32_ARR: &[u64] = &[0xc02499c000000000, 0x402f667000000000, 0xc020667000000000, 0x4029334000000000, 0xc018664000000000, 0x4023001000000000, 0xc010004000000000, 0x401999c000000000, 0xbffe668000000000, 0x400a66c000000000, 0x3fc9a00000000000, 0x3fc9a00000000000, 0x4002660000000000, 0xc00732c000000000, 0x401199a000000000, 0xc017ffc000000000, 0x401a004000000000, 0xc022331000000000, 0x4021332000000000, 0xc028664000000000];
+const D32_PLAIN: &[u64] = &[
+    0xc03f4cccc0000000,
+    0xc038000000000000,
+    0xc030b33340000000,
+    0xc022ccccc0000000,
+    0x0000000000000000,
+    0x4014ccccc0000000,
+    0x4029000000000000,
+    0x4033ccccc0000000,
+    0x403b1999a0000000,
+    0x4041333340000000,
+];
+const D32_RANGE16: &[u64] = &[
+    0xc0090a5000000000,
+    0xc003335000000000,
+    0xbffab8a000000000,
+    0xbfee140000000000,
+    0x0000000000000000,
+    0x3fe0a40000000000,
+    0x3ff4000000000000,
+    0x3fffae0000000000,
+    0x4005ae0000000000,
+    0x400b850000000000,
+];
+const D32_RANGE32: &[u64] = &[
+    0xc03f4cccccab4cd0,
+    0xc038000000140000,
+    0xc030b333337cb334,
+    0xc022cccccc3accd0,
+    0x3e59000000000000,
+    0x4014cccccc44ccc0,
+    0x4028ffffff50fff8,
+    0x4033cccccd07cccc,
+    0x403b1999999f1998,
+    0x40413333331b3330,
+];
+const D32_TWOPI: &[u64] = &[
+    0xc00dfffdcc331c13,
+    0xc007666752342cd3,
+    0xc000ccca8fb66882,
+    0xbff466682b6ef288,
+    0xbfdcccba99cda790,
+    0x3fd7fff93629d260,
+    0x3ff33337d285fd3c,
+    0x400033326341eddc,
+    0x4006cccf25bfb22c,
+    0x400d66659fbea16c,
+];
+const D32_TRUNC14: &[u64] = &[
+    0xc00d4c0000000000,
+    0xc00676c000000000,
+    0xbfff434000000000,
+    0xbff198c000000000,
+    0x0000000000000000,
+    0x3fe3780000000000,
+    0x3ff7668000000000,
+    0x4002888000000000,
+    0x40095d8000000000,
+    0x4010198000000000,
+];
+const D32_TRUNC15: &[u64] = &[
+    0xc00d4bfb20000000,
+    0xc00676c8c0000000,
+    0xbfff432ca0000000,
+    0xbff198c7e0000000,
+    0x0000000000000000,
+    0x3fe3780340000000,
+    0x3ff7666660000000,
+    0x40028865a0000000,
+    0x40095d9800000000,
+    0x4010196520000000,
+];
+const D32_ARR: &[u64] = &[
+    0xc02499c000000000,
+    0x402f667000000000,
+    0xc020667000000000,
+    0x4029334000000000,
+    0xc018664000000000,
+    0x4023001000000000,
+    0xc010004000000000,
+    0x401999c000000000,
+    0xbffe668000000000,
+    0x400a66c000000000,
+    0x3fc9a00000000000,
+    0x3fc9a00000000000,
+    0x4002660000000000,
+    0xc00732c000000000,
+    0x401199a000000000,
+    0xc017ffc000000000,
+    0x401a004000000000,
+    0xc022331000000000,
+    0x4021332000000000,
+    0xc028664000000000,
+];
 
-const IT_PT: &[u32] = &[0x416fd800, 0x418c0a00, 0x4201fb00, 0x41b41400, 0x41c80000, 0x421ff600, 0x41f00a00, 0x4201fb00, 0x423e0a00];
-const IT_PF16: &[u32] = &[0xbf400000, 0x00000000, 0x3e800000, 0x3fc00000, 0x40100000, 0x40200000, 0x40700000, 0x40900000, 0x40980000];
-const IT_ETA: &[u64] = &[0xbfffffe000000000, 0xbff7ffc000000000, 0xbff4000000000000, 0xbfe0004000000000, 0x0000000000000000, 0x3fcffe0000000000, 0x3ff0004000000000, 0x3ff7ffc000000000, 0x3ffc002000000000];
-const IT_PHI: &[u64] = &[0xbff999999988bf29, 0xbff333333333205c, 0xbff19999996b74b2, 0xbfd999999a1f8b08, 0xbe0921fb00000000, 0x3fb9999999567b40, 0x3fe9999999bb0324, 0x3ff333333333205c, 0x3ff4ccccccfacc08];
-const IT_PAIR: &[u64] = &[0xc00999c000000000, 0x400fffe000000000, 0xc003330000000000, 0x400fffe000000000, 0xc003330000000000, 0x400c002000000000, 0xbfe9988000000000, 0x400fffe000000000, 0x0000000000000000, 0x400fffe000000000, 0x0000000000000000, 0x400c002000000000, 0x3ff999c000000000, 0x400fffe000000000, 0x4003330000000000, 0x400fffe000000000, 0x4003330000000000, 0x400c002000000000];
+const IT_PT: &[u32] = &[
+    0x416fd800, 0x418c0a00, 0x4201fb00, 0x41b41400, 0x41c80000, 0x421ff600, 0x41f00a00, 0x4201fb00,
+    0x423e0a00,
+];
+const IT_PF16: &[u32] = &[
+    0xbf400000, 0x00000000, 0x3e800000, 0x3fc00000, 0x40100000, 0x40200000, 0x40700000, 0x40900000,
+    0x40980000,
+];
+const IT_ETA: &[u64] = &[
+    0xbfffffe000000000,
+    0xbff7ffc000000000,
+    0xbff4000000000000,
+    0xbfe0004000000000,
+    0x0000000000000000,
+    0x3fcffe0000000000,
+    0x3ff0004000000000,
+    0x3ff7ffc000000000,
+    0x3ffc002000000000,
+];
+const IT_PHI: &[u64] = &[
+    0xbff999999988bf29,
+    0xbff333333333205c,
+    0xbff19999996b74b2,
+    0xbfd999999a1f8b08,
+    0xbe0921fb00000000,
+    0x3fb9999999567b40,
+    0x3fe9999999bb0324,
+    0x3ff333333333205c,
+    0x3ff4ccccccfacc08,
+];
+const IT_PAIR: &[u64] = &[
+    0xc00999c000000000,
+    0x400fffe000000000,
+    0xc003330000000000,
+    0x400fffe000000000,
+    0xc003330000000000,
+    0x400c002000000000,
+    0xbfe9988000000000,
+    0x400fffe000000000,
+    0x0000000000000000,
+    0x400fffe000000000,
+    0x0000000000000000,
+    0x400c002000000000,
+    0x3ff999c000000000,
+    0x400fffe000000000,
+    0x4003330000000000,
+    0x400fffe000000000,
+    0x4003330000000000,
+    0x400c002000000000,
+];
 
 #[test]
 fn compressed_float16_and_double32_match_root638_bit_for_bit() {
@@ -901,11 +1413,20 @@ fn compressed_float16_and_double32_match_root638_bit_for_bit() {
         assert_eq!(Kind::of(b).unwrap(), Kind::F32, "{path}");
         let vals = file.read_range(b, 0, 10).unwrap();
         assert_eq!(vals.counts, None, "{path}");
-        let got: Vec<u32> = vals.to_f32_vec().unwrap().into_iter().map(f32::to_bits).collect();
+        let got: Vec<u32> = vals
+            .to_f32_vec()
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect();
         assert_eq!(got, want_bits, "read_range {path}");
         // Multi-basket sub-range
         let sub = file.read_range(b, 2, 8).unwrap().to_f32_vec().unwrap();
-        assert_eq!(sub.into_iter().map(f32::to_bits).collect::<Vec<_>>(), want_bits[2..8], "sub {path}");
+        assert_eq!(
+            sub.into_iter().map(f32::to_bits).collect::<Vec<_>>(),
+            want_bits[2..8],
+            "sub {path}"
+        );
         // Entry-by-entry read_values agrees bit-for-bit
         for (e, &bits) in want_bits.iter().enumerate() {
             let one = file.read_values(b, e as i64).unwrap();
@@ -929,10 +1450,19 @@ fn compressed_float16_and_double32_match_root638_bit_for_bit() {
         assert_eq!(Kind::of(b).unwrap(), Kind::F64, "{path}");
         let vals = file.read_range(b, 0, 10).unwrap();
         assert_eq!(vals.counts, None, "{path}");
-        let got: Vec<u64> = vals.to_f64_vec().unwrap().into_iter().map(f64::to_bits).collect();
+        let got: Vec<u64> = vals
+            .to_f64_vec()
+            .unwrap()
+            .into_iter()
+            .map(f64::to_bits)
+            .collect();
         assert_eq!(got, want_bits, "read_range {path}");
         let sub = file.read_range(b, 3, 9).unwrap().to_f64_vec().unwrap();
-        assert_eq!(sub.into_iter().map(f64::to_bits).collect::<Vec<_>>(), want_bits[3..9], "sub {path}");
+        assert_eq!(
+            sub.into_iter().map(f64::to_bits).collect::<Vec<_>>(),
+            want_bits[3..9],
+            "sub {path}"
+        );
         for (e, &bits) in want_bits.iter().enumerate() {
             let one = file.read_values(b, e as i64).unwrap();
             assert_eq!(one.len(), 1, "{path} e={e}");
@@ -945,29 +1475,60 @@ fn compressed_float16_and_double32_match_root638_bit_for_bit() {
     assert_eq!(Kind::of(b_arr).unwrap(), Kind::F64);
     let arr_vals = file.read_range(b_arr, 0, 10).unwrap();
     assert_eq!(arr_vals.counts, Some(vec![2; 10]));
-    let got_arr: Vec<u64> = arr_vals.to_f64_vec().unwrap().into_iter().map(f64::to_bits).collect();
+    let got_arr: Vec<u64> = arr_vals
+        .to_f64_vec()
+        .unwrap()
+        .into_iter()
+        .map(f64::to_bits)
+        .collect();
     assert_eq!(got_arr, D32_ARR);
     for e in 0..10 {
-        let one: Vec<u64> = file.read_values(b_arr, e as i64).unwrap().into_iter().map(f64::to_bits).collect();
+        let one: Vec<u64> = file
+            .read_values(b_arr, e as i64)
+            .unwrap()
+            .into_iter()
+            .map(f64::to_bits)
+            .collect();
         assert_eq!(one, D32_ARR[e * 2..e * 2 + 2], "d32_arr e={e}");
     }
 
     // Split collection (element_type == 41) with Float16_t & Double32_t members and fixed array member
     let item_counts: Vec<usize> = (0..10).map(|e| e % 3).collect();
-    for (path, want_bits) in [("items/items.pt", IT_PT), ("items/items.plain_f16", IT_PF16)] {
+    for (path, want_bits) in [
+        ("items/items.pt", IT_PT),
+        ("items/items.plain_f16", IT_PF16),
+    ] {
         let b = tree.branch(path).unwrap();
         assert_eq!(Kind::of(b).unwrap(), Kind::F32, "{path}");
         let vals = file.read_range(b, 0, 10).unwrap();
-        assert_eq!(vals.counts.as_deref(), Some(item_counts.as_slice()), "{path}");
-        let got: Vec<u32> = vals.to_f32_vec().unwrap().into_iter().map(f32::to_bits).collect();
+        assert_eq!(
+            vals.counts.as_deref(),
+            Some(item_counts.as_slice()),
+            "{path}"
+        );
+        let got: Vec<u32> = vals
+            .to_f32_vec()
+            .unwrap()
+            .into_iter()
+            .map(f32::to_bits)
+            .collect();
         assert_eq!(got, want_bits, "{path}");
     }
     for (path, want_bits) in [("items/items.eta", IT_ETA), ("items/items.phi", IT_PHI)] {
         let b = tree.branch(path).unwrap();
         assert_eq!(Kind::of(b).unwrap(), Kind::F64, "{path}");
         let vals = file.read_range(b, 0, 10).unwrap();
-        assert_eq!(vals.counts.as_deref(), Some(item_counts.as_slice()), "{path}");
-        let got: Vec<u64> = vals.to_f64_vec().unwrap().into_iter().map(f64::to_bits).collect();
+        assert_eq!(
+            vals.counts.as_deref(),
+            Some(item_counts.as_slice()),
+            "{path}"
+        );
+        let got: Vec<u64> = vals
+            .to_f64_vec()
+            .unwrap()
+            .into_iter()
+            .map(f64::to_bits)
+            .collect();
         assert_eq!(got, want_bits, "{path}");
     }
     let b_pair = tree.branch("items/items.pair_d32[2]").unwrap();
@@ -975,12 +1536,20 @@ fn compressed_float16_and_double32_match_root638_bit_for_bit() {
     let pair_vals = file.read_range(b_pair, 0, 10).unwrap();
     let pair_counts: Vec<usize> = item_counts.iter().map(|c| c * 2).collect();
     assert_eq!(pair_vals.counts.as_deref(), Some(pair_counts.as_slice()));
-    let got_pair: Vec<u64> = pair_vals.to_f64_vec().unwrap().into_iter().map(f64::to_bits).collect();
+    let got_pair: Vec<u64> = pair_vals
+        .to_f64_vec()
+        .unwrap()
+        .into_iter()
+        .map(f64::to_bits)
+        .collect();
     assert_eq!(got_pair, IT_PAIR);
 
     // Split parent branch `ps` must remain Unreadable (not falsely Shape::Object)
     let inv = inventory(&tree);
-    assert!(matches!(inv.iter().find(|b| b.path == "ps").unwrap().shape, Shape::Unreadable { .. }));
+    assert!(matches!(
+        inv.iter().find(|b| b.path == "ps").unwrap().shape,
+        Shape::Unreadable { .. }
+    ));
 }
 
 // ===========================================================================
@@ -1007,28 +1576,72 @@ fn typed_values_helpers_cover_all_kinds_flat_and_jagged() {
 
     assert_eq!((b1.len(), b1.is_empty(), b1.entries()), (7, false, 7));
     assert_eq!(b1.offsets(), None);
-    assert_eq!(b1.to_bool_vec().unwrap(), (0..7).map(|i| i % 2 == 1).collect::<Vec<_>>());
-    assert_eq!(i1.to_i8_vec().unwrap(), (0..7).map(|i| i as i8 - 3).collect::<Vec<_>>());
-    assert_eq!(u1.to_u8_vec().unwrap(), (0..7).map(|i| (i as u8).wrapping_add(250)).collect::<Vec<_>>());
-    assert_eq!(i2.to_i16_vec().unwrap(), (0..7).map(|i| i as i16 * -1000).collect::<Vec<_>>());
-    assert_eq!(u2.to_u16_vec().unwrap(), (0..7).map(|i| i as u16 * 9000).collect::<Vec<_>>());
-    assert_eq!(i4.to_i32_vec().unwrap(), (0..7i32).map(|i| (i - 3) * 100000).collect::<Vec<_>>());
-    assert_eq!(u4.to_u32_vec().unwrap(), (0..7).map(|i| i as u32 + 4_294_967_289).collect::<Vec<_>>());
-    assert_eq!(i8.to_i64_vec().unwrap(), (0..7).map(|i| i as i64 - (1 << 62)).collect::<Vec<_>>());
-    assert_eq!(u8.to_u64_vec().unwrap(), (0..7).map(|i| i as u64 + (1 << 63)).collect::<Vec<_>>());
-    assert_eq!(f4.to_f32_vec().unwrap(), (0..7).map(|i| i as f32 * 0.5).collect::<Vec<_>>());
-    assert_eq!(f8.to_f64_vec().unwrap(), (0..7).map(|i| i as f64 * -1.25).collect::<Vec<_>>());
+    assert_eq!(
+        b1.to_bool_vec().unwrap(),
+        (0..7).map(|i| i % 2 == 1).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        i1.to_i8_vec().unwrap(),
+        (0..7).map(|i| i as i8 - 3).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        u1.to_u8_vec().unwrap(),
+        (0..7)
+            .map(|i| (i as u8).wrapping_add(250))
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        i2.to_i16_vec().unwrap(),
+        (0..7).map(|i| i as i16 * -1000).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        u2.to_u16_vec().unwrap(),
+        (0..7).map(|i| i as u16 * 9000).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        i4.to_i32_vec().unwrap(),
+        (0..7i32).map(|i| (i - 3) * 100000).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        u4.to_u32_vec().unwrap(),
+        (0..7).map(|i| i as u32 + 4_294_967_289).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        i8.to_i64_vec().unwrap(),
+        (0..7).map(|i| i as i64 - (1 << 62)).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        u8.to_u64_vec().unwrap(),
+        (0..7).map(|i| i as u64 + (1 << 63)).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        f4.to_f32_vec().unwrap(),
+        (0..7).map(|i| i as f32 * 0.5).collect::<Vec<_>>()
+    );
+    assert_eq!(
+        f8.to_f64_vec().unwrap(),
+        (0..7).map(|i| i as f64 * -1.25).collect::<Vec<_>>()
+    );
 
     // to_f64_lossy across kinds
     assert_eq!(b1.to_f64_lossy(), vec![0.0, 1.0, 0.0, 1.0, 0.0, 1.0, 0.0]);
-    assert_eq!(i1.to_f64_lossy(), vec![-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0]);
+    assert_eq!(
+        i1.to_f64_lossy(),
+        vec![-3.0, -2.0, -1.0, 0.0, 1.0, 2.0, 3.0]
+    );
     assert_eq!(f4.to_f64_lossy(), vec![0.0, 0.5, 1.0, 1.5, 2.0, 2.5, 3.0]);
 
     // Kind mismatch names both expected and actual
     let err = f4.to_f64_vec().unwrap_err();
-    assert!(matches!(err, Error::Unsupported(ref m) if m.contains("double") && m.contains("float")), "{err:?}");
+    assert!(
+        matches!(err, Error::Unsupported(ref m) if m.contains("double") && m.contains("float")),
+        "{err:?}"
+    );
     let err2 = i4.to_u32_vec().unwrap_err();
-    assert!(matches!(err2, Error::Unsupported(ref m) if m.contains("uint32") && m.contains("int32")), "{err2:?}");
+    assert!(
+        matches!(err2, Error::Unsupported(ref m) if m.contains("uint32") && m.contains("int32")),
+        "{err2:?}"
+    );
 
     // Flat iterators
     let flat_ranges: Vec<_> = f4.entry_ranges().collect();
@@ -1048,15 +1661,65 @@ fn typed_values_helpers_cover_all_kinds_flat_and_jagged() {
 
     assert_eq!((pt.len(), pt.is_empty(), pt.entries()), (7, false, 7));
     assert_eq!(pt.offsets(), Some(vec![0, 2, 2, 3, 6, 6, 7, 7]));
-    assert_eq!(pt.entry_ranges().collect::<Vec<_>>(), vec![0..2, 2..2, 2..3, 3..6, 6..6, 6..7, 7..7]);
-    assert_eq!(pt.jagged_bytes().map(|s| s.len()).collect::<Vec<_>>(), vec![8, 0, 4, 12, 0, 4, 0]);
+    assert_eq!(
+        pt.entry_ranges().collect::<Vec<_>>(),
+        vec![0..2, 2..2, 2..3, 3..6, 6..6, 6..7, 7..7]
+    );
+    assert_eq!(
+        pt.jagged_bytes().map(|s| s.len()).collect::<Vec<_>>(),
+        vec![8, 0, 4, 12, 0, 4, 0]
+    );
 
     let pt_flat = pt.to_f32_vec().unwrap();
     let pt_slices: Vec<&[f32]> = pt.iter_entries(&pt_flat).collect();
-    assert_eq!(pt_slices, vec![&[0.0, 1.5][..], &[], &[3.0], &[4.5, 6.0, 7.5], &[], &[9.0], &[]]);
-    assert_eq!(pt.jagged_f32().unwrap(), vec![vec![0.0, 1.5], vec![], vec![3.0], vec![4.5, 6.0, 7.5], vec![], vec![9.0], vec![]]);
-    assert_eq!(id.jagged_i32().unwrap(), vec![vec![-2, -1], vec![], vec![0], vec![1, 2, 3], vec![], vec![4], vec![]]);
-    assert_eq!(ok.jagged_bool().unwrap(), vec![vec![true, false], vec![], vec![false], vec![true, false, false], vec![], vec![true], vec![]]);
+    assert_eq!(
+        pt_slices,
+        vec![
+            &[0.0, 1.5][..],
+            &[],
+            &[3.0],
+            &[4.5, 6.0, 7.5],
+            &[],
+            &[9.0],
+            &[]
+        ]
+    );
+    assert_eq!(
+        pt.jagged_f32().unwrap(),
+        vec![
+            vec![0.0, 1.5],
+            vec![],
+            vec![3.0],
+            vec![4.5, 6.0, 7.5],
+            vec![],
+            vec![9.0],
+            vec![]
+        ]
+    );
+    assert_eq!(
+        id.jagged_i32().unwrap(),
+        vec![
+            vec![-2, -1],
+            vec![],
+            vec![0],
+            vec![1, 2, 3],
+            vec![],
+            vec![4],
+            vec![]
+        ]
+    );
+    assert_eq!(
+        ok.jagged_bool().unwrap(),
+        vec![
+            vec![true, false],
+            vec![],
+            vec![false],
+            vec![true, false, false],
+            vec![],
+            vec![true],
+            vec![]
+        ]
+    );
 
     // Also exercise jagged_f64, jagged_u32, jagged_i64, jagged_u64 + empty Values
     assert_eq!(f8.jagged_f64().unwrap().len(), 7);
@@ -1064,15 +1727,26 @@ fn typed_values_helpers_cover_all_kinds_flat_and_jagged() {
     assert_eq!(i8.jagged_i64().unwrap()[0], vec![-(1i64 << 62)]);
     assert_eq!(u8.jagged_u64().unwrap()[0], vec![1u64 << 63]);
 
-    let empty = Values { kind: Kind::F64, bytes: Vec::new(), counts: Some(vec![0, 0]) };
+    let empty = Values {
+        kind: Kind::F64,
+        bytes: Vec::new(),
+        counts: Some(vec![0, 0]),
+    };
     assert!(empty.is_empty());
     assert_eq!(empty.len(), 0);
     assert_eq!(empty.entries(), 2);
     assert_eq!(empty.offsets(), Some(vec![0, 0, 0]));
-    assert_eq!(empty.jagged_f64().unwrap(), vec![Vec::<f64>::new(), Vec::<f64>::new()]);
+    assert_eq!(
+        empty.jagged_f64().unwrap(),
+        vec![Vec::<f64>::new(), Vec::<f64>::new()]
+    );
 
     // Inconsistent manual Values fails cleanly rather than panicking
-    let bad = Values { kind: Kind::I32, bytes: vec![0; 4], counts: Some(vec![2]) };
+    let bad = Values {
+        kind: Kind::I32,
+        bytes: vec![0; 4],
+        counts: Some(vec![2]),
+    };
     assert!(bad.jagged_i32().is_err());
 }
 
@@ -1089,7 +1763,13 @@ fn dir_handle_cached_navigation_name_cycle_and_typed_getters() {
     assert_eq!(root.keys().len(), file.keys().len());
 
     // Navigate via chained .dir(), relative path .dir("deep/a/b"), and file.dir_at().
-    let d_chained = root.dir("deep").unwrap().dir("a").unwrap().dir("b").unwrap();
+    let d_chained = root
+        .dir("deep")
+        .unwrap()
+        .dir("a")
+        .unwrap()
+        .dir("b")
+        .unwrap();
     let d_rel = root.dir("deep/a/b").unwrap();
     let d_at = file.dir_at("deep/a/b").unwrap();
     let d_slashes = file.dir_at("/deep//a///b/").unwrap();
@@ -1110,11 +1790,16 @@ fn dir_handle_cached_navigation_name_cycle_and_typed_getters() {
         assert_eq!(k_latest.seek_key, k2.seek_key);
         let _cloned = h.clone();
     }
-    assert_eq!(file.stats().requests, req_before, "DirHandle & dir_at must hit DirCache with 0 extra reads");
+    assert_eq!(
+        file.stats().requests,
+        req_before,
+        "DirHandle & dir_at must hit DirCache with 0 extra reads"
+    );
 
     // keys() has all cycles; latest() has only the highest cycle of each name in first-appearance order.
     assert_eq!(d_at.keys().len(), 7);
-    let latest_pairs: Vec<(&str, u16)> = d_at.latest().map(|k| (k.name.as_str(), k.cycle)).collect();
+    let latest_pairs: Vec<(&str, u16)> =
+        d_at.latest().map(|k| (k.name.as_str(), k.cycle)).collect();
     let expected_latest: Vec<(&str, u16)> = hep_root::file::latest_cycles(d_at.keys())
         .into_iter()
         .map(|k| (k.name.as_str(), k.cycle))
@@ -1132,7 +1817,9 @@ fn dir_handle_cached_navigation_name_cycle_and_typed_getters() {
     assert_eq!(file.histogram2d_at("deep/a/b/h2;1").unwrap().entries, 1.0);
     assert_eq!(file.histogram2d_at("deep/a/b/h2;2").unwrap().entries, 2.0);
 
-    assert!(matches!(d_at.any_histogram("h2;1").unwrap(), hep_root::AnyHistogram::Two(h) if h.entries == 1.0));
+    assert!(
+        matches!(d_at.any_histogram("h2;1").unwrap(), hep_root::AnyHistogram::Two(h) if h.entries == 1.0)
+    );
     assert_eq!(d_at.profile("p;1").unwrap().values(), [1.0, 0.0]);
     assert_eq!(d_at.profile("p").unwrap().values(), [2.0, 0.0]);
     assert_eq!(d_at.graph("g;1").unwrap().x, [1.0]);
@@ -1145,21 +1832,26 @@ fn dir_handle_cached_navigation_name_cycle_and_typed_getters() {
 
     // Reject invalid / zero / non-numeric / overflowing / missing cycles cleanly.
     for bad in [
-        "h2;0",
-        "h2;abc",
-        "h2;",
-        "h2;-1",
-        "h2;+1",
-        "h2;65536",
-        "h2; 1",
-        "h2;99",
+        "h2;0", "h2;abc", "h2;", "h2;-1", "h2;+1", "h2;65536", "h2; 1", "h2;99",
     ] {
-        assert!(matches!(d_at.key(bad), Err(Error::KeyNotFound(_))), "DirHandle::key({bad:?}) should fail");
+        assert!(
+            matches!(d_at.key(bad), Err(Error::KeyNotFound(_))),
+            "DirHandle::key({bad:?}) should fail"
+        );
         let full = format!("deep/a/b/{bad}");
-        assert!(matches!(file.key_at(&full), Err(Error::KeyNotFound(_))), "key_at({full:?}) should fail");
+        assert!(
+            matches!(file.key_at(&full), Err(Error::KeyNotFound(_))),
+            "key_at({full:?}) should fail"
+        );
     }
-    assert!(matches!(file.key_at("deep;0/a/b/h2"), Err(Error::KeyNotFound(_))));
-    assert!(matches!(file.key_at("deep;bad/a/b/h2"), Err(Error::KeyNotFound(_))));
+    assert!(matches!(
+        file.key_at("deep;0/a/b/h2"),
+        Err(Error::KeyNotFound(_))
+    ));
+    assert!(matches!(
+        file.key_at("deep;bad/a/b/h2"),
+        Err(Error::KeyNotFound(_))
+    ));
     assert!(matches!(d_at.dir("h2"), Err(Error::KeyNotFound(_))));
     assert!(matches!(d_at.dir(""), Err(Error::KeyNotFound(_))));
     assert_eq!(file.dir_at("").unwrap().path(), "");
@@ -1183,19 +1875,42 @@ fn dir_handle_cached_navigation_name_cycle_and_typed_getters() {
     {
         use hep_root::source::MemorySource;
         use hep_root::write::{Axis, FileUpdater, FileWriter, Histogram, HistogramClass, Options};
-        let mut fw = FileWriter::new(std::io::Cursor::new(Vec::new()), "cycles.root", &Options::default()).unwrap();
+        let mut fw = FileWriter::new(
+            std::io::Cursor::new(Vec::new()),
+            "cycles.root",
+            &Options::default(),
+        )
+        .unwrap();
         fw.add_histogram(
             "",
-            &Histogram::new(HistogramClass::TH1D, "top", "v1", Axis::Fixed { bins: 1, min: 0.0, max: 1.0 })
-                .with_values(&[1.0]),
+            &Histogram::new(
+                HistogramClass::TH1D,
+                "top",
+                "v1",
+                Axis::Fixed {
+                    bins: 1,
+                    min: 0.0,
+                    max: 1.0,
+                },
+            )
+            .with_values(&[1.0]),
         )
         .unwrap();
         let bytes1 = fw.finish().unwrap().into_inner();
         let mut up = FileUpdater::new(std::io::Cursor::new(bytes1), &Options::default()).unwrap();
         up.add_histogram(
             "",
-            &Histogram::new(HistogramClass::TH1D, "top", "v2", Axis::Fixed { bins: 1, min: 0.0, max: 1.0 })
-                .with_values(&[2.0]),
+            &Histogram::new(
+                HistogramClass::TH1D,
+                "top",
+                "v2",
+                Axis::Fixed {
+                    bins: 1,
+                    min: 0.0,
+                    max: 1.0,
+                },
+            )
+            .with_values(&[2.0]),
         )
         .unwrap();
         let bytes2 = up.finish().unwrap().into_inner();
@@ -1217,7 +1932,10 @@ fn dir_handle_cached_navigation_name_cycle_and_typed_getters() {
 
     // 3. Tree getter via DirHandle (root + nested).
     let tf = open("uproot_flat.root");
-    assert_eq!(tf.root_dir().tree("analysis").unwrap().entries, tf.tree("analysis").unwrap().entries);
+    assert_eq!(
+        tf.root_dir().tree("analysis").unwrap().entries,
+        tf.tree("analysis").unwrap().entries
+    );
     assert_eq!(
         tf.dir_at("deep/a/b").unwrap().tree("t").unwrap().entries,
         tf.tree_at("deep/a/b/t").unwrap().entries
@@ -1225,23 +1943,42 @@ fn dir_handle_cached_navigation_name_cycle_and_typed_getters() {
 
     // 4. RNTuple getter via DirHandle.
     let rnf = open("rntuple_types.root");
-    assert_eq!(rnf.root_dir().rntuple("types").unwrap().entries, rnf.rntuple_at("types").unwrap().entries);
+    assert_eq!(
+        rnf.root_dir().rntuple("types").unwrap().entries,
+        rnf.rntuple_at("types").unwrap().entries
+    );
 
     // 5. Parameter getter via DirHandle.
     let af = open("analysis_objects.root");
-    assert_eq!(af.dir_at("params").unwrap().parameter("p_bool_true").unwrap().value.as_bool(), Some(true));
+    assert_eq!(
+        af.dir_at("params")
+            .unwrap()
+            .parameter("p_bool_true")
+            .unwrap()
+            .value
+            .as_bool(),
+        Some(true)
+    );
 
     // 6. Workspace & FitResult getters via DirHandle.
     let rff = open("roofit-6.38.root");
     let rf_root = rff.root_dir();
-    assert_eq!(rf_root.workspace("w").unwrap(), rff.workspace_at("w").unwrap());
-    assert_eq!(rf_root.fit_result("fit").unwrap(), rff.fit_result_at("fit").unwrap());
+    assert_eq!(
+        rf_root.workspace("w").unwrap(),
+        rff.workspace_at("w").unwrap()
+    );
+    assert_eq!(
+        rf_root.fit_result("fit").unwrap(),
+        rff.fit_result_at("fit").unwrap()
+    );
 
     // 7. Zero-copy read_baskets reads multi-basket branches identically to read_basket.
     let bfile = open("tree_v05.root");
     let btree = bfile.tree_at("Events").unwrap();
     let b_vvf = btree.branch("vvf").unwrap();
-    let wanted: Vec<_> = (0..b_vvf.write_basket as usize).map(|i| (b_vvf, i)).collect();
+    let wanted: Vec<_> = (0..b_vvf.write_basket as usize)
+        .map(|i| (b_vvf, i))
+        .collect();
     assert!(wanted.len() >= 2);
     let batch = bfile.read_baskets(&wanted).unwrap();
     assert_eq!(batch.len(), wanted.len());

@@ -24,7 +24,14 @@ use hep_root::{BinErrorOption, Error, LocalFile, RootFile};
 const BYTE_COUNT: u32 = 0x4000_0000;
 
 fn object(path: &str) -> (String, Vec<u8>, u64) {
-    let file = RootFile::open(LocalFile::open(concat!(env!("CARGO_MANIFEST_DIR"), "/tests/vectors/objects.root")).unwrap()).unwrap();
+    let file = RootFile::open(
+        LocalFile::open(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/vectors/objects.root"
+        ))
+        .unwrap(),
+    )
+    .unwrap();
     let key = file.key_at(path).unwrap();
     let (bytes, origin) = file.read_object(&key).unwrap();
     (key.class_name, bytes, origin)
@@ -38,7 +45,11 @@ fn u32_at(data: &[u8], at: usize) -> u32 {
 fn header(data: &[u8], at: usize) -> (u16, usize, usize) {
     let count = u32_at(data, at);
     assert!(count & BYTE_COUNT != 0, "no byte count at {at}");
-    (u16::from_be_bytes([data[at + 4], data[at + 5]]), at + 6, at + 4 + (count & !BYTE_COUNT) as usize)
+    (
+        u16::from_be_bytes([data[at + 4], data[at + 5]]),
+        at + 6,
+        at + 4 + (count & !BYTE_COUNT) as usize,
+    )
 }
 
 /// The end of the counted record at `at`.
@@ -61,7 +72,9 @@ fn skip_string(data: &[u8], at: usize) -> usize {
 
 /// A record of `version` around `body`, with its byte count.
 fn wrap(version: u16, body: &[u8]) -> Vec<u8> {
-    let mut out = ((body.len() as u32 + 2) | BYTE_COUNT).to_be_bytes().to_vec();
+    let mut out = ((body.len() as u32 + 2) | BYTE_COUNT)
+        .to_be_bytes()
+        .to_vec();
     out.extend(version.to_be_bytes());
     out.extend(body);
     out
@@ -85,7 +98,11 @@ fn axis(data: &[u8], at: usize) -> (Vec<u8>, usize) {
     let time_end = skip_string(data, p + 1);
     out.extend(&data[p..time_end]); // fTimeDisplay, fTimeFormat
     p = time_end;
-    p += if u32_at(data, p) == 0 { 4 } else { 4 + (u32_at(data, p) & !BYTE_COUNT) as usize }; // fLabels
+    p += if u32_at(data, p) == 0 {
+        4
+    } else {
+        4 + (u32_at(data, p) & !BYTE_COUNT) as usize
+    }; // fLabels
     assert_eq!(u32_at(data, p), 0, "fModLabs is not null");
     assert_eq!(p + 4, end);
     (wrap(6, &out), end)
@@ -117,7 +134,9 @@ fn th1(data: &[u8], at: usize) -> (Vec<u8>, usize) {
 /// The record at `at` with each enclosing record's version replaced by `versions` (outermost first, all without
 /// byte counts) down to the `TH1` base; `drop` bytes are removed from the end of the outermost record.
 fn rewrite(data: &[u8], at: usize, versions: &[u16], drop: usize) -> (Vec<u8>, usize) {
-    let Some((&version, inner)) = versions.split_first() else { return th1(data, at) };
+    let Some((&version, inner)) = versions.split_first() else {
+        return th1(data, at);
+    };
     let (_, body, end) = header(data, at);
     let (mut out, e) = rewrite(data, body, inner, 0);
     out.extend(&data[e..end - drop]);
@@ -142,11 +161,15 @@ fn without_labels(h: &mut AnyHistogram) {
         }
         AnyHistogram::Two(h) => {
             h.bin_error_option = BinErrorOption::Normal;
-            [&mut h.x_axis, &mut h.y_axis, &mut h.z_axis].into_iter().for_each(|a| a.labels.clear());
+            [&mut h.x_axis, &mut h.y_axis, &mut h.z_axis]
+                .into_iter()
+                .for_each(|a| a.labels.clear());
         }
         AnyHistogram::Three(h) => {
             h.bin_error_option = BinErrorOption::Normal;
-            [&mut h.x_axis, &mut h.y_axis, &mut h.z_axis].into_iter().for_each(|a| a.labels.clear());
+            [&mut h.x_axis, &mut h.y_axis, &mut h.z_axis]
+                .into_iter()
+                .for_each(|a| a.labels.clear());
         }
     }
 }
@@ -156,7 +179,8 @@ fn same_histogram(path: &str, versions: &[u16]) -> AnyHistogram {
     let (class, data, out, origin) = geant4(path, versions, 0);
     let mut original = parse_histogram(&class, &data, origin).unwrap();
     without_labels(&mut original);
-    let read = parse_histogram(&class, &out, origin).unwrap_or_else(|e| panic!("{path} as tools::wroot writes it: {e}"));
+    let read = parse_histogram(&class, &out, origin)
+        .unwrap_or_else(|e| panic!("{path} as tools::wroot writes it: {e}"));
     assert_eq!(format!("{read:?}"), format!("{original:?}"), "{path}");
     read
 }
@@ -181,7 +205,12 @@ fn histograms_of_one_two_and_three_dimensions() {
 #[test]
 fn profiles_without_bin_sumw2() {
     // TProfile 4 around TH1D 1: fBinSumw2 (empty, 4 bytes) is dropped from the end.
-    for path in ["profiles/mean", "profiles/s", "deep/a/b/p", "flushed_profile"] {
+    for path in [
+        "profiles/mean",
+        "profiles/s",
+        "deep/a/b/p",
+        "flushed_profile",
+    ] {
         let (class, data, out, origin) = geant4(path, &[4, 1], 4);
         assert_eq!(u32_at(&data, data.len() - 4), 0, "{path} has fBinSumw2");
         let mut original = parse_profile(&class, &data, origin).unwrap();
@@ -217,13 +246,22 @@ fn other_layouts_without_byte_counts_are_refused() {
     // Versions tools::wroot does not write.
     let mut v = out.clone();
     v[0..2].copy_from_slice(&2u16.to_be_bytes());
-    assert_eq!(unsupported(&class, &v, origin), "TH1F class version 2 without a byte count (tools::wroot writes version 1)");
+    assert_eq!(
+        unsupported(&class, &v, origin),
+        "TH1F class version 2 without a byte count (tools::wroot writes version 1)"
+    );
     let mut v = out.clone();
     v[2..4].copy_from_slice(&4u16.to_be_bytes());
-    assert_eq!(unsupported(&class, &v, origin), "TH1 class version 4 without a byte count (tools::wroot writes version 3)");
+    assert_eq!(
+        unsupported(&class, &v, origin),
+        "TH1 class version 4 without a byte count (tools::wroot writes version 3)"
+    );
     // Kinds tools::wroot does not write.
     let (class, _, out_i, origin) = geant4("h1/i", &[1], 0);
-    assert_eq!(unsupported(&class, &out_i, origin), "TH1I without a byte count (tools::wroot writes only F and D kinds)");
+    assert_eq!(
+        unsupported(&class, &out_i, origin),
+        "TH1I without a byte count (tools::wroot writes only F and D kinds)"
+    );
     // A ROOT TAxis (version 10) inside the Geant4 layout.
     let (class, data, origin) = object("h1/f");
     let (_, body, _) = header(&data, 6);
@@ -238,18 +276,35 @@ fn other_layouts_without_byte_counts_are_refused() {
     let mut counted = uncounted(1, &[]);
     counted.extend(&data[6..]);
     let error = refused(&class, &counted, origin).to_string();
-    assert!(error.contains("TH1 with a byte count inside a histogram written without them"), "{error}");
+    assert!(
+        error.contains("TH1 with a byte count inside a histogram written without them"),
+        "{error}"
+    );
     // Bytes after the last member: with no byte count, the object must end at the end of the key.
     let mut extra = out.clone();
     extra.extend([0, 0, 0, 0]);
     let error = refused(&class, &extra, origin).to_string();
-    assert!(error.contains("TH1F written without byte counts (tools::wroot): 4 bytes left after its last member"), "{error}");
+    assert!(
+        error.contains(
+            "TH1F written without byte counts (tools::wroot): 4 bytes left after its last member"
+        ),
+        "{error}"
+    );
     // Cut short anywhere: an error naming the byte, never a panic.
     for n in 0..out.len() {
-        assert!(matches!(parse_histogram(&class, &out[..n], origin), Err(Error::Format { .. })), "cut at {n}");
+        assert!(
+            matches!(
+                parse_histogram(&class, &out[..n], origin),
+                Err(Error::Format { .. })
+            ),
+            "cut at {n}"
+        );
     }
     // A profile with fBinSumw2 kept in the Geant4 layout has 4 bytes too many.
     let (class, _, out, origin) = geant4("profiles/mean", &[4, 1], 0);
     let error = parse_profile(&class, &out, origin).unwrap_err().to_string();
-    assert!(error.contains("TProfile written without byte counts (tools::wroot): 4 bytes left"), "{error}");
+    assert!(
+        error.contains("TProfile written without byte counts (tools::wroot): 4 bytes left"),
+        "{error}"
+    );
 }

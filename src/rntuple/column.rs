@@ -89,8 +89,10 @@ impl ColumnType {
             Bit => 1,
             Byte | Char | Int8 | UInt8 => 8,
             Int16 | UInt16 | Real16 | SplitInt16 | SplitUInt16 | SplitReal16 => 16,
-            Int32 | UInt32 | Real32 | Index32 | SplitInt32 | SplitUInt32 | SplitReal32 | SplitIndex32 => 32,
-            Int64 | UInt64 | Real64 | Index64 | SplitInt64 | SplitUInt64 | SplitReal64 | SplitIndex64 => 64,
+            Int32 | UInt32 | Real32 | Index32 | SplitInt32 | SplitUInt32 | SplitReal32
+            | SplitIndex32 => 32,
+            Int64 | UInt64 | Real64 | Index64 | SplitInt64 | SplitUInt64 | SplitReal64
+            | SplitIndex64 => 64,
             Switch => 96,
             Real32Trunc => return Some((10, 31)),
             Real32Quant => return Some((1, 32)),
@@ -139,12 +141,19 @@ impl ColumnType {
 
     /// Bits per element on disk for fixed-width column types (`None` for variable-width or unknown types).
     pub(crate) fn fixed_bits(self) -> Option<u16> {
-        self.bit_range().and_then(|(lo, hi)| (lo == hi).then_some(lo))
+        self.bit_range()
+            .and_then(|(lo, hi)| (lo == hi).then_some(lo))
     }
 
     /// Whether the column is the index (offset) column of a collection or string.
     pub fn is_index(self) -> bool {
-        matches!(self, ColumnType::Index32 | ColumnType::Index64 | ColumnType::SplitIndex32 | ColumnType::SplitIndex64)
+        matches!(
+            self,
+            ColumnType::Index32
+                | ColumnType::Index64
+                | ColumnType::SplitIndex32
+                | ColumnType::SplitIndex64
+        )
     }
 }
 
@@ -184,8 +193,35 @@ pub(crate) fn is_writable(column: ColumnType) -> bool {
 /// fundamental types (written, `W`, or read only, `R`). `std::byte` reads only `Byte` columns (`byte` is true).
 pub(crate) fn compatible(kind: Kind, byte: bool, column: ColumnType) -> bool {
     use ColumnType::*;
-    let integer = matches!(column, Bit | Char | Int8 | UInt8 | Int16 | UInt16 | Int32 | UInt32 | Int64 | UInt64 | SplitInt16 | SplitUInt16 | SplitInt32 | SplitUInt32 | SplitInt64 | SplitUInt64);
-    let real = matches!(column, Real16 | SplitReal16 | Real32 | SplitReal32 | Real64 | SplitReal64 | Real32Trunc | Real32Quant);
+    let integer = matches!(
+        column,
+        Bit | Char
+            | Int8
+            | UInt8
+            | Int16
+            | UInt16
+            | Int32
+            | UInt32
+            | Int64
+            | UInt64
+            | SplitInt16
+            | SplitUInt16
+            | SplitInt32
+            | SplitUInt32
+            | SplitInt64
+            | SplitUInt64
+    );
+    let real = matches!(
+        column,
+        Real16
+            | SplitReal16
+            | Real32
+            | SplitReal32
+            | Real64
+            | SplitReal64
+            | Real32Trunc
+            | Real32Quant
+    );
     match kind {
         _ if byte => column == Byte,
         Kind::F32 | Kind::F64 => real,
@@ -263,7 +299,9 @@ pub(crate) fn half(h: u16) -> f32 {
     match exponent {
         0 => sign * mantissa as f32 * (1.0 / 16_777_216.0),
         0x1F => f32::from_bits(((h as u32 & 0x8000) << 16) | 0x7F80_0000 | (mantissa << 13)),
-        _ => f32::from_bits(((h as u32 & 0x8000) << 16) | ((exponent as u32 + 112) << 23) | (mantissa << 13)),
+        _ => f32::from_bits(
+            ((h as u32 & 0x8000) << 16) | ((exponent as u32 + 112) << 23) | (mantissa << 13),
+        ),
     }
 }
 
@@ -271,14 +309,23 @@ pub(crate) fn half(h: u16) -> f32 {
 fn bit_packed(data: &[u8], bits: u32, i: usize) -> u32 {
     let start = i * bits as usize;
     let (first, last) = (start / 8, (start + bits as usize).div_ceil(8));
-    let word = data[first..last].iter().rev().fold(0u64, |v, b| v << 8 | *b as u64);
+    let word = data[first..last]
+        .iter()
+        .rev()
+        .fold(0u64, |v, b| v << 8 | *b as u64);
     ((word >> (start % 8)) & ((1u64 << bits) - 1)) as u32
 }
 
 /// The `n` elements of one page of a column of type `column` and `bits` per element (`range` for `Real32Quant`)
 /// from its uncompressed bytes, which hold exactly `packed_len(n, bits)` bytes. Split, zigzag and delta encodings are
 /// undone within the page, as they were applied.
-pub(crate) fn decode(column: ColumnType, bits: u16, range: Option<(f64, f64)>, data: &[u8], n: usize) -> std::result::Result<Elements, String> {
+pub(crate) fn decode(
+    column: ColumnType,
+    bits: u16,
+    range: Option<(f64, f64)>,
+    data: &[u8],
+    n: usize,
+) -> std::result::Result<Elements, String> {
     use ColumnType::*;
     debug_assert_eq!(packed_len(n as u64, bits), Some(data.len() as u64));
     let width = bits as usize / 8;
@@ -286,16 +333,39 @@ pub(crate) fn decode(column: ColumnType, bits: u16, range: Option<(f64, f64)>, d
     let plain = |i| plain(data, width, i);
     Ok(match column {
         Bit => Elements::Bool((0..n).map(|i| data[i / 8] >> (i % 8) & 1 != 0).collect()),
-        Byte | UInt8 | UInt16 | UInt32 | UInt64 | Index32 | Index64 => Elements::Unsigned((0..n).map(plain).collect()),
-        Char | Int8 | Int16 | Int32 | Int64 => Elements::Signed((0..n).map(|i| signed(plain(i), width)).collect()),
-        SplitUInt16 | SplitUInt32 | SplitUInt64 => Elements::Unsigned((0..n).map(unsplit).collect()),
-        SplitInt16 | SplitInt32 | SplitInt64 => Elements::Signed((0..n).map(|i| zigzag(unsplit(i))).collect()),
+        Byte | UInt8 | UInt16 | UInt32 | UInt64 | Index32 | Index64 => {
+            Elements::Unsigned((0..n).map(plain).collect())
+        }
+        Char | Int8 | Int16 | Int32 | Int64 => {
+            Elements::Signed((0..n).map(|i| signed(plain(i), width)).collect())
+        }
+        SplitUInt16 | SplitUInt32 | SplitUInt64 => {
+            Elements::Unsigned((0..n).map(unsplit).collect())
+        }
+        SplitInt16 | SplitInt32 | SplitInt64 => {
+            Elements::Signed((0..n).map(|i| zigzag(unsplit(i))).collect())
+        }
         SplitIndex32 | SplitIndex64 => {
             // Delta encoded: the first element as it is, each other the difference to the one before, in the column's
             // width (wrapping as ROOT's unsigned arithmetic does).
-            let mask = if width == 8 { u64::MAX } else { (1u64 << (8 * width)) - 1 };
+            let mask = if width == 8 {
+                u64::MAX
+            } else {
+                (1u64 << (8 * width)) - 1
+            };
             let mut sum = 0u64;
-            Elements::Unsigned((0..n).map(|i| { sum = if i == 0 { unsplit(0) } else { sum.wrapping_add(unsplit(i)) & mask }; sum }).collect())
+            Elements::Unsigned(
+                (0..n)
+                    .map(|i| {
+                        sum = if i == 0 {
+                            unsplit(0)
+                        } else {
+                            sum.wrapping_add(unsplit(i)) & mask
+                        };
+                        sum
+                    })
+                    .collect(),
+            )
         }
         Real16 => Elements::F32((0..n).map(|i| half(plain(i) as u16)).collect()),
         SplitReal16 => Elements::F32((0..n).map(|i| half(unsplit(i) as u16)).collect()),
@@ -303,11 +373,24 @@ pub(crate) fn decode(column: ColumnType, bits: u16, range: Option<(f64, f64)>, d
         SplitReal32 => Elements::F32((0..n).map(|i| f32::from_bits(unsplit(i) as u32)).collect()),
         Real64 => Elements::F64((0..n).map(|i| f64::from_bits(plain(i))).collect()),
         SplitReal64 => Elements::F64((0..n).map(|i| f64::from_bits(unsplit(i))).collect()),
-        Switch => Elements::Switch(data.chunks_exact(12).map(|c| (u64::from_le_bytes(c[..8].try_into().unwrap()), u32::from_le_bytes(c[8..].try_into().unwrap()))).collect()),
+        Switch => Elements::Switch(
+            data.chunks_exact(12)
+                .map(|c| {
+                    (
+                        u64::from_le_bytes(c[..8].try_into().unwrap()),
+                        u32::from_le_bytes(c[8..].try_into().unwrap()),
+                    )
+                })
+                .collect(),
+        ),
         Real32Trunc => {
             // The top `bits` bits of each float (sign, exponent, leading mantissa bits), bit packed.
             let shift = 32 - bits as u32;
-            Elements::F32((0..n).map(|i| f32::from_bits(bit_packed(data, bits as u32, i) << shift)).collect())
+            Elements::F32(
+                (0..n)
+                    .map(|i| f32::from_bits(bit_packed(data, bits as u32, i) << shift))
+                    .collect(),
+            )
         }
         Real32Quant => {
             // Integers of `bits` bits mapping 0 ..= 2^bits - 1 linearly onto min ..= max (ROOT's `UnquantizeReals`),
@@ -315,7 +398,11 @@ pub(crate) fn decode(column: ColumnType, bits: u16, range: Option<(f64, f64)>, d
             // differs in the last bits (-2.8e-17 where this gives 0).
             let (min, max) = range.ok_or("a Real32Quant column without a value range")?;
             let scale = (max - min) / ((1u64 << bits) - 1) as f64;
-            Elements::F64((0..n).map(|i| (bit_packed(data, bits as u32, i) as f64 * scale + min).min(max)).collect())
+            Elements::F64(
+                (0..n)
+                    .map(|i| (bit_packed(data, bits as u32, i) as f64 * scale + min).min(max))
+                    .collect(),
+            )
         }
         Unknown(code) => return Err(format!("column type {code:#x}")),
     })
@@ -365,7 +452,10 @@ pub(crate) fn encode_bits(values: &[bool]) -> Vec<u8> {
 
 /// Encode integer values (`i128` range checked) into any writable integer/bit/byte/char/index column type.
 #[cfg(test)]
-fn encode_integers(column: ColumnType, values: impl ExactSizeIterator<Item = i128>) -> std::result::Result<Vec<u8>, String> {
+fn encode_integers(
+    column: ColumnType,
+    values: impl ExactSizeIterator<Item = i128>,
+) -> std::result::Result<Vec<u8>, String> {
     use ColumnType::*;
     let check_range = |v: i128, lo: i128, hi: i128| -> std::result::Result<(), String> {
         if v < lo || v > hi {
@@ -454,7 +544,11 @@ fn encode_integers(column: ColumnType, values: impl ExactSizeIterator<Item = i12
             Ok(pack_split(&words, width))
         }
         SplitIndex32 | SplitIndex64 => {
-            let (width, hi) = if column == SplitIndex32 { (4, u32::MAX as i128) } else { (8, u64::MAX as i128) };
+            let (width, hi) = if column == SplitIndex32 {
+                (4, u32::MAX as i128)
+            } else {
+                (8, u64::MAX as i128)
+            };
             let mut words = Vec::with_capacity(n);
             let mut prev = 0u64;
             for (i, v) in values.enumerate() {
@@ -466,13 +560,18 @@ fn encode_integers(column: ColumnType, values: impl ExactSizeIterator<Item = i12
             }
             Ok(pack_split(&words, width))
         }
-        other => Err(format!("column type {other:?} does not accept integer values")),
+        other => Err(format!(
+            "column type {other:?} does not accept integer values"
+        )),
     }
 }
 
 /// Encode `Elements` into one uncompressed page of `column` (inverse of [`decode`] for all writable column types).
 #[cfg(test)]
-pub(crate) fn encode(column: ColumnType, elements: &Elements) -> std::result::Result<Vec<u8>, String> {
+pub(crate) fn encode(
+    column: ColumnType,
+    elements: &Elements,
+) -> std::result::Result<Vec<u8>, String> {
     use ColumnType::*;
     match elements {
         Elements::Bool(v) => {
@@ -495,7 +594,9 @@ pub(crate) fn encode(column: ColumnType, elements: &Elements) -> std::result::Re
                 let words: Vec<u64> = v.iter().map(|&x| (x as f64).to_bits()).collect();
                 Ok(pack_split(&words, 8))
             }
-            other => Err(format!("column type {other:?} does not accept float values")),
+            other => Err(format!(
+                "column type {other:?} does not accept float values"
+            )),
         },
         Elements::F64(v) => match column {
             Real64 => Ok(pack_plain(v.iter().map(|x| x.to_bits()), 8)),
@@ -518,7 +619,9 @@ pub(crate) fn encode(column: ColumnType, elements: &Elements) -> std::result::Re
                     Ok(pack_split(&words, 4))
                 }
             }
-            other => Err(format!("column type {other:?} does not accept double values")),
+            other => Err(format!(
+                "column type {other:?} does not accept double values"
+            )),
         },
         Elements::Switch(_) => Err(format!("column type {column:?} encoding is not supported")),
     }
@@ -527,7 +630,12 @@ pub(crate) fn encode(column: ColumnType, elements: &Elements) -> std::result::Re
 /// Append elements as little-endian values of `kind`: integers and booleans range checked (ROOT's
 /// `EnsureValidRange`), a double narrowed to a float only when its class (normal, subnormal, zero, infinite, NaN) is
 /// kept (ROOT's `EnsureValidConversion`; a quantized value, already in range, is narrowed as it is).
-pub(crate) fn append(elements: &Elements, column: ColumnType, kind: Kind, out: &mut Vec<u8>) -> std::result::Result<(), String> {
+pub(crate) fn append(
+    elements: &Elements,
+    column: ColumnType,
+    kind: Kind,
+    out: &mut Vec<u8>,
+) -> std::result::Result<(), String> {
     let range = |kind: Kind| -> (i128, i128) {
         match kind {
             Kind::Bool => (0, 1),
@@ -548,13 +656,21 @@ pub(crate) fn append(elements: &Elements, column: ColumnType, kind: Kind, out: &
         }
         let (lo, hi) = range(kind);
         if v < lo || v > hi {
-            return Err(format!("value {v} of the column is out of range for {}", kind.name()));
+            return Err(format!(
+                "value {v} of the column is out of range for {}",
+                kind.name()
+            ));
         }
         out.extend_from_slice(&(v as u64).to_le_bytes()[..kind.size()]);
         Ok(())
     };
     match (elements, kind) {
-        (Elements::Switch(_), _) | (Elements::Bool(_), Kind::F32 | Kind::F64) => return Err(format!("a {column:?} column does not hold {} values", kind.name())),
+        (Elements::Switch(_), _) | (Elements::Bool(_), Kind::F32 | Kind::F64) => {
+            return Err(format!(
+                "a {column:?} column does not hold {} values",
+                kind.name()
+            ))
+        }
         (Elements::Bool(v), _) => v.iter().try_for_each(|b| integer(*b as i128, out))?,
         (Elements::Signed(v), _) => v.iter().try_for_each(|x| integer(*x as i128, out))?,
         (Elements::Unsigned(v), _) => v.iter().try_for_each(|x| integer(*x as i128, out))?,
@@ -564,7 +680,9 @@ pub(crate) fn append(elements: &Elements, column: ColumnType, kind: Kind, out: &
             for x in v {
                 let narrow = *x as f32;
                 if column != ColumnType::Real32Quant && narrow.classify() != x.classify() {
-                    return Err(format!("double {x:e} of the column is not a float of the same class ({narrow:e})"));
+                    return Err(format!(
+                        "double {x:e} of the column is not a float of the same class ({narrow:e})"
+                    ));
                 }
                 out.extend(narrow.to_le_bytes());
             }
@@ -591,7 +709,10 @@ impl DecodedPage {
     #[inline]
     pub(crate) fn raw_bytes(&self) -> Option<&[u8]> {
         match self {
-            DecodedPage::Native { kind: Kind::I8 | Kind::U8, bytes } => Some(bytes),
+            DecodedPage::Native {
+                kind: Kind::I8 | Kind::U8,
+                bytes,
+            } => Some(bytes),
             _ => None,
         }
     }
@@ -697,9 +818,17 @@ fn unsplit8_into(data: &[u8], n: usize, out: &mut Vec<u8>) {
     let (p6, p7) = rest.split_at(n);
     let base = out.len();
     out.resize(base + n * 8, 0);
-    for (chunk, (((((((&b0, &b1), &b2), &b3), &b4), &b5), &b6), &b7)) in out[base..]
-        .chunks_exact_mut(8)
-        .zip(p0.iter().zip(p1).zip(p2).zip(p3).zip(p4).zip(p5).zip(p6).zip(p7))
+    for (chunk, (((((((&b0, &b1), &b2), &b3), &b4), &b5), &b6), &b7)) in
+        out[base..].chunks_exact_mut(8).zip(
+            p0.iter()
+                .zip(p1)
+                .zip(p2)
+                .zip(p3)
+                .zip(p4)
+                .zip(p5)
+                .zip(p6)
+                .zip(p7),
+        )
     {
         chunk[0] = b0;
         chunk[1] = b1;
@@ -749,9 +878,17 @@ fn unsplit_zigzag8_into(data: &[u8], n: usize, out: &mut Vec<u8>) {
     let (p6, p7) = rest.split_at(n);
     let base = out.len();
     out.resize(base + n * 8, 0);
-    for (chunk, (((((((&b0, &b1), &b2), &b3), &b4), &b5), &b6), &b7)) in out[base..]
-        .chunks_exact_mut(8)
-        .zip(p0.iter().zip(p1).zip(p2).zip(p3).zip(p4).zip(p5).zip(p6).zip(p7))
+    for (chunk, (((((((&b0, &b1), &b2), &b3), &b4), &b5), &b6), &b7)) in
+        out[base..].chunks_exact_mut(8).zip(
+            p0.iter()
+                .zip(p1)
+                .zip(p2)
+                .zip(p3)
+                .zip(p4)
+                .zip(p5)
+                .zip(p6)
+                .zip(p7),
+        )
     {
         let u = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
         let z = (u >> 1) ^ 0u64.wrapping_sub(u & 1);
@@ -803,8 +940,15 @@ fn unsplit_delta64(data: &[u8], n: usize) -> Vec<u64> {
     let (p6, p7) = rest.split_at(n);
     let mut out = Vec::with_capacity(n);
     let mut sum = 0u64;
-    for (((((((&b0, &b1), &b2), &b3), &b4), &b5), &b6), &b7) in
-        p0.iter().zip(p1).zip(p2).zip(p3).zip(p4).zip(p5).zip(p6).zip(p7)
+    for (((((((&b0, &b1), &b2), &b3), &b4), &b5), &b6), &b7) in p0
+        .iter()
+        .zip(p1)
+        .zip(p2)
+        .zip(p3)
+        .zip(p4)
+        .zip(p5)
+        .zip(p6)
+        .zip(p7)
     {
         let d = u64::from_le_bytes([b0, b1, b2, b3, b4, b5, b6, b7]);
         sum = sum.wrapping_add(d);
@@ -829,70 +973,133 @@ pub(crate) fn decode_page(
     debug_assert_eq!(packed_len(n as u64, bits), Some(data.len() as u64));
     Ok(match column {
         // Plain fixed-width columns are already little-endian native bytes on disk: zero copy!
-        Byte | UInt8 => DecodedPage::Native { kind: Kind::U8, bytes: data },
-        Char | Int8 => DecodedPage::Native { kind: Kind::I8, bytes: data },
-        Int16 => DecodedPage::Native { kind: Kind::I16, bytes: data },
-        UInt16 => DecodedPage::Native { kind: Kind::U16, bytes: data },
-        Int32 => DecodedPage::Native { kind: Kind::I32, bytes: data },
-        UInt32 => DecodedPage::Native { kind: Kind::U32, bytes: data },
-        Int64 => DecodedPage::Native { kind: Kind::I64, bytes: data },
-        UInt64 => DecodedPage::Native { kind: Kind::U64, bytes: data },
-        Real32 => DecodedPage::Native { kind: Kind::F32, bytes: data },
-        Real64 => DecodedPage::Native { kind: Kind::F64, bytes: data },
+        Byte | UInt8 => DecodedPage::Native {
+            kind: Kind::U8,
+            bytes: data,
+        },
+        Char | Int8 => DecodedPage::Native {
+            kind: Kind::I8,
+            bytes: data,
+        },
+        Int16 => DecodedPage::Native {
+            kind: Kind::I16,
+            bytes: data,
+        },
+        UInt16 => DecodedPage::Native {
+            kind: Kind::U16,
+            bytes: data,
+        },
+        Int32 => DecodedPage::Native {
+            kind: Kind::I32,
+            bytes: data,
+        },
+        UInt32 => DecodedPage::Native {
+            kind: Kind::U32,
+            bytes: data,
+        },
+        Int64 => DecodedPage::Native {
+            kind: Kind::I64,
+            bytes: data,
+        },
+        UInt64 => DecodedPage::Native {
+            kind: Kind::U64,
+            bytes: data,
+        },
+        Real32 => DecodedPage::Native {
+            kind: Kind::F32,
+            bytes: data,
+        },
+        Real64 => DecodedPage::Native {
+            kind: Kind::F64,
+            bytes: data,
+        },
         Bit => {
             let mut bytes = Vec::with_capacity(n);
             unpack_bits_into(&data, n, &mut bytes);
-            DecodedPage::Native { kind: Kind::Bool, bytes }
+            DecodedPage::Native {
+                kind: Kind::Bool,
+                bytes,
+            }
         }
         SplitUInt16 => {
             let mut bytes = Vec::with_capacity(n * 2);
             unsplit2_into(&data, n, &mut bytes);
-            DecodedPage::Native { kind: Kind::U16, bytes }
+            DecodedPage::Native {
+                kind: Kind::U16,
+                bytes,
+            }
         }
         SplitUInt32 => {
             let mut bytes = Vec::with_capacity(n * 4);
             unsplit4_into(&data, n, &mut bytes);
-            DecodedPage::Native { kind: Kind::U32, bytes }
+            DecodedPage::Native {
+                kind: Kind::U32,
+                bytes,
+            }
         }
         SplitUInt64 => {
             let mut bytes = Vec::with_capacity(n * 8);
             unsplit8_into(&data, n, &mut bytes);
-            DecodedPage::Native { kind: Kind::U64, bytes }
+            DecodedPage::Native {
+                kind: Kind::U64,
+                bytes,
+            }
         }
         SplitInt16 => {
             let mut bytes = Vec::with_capacity(n * 2);
             unsplit_zigzag2_into(&data, n, &mut bytes);
-            DecodedPage::Native { kind: Kind::I16, bytes }
+            DecodedPage::Native {
+                kind: Kind::I16,
+                bytes,
+            }
         }
         SplitInt32 => {
             let mut bytes = Vec::with_capacity(n * 4);
             unsplit_zigzag4_into(&data, n, &mut bytes);
-            DecodedPage::Native { kind: Kind::I32, bytes }
+            DecodedPage::Native {
+                kind: Kind::I32,
+                bytes,
+            }
         }
         SplitInt64 => {
             let mut bytes = Vec::with_capacity(n * 8);
             unsplit_zigzag8_into(&data, n, &mut bytes);
-            DecodedPage::Native { kind: Kind::I64, bytes }
+            DecodedPage::Native {
+                kind: Kind::I64,
+                bytes,
+            }
         }
         Real16 => {
             let mut bytes = Vec::with_capacity(n * 4);
             decode_real16_into(&data, &mut bytes);
-            DecodedPage::Native { kind: Kind::F32, bytes }
+            DecodedPage::Native {
+                kind: Kind::F32,
+                bytes,
+            }
         }
         SplitReal16 => {
             let mut bytes = Vec::with_capacity(n * 4);
             unsplit_real16_into(&data, n, &mut bytes);
-            DecodedPage::Native { kind: Kind::F32, bytes }
+            DecodedPage::Native {
+                kind: Kind::F32,
+                bytes,
+            }
         }
         SplitReal32 => {
             let mut bytes = Vec::with_capacity(n * 4);
             unsplit4_into(&data, n, &mut bytes);
-            DecodedPage::Native { kind: Kind::F32, bytes }
+            DecodedPage::Native {
+                kind: Kind::F32,
+                bytes,
+            }
         }
         SplitReal64 => {
             let mut bytes = Vec::with_capacity(n * 8);
             unsplit8_into(&data, n, &mut bytes);
-            DecodedPage::Native { kind: Kind::F64, bytes }
+            DecodedPage::Native {
+                kind: Kind::F64,
+                bytes,
+            }
         }
         Real32Trunc => {
             let shift = 32 - bits as u32;
@@ -901,7 +1108,10 @@ pub(crate) fn decode_page(
                 let f = f32::from_bits(bit_packed(&data, bits as u32, i) << shift);
                 bytes.extend_from_slice(&f.to_le_bytes());
             }
-            DecodedPage::Native { kind: Kind::F32, bytes }
+            DecodedPage::Native {
+                kind: Kind::F32,
+                bytes,
+            }
         }
         Real32Quant => {
             let (min, max) = range.ok_or("a Real32Quant column without a value range")?;
@@ -911,7 +1121,10 @@ pub(crate) fn decode_page(
                 let v = (bit_packed(&data, bits as u32, i) as f64 * scale + min).min(max);
                 bytes.extend_from_slice(&v.to_le_bytes());
             }
-            DecodedPage::Native { kind: Kind::F64, bytes }
+            DecodedPage::Native {
+                kind: Kind::F64,
+                bytes,
+            }
         }
         Index32 => DecodedPage::Index(
             data.chunks_exact(4)
@@ -954,7 +1167,8 @@ pub(crate) fn decode_into_bytes(
     debug_assert_eq!(packed_len(n as u64, bits), Some(data.len() as u64));
     if native_kind(column) == Some(kind) {
         match column {
-            Byte | UInt8 | Char | Int8 | Int16 | UInt16 | Int32 | UInt32 | Int64 | UInt64 | Real32 | Real64 => {
+            Byte | UInt8 | Char | Int8 | Int16 | UInt16 | Int32 | UInt32 | Int64 | UInt64
+            | Real32 | Real64 => {
                 out.extend_from_slice(data);
             }
             Bit => unpack_bits_into(data, n, out),
@@ -1007,8 +1221,15 @@ pub(crate) fn append_decoded_slice(
     if from == to {
         return Ok(());
     }
-    let DecodedPage::Native { kind: page_kind, bytes } = page else {
-        return Err(format!("a {column:?} column does not hold {} values", kind.name()));
+    let DecodedPage::Native {
+        kind: page_kind,
+        bytes,
+    } = page
+    else {
+        return Err(format!(
+            "a {column:?} column does not hold {} values",
+            kind.name()
+        ));
     };
     let page_kind = *page_kind;
     if page_kind == kind {
@@ -1033,15 +1254,18 @@ pub(crate) fn append_decoded_slice(
                 let x = f64::from_le_bytes(c.try_into().unwrap());
                 let narrow = x as f32;
                 if column != ColumnType::Real32Quant && narrow.classify() != x.classify() {
-                    return Err(format!("double {x:e} of the column is not a float of the same class ({narrow:e})"));
+                    return Err(format!(
+                        "double {x:e} of the column is not a float of the same class ({narrow:e})"
+                    ));
                 }
                 out.extend_from_slice(&narrow.to_le_bytes());
             }
             Ok(())
         }
-        (Kind::F32 | Kind::F64, _) | (_, Kind::F32 | Kind::F64) => {
-            Err(format!("a {column:?} column does not hold {} values", kind.name()))
-        }
+        (Kind::F32 | Kind::F64, _) | (_, Kind::F32 | Kind::F64) => Err(format!(
+            "a {column:?} column does not hold {} values",
+            kind.name()
+        )),
         (_, Kind::Bool) => {
             out.reserve(to - from);
             match page_kind {
@@ -1085,7 +1309,10 @@ pub(crate) fn append_decoded_slice(
             out.reserve((to - from) * dst_w);
             let mut emit = |v: i128| -> std::result::Result<(), String> {
                 if v < lo || v > hi {
-                    return Err(format!("value {v} of the column is out of range for {}", kind.name()));
+                    return Err(format!(
+                        "value {v} of the column is out of range for {}",
+                        kind.name()
+                    ));
                 }
                 out.extend_from_slice(&(v as u64).to_le_bytes()[..dst_w]);
                 Ok(())
@@ -1093,12 +1320,24 @@ pub(crate) fn append_decoded_slice(
             match page_kind {
                 Kind::Bool | Kind::U8 => src.iter().try_for_each(|&b| emit(b as i128))?,
                 Kind::I8 => src.iter().try_for_each(|&b| emit(b as i8 as i128))?,
-                Kind::I16 => src.chunks_exact(2).try_for_each(|c| emit(i16::from_le_bytes([c[0], c[1]]) as i128))?,
-                Kind::U16 => src.chunks_exact(2).try_for_each(|c| emit(u16::from_le_bytes([c[0], c[1]]) as i128))?,
-                Kind::I32 => src.chunks_exact(4).try_for_each(|c| emit(i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as i128))?,
-                Kind::U32 => src.chunks_exact(4).try_for_each(|c| emit(u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as i128))?,
-                Kind::I64 => src.chunks_exact(8).try_for_each(|c| emit(i64::from_le_bytes(c.try_into().unwrap()) as i128))?,
-                Kind::U64 => src.chunks_exact(8).try_for_each(|c| emit(u64::from_le_bytes(c.try_into().unwrap()) as i128))?,
+                Kind::I16 => src
+                    .chunks_exact(2)
+                    .try_for_each(|c| emit(i16::from_le_bytes([c[0], c[1]]) as i128))?,
+                Kind::U16 => src
+                    .chunks_exact(2)
+                    .try_for_each(|c| emit(u16::from_le_bytes([c[0], c[1]]) as i128))?,
+                Kind::I32 => src
+                    .chunks_exact(4)
+                    .try_for_each(|c| emit(i32::from_le_bytes([c[0], c[1], c[2], c[3]]) as i128))?,
+                Kind::U32 => src
+                    .chunks_exact(4)
+                    .try_for_each(|c| emit(u32::from_le_bytes([c[0], c[1], c[2], c[3]]) as i128))?,
+                Kind::I64 => src
+                    .chunks_exact(8)
+                    .try_for_each(|c| emit(i64::from_le_bytes(c.try_into().unwrap()) as i128))?,
+                Kind::U64 => src
+                    .chunks_exact(8)
+                    .try_for_each(|c| emit(u64::from_le_bytes(c.try_into().unwrap()) as i128))?,
                 Kind::F32 | Kind::F64 => unreachable!(),
             }
             Ok(())
@@ -1111,7 +1350,10 @@ fn encode_bits_bytes(native: &[u8]) -> Vec<u8> {
     let n = native.len();
     let mut out = vec![0u8; n.div_ceil(8)];
     let full = n / 8;
-    for (dst, chunk) in out[..full].iter_mut().zip(native[..full * 8].chunks_exact(8)) {
+    for (dst, chunk) in out[..full]
+        .iter_mut()
+        .zip(native[..full * 8].chunks_exact(8))
+    {
         *dst = ((chunk[0] != 0) as u8)
             | (((chunk[1] != 0) as u8) << 1)
             | (((chunk[2] != 0) as u8) << 2)
@@ -1151,7 +1393,10 @@ fn split4(native: &[u8]) -> Vec<u8> {
     let (p0, rest) = out.split_at_mut(n);
     let (p1, rest) = rest.split_at_mut(n);
     let (p2, p3) = rest.split_at_mut(n);
-    for (chunk, (((d0, d1), d2), d3)) in native.chunks_exact(4).zip(p0.iter_mut().zip(p1).zip(p2).zip(p3)) {
+    for (chunk, (((d0, d1), d2), d3)) in native
+        .chunks_exact(4)
+        .zip(p0.iter_mut().zip(p1).zip(p2).zip(p3))
+    {
         *d0 = chunk[0];
         *d1 = chunk[1];
         *d2 = chunk[2];
@@ -1170,10 +1415,16 @@ fn split8(native: &[u8]) -> Vec<u8> {
     let (p4, rest) = rest.split_at_mut(n);
     let (p5, rest) = rest.split_at_mut(n);
     let (p6, p7) = rest.split_at_mut(n);
-    for (chunk, (((((((d0, d1), d2), d3), d4), d5), d6), d7)) in native
-        .chunks_exact(8)
-        .zip(p0.iter_mut().zip(p1).zip(p2).zip(p3).zip(p4).zip(p5).zip(p6).zip(p7))
-    {
+    for (chunk, (((((((d0, d1), d2), d3), d4), d5), d6), d7)) in native.chunks_exact(8).zip(
+        p0.iter_mut()
+            .zip(p1)
+            .zip(p2)
+            .zip(p3)
+            .zip(p4)
+            .zip(p5)
+            .zip(p6)
+            .zip(p7),
+    ) {
         *d0 = chunk[0];
         *d1 = chunk[1];
         *d2 = chunk[2];
@@ -1205,7 +1456,10 @@ fn split_zigzag4(native: &[u8]) -> Vec<u8> {
     let (p0, rest) = out.split_at_mut(n);
     let (p1, rest) = rest.split_at_mut(n);
     let (p2, p3) = rest.split_at_mut(n);
-    for (chunk, (((d0, d1), d2), d3)) in native.chunks_exact(4).zip(p0.iter_mut().zip(p1).zip(p2).zip(p3)) {
+    for (chunk, (((d0, d1), d2), d3)) in native
+        .chunks_exact(4)
+        .zip(p0.iter_mut().zip(p1).zip(p2).zip(p3))
+    {
         let v = i32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         let z = (((v as u32) << 1) ^ ((v >> 31) as u32)).to_le_bytes();
         *d0 = z[0];
@@ -1226,10 +1480,16 @@ fn split_zigzag8(native: &[u8]) -> Vec<u8> {
     let (p4, rest) = rest.split_at_mut(n);
     let (p5, rest) = rest.split_at_mut(n);
     let (p6, p7) = rest.split_at_mut(n);
-    for (chunk, (((((((d0, d1), d2), d3), d4), d5), d6), d7)) in native
-        .chunks_exact(8)
-        .zip(p0.iter_mut().zip(p1).zip(p2).zip(p3).zip(p4).zip(p5).zip(p6).zip(p7))
-    {
+    for (chunk, (((((((d0, d1), d2), d3), d4), d5), d6), d7)) in native.chunks_exact(8).zip(
+        p0.iter_mut()
+            .zip(p1)
+            .zip(p2)
+            .zip(p3)
+            .zip(p4)
+            .zip(p5)
+            .zip(p6)
+            .zip(p7),
+    ) {
         let v = i64::from_le_bytes(chunk.try_into().unwrap());
         let z = zigzag_encode(v).to_le_bytes();
         *d0 = z[0];
@@ -1251,7 +1511,10 @@ fn split_delta32(native: &[u8]) -> Vec<u8> {
     let (p1, rest) = rest.split_at_mut(n);
     let (p2, p3) = rest.split_at_mut(n);
     let mut prev = 0u32;
-    for (chunk, (((d0, d1), d2), d3)) in native.chunks_exact(4).zip(p0.iter_mut().zip(p1).zip(p2).zip(p3)) {
+    for (chunk, (((d0, d1), d2), d3)) in native
+        .chunks_exact(4)
+        .zip(p0.iter_mut().zip(p1).zip(p2).zip(p3))
+    {
         let cur = u32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
         let b = cur.wrapping_sub(prev).to_le_bytes();
         prev = cur;
@@ -1274,10 +1537,16 @@ fn split_delta64(native: &[u8]) -> Vec<u8> {
     let (p5, rest) = rest.split_at_mut(n);
     let (p6, p7) = rest.split_at_mut(n);
     let mut prev = 0u64;
-    for (chunk, (((((((d0, d1), d2), d3), d4), d5), d6), d7)) in native
-        .chunks_exact(8)
-        .zip(p0.iter_mut().zip(p1).zip(p2).zip(p3).zip(p4).zip(p5).zip(p6).zip(p7))
-    {
+    for (chunk, (((((((d0, d1), d2), d3), d4), d5), d6), d7)) in native.chunks_exact(8).zip(
+        p0.iter_mut()
+            .zip(p1)
+            .zip(p2)
+            .zip(p3)
+            .zip(p4)
+            .zip(p5)
+            .zip(p6)
+            .zip(p7),
+    ) {
         let cur = u64::from_le_bytes(chunk.try_into().unwrap());
         let b = cur.wrapping_sub(prev).to_le_bytes();
         prev = cur;
@@ -1297,15 +1566,23 @@ fn split_delta64(native: &[u8]) -> Vec<u8> {
 ///
 /// For plain fixed-width columns (`Byte`, `Char`, `Int8..UInt64`, `Real32`, `Real64`, `Index32`,
 /// `Index64`), returns `Cow::Borrowed(native)` with zero allocation or copying.
-pub(crate) fn encode_native<'a>(column: ColumnType, native: &'a [u8], n: usize) -> std::result::Result<Cow<'a, [u8]>, String> {
+pub(crate) fn encode_native<'a>(
+    column: ColumnType,
+    native: &'a [u8],
+    n: usize,
+) -> std::result::Result<Cow<'a, [u8]>, String> {
     use ColumnType::*;
     match column {
         Bit => {
             debug_assert_eq!(native.len(), n);
             Ok(Cow::Owned(encode_bits_bytes(native)))
         }
-        Byte | Char | Int8 | UInt8 | Int16 | UInt16 | Int32 | UInt32 | Int64 | UInt64 | Real32 | Real64 | Index32 | Index64 => {
-            debug_assert_eq!(native.len(), n * (column.fixed_bits().unwrap() as usize / 8));
+        Byte | Char | Int8 | UInt8 | Int16 | UInt16 | Int32 | UInt32 | Int64 | UInt64 | Real32
+        | Real64 | Index32 | Index64 => {
+            debug_assert_eq!(
+                native.len(),
+                n * (column.fixed_bits().unwrap() as usize / 8)
+            );
             Ok(Cow::Borrowed(native))
         }
         SplitUInt16 => {
@@ -1340,7 +1617,9 @@ pub(crate) fn encode_native<'a>(column: ColumnType, native: &'a [u8], n: usize) 
             debug_assert_eq!(native.len(), n * 8);
             Ok(Cow::Owned(split_delta64(native)))
         }
-        other => Err(format!("column type {other:?} native encoding is not supported")),
+        other => Err(format!(
+            "column type {other:?} native encoding is not supported"
+        )),
     }
 }
 
@@ -1349,30 +1628,82 @@ mod tests {
     use super::*;
 
     fn le(values: &[u64], width: usize) -> Vec<u8> {
-        values.iter().flat_map(|v| v.to_le_bytes()[..width].to_vec()).collect()
+        values
+            .iter()
+            .flat_map(|v| v.to_le_bytes()[..width].to_vec())
+            .collect()
     }
 
     fn split_bytes(values: &[u64], width: usize) -> Vec<u8> {
-        (0..width).flat_map(|b| values.iter().map(move |v| (v >> (8 * b)) as u8)).collect()
+        (0..width)
+            .flat_map(|b| values.iter().map(move |v| (v >> (8 * b)) as u8))
+            .collect()
     }
 
     #[test]
     fn integers_plain_split_zigzag_and_delta() {
         let d = |c, bits, data: &[u8], n| decode(c, bits, None, data, n).unwrap();
-        assert_eq!(d(ColumnType::Int16, 16, &le(&[0xFFFE, 5], 2), 2), Elements::Signed(vec![-2, 5]));
-        assert_eq!(d(ColumnType::UInt32, 32, &le(&[0xFFFF_FFFE, 5], 4), 2), Elements::Unsigned(vec![0xFFFF_FFFE, 5]));
+        assert_eq!(
+            d(ColumnType::Int16, 16, &le(&[0xFFFE, 5], 2), 2),
+            Elements::Signed(vec![-2, 5])
+        );
+        assert_eq!(
+            d(ColumnType::UInt32, 32, &le(&[0xFFFF_FFFE, 5], 4), 2),
+            Elements::Unsigned(vec![0xFFFF_FFFE, 5])
+        );
         // Split: [0x0102, 0x0304] is stored as the low bytes 02 04 then the high bytes 01 03.
-        assert_eq!(d(ColumnType::SplitUInt16, 16, &[0x02, 0x04, 0x01, 0x03], 2), Elements::Unsigned(vec![0x0102, 0x0304]));
+        assert_eq!(
+            d(ColumnType::SplitUInt16, 16, &[0x02, 0x04, 0x01, 0x03], 2),
+            Elements::Unsigned(vec![0x0102, 0x0304])
+        );
         // Zigzag: 0, -1, 1, -2, 2 are 0, 1, 2, 3, 4.
-        assert_eq!(d(ColumnType::SplitInt32, 32, &split_bytes(&[0, 1, 2, 3, 4], 4), 5), Elements::Signed(vec![0, -1, 1, -2, 2]));
-        assert_eq!(d(ColumnType::SplitInt64, 64, &split_bytes(&[u64::MAX], 8), 1), Elements::Signed(vec![i64::MIN]));
+        assert_eq!(
+            d(
+                ColumnType::SplitInt32,
+                32,
+                &split_bytes(&[0, 1, 2, 3, 4], 4),
+                5
+            ),
+            Elements::Signed(vec![0, -1, 1, -2, 2])
+        );
+        assert_eq!(
+            d(ColumnType::SplitInt64, 64, &split_bytes(&[u64::MAX], 8), 1),
+            Elements::Signed(vec![i64::MIN])
+        );
         // Delta: offsets 3, 3, 10 are stored as 3, 0, 7; a 32-bit column wraps at 2^32.
-        assert_eq!(d(ColumnType::SplitIndex64, 64, &split_bytes(&[3, 0, 7], 8), 3), Elements::Unsigned(vec![3, 3, 10]));
-        assert_eq!(d(ColumnType::SplitIndex32, 32, &split_bytes(&[0xFFFF_FFFF, 2], 4), 2), Elements::Unsigned(vec![0xFFFF_FFFF, 1]));
-        assert_eq!(d(ColumnType::Char, 8, &[0x41, 0xFF], 2), Elements::Signed(vec![65, -1]));
+        assert_eq!(
+            d(ColumnType::SplitIndex64, 64, &split_bytes(&[3, 0, 7], 8), 3),
+            Elements::Unsigned(vec![3, 3, 10])
+        );
+        assert_eq!(
+            d(
+                ColumnType::SplitIndex32,
+                32,
+                &split_bytes(&[0xFFFF_FFFF, 2], 4),
+                2
+            ),
+            Elements::Unsigned(vec![0xFFFF_FFFF, 1])
+        );
+        assert_eq!(
+            d(ColumnType::Char, 8, &[0x41, 0xFF], 2),
+            Elements::Signed(vec![65, -1])
+        );
         // Bits, least significant first: 0b0000_0101, then 0b1 for the ninth.
-        assert_eq!(d(ColumnType::Bit, 1, &[0x05, 0x01], 9), Elements::Bool(vec![true, false, true, false, false, false, false, false, true]));
-        assert_eq!(d(ColumnType::Switch, 96, &[7, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0], 1), Elements::Switch(vec![(7, 2)]));
+        assert_eq!(
+            d(ColumnType::Bit, 1, &[0x05, 0x01], 9),
+            Elements::Bool(vec![
+                true, false, true, false, false, false, false, false, true
+            ])
+        );
+        assert_eq!(
+            d(
+                ColumnType::Switch,
+                96,
+                &[7, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0],
+                1
+            ),
+            Elements::Switch(vec![(7, 2)])
+        );
     }
 
     #[test]
@@ -1380,8 +1711,21 @@ mod tests {
         // Half precision: 1.0, -2.0, the smallest subnormal 2^-24, the largest 65504, infinity.
         let halves = [0x3C00u64, 0xC000, 0x0001, 0x7BFF, 0x7C00];
         let want = vec![1.0, -2.0, 2f32.powi(-24), 65504.0, f32::INFINITY];
-        assert_eq!(decode(ColumnType::Real16, 16, None, &le(&halves, 2), 5).unwrap(), Elements::F32(want.clone()));
-        assert_eq!(decode(ColumnType::SplitReal16, 16, None, &split_bytes(&halves, 2), 5).unwrap(), Elements::F32(want));
+        assert_eq!(
+            decode(ColumnType::Real16, 16, None, &le(&halves, 2), 5).unwrap(),
+            Elements::F32(want.clone())
+        );
+        assert_eq!(
+            decode(
+                ColumnType::SplitReal16,
+                16,
+                None,
+                &split_bytes(&halves, 2),
+                5
+            )
+            .unwrap(),
+            Elements::F32(want)
+        );
         assert!(half(0x7E00).is_nan());
         // Truncated to 12 bits: the sign, the exponent and the top 3 mantissa bits of each float, packed.
         let floats = [1.75f32, -3.0, 0.15625];
@@ -1390,35 +1734,105 @@ mod tests {
             stream |= ((f.to_bits() >> 20) as u64) << (12 * i);
         }
         let data = &stream.to_le_bytes()[..5];
-        let expected: Vec<f32> = floats.iter().map(|f| f32::from_bits(f.to_bits() & 0xFFF0_0000)).collect();
-        assert_eq!(decode(ColumnType::Real32Trunc, 12, None, data, 3).unwrap(), Elements::F32(expected));
+        let expected: Vec<f32> = floats
+            .iter()
+            .map(|f| f32::from_bits(f.to_bits() & 0xFFF0_0000))
+            .collect();
+        assert_eq!(
+            decode(ColumnType::Real32Trunc, 12, None, data, 3).unwrap(),
+            Elements::F32(expected)
+        );
         // Quantized to 3 bits over [-1, 6]: 0..7 are -1, 0, ..., 6; then to 1 bit: min and max.
         let q: u64 = (0..8).fold(0, |s, i| s | (i as u64) << (3 * i));
-        let values = decode(ColumnType::Real32Quant, 3, Some((-1.0, 6.0)), &q.to_le_bytes()[..3], 8).unwrap();
-        assert_eq!(values, Elements::F64((0..8).map(|i| i as f64 - 1.0).collect()));
-        assert_eq!(decode(ColumnType::Real32Quant, 1, Some((0.5, 2.0)), &[0b10], 2).unwrap(), Elements::F64(vec![0.5, 2.0]));
+        let values = decode(
+            ColumnType::Real32Quant,
+            3,
+            Some((-1.0, 6.0)),
+            &q.to_le_bytes()[..3],
+            8,
+        )
+        .unwrap();
+        assert_eq!(
+            values,
+            Elements::F64((0..8).map(|i| i as f64 - 1.0).collect())
+        );
+        assert_eq!(
+            decode(ColumnType::Real32Quant, 1, Some((0.5, 2.0)), &[0b10], 2).unwrap(),
+            Elements::F64(vec![0.5, 2.0])
+        );
         assert!(decode(ColumnType::Real32Quant, 1, None, &[0], 1).is_err());
     }
 
     #[test]
     fn values_are_range_checked_into_the_field_type() {
         let mut out = Vec::new();
-        append(&Elements::Signed(vec![-1, 127]), ColumnType::Int64, Kind::I8, &mut out).unwrap();
+        append(
+            &Elements::Signed(vec![-1, 127]),
+            ColumnType::Int64,
+            Kind::I8,
+            &mut out,
+        )
+        .unwrap();
         assert_eq!(out, [0xFF, 0x7F]);
-        assert!(append(&Elements::Signed(vec![128]), ColumnType::Int64, Kind::I8, &mut out).is_err());
-        assert!(append(&Elements::Signed(vec![-1]), ColumnType::Int8, Kind::U64, &mut out).is_err());
-        assert!(append(&Elements::Unsigned(vec![u64::MAX]), ColumnType::UInt64, Kind::I64, &mut out).is_err());
+        assert!(append(
+            &Elements::Signed(vec![128]),
+            ColumnType::Int64,
+            Kind::I8,
+            &mut out
+        )
+        .is_err());
+        assert!(append(
+            &Elements::Signed(vec![-1]),
+            ColumnType::Int8,
+            Kind::U64,
+            &mut out
+        )
+        .is_err());
+        assert!(append(
+            &Elements::Unsigned(vec![u64::MAX]),
+            ColumnType::UInt64,
+            Kind::I64,
+            &mut out
+        )
+        .is_err());
         out.clear();
-        append(&Elements::Signed(vec![0, -5]), ColumnType::Int32, Kind::Bool, &mut out).unwrap();
+        append(
+            &Elements::Signed(vec![0, -5]),
+            ColumnType::Int32,
+            Kind::Bool,
+            &mut out,
+        )
+        .unwrap();
         assert_eq!(out, [0, 1]);
         out.clear();
-        append(&Elements::F64(vec![0.5]), ColumnType::Real64, Kind::F32, &mut out).unwrap();
+        append(
+            &Elements::F64(vec![0.5]),
+            ColumnType::Real64,
+            Kind::F32,
+            &mut out,
+        )
+        .unwrap();
         assert_eq!(out, 0.5f32.to_le_bytes());
         for x in [1e300, 1e-300] {
-            assert!(append(&Elements::F64(vec![x]), ColumnType::Real64, Kind::F32, &mut out).is_err(), "{x}");
+            assert!(
+                append(
+                    &Elements::F64(vec![x]),
+                    ColumnType::Real64,
+                    Kind::F32,
+                    &mut out
+                )
+                .is_err(),
+                "{x}"
+            );
         }
-        assert!(compatible(Kind::F32, false, ColumnType::Real64) && !compatible(Kind::F32, false, ColumnType::Int32));
-        assert!(compatible(Kind::I32, false, ColumnType::Bit) && !compatible(Kind::U8, true, ColumnType::UInt8));
+        assert!(
+            compatible(Kind::F32, false, ColumnType::Real64)
+                && !compatible(Kind::F32, false, ColumnType::Int32)
+        );
+        assert!(
+            compatible(Kind::I32, false, ColumnType::Bit)
+                && !compatible(Kind::U8, true, ColumnType::UInt8)
+        );
     }
 
     #[test]
@@ -1426,48 +1840,120 @@ mod tests {
         use ColumnType::*;
         let check = |ct: ColumnType, elems: Elements| {
             assert!(is_writable(ct), "{ct:?} should be writable");
-            assert_eq!(ColumnType::from_code(ct.code()), ct, "{ct:?} code roundtrip");
+            assert_eq!(
+                ColumnType::from_code(ct.code()),
+                ct,
+                "{ct:?} code roundtrip"
+            );
             let bits = ct.fixed_bits().unwrap();
             let encoded = encode(ct, &elems).unwrap_or_else(|e| panic!("{ct:?}: {e}"));
-            assert_eq!(encoded.len() as u64, packed_len(elems.len() as u64, bits).unwrap());
+            assert_eq!(
+                encoded.len() as u64,
+                packed_len(elems.len() as u64, bits).unwrap()
+            );
             let decoded = decode(ct, bits, None, &encoded, elems.len()).unwrap();
             assert_eq!(decoded, elems, "{ct:?} roundtrip mismatch");
         };
         for n in [0usize, 1, 7, 8, 9, 17] {
-            check(Bit, Elements::Bool((0..n).map(|i| i % 3 == 0 || i == n - 1).collect()));
+            check(
+                Bit,
+                Elements::Bool((0..n).map(|i| i % 3 == 0 || i == n - 1).collect()),
+            );
         }
         check(Byte, Elements::Unsigned(vec![0, 1, 127, 128, 255]));
         check(Char, Elements::Signed(vec![-128, -1, 0, 65, 127]));
         check(Int8, Elements::Signed(vec![-128, -1, 0, 1, 127]));
         check(UInt8, Elements::Unsigned(vec![0, 1, 200, 255]));
-        check(Int16, Elements::Signed(vec![i16::MIN as i64, -1, 0, 1, i16::MAX as i64]));
-        check(SplitInt16, Elements::Signed(vec![i16::MIN as i64, -1, 0, 1, i16::MAX as i64]));
-        check(UInt16, Elements::Unsigned(vec![0, 1, 0x1234, u16::MAX as u64]));
-        check(SplitUInt16, Elements::Unsigned(vec![0, 1, 0x1234, u16::MAX as u64]));
-        check(Int32, Elements::Signed(vec![i32::MIN as i64, -1000, 0, 1000, i32::MAX as i64]));
-        check(SplitInt32, Elements::Signed(vec![i32::MIN as i64, -1000, 0, 1000, i32::MAX as i64]));
-        check(UInt32, Elements::Unsigned(vec![0, 1, 0xDEAD_BEEF, u32::MAX as u64]));
-        check(SplitUInt32, Elements::Unsigned(vec![0, 1, 0xDEAD_BEEF, u32::MAX as u64]));
-        check(Int64, Elements::Signed(vec![i64::MIN, -(1 << 40), -1, 0, 1, 1 << 40, i64::MAX]));
-        check(SplitInt64, Elements::Signed(vec![i64::MIN, -(1 << 40), -1, 0, 1, 1 << 40, i64::MAX]));
+        check(
+            Int16,
+            Elements::Signed(vec![i16::MIN as i64, -1, 0, 1, i16::MAX as i64]),
+        );
+        check(
+            SplitInt16,
+            Elements::Signed(vec![i16::MIN as i64, -1, 0, 1, i16::MAX as i64]),
+        );
+        check(
+            UInt16,
+            Elements::Unsigned(vec![0, 1, 0x1234, u16::MAX as u64]),
+        );
+        check(
+            SplitUInt16,
+            Elements::Unsigned(vec![0, 1, 0x1234, u16::MAX as u64]),
+        );
+        check(
+            Int32,
+            Elements::Signed(vec![i32::MIN as i64, -1000, 0, 1000, i32::MAX as i64]),
+        );
+        check(
+            SplitInt32,
+            Elements::Signed(vec![i32::MIN as i64, -1000, 0, 1000, i32::MAX as i64]),
+        );
+        check(
+            UInt32,
+            Elements::Unsigned(vec![0, 1, 0xDEAD_BEEF, u32::MAX as u64]),
+        );
+        check(
+            SplitUInt32,
+            Elements::Unsigned(vec![0, 1, 0xDEAD_BEEF, u32::MAX as u64]),
+        );
+        check(
+            Int64,
+            Elements::Signed(vec![i64::MIN, -(1 << 40), -1, 0, 1, 1 << 40, i64::MAX]),
+        );
+        check(
+            SplitInt64,
+            Elements::Signed(vec![i64::MIN, -(1 << 40), -1, 0, 1, 1 << 40, i64::MAX]),
+        );
         check(UInt64, Elements::Unsigned(vec![0, 1, 1 << 63, u64::MAX]));
-        check(SplitUInt64, Elements::Unsigned(vec![0, 1, 1 << 63, u64::MAX]));
-        check(Index32, Elements::Unsigned(vec![0, 3, 3, 10, u32::MAX as u64]));
-        check(SplitIndex32, Elements::Unsigned(vec![0, 3, 3, 10, u32::MAX as u64]));
+        check(
+            SplitUInt64,
+            Elements::Unsigned(vec![0, 1, 1 << 63, u64::MAX]),
+        );
+        check(
+            Index32,
+            Elements::Unsigned(vec![0, 3, 3, 10, u32::MAX as u64]),
+        );
+        check(
+            SplitIndex32,
+            Elements::Unsigned(vec![0, 3, 3, 10, u32::MAX as u64]),
+        );
         check(Index64, Elements::Unsigned(vec![0, 3, 3, 10, 1u64 << 40]));
-        check(SplitIndex64, Elements::Unsigned(vec![0, 3, 3, 10, 1u64 << 40]));
+        check(
+            SplitIndex64,
+            Elements::Unsigned(vec![0, 3, 3, 10, 1u64 << 40]),
+        );
         for ct in [Real32, SplitReal32] {
-            let vals = vec![-0.0f32, 0.0, 1.5, -42.25, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
+            let vals = vec![
+                -0.0f32,
+                0.0,
+                1.5,
+                -42.25,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::NAN,
+            ];
             let encoded = encode(ct, &Elements::F32(vals.clone())).unwrap();
-            let Elements::F32(got) = decode(ct, 32, None, &encoded, vals.len()).unwrap() else { panic!("f32") };
+            let Elements::F32(got) = decode(ct, 32, None, &encoded, vals.len()).unwrap() else {
+                panic!("f32")
+            };
             for (a, b) in vals.iter().zip(&got) {
                 assert_eq!(a.to_bits(), b.to_bits(), "{ct:?}");
             }
         }
         for ct in [Real64, SplitReal64] {
-            let vals = vec![-0.0f64, 0.0, std::f64::consts::PI, -1e100, f64::INFINITY, f64::NEG_INFINITY, f64::NAN];
+            let vals = vec![
+                -0.0f64,
+                0.0,
+                std::f64::consts::PI,
+                -1e100,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NAN,
+            ];
             let encoded = encode(ct, &Elements::F64(vals.clone())).unwrap();
-            let Elements::F64(got) = decode(ct, 64, None, &encoded, vals.len()).unwrap() else { panic!("f64") };
+            let Elements::F64(got) = decode(ct, 64, None, &encoded, vals.len()).unwrap() else {
+                panic!("f64")
+            };
             for (a, b) in vals.iter().zip(&got) {
                 assert_eq!(a.to_bits(), b.to_bits(), "{ct:?}");
             }
@@ -1488,57 +1974,84 @@ mod tests {
     fn p5_native_decode_and_encode_match_elements_bit_for_bit() {
         use ColumnType::*;
         let all_kinds = [
-            Kind::Bool, Kind::I8, Kind::U8, Kind::I16, Kind::U16,
-            Kind::I32, Kind::U32, Kind::I64, Kind::U64, Kind::F32, Kind::F64,
+            Kind::Bool,
+            Kind::I8,
+            Kind::U8,
+            Kind::I16,
+            Kind::U16,
+            Kind::I32,
+            Kind::U32,
+            Kind::I64,
+            Kind::U64,
+            Kind::F32,
+            Kind::F64,
         ];
 
         // Verify decode_page + append_decoded_slice + decode_into_bytes match decode + append
         // across every column type and every compatible target Kind (including partial slices & errors).
-        let check_decode = |ct: ColumnType, bits: u16, range: Option<(f64, f64)>, raw: &[u8], n: usize| {
-            let ref_elems = decode(ct, bits, range, raw, n).unwrap();
-            let native_page = decode_page(ct, bits, range, raw.to_vec(), n).unwrap();
-            match &ref_elems {
-                Elements::Switch(sw) => {
-                    assert_eq!(native_page.switch_values(), Some(sw.as_slice()), "{ct:?}");
-                    return;
+        let check_decode =
+            |ct: ColumnType, bits: u16, range: Option<(f64, f64)>, raw: &[u8], n: usize| {
+                let ref_elems = decode(ct, bits, range, raw, n).unwrap();
+                let native_page = decode_page(ct, bits, range, raw.to_vec(), n).unwrap();
+                match &ref_elems {
+                    Elements::Switch(sw) => {
+                        assert_eq!(native_page.switch_values(), Some(sw.as_slice()), "{ct:?}");
+                        return;
+                    }
+                    Elements::Unsigned(idx) if ct.is_index() => {
+                        assert_eq!(native_page.index_values(), Some(idx.as_slice()), "{ct:?}");
+                        return;
+                    }
+                    _ => {}
                 }
-                Elements::Unsigned(idx) if ct.is_index() => {
-                    assert_eq!(native_page.index_values(), Some(idx.as_slice()), "{ct:?}");
-                    return;
-                }
-                _ => {}
-            }
-            for &kind in &all_kinds {
-                let is_byte = ct == Byte && kind == Kind::U8;
-                if !compatible(kind, is_byte, ct) {
-                    continue;
-                }
-                let mut ref_bytes = Vec::new();
-                let ref_res = append(&ref_elems, ct, kind, &mut ref_bytes);
+                for &kind in &all_kinds {
+                    let is_byte = ct == Byte && kind == Kind::U8;
+                    if !compatible(kind, is_byte, ct) {
+                        continue;
+                    }
+                    let mut ref_bytes = Vec::new();
+                    let ref_res = append(&ref_elems, ct, kind, &mut ref_bytes);
 
-                let mut fast_bytes = Vec::new();
-                let fast_res = append_decoded_slice(&native_page, ct, kind, 0, n, &mut fast_bytes);
+                    let mut fast_bytes = Vec::new();
+                    let fast_res =
+                        append_decoded_slice(&native_page, ct, kind, 0, n, &mut fast_bytes);
 
-                let mut direct_bytes = Vec::new();
-                let direct_res = decode_into_bytes(ct, bits, range, raw, n, kind, &mut direct_bytes);
+                    let mut direct_bytes = Vec::new();
+                    let direct_res =
+                        decode_into_bytes(ct, bits, range, raw, n, kind, &mut direct_bytes);
 
-                assert_eq!(ref_res.is_ok(), fast_res.is_ok(), "{ct:?} -> {kind:?} ok mismatch");
-                assert_eq!(ref_res.is_ok(), direct_res.is_ok(), "{ct:?} -> {kind:?} direct ok mismatch");
-                if ref_res.is_ok() {
-                    assert_eq!(fast_bytes, ref_bytes, "{ct:?} -> {kind:?} fast bytes mismatch");
-                    assert_eq!(direct_bytes, ref_bytes, "{ct:?} -> {kind:?} direct bytes mismatch");
-                    // Also test partial slices.
-                    if n >= 3 {
-                        let (lo, hi) = (1, n - 1);
-                        let mut part_ref = Vec::new();
-                        append(&ref_elems.slice(lo, hi), ct, kind, &mut part_ref).unwrap();
-                        let mut part_fast = Vec::new();
-                        append_decoded_slice(&native_page, ct, kind, lo, hi, &mut part_fast).unwrap();
-                        assert_eq!(part_fast, part_ref, "{ct:?} -> {kind:?} slice {lo}..{hi}");
+                    assert_eq!(
+                        ref_res.is_ok(),
+                        fast_res.is_ok(),
+                        "{ct:?} -> {kind:?} ok mismatch"
+                    );
+                    assert_eq!(
+                        ref_res.is_ok(),
+                        direct_res.is_ok(),
+                        "{ct:?} -> {kind:?} direct ok mismatch"
+                    );
+                    if ref_res.is_ok() {
+                        assert_eq!(
+                            fast_bytes, ref_bytes,
+                            "{ct:?} -> {kind:?} fast bytes mismatch"
+                        );
+                        assert_eq!(
+                            direct_bytes, ref_bytes,
+                            "{ct:?} -> {kind:?} direct bytes mismatch"
+                        );
+                        // Also test partial slices.
+                        if n >= 3 {
+                            let (lo, hi) = (1, n - 1);
+                            let mut part_ref = Vec::new();
+                            append(&ref_elems.slice(lo, hi), ct, kind, &mut part_ref).unwrap();
+                            let mut part_fast = Vec::new();
+                            append_decoded_slice(&native_page, ct, kind, lo, hi, &mut part_fast)
+                                .unwrap();
+                            assert_eq!(part_fast, part_ref, "{ct:?} -> {kind:?} slice {lo}..{hi}");
+                        }
                     }
                 }
-            }
-        };
+            };
 
         // Test every writable type (both encode_native == encode and decode_page == decode).
         let check_writable = |ct: ColumnType, elems: Elements, native_bytes: Vec<u8>| {
@@ -1546,38 +2059,76 @@ mod tests {
             let n = elems.len();
             let enc_ref = encode(ct, &elems).unwrap();
             let enc_fast = encode_native(ct, &native_bytes, n).unwrap();
-            assert_eq!(enc_fast.as_ref(), enc_ref.as_slice(), "{ct:?} encode_native != encode");
+            assert_eq!(
+                enc_fast.as_ref(),
+                enc_ref.as_slice(),
+                "{ct:?} encode_native != encode"
+            );
             check_decode(ct, bits, None, &enc_ref, n);
         };
 
         for n in [0usize, 1, 7, 8, 9, 16, 17, 65] {
-            let bools: Vec<bool> = (0..n).map(|i| i % 3 == 0 || i == n.saturating_sub(1)).collect();
+            let bools: Vec<bool> = (0..n)
+                .map(|i| i % 3 == 0 || i == n.saturating_sub(1))
+                .collect();
             let native: Vec<u8> = bools.iter().map(|&b| b as u8).collect();
             check_writable(Bit, Elements::Bool(bools), native);
         }
-        check_writable(Byte, Elements::Unsigned(vec![0, 1, 127, 128, 255]), vec![0, 1, 127, 128, 255]);
-        check_writable(Char, Elements::Signed(vec![-128, -1, 0, 65, 127]), vec![0x80, 0xFF, 0, 65, 127]);
-        check_writable(Int8, Elements::Signed(vec![-128, -1, 0, 1, 127]), vec![0x80, 0xFF, 0, 1, 127]);
-        check_writable(UInt8, Elements::Unsigned(vec![0, 1, 128, 255]), vec![0, 1, 128, 255]);
+        check_writable(
+            Byte,
+            Elements::Unsigned(vec![0, 1, 127, 128, 255]),
+            vec![0, 1, 127, 128, 255],
+        );
+        check_writable(
+            Char,
+            Elements::Signed(vec![-128, -1, 0, 65, 127]),
+            vec![0x80, 0xFF, 0, 65, 127],
+        );
+        check_writable(
+            Int8,
+            Elements::Signed(vec![-128, -1, 0, 1, 127]),
+            vec![0x80, 0xFF, 0, 1, 127],
+        );
+        check_writable(
+            UInt8,
+            Elements::Unsigned(vec![0, 1, 128, 255]),
+            vec![0, 1, 128, 255],
+        );
         for ct in [Int16, SplitInt16] {
             let vals = [i16::MIN, -1000, -1, 0, 1, 1000, i16::MAX];
             let native: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-            check_writable(ct, Elements::Signed(vals.iter().map(|&v| v as i64).collect()), native);
+            check_writable(
+                ct,
+                Elements::Signed(vals.iter().map(|&v| v as i64).collect()),
+                native,
+            );
         }
         for ct in [UInt16, SplitUInt16] {
             let vals = [0u16, 1, 0x1234, 0x8000, u16::MAX];
             let native: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-            check_writable(ct, Elements::Unsigned(vals.iter().map(|&v| v as u64).collect()), native);
+            check_writable(
+                ct,
+                Elements::Unsigned(vals.iter().map(|&v| v as u64).collect()),
+                native,
+            );
         }
         for ct in [Int32, SplitInt32] {
             let vals = [i32::MIN, -100_000, -1, 0, 1, 100_000, i32::MAX];
             let native: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-            check_writable(ct, Elements::Signed(vals.iter().map(|&v| v as i64).collect()), native);
+            check_writable(
+                ct,
+                Elements::Signed(vals.iter().map(|&v| v as i64).collect()),
+                native,
+            );
         }
         for ct in [UInt32, SplitUInt32] {
             let vals = [0u32, 1, 0xDEAD_BEEF, 0x8000_0000, u32::MAX];
             let native: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-            check_writable(ct, Elements::Unsigned(vals.iter().map(|&v| v as u64).collect()), native);
+            check_writable(
+                ct,
+                Elements::Unsigned(vals.iter().map(|&v| v as u64).collect()),
+                native,
+            );
         }
         for ct in [Int64, SplitInt64] {
             let vals = [i64::MIN, -(1i64 << 45), -1, 0, 1, 1i64 << 45, i64::MAX];
@@ -1592,7 +2143,11 @@ mod tests {
         for ct in [Index32, SplitIndex32] {
             let vals = [0u32, 3, 3, 10, 100_000, u32::MAX];
             let native: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
-            check_writable(ct, Elements::Unsigned(vals.iter().map(|&v| v as u64).collect()), native);
+            check_writable(
+                ct,
+                Elements::Unsigned(vals.iter().map(|&v| v as u64).collect()),
+                native,
+            );
         }
         for ct in [Index64, SplitIndex64] {
             let vals = [0u64, 3, 3, 10, 1u64 << 40, u64::MAX];
@@ -1600,12 +2155,31 @@ mod tests {
             check_writable(ct, Elements::Unsigned(vals.to_vec()), native);
         }
         for ct in [Real32, SplitReal32] {
-            let vals = [-0.0f32, 0.0, 1.5, -42.25, f32::MIN_POSITIVE, f32::INFINITY, f32::NEG_INFINITY, f32::NAN];
+            let vals = [
+                -0.0f32,
+                0.0,
+                1.5,
+                -42.25,
+                f32::MIN_POSITIVE,
+                f32::INFINITY,
+                f32::NEG_INFINITY,
+                f32::NAN,
+            ];
             let native: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
             check_writable(ct, Elements::F32(vals.to_vec()), native);
         }
         for ct in [Real64, SplitReal64] {
-            let vals = [-0.0f64, 0.0, std::f64::consts::PI, -1e100, 1e300, 1e-300, f64::INFINITY, f64::NEG_INFINITY, f64::NAN];
+            let vals = [
+                -0.0f64,
+                0.0,
+                std::f64::consts::PI,
+                -1e100,
+                1e300,
+                1e-300,
+                f64::INFINITY,
+                f64::NEG_INFINITY,
+                f64::NAN,
+            ];
             let native: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
             check_writable(ct, Elements::F64(vals.to_vec()), native);
         }
@@ -1613,16 +2187,34 @@ mod tests {
         // Read-only column types: Real16, SplitReal16, Real32Trunc, Real32Quant, Switch, SplitIndex32 wrap.
         let halves = [0x3C00u64, 0xC000, 0x0001, 0x7BFF, 0x7C00, 0x7E00];
         check_decode(Real16, 16, None, &le(&halves, 2), halves.len());
-        check_decode(SplitReal16, 16, None, &split_bytes(&halves, 2), halves.len());
+        check_decode(
+            SplitReal16,
+            16,
+            None,
+            &split_bytes(&halves, 2),
+            halves.len(),
+        );
         let floats = [1.75f32, -3.0, 0.15625, 42.5];
         let mut stream = 0u64;
         for (i, f) in floats.iter().enumerate() {
             stream |= ((f.to_bits() >> 20) as u64) << (12 * i);
         }
-        check_decode(Real32Trunc, 12, None, &stream.to_le_bytes()[..6], floats.len());
+        check_decode(
+            Real32Trunc,
+            12,
+            None,
+            &stream.to_le_bytes()[..6],
+            floats.len(),
+        );
         let q: u64 = (0..8).fold(0, |s, i| s | (i as u64) << (3 * i));
         check_decode(Real32Quant, 3, Some((-1.0, 6.0)), &q.to_le_bytes()[..3], 8);
         check_decode(Switch, 96, None, &[7, 0, 0, 0, 0, 0, 0, 0, 2, 0, 0, 0], 1);
-        check_decode(SplitIndex32, 32, None, &split_bytes(&[0xFFFF_FFFF, 2], 4), 2);
+        check_decode(
+            SplitIndex32,
+            32,
+            None,
+            &split_bytes(&[0xFFFF_FFFF, 2], 4),
+            2,
+        );
     }
 }

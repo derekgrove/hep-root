@@ -9,13 +9,28 @@ use hep_root::{roofit, Error};
 
 fn element(kind: ElementKind, name: &str, type_code: i32, type_name: &str) -> StreamerElement {
     StreamerElement {
-        kind, name: name.into(), title: String::new(), type_code, type_name: type_name.into(), size: 0, array_length: 0, array_dim: 0,
-        max_index: [0; 5], counter: None, base_version: None, stl: None,
+        kind,
+        name: name.into(),
+        title: String::new(),
+        type_code,
+        type_name: type_name.into(),
+        size: 0,
+        array_length: 0,
+        array_dim: 0,
+        max_index: [0; 5],
+        counter: None,
+        base_version: None,
+        stl: None,
     }
 }
 
 fn info(class: &str, elements: Vec<StreamerElement>) -> StreamerInfo {
-    StreamerInfo { class: class.into(), version: 1, checksum: 0, elements }
+    StreamerInfo {
+        class: class.into(),
+        version: 1,
+        checksum: 0,
+        elements,
+    }
 }
 
 /// A `RooArgSet` (version 1) whose only member is a container `_list` of type `container`.
@@ -27,7 +42,9 @@ fn set_of(container: &str) -> StreamerInfo {
 
 /// A record: a byte count and `version`, then `body`.
 fn record(version: u16, body: &[u8]) -> Vec<u8> {
-    let mut out = (0x4000_0000u32 | (body.len() as u32 + 2)).to_be_bytes().to_vec();
+    let mut out = (0x4000_0000u32 | (body.len() as u32 + 2))
+        .to_be_bytes()
+        .to_vec();
     out.extend(version.to_be_bytes());
     out.extend(body);
     out
@@ -52,7 +69,11 @@ const MEMBER_WISE: u16 = 0x4000 | 9;
 fn refused<T: std::fmt::Debug>(what: &str, read: impl FnOnce() -> hep_root::Result<T>) -> Error {
     let start = Instant::now();
     let result = read();
-    assert!(start.elapsed() < Duration::from_secs(10), "{what}: {:?}", start.elapsed());
+    assert!(
+        start.elapsed() < Duration::from_secs(10),
+        "{what}: {:?}",
+        start.elapsed()
+    );
     match result {
         Err(e) => e,
         Ok(v) => panic!("{what}: read {v:?}"),
@@ -64,11 +85,21 @@ fn a_long_member_name_in_a_million_element_member_wise_container() {
     // One `char` member with a 1 MB name, a million elements of one byte each: shared names, and the budget refuses
     // the million objects (152 MB of them) for a 1 MB buffer.
     let name = "m".repeat(1 << 20);
-    let infos = [set_of("vector<Evil>"), info("Evil", vec![element(ElementKind::BasicType, &name, types::CHAR, "char")])];
+    let infos = [
+        set_of("vector<Evil>"),
+        info(
+            "Evil",
+            vec![element(ElementKind::BasicType, &name, types::CHAR, "char")],
+        ),
+    ];
     let n = 1_000_000;
     let object = set_record(MEMBER_WISE, &member_wise(n, &vec![7u8; n as usize]));
-    match refused("long member name", || roofit::parse_variables(&infos, "RooArgSet", &object, 0)) {
-        Error::Format { message, .. } => assert!(message.contains("bytes of memory per byte"), "{message}"),
+    match refused("long member name", || {
+        roofit::parse_variables(&infos, "RooArgSet", &object, 0)
+    }) {
+        Error::Format { message, .. } => {
+            assert!(message.contains("bytes of memory per byte"), "{message}")
+        }
         other => panic!("{other:?}"),
     }
 }
@@ -104,8 +135,13 @@ fn a_long_class_name_behind_many_class_references() {
     body.extend(items);
     let object = set_record(9, &body);
     // Every object is read (the buffer's budget covers them); the set is then refused, holding no RooRealVar.
-    match refused("class references", || roofit::parse_variables(&infos, "RooArgSet", &object, 0)) {
-        Error::Unsupported(message) => assert!(message.contains("where a RooRealVar is expected"), "{message}"),
+    match refused("class references", || {
+        roofit::parse_variables(&infos, "RooArgSet", &object, 0)
+    }) {
+        Error::Unsupported(message) => assert!(
+            message.contains("where a RooRealVar is expected"),
+            "{message}"
+        ),
         other => panic!("{other:?}"),
     }
     // A class name longer than 1024 characters is refused where it is read.
@@ -118,8 +154,13 @@ fn a_long_class_name_behind_many_class_references() {
     let mut items = 1u32.to_be_bytes().to_vec();
     items.extend((0x4000_0000u32 | body.len() as u32).to_be_bytes());
     items.extend(body);
-    match refused("long class name", || roofit::parse_variables(&infos, "RooArgSet", &set_record(9, &items), 0)) {
-        Error::Unsupported(message) => assert!(message.contains("class name of 2000 characters"), "{message}"),
+    match refused("long class name", || {
+        roofit::parse_variables(&infos, "RooArgSet", &set_record(9, &items), 0)
+    }) {
+        Error::Unsupported(message) => assert!(
+            message.contains("class name of 2000 characters"),
+            "{message}"
+        ),
         other => panic!("{other:?}"),
     }
 }
@@ -130,22 +171,47 @@ fn objects_that_take_no_bytes_are_refused() {
     let infos = [set_of("vector<Empty>"), info("Empty", Vec::new())];
     let n = 1_000_000u32;
     let object = set_record(MEMBER_WISE, &member_wise(n, &vec![0u8; n as usize]));
-    match refused("class without members", || roofit::parse_variables(&infos, "RooArgSet", &object, 0)) {
+    match refused("class without members", || {
+        roofit::parse_variables(&infos, "RooArgSet", &object, 0)
+    }) {
         Error::Unsupported(message) => assert!(message.contains("has no members"), "{message}"),
         other => panic!("{other:?}"),
     }
     // Members that are fixed arrays of length 0.
-    let empty = element(ElementKind::BasicType, "fNone", types::OFFSET_L + types::DOUBLE, "double");
+    let empty = element(
+        ElementKind::BasicType,
+        "fNone",
+        types::OFFSET_L + types::DOUBLE,
+        "double",
+    );
     let infos = [set_of("vector<Hollow>"), info("Hollow", vec![empty])];
-    match refused("fixed array of length 0", || roofit::parse_variables(&infos, "RooArgSet", &object, 0)) {
-        Error::Unsupported(message) => assert!(message.contains("fixed array of length 0"), "{message}"),
+    match refused("fixed array of length 0", || {
+        roofit::parse_variables(&infos, "RooArgSet", &object, 0)
+    }) {
+        Error::Unsupported(message) => {
+            assert!(message.contains("fixed array of length 0"), "{message}")
+        }
         other => panic!("{other:?}"),
     }
     // A million one-byte members of a million elements in a megabyte: within what a buffer may make, each value is
     // charged, and the budget stops it.
-    let infos = [set_of("vector<Evil>"), info("Evil", vec![element(ElementKind::BasicType, "b", types::BOOL, "bool")])];
+    let infos = [
+        set_of("vector<Evil>"),
+        info(
+            "Evil",
+            vec![element(ElementKind::BasicType, "b", types::BOOL, "bool")],
+        ),
+    ];
     let object = set_record(MEMBER_WISE, &member_wise(n, &vec![1u8; n as usize]));
-    assert!(matches!(refused("a million bools", || roofit::parse_variables(&infos, "RooArgSet", &object, 0)), Error::Format { .. }));
+    assert!(matches!(
+        refused("a million bools", || roofit::parse_variables(
+            &infos,
+            "RooArgSet",
+            &object,
+            0
+        )),
+        Error::Format { .. }
+    ));
 }
 
 fn tstr(s: &str) -> Vec<u8> {
@@ -230,8 +296,24 @@ fn deep_tlist_and_generic_objects_parse_and_drop_safely_on_512k_debug_stack() {
     let byval_300 = nested_by_value_bytes(300);
 
     let chain_infos = vec![
-        info("ChainNode", vec![element(ElementKind::ObjectPointer, "next", types::OBJECT_POINTER, "ChainNode*")]),
-        info("ByValNode", vec![element(ElementKind::ObjectAny, "inner", types::ANY, "ByValNode")]),
+        info(
+            "ChainNode",
+            vec![element(
+                ElementKind::ObjectPointer,
+                "next",
+                types::OBJECT_POINTER,
+                "ChainNode*",
+            )],
+        ),
+        info(
+            "ByValNode",
+            vec![element(
+                ElementKind::ObjectAny,
+                "inner",
+                types::ANY,
+                "ByValNode",
+            )],
+        ),
     ];
     let table = StreamerTable::new(&chain_infos);
 
@@ -241,24 +323,30 @@ fn deep_tlist_and_generic_objects_parse_and_drop_safely_on_512k_debug_stack() {
         .stack_size(512 * 1024)
         .spawn(move || {
             // 1. 9,990-deep TList via `parse_object`: parses AND drops cleanly on a 512 KiB stack.
-            let parsed = parse_object(&table, "TList", &tlist_9990, 0).expect("9,990-deep TList must succeed");
+            let parsed = parse_object(&table, "TList", &tlist_9990, 0)
+                .expect("9,990-deep TList must succeed");
             assert_eq!(parsed.objects().len(), 9_991);
             drop(parsed);
 
             // 2. 10,005-deep TList exceeds DEEPEST (10,000): cleanly refused.
             match parse_object(&table, "TList", &tlist_10005, 0) {
-                Err(Error::Format { message, .. }) => assert!(message.contains("10000"), "{message}"),
+                Err(Error::Format { message, .. }) => {
+                    assert!(message.contains("10000"), "{message}")
+                }
                 other => panic!("expected depth limit error, got {other:?}"),
             }
 
             // 3. 9,990-deep generic streamed `ChainNode` pointer chain: parses AND drops cleanly on a 512 KiB stack.
-            let parsed_chain = parse_object(&table, "ChainNode", &chain_9990, 0).expect("9,990-deep ChainNode must succeed");
+            let parsed_chain = parse_object(&table, "ChainNode", &chain_9990, 0)
+                .expect("9,990-deep ChainNode must succeed");
             assert_eq!(parsed_chain.objects().len(), 9_991);
             drop(parsed_chain);
 
             // 4. 300-deep pure by-value nesting (no pointers): cleanly refused at MAX_VALUE_DEPTH (256).
             match parse_object(&table, "ByValNode", &byval_300, 0) {
-                Err(Error::Format { message, .. }) => assert!(message.contains("by-value"), "{message}"),
+                Err(Error::Format { message, .. }) => {
+                    assert!(message.contains("by-value"), "{message}")
+                }
                 other => panic!("expected by-value depth limit error, got {other:?}"),
             }
         })
@@ -278,17 +366,23 @@ fn rooargset_backref_title_amplification_is_bounded_by_extract_budget() {
 
     let infos = vec![
         set_of("vector<RooAbsArg*>"),
-        info("RooAbsRealLValue", vec![
-            base_tnamed,
-            element(ElementKind::BasicType, "_value", types::DOUBLE, "double"),
-            bool_attr,
-        ]),
+        info(
+            "RooAbsRealLValue",
+            vec![
+                base_tnamed,
+                element(ElementKind::BasicType, "_value", types::DOUBLE, "double"),
+                bool_attr,
+            ],
+        ),
         info("RooRealVarSharedProperties", vec![]),
-        info("RooUniformBinning", vec![
-            element(ElementKind::BasicType, "_xlo", types::DOUBLE, "double"),
-            element(ElementKind::BasicType, "_xhi", types::DOUBLE, "double"),
-            element(ElementKind::BasicType, "_nbins", types::INT, "int"),
-        ]),
+        info(
+            "RooUniformBinning",
+            vec![
+                element(ElementKind::BasicType, "_xlo", types::DOUBLE, "double"),
+                element(ElementKind::BasicType, "_xhi", types::DOUBLE, "double"),
+                element(ElementKind::BasicType, "_nbins", types::INT, "int"),
+            ],
+        ),
     ];
 
     // Build RooRealVar v4 with a 100 KB fTitle:
@@ -300,7 +394,7 @@ fn rooargset_backref_title_amplification_is_bounded_by_extract_budget() {
     rv_body.extend((-1.0f64).to_be_bytes()); // _error
     rv_body.extend(1.0f64.to_be_bytes()); // _asymErrLo
     rv_body.extend((-1.0f64).to_be_bytes()); // _asymErrHi
-    // _binning pointer -> RooUniformBinning
+                                             // _binning pointer -> RooUniformBinning
     let mut bin_body = 0.0f64.to_be_bytes().to_vec();
     bin_body.extend(10.0f64.to_be_bytes());
     bin_body.extend(10i32.to_be_bytes());
@@ -319,9 +413,15 @@ fn rooargset_backref_title_amplification_is_bounded_by_extract_budget() {
         vec_body.extend(first_ptr_ref.to_be_bytes());
     }
     let object = set_record(9, &vec_body);
-    assert!(object.len() < 250_000, "test payload should stay compact: {} bytes", object.len());
+    assert!(
+        object.len() < 250_000,
+        "test payload should stay compact: {} bytes",
+        object.len()
+    );
 
-    match refused("RooArgSet back-ref title amplification", || roofit::parse_variables(&infos, "RooArgSet", &object, 0)) {
+    match refused("RooArgSet back-ref title amplification", || {
+        roofit::parse_variables(&infos, "RooArgSet", &object, 0)
+    }) {
         Error::Format { message, .. } => assert!(message.contains("memory budget"), "{message}"),
         other => panic!("expected ExtractBudget format error, got {other:?}"),
     }
@@ -337,25 +437,61 @@ fn workspace_model_config_named_set_backref_amplification_is_bounded() {
     base_tnamed.base_version = Some(1);
     let mut vec_arg = element(ElementKind::Stl, "_list", types::STL, "vector<RooAbsArg*>");
     vec_arg.stl = Some((stl::VECTOR, 64));
-    let mut map_sets = element(ElementKind::Stl, "_namedSets", types::STL, "map<string,RooArgSet>");
+    let mut map_sets = element(
+        ElementKind::Stl,
+        "_namedSets",
+        types::STL,
+        "map<string,RooArgSet>",
+    );
     map_sets.stl = Some((stl::MAP, 61));
 
     let infos = vec![
         info("RooArgSet", vec![vec_arg]),
         info("RooAbsReal", vec![base_tnamed.clone()]),
-        info("RooStats::ModelConfig", vec![
-            base_tnamed.clone(),
-            element(ElementKind::String, "fPOIName", types::TSTRING, "TString"),
-            element(ElementKind::String, "fNuisParamsName", types::TSTRING, "TString"),
-            element(ElementKind::String, "fObservablesName", types::TSTRING, "TString"),
-            element(ElementKind::String, "fGlobalObsName", types::TSTRING, "TString"),
-        ]),
-        info("RooWorkspace", vec![
-            base_tnamed,
-            element(ElementKind::Object, "_allOwnedNodes", types::OBJECT, "RooArgSet"),
-            map_sets,
-            element(ElementKind::Object, "_genObjects", types::OBJECT, "RooLinkedList"),
-        ]),
+        info(
+            "RooStats::ModelConfig",
+            vec![
+                base_tnamed.clone(),
+                element(ElementKind::String, "fPOIName", types::TSTRING, "TString"),
+                element(
+                    ElementKind::String,
+                    "fNuisParamsName",
+                    types::TSTRING,
+                    "TString",
+                ),
+                element(
+                    ElementKind::String,
+                    "fObservablesName",
+                    types::TSTRING,
+                    "TString",
+                ),
+                element(
+                    ElementKind::String,
+                    "fGlobalObsName",
+                    types::TSTRING,
+                    "TString",
+                ),
+            ],
+        ),
+        info(
+            "RooWorkspace",
+            vec![
+                base_tnamed,
+                element(
+                    ElementKind::Object,
+                    "_allOwnedNodes",
+                    types::OBJECT,
+                    "RooArgSet",
+                ),
+                map_sets,
+                element(
+                    ElementKind::Object,
+                    "_genObjects",
+                    types::OBJECT,
+                    "RooLinkedList",
+                ),
+            ],
+        ),
     ];
 
     // Build RooWorkspace body carefully tracking byte displacement for back-references (origin = 0).
@@ -401,8 +537,14 @@ fn workspace_model_config_named_set_backref_amplification_is_bounded() {
     ws_body.extend(rll);
 
     let object = record(1, &ws_body);
-    assert!(object.len() < 16_000, "test payload should stay compact: {} bytes", object.len());
-    match refused("Workspace ModelConfig named_set amplification", || roofit::parse_workspace(&infos, &object, 0)) {
+    assert!(
+        object.len() < 16_000,
+        "test payload should stay compact: {} bytes",
+        object.len()
+    );
+    match refused("Workspace ModelConfig named_set amplification", || {
+        roofit::parse_workspace(&infos, &object, 0)
+    }) {
         Error::Format { message, .. } => assert!(message.contains("memory budget"), "{message}"),
         other => panic!("expected ExtractBudget format error, got {other:?}"),
     }

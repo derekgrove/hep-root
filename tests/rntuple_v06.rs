@@ -111,21 +111,66 @@ fn build_large_batch(entries: usize, seed: u64) -> (RNTupleSchema, Vec<FieldData
 
     let n_jets = jet_pt_bytes.len() / 4;
     let batch = vec![
-        FieldData::Values(Values { kind: Kind::F64, bytes: x_bytes, counts: None }),
-        FieldData::Values(Values { kind: Kind::F32, bytes: y_bytes, counts: None }),
-        FieldData::Values(Values { kind: Kind::I64, bytes: k_bytes, counts: None }),
-        FieldData::Values(Values { kind: Kind::I32, bytes: n_bytes, counts: None }),
-        FieldData::Values(Values { kind: Kind::I16, bytes: s16_bytes, counts: None }),
-        FieldData::Values(Values { kind: Kind::U8, bytes: u8_bytes, counts: None }),
-        FieldData::Values(Values { kind: Kind::Bool, bytes: flag_bytes, counts: None }),
-        FieldData::Strings { offsets: str_offsets, bytes: str_bytes },
+        FieldData::Values(Values {
+            kind: Kind::F64,
+            bytes: x_bytes,
+            counts: None,
+        }),
+        FieldData::Values(Values {
+            kind: Kind::F32,
+            bytes: y_bytes,
+            counts: None,
+        }),
+        FieldData::Values(Values {
+            kind: Kind::I64,
+            bytes: k_bytes,
+            counts: None,
+        }),
+        FieldData::Values(Values {
+            kind: Kind::I32,
+            bytes: n_bytes,
+            counts: None,
+        }),
+        FieldData::Values(Values {
+            kind: Kind::I16,
+            bytes: s16_bytes,
+            counts: None,
+        }),
+        FieldData::Values(Values {
+            kind: Kind::U8,
+            bytes: u8_bytes,
+            counts: None,
+        }),
+        FieldData::Values(Values {
+            kind: Kind::Bool,
+            bytes: flag_bytes,
+            counts: None,
+        }),
+        FieldData::Strings {
+            offsets: str_offsets,
+            bytes: str_bytes,
+        },
         FieldData::Collection {
             offsets: jet_offsets,
             items: Box::new(FieldData::Record {
                 len: n_jets,
                 fields: vec![
-                    ("pt".into(), FieldData::Values(Values { kind: Kind::F32, bytes: jet_pt_bytes, counts: None })),
-                    ("eta".into(), FieldData::Values(Values { kind: Kind::F32, bytes: jet_eta_bytes, counts: None })),
+                    (
+                        "pt".into(),
+                        FieldData::Values(Values {
+                            kind: Kind::F32,
+                            bytes: jet_pt_bytes,
+                            counts: None,
+                        }),
+                    ),
+                    (
+                        "eta".into(),
+                        FieldData::Values(Values {
+                            kind: Kind::F32,
+                            bytes: jet_eta_bytes,
+                            counts: None,
+                        }),
+                    ),
                 ],
             }),
         },
@@ -164,9 +209,18 @@ fn p5_every_plain_and_split_type_roundtrips_bit_identically_across_pages_and_clu
         .field("str_p", FieldSpec::String.with_encoding(Plain))
         .field("str_s", FieldSpec::String.with_encoding(Split))
         // Cross-width explicit encodings to exercise native-writer / native-reader conversion paths.
-        .field("i32_as_i16", FieldSpec::I32.with_encoding(Explicit(ColumnType::SplitInt16)))
-        .field("f64_as_f32", FieldSpec::F64.with_encoding(Explicit(ColumnType::SplitReal32)))
-        .field("i32_as_bit", FieldSpec::I32.with_encoding(Explicit(ColumnType::Bit)));
+        .field(
+            "i32_as_i16",
+            FieldSpec::I32.with_encoding(Explicit(ColumnType::SplitInt16)),
+        )
+        .field(
+            "f64_as_f32",
+            FieldSpec::F64.with_encoding(Explicit(ColumnType::SplitReal32)),
+        )
+        .field(
+            "i32_as_bit",
+            FieldSpec::I32.with_encoding(Explicit(ColumnType::Bit)),
+        );
 
     let n = 500usize;
     let mut rng = Rng::new(0x55AA_1234);
@@ -175,21 +229,66 @@ fn p5_every_plain_and_split_type_roundtrips_bit_identically_across_pages_and_clu
         .with_page_size(64)
         .with_cluster_entries(120);
 
-    let mut w = RNTupleFileWriter::new(Cursor::new(Vec::new()), "p5.root", "p5", schema.clone(), opts.clone()).unwrap();
+    let mut w = RNTupleFileWriter::new(
+        Cursor::new(Vec::new()),
+        "p5.root",
+        "p5",
+        schema.clone(),
+        opts.clone(),
+    )
+    .unwrap();
     let mut expected_rows = Vec::with_capacity(n);
     for i in 0..n {
         let r = rng.next_u64();
         let b = (r & 1) != 0;
         let ch = (r >> 1) as i8;
         let by = (r >> 9) as u8;
-        let i8v = match i { 0 => i8::MIN, 1 => i8::MAX, _ => (r >> 17) as i8 };
-        let u8v = match i { 0 => 0, 1 => u8::MAX, _ => (r >> 25) as u8 };
-        let i16v = match i { 0 => i16::MIN, 1 => i16::MAX, 2 => -1, 3 => 0, _ => (r >> 3) as i16 };
-        let u16v = match i { 0 => 0, 1 => u16::MAX, _ => (r >> 11) as u16 };
-        let i32v = match i { 0 => i32::MIN, 1 => i32::MAX, 2 => -1, 3 => 0, _ => (r >> 5) as i32 };
-        let u32v = match i { 0 => 0, 1 => u32::MAX, _ => (r >> 13) as u32 };
-        let i64v = match i { 0 => i64::MIN, 1 => i64::MAX, 2 => -1, 3 => 0, _ => r as i64 };
-        let u64v = match i { 0 => 0, 1 => u64::MAX, _ => r };
+        let i8v = match i {
+            0 => i8::MIN,
+            1 => i8::MAX,
+            _ => (r >> 17) as i8,
+        };
+        let u8v = match i {
+            0 => 0,
+            1 => u8::MAX,
+            _ => (r >> 25) as u8,
+        };
+        let i16v = match i {
+            0 => i16::MIN,
+            1 => i16::MAX,
+            2 => -1,
+            3 => 0,
+            _ => (r >> 3) as i16,
+        };
+        let u16v = match i {
+            0 => 0,
+            1 => u16::MAX,
+            _ => (r >> 11) as u16,
+        };
+        let i32v = match i {
+            0 => i32::MIN,
+            1 => i32::MAX,
+            2 => -1,
+            3 => 0,
+            _ => (r >> 5) as i32,
+        };
+        let u32v = match i {
+            0 => 0,
+            1 => u32::MAX,
+            _ => (r >> 13) as u32,
+        };
+        let i64v = match i {
+            0 => i64::MIN,
+            1 => i64::MAX,
+            2 => -1,
+            3 => 0,
+            _ => r as i64,
+        };
+        let u64v = match i {
+            0 => 0,
+            1 => u64::MAX,
+            _ => r,
+        };
         let f32v = match i {
             0 => -0.0f32,
             1 => 0.0,
@@ -264,7 +363,14 @@ fn p5_every_plain_and_split_type_roundtrips_bit_identically_across_pages_and_clu
         ("f64_p", "f64_s"),
         ("str_p", "str_s"),
     ];
-    for (first, last) in [(0, 500u64), (0, 10), (3, 137), (119, 241), (499, 500), (77, 77)] {
+    for (first, last) in [
+        (0, 500u64),
+        (0, 10),
+        (3, 137),
+        (119, 241),
+        (499, 500),
+        (77, 77),
+    ] {
         for &(p, s) in &pairs {
             let dp = file.read_field(&nt, p, first, last).unwrap();
             let ds = file.read_field(&nt, s, first, last).unwrap();
@@ -272,8 +378,12 @@ fn p5_every_plain_and_split_type_roundtrips_bit_identically_across_pages_and_clu
         }
     }
     // Verify exact f32/f64 bit patterns including -0.0 and NaN payload!
-    let FieldData::Values(f32_vals) = file.read_field(&nt, "f32_s", 0, 500).unwrap() else { panic!() };
-    let FieldData::Values(f64_vals) = file.read_field(&nt, "f64_s", 0, 500).unwrap() else { panic!() };
+    let FieldData::Values(f32_vals) = file.read_field(&nt, "f32_s", 0, 500).unwrap() else {
+        panic!()
+    };
+    let FieldData::Values(f64_vals) = file.read_field(&nt, "f64_s", 0, 500).unwrap() else {
+        panic!()
+    };
     for (i, &(exp32, exp64)) in expected_rows.iter().enumerate() {
         let got32 = u32::from_le_bytes(f32_vals.bytes[i * 4..i * 4 + 4].try_into().unwrap());
         let got64 = u64::from_le_bytes(f64_vals.bytes[i * 8..i * 8 + 8].try_into().unwrap());
@@ -282,15 +392,29 @@ fn p5_every_plain_and_split_type_roundtrips_bit_identically_across_pages_and_clu
     }
 
     // Round-trip all 26 columns directly via fill_batch -> read_fields bit-for-bit!
-    let all_names: Vec<&str> = schema.fields.iter().map(|(name, _)| name.as_str()).collect();
+    let all_names: Vec<&str> = schema
+        .fields
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
     let full = file.read_fields(&nt, &all_names, 0, n as u64).unwrap();
-    let mut w2 = RNTupleFileWriter::new(Cursor::new(Vec::new()), "p5_batch.root", "p5", schema.clone(), opts).unwrap();
+    let mut w2 = RNTupleFileWriter::new(
+        Cursor::new(Vec::new()),
+        "p5_batch.root",
+        "p5",
+        schema.clone(),
+        opts,
+    )
+    .unwrap();
     w2.fill_batch(&full).unwrap();
     let bytes2 = w2.finish().unwrap().into_inner();
     let file2 = open_bytes(bytes2);
     let nt2 = file2.rntuple_at("p5").unwrap();
     let full2 = file2.read_fields(&nt2, &all_names, 0, n as u64).unwrap();
-    assert_eq!(full2, full, "fill_batch native-width round-trip must be bit-identical");
+    assert_eq!(
+        full2, full,
+        "fill_batch native-width round-trip must be bit-identical"
+    );
 }
 
 /// P6-rntuple: parallel page compression (`compression_threads = 1` vs `4` vs `0`) produces
@@ -329,18 +453,30 @@ fn p6_parallel_page_compression_produces_byte_identical_output() {
         };
 
         let seq = write_with_threads(1);
-        assert!(seq.len() > 256 * 1024, "{label}: file should exceed 256 KiB to engage parallel compression");
+        assert!(
+            seq.len() > 256 * 1024,
+            "{label}: file should exceed 256 KiB to engage parallel compression"
+        );
         let par4 = write_with_threads(4);
         let auto = write_with_threads(0);
-        assert_eq!(par4, seq, "{label}: compression_threads=4 must be byte-identical to threads=1");
-        assert_eq!(auto, seq, "{label}: compression_threads=0 (auto) must be byte-identical to threads=1");
+        assert_eq!(
+            par4, seq,
+            "{label}: compression_threads=4 must be byte-identical to threads=1"
+        );
+        assert_eq!(
+            auto, seq,
+            "{label}: compression_threads=0 (auto) must be byte-identical to threads=1"
+        );
 
         // Verify the resulting file reads back identically!
         let rf = open_bytes(par4);
         let nt = rf.rntuple_at("events").unwrap();
         let names: Vec<&str> = schema.fields.iter().map(|(n, _)| n.as_str()).collect();
         let got = rf.read_fields(&nt, &names, 0, entries as u64).unwrap();
-        assert_eq!(got, batch, "{label}: parallel-compressed file data mismatch");
+        assert_eq!(
+            got, batch,
+            "{label}: parallel-compressed file data mismatch"
+        );
     }
 }
 
@@ -349,7 +485,10 @@ fn p6_parallel_page_compression_produces_byte_identical_output() {
 /// `FieldSpec::with_description` & `with_type_alias` round-trip in header metadata.
 #[test]
 fn f12_cluster_bytes_auto_commit_and_field_descriptions_and_type_aliases() {
-    assert_eq!(RNTupleWriteOptions::default().cluster_bytes, DEFAULT_CLUSTER_BYTES);
+    assert_eq!(
+        RNTupleWriteOptions::default().cluster_bytes,
+        DEFAULT_CLUSTER_BYTES
+    );
 
     let schema = RNTupleSchema::new()
         .with_description("F12 metadata & cluster_bytes test")
@@ -378,7 +517,12 @@ fn f12_cluster_bytes_auto_commit_and_field_descriptions_and_type_aliases() {
                 "Track",
                 vec![
                     ("px", FieldSpec::F32.with_description("x momentum")),
-                    ("py", FieldSpec::F32.with_type_alias("Float_t").with_description("y momentum")),
+                    (
+                        "py",
+                        FieldSpec::F32
+                            .with_type_alias("Float_t")
+                            .with_description("y momentum"),
+                    ),
                 ],
             )
             .with_description("leading track"),
@@ -394,7 +538,14 @@ fn f12_cluster_bytes_auto_commit_and_field_descriptions_and_type_aliases() {
         .with_uuid([0x12; 16]);
 
     // 1. Write row-by-row via fill().
-    let mut w_row = RNTupleFileWriter::new(Cursor::new(Vec::new()), "f12.root", "f12", schema.clone(), opts.clone()).unwrap();
+    let mut w_row = RNTupleFileWriter::new(
+        Cursor::new(Vec::new()),
+        "f12.root",
+        "f12",
+        schema.clone(),
+        opts.clone(),
+    )
+    .unwrap();
     for i in 0..n {
         let opt = (i % 2 == 1).then_some(i as f64 * 0.125);
         w_row
@@ -403,7 +554,10 @@ fn f12_cluster_bytes_auto_commit_and_field_descriptions_and_type_aliases() {
                 EntryValue::I32(i as i32),
                 EntryValue::from(format!("HLT_Mu{:03}_{}", i % 10, "x".repeat(i % 15))),
                 EntryValue::from(opt),
-                EntryValue::Record(vec![EntryValue::F32(i as f32), EntryValue::F32(-(i as f32))]),
+                EntryValue::Record(vec![
+                    EntryValue::F32(i as f32),
+                    EntryValue::F32(-(i as f32)),
+                ]),
             ])
             .unwrap();
     }
@@ -420,40 +574,96 @@ fn f12_cluster_bytes_auto_commit_and_field_descriptions_and_type_aliases() {
     // Check field descriptions and type aliases round-tripped cleanly.
     assert_eq!(nt_row.description, "F12 metadata & cluster_bytes test");
     let f_pt = nt_row.field("pt").unwrap();
-    assert_eq!((f_pt.type_name.as_str(), f_pt.type_alias.as_str(), f_pt.description.as_str()), ("double", "Double32_t", "transverse momentum [GeV]"));
-    assert_eq!(nt_row.columns[f_pt.columns[0]].column_type, ColumnType::SplitReal32);
+    assert_eq!(
+        (
+            f_pt.type_name.as_str(),
+            f_pt.type_alias.as_str(),
+            f_pt.description.as_str()
+        ),
+        ("double", "Double32_t", "transverse momentum [GeV]")
+    );
+    assert_eq!(
+        nt_row.columns[f_pt.columns[0]].column_type,
+        ColumnType::SplitReal32
+    );
     let f_id = nt_row.field("id").unwrap();
     assert_eq!(f_id.description, "event number");
-    assert_eq!(nt_row.columns[f_id.columns[0]].column_type, ColumnType::Int32);
+    assert_eq!(
+        nt_row.columns[f_id.columns[0]].column_type,
+        ColumnType::Int32
+    );
     assert_eq!(nt_row.field("tag").unwrap().description, "trigger tag");
-    assert_eq!(nt_row.field("opt_w").unwrap().description, "present on odd events");
-    assert_eq!(nt_row.field("opt_w._0").unwrap().description, "optional weight");
+    assert_eq!(
+        nt_row.field("opt_w").unwrap().description,
+        "present on odd events"
+    );
+    assert_eq!(
+        nt_row.field("opt_w._0").unwrap().description,
+        "optional weight"
+    );
     assert_eq!(nt_row.field("trk").unwrap().description, "leading track");
     assert_eq!(nt_row.field("trk.px").unwrap().description, "x momentum");
     assert_eq!(
-        (nt_row.field("trk.py").unwrap().type_alias.as_str(), nt_row.field("trk.py").unwrap().description.as_str()),
+        (
+            nt_row.field("trk.py").unwrap().type_alias.as_str(),
+            nt_row.field("trk.py").unwrap().description.as_str()
+        ),
         ("Float_t", "y momentum")
     );
 
     // 2. Write the EXACT same data in ONE fill_batch() call with the same cluster_bytes threshold:
     //    must produce the EXACT same cluster boundaries and bit-identical file!
-    let names: Vec<&str> = schema.fields.iter().map(|(name, _)| name.as_str()).collect();
+    let names: Vec<&str> = schema
+        .fields
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect();
     let batch = rf_row.read_fields(&nt_row, &names, 0, n as u64).unwrap();
-    let mut w_batch = RNTupleFileWriter::new(Cursor::new(Vec::new()), "f12.root", "f12", schema.clone(), opts).unwrap();
+    let mut w_batch = RNTupleFileWriter::new(
+        Cursor::new(Vec::new()),
+        "f12.root",
+        "f12",
+        schema.clone(),
+        opts,
+    )
+    .unwrap();
     w_batch.fill_batch(&batch).unwrap();
     let bytes_batch = w_batch.finish().unwrap().into_inner();
     let rf_batch = open_bytes(bytes_batch.clone());
     let nt_batch = rf_batch.rntuple_at("f12").unwrap();
-    let row_clusters: Vec<(u64, u64)> = nt_row.clusters.iter().map(|c| (c.first_entry, c.entries)).collect();
-    let batch_clusters: Vec<(u64, u64)> = nt_batch.clusters.iter().map(|c| (c.first_entry, c.entries)).collect();
-    assert_eq!(batch_clusters, row_clusters, "fill_batch and fill must split clusters identically under cluster_bytes");
-    assert_eq!(bytes_batch, bytes_row, "fill_batch and fill with identical options must produce byte-identical output");
+    let row_clusters: Vec<(u64, u64)> = nt_row
+        .clusters
+        .iter()
+        .map(|c| (c.first_entry, c.entries))
+        .collect();
+    let batch_clusters: Vec<(u64, u64)> = nt_batch
+        .clusters
+        .iter()
+        .map(|c| (c.first_entry, c.entries))
+        .collect();
+    assert_eq!(
+        batch_clusters, row_clusters,
+        "fill_batch and fill must split clusters identically under cluster_bytes"
+    );
+    assert_eq!(
+        bytes_batch, bytes_row,
+        "fill_batch and fill with identical options must produce byte-identical output"
+    );
 
     // 3. cluster_bytes = 0 disables byte-based auto-commit (stays single cluster).
     let opts_unbounded = RNTupleWriteOptions::default().with_cluster_bytes(0);
-    let mut w_one = RNTupleFileWriter::new(Cursor::new(Vec::new()), "one.root", "f12", schema.clone(), opts_unbounded).unwrap();
+    let mut w_one = RNTupleFileWriter::new(
+        Cursor::new(Vec::new()),
+        "one.root",
+        "f12",
+        schema.clone(),
+        opts_unbounded,
+    )
+    .unwrap();
     w_one.fill_batch(&batch).unwrap();
-    let nt_one = open_bytes(w_one.finish().unwrap().into_inner()).rntuple_at("f12").unwrap();
+    let nt_one = open_bytes(w_one.finish().unwrap().into_inner())
+        .rntuple_at("f12")
+        .unwrap();
     assert_eq!(nt_one.clusters.len(), 1);
     assert_eq!(nt_one.clusters[0].entries, n as u64);
 
@@ -472,8 +682,17 @@ fn f12_cluster_bytes_auto_commit_and_field_descriptions_and_type_aliases() {
         bytes: vec![b'A'; 1010],
     }];
     w_giant.fill_batch(&giant_batch).unwrap();
-    let nt_giant = open_bytes(w_giant.finish().unwrap().into_inner()).rntuple_at("g").unwrap();
-    assert_eq!(nt_giant.clusters.iter().map(|c| c.entries).collect::<Vec<_>>(), vec![1, 1, 1]);
+    let nt_giant = open_bytes(w_giant.finish().unwrap().into_inner())
+        .rntuple_at("g")
+        .unwrap();
+    assert_eq!(
+        nt_giant
+            .clusters
+            .iter()
+            .map(|c| c.entries)
+            .collect::<Vec<_>>(),
+        vec![1, 1, 1]
+    );
 }
 
 /// F12: `RNTupleFileWriter::append_sealed_cluster` copies pre-compressed pages across mixed codecs
@@ -490,10 +709,22 @@ fn f12_append_sealed_cluster_copies_raw_pages_across_mixed_codecs() {
             .with_compression(comp)
             .with_page_size(128)
             .with_checksums(true);
-        let mut w = RNTupleFileWriter::new(Cursor::new(Vec::new()), "src.root", "ev", schema.clone(), opts).unwrap();
+        let mut w = RNTupleFileWriter::new(
+            Cursor::new(Vec::new()),
+            "src.root",
+            "ev",
+            schema.clone(),
+            opts,
+        )
+        .unwrap();
         for i in range {
             let tags: Vec<String> = (0..(i as usize % 3)).map(|k| format!("t{i}_{k}")).collect();
-            w.fill(&[EntryValue::I32(i), EntryValue::F64(i as f64 * 1.5), EntryValue::from(tags)]).unwrap();
+            w.fill(&[
+                EntryValue::I32(i),
+                EntryValue::F64(i as f64 * 1.5),
+                EntryValue::from(tags),
+            ])
+            .unwrap();
         }
         w.finish().unwrap().into_inner()
     };
@@ -505,30 +736,36 @@ fn f12_append_sealed_cluster_copies_raw_pages_across_mixed_codecs() {
     let nt0 = rf0.rntuple_at("ev").unwrap();
     let nt1 = rf1.rntuple_at("ev").unwrap();
 
-    let extract_sealed = |raw: &[u8], nt: &hep_root::RNTuple, cluster_idx: usize| -> Vec<SealedColumn> {
-        let cluster = &nt.clusters[cluster_idx];
-        nt.columns
-            .iter()
-            .map(|col| {
-                let pages = cluster
-                    .pages(col.id)
-                    .iter()
-                    .map(|p| {
-                        let start = p.locator.offset as usize;
-                        let total_len = p.locator.size as usize + if p.checksum { 8 } else { 0 };
-                        let uncompressed_len = ((p.elements as u64 * col.bits as u64) + 7) as usize / 8;
-                        SealedPage {
-                            elements: p.elements,
-                            checksum: p.checksum,
-                            payload: raw[start..start + total_len].to_vec(),
-                            uncompressed_len,
-                        }
-                    })
-                    .collect();
-                SealedColumn { compression: cluster.compression(col.id), pages }
-            })
-            .collect()
-    };
+    let extract_sealed =
+        |raw: &[u8], nt: &hep_root::RNTuple, cluster_idx: usize| -> Vec<SealedColumn> {
+            let cluster = &nt.clusters[cluster_idx];
+            nt.columns
+                .iter()
+                .map(|col| {
+                    let pages = cluster
+                        .pages(col.id)
+                        .iter()
+                        .map(|p| {
+                            let start = p.locator.offset as usize;
+                            let total_len =
+                                p.locator.size as usize + if p.checksum { 8 } else { 0 };
+                            let uncompressed_len =
+                                ((p.elements as u64 * col.bits as u64) + 7) as usize / 8;
+                            SealedPage {
+                                elements: p.elements,
+                                checksum: p.checksum,
+                                payload: raw[start..start + total_len].to_vec(),
+                                uncompressed_len,
+                            }
+                        })
+                        .collect();
+                    SealedColumn {
+                        compression: cluster.compression(col.id),
+                        pages,
+                    }
+                })
+                .collect()
+        };
 
     let sealed0 = extract_sealed(&src0_bytes, &nt0, 0);
     let sealed1 = extract_sealed(&src1_bytes, &nt1, 0);
@@ -539,14 +776,23 @@ fn f12_append_sealed_cluster_copies_raw_pages_across_mixed_codecs() {
         "merged_sealed.root",
         "ev",
         schema.clone(),
-        RNTupleWriteOptions::default().with_compression(Compression::Lz4(1)).with_page_size(128),
+        RNTupleWriteOptions::default()
+            .with_compression(Compression::Lz4(1))
+            .with_page_size(128),
     )
     .unwrap();
-    dst.append_sealed_cluster(nt0.clusters[0].entries, &sealed0).unwrap();
-    dst.append_sealed_cluster(nt1.clusters[0].entries, &sealed1).unwrap();
+    dst.append_sealed_cluster(nt0.clusters[0].entries, &sealed0)
+        .unwrap();
+    dst.append_sealed_cluster(nt1.clusters[0].entries, &sealed1)
+        .unwrap();
     for i in 75..100i32 {
         let tags: Vec<String> = (0..(i as usize % 3)).map(|k| format!("t{i}_{k}")).collect();
-        dst.fill(&[EntryValue::I32(i), EntryValue::F64(i as f64 * 1.5), EntryValue::from(tags)]).unwrap();
+        dst.fill(&[
+            EntryValue::I32(i),
+            EntryValue::F64(i as f64 * 1.5),
+            EntryValue::from(tags),
+        ])
+        .unwrap();
     }
     let merged_bytes = dst.finish().unwrap().into_inner();
     let rf_m = open_bytes(merged_bytes);
@@ -554,23 +800,49 @@ fn f12_append_sealed_cluster_copies_raw_pages_across_mixed_codecs() {
 
     assert_eq!(nt_m.entries, 100);
     assert_eq!(nt_m.clusters.len(), 3);
-    assert_eq!(nt_m.clusters.iter().map(|c| c.entries).collect::<Vec<_>>(), vec![40, 35, 25]);
+    assert_eq!(
+        nt_m.clusters.iter().map(|c| c.entries).collect::<Vec<_>>(),
+        vec![40, 35, 25]
+    );
     // Per-cluster compression metadata preserved intact!
     assert_eq!(nt_m.clusters[0].compression(0), 501); // Zstd
     assert_eq!(nt_m.clusters[1].compression(0), 104); // Zlib
     assert_eq!(nt_m.clusters[2].compression(0), 401); // Lz4
 
-    let ids = rf_m.read_field(&nt_m, "id", 0, 100).unwrap().into_values().unwrap().to_i32_vec().unwrap();
+    let ids = rf_m
+        .read_field(&nt_m, "id", 0, 100)
+        .unwrap()
+        .into_values()
+        .unwrap()
+        .to_i32_vec()
+        .unwrap();
     assert_eq!(ids, (0..100i32).collect::<Vec<_>>());
-    let xs = rf_m.read_field(&nt_m, "x", 0, 100).unwrap().into_values().unwrap().to_f64_vec().unwrap();
+    let xs = rf_m
+        .read_field(&nt_m, "x", 0, 100)
+        .unwrap()
+        .into_values()
+        .unwrap()
+        .to_f64_vec()
+        .unwrap();
     assert_eq!(xs, (0..100).map(|i| i as f64 * 1.5).collect::<Vec<_>>());
-    let FieldData::Collection { offsets, items } = rf_m.read_field(&nt_m, "tags", 0, 100).unwrap() else { panic!() };
-    let FieldData::Strings { offsets: so, bytes: sb } = *items else { panic!() };
+    let FieldData::Collection { offsets, items } = rf_m.read_field(&nt_m, "tags", 0, 100).unwrap()
+    else {
+        panic!()
+    };
+    let FieldData::Strings {
+        offsets: so,
+        bytes: sb,
+    } = *items
+    else {
+        panic!()
+    };
     let got_tags: Vec<Vec<String>> = offsets
         .windows(2)
         .map(|w| {
             (w[0] as usize..w[1] as usize)
-                .map(|k| String::from_utf8(sb[so[k] as usize..so[k + 1] as usize].to_vec()).unwrap())
+                .map(|k| {
+                    String::from_utf8(sb[so[k] as usize..so[k + 1] as usize].to_vec()).unwrap()
+                })
                 .collect()
         })
         .collect();
@@ -591,7 +863,14 @@ fn p3_f8_persistent_batch_reader_fetches_each_page_once() {
         .with_page_size(64 * 1024) // ~8,192 f64s or 16,384 f32s per page => spans many 1,000-entry batches!
         .with_cluster_entries(10_000) // 3 clusters: 10k, 10k, 5k
         .with_checksums(true);
-    let mut w = RNTupleFileWriter::new(Cursor::new(Vec::new()), "batches.root", "events", schema, opts).unwrap();
+    let mut w = RNTupleFileWriter::new(
+        Cursor::new(Vec::new()),
+        "batches.root",
+        "events",
+        schema,
+        opts,
+    )
+    .unwrap();
     w.fill_batch(&expected).unwrap();
     let raw = w.finish().unwrap().into_inner();
 
@@ -665,7 +944,9 @@ fn p3_f8_persistent_batch_reader_fetches_each_page_once() {
     let nt_u = rf_uncached.rntuple_at("events").unwrap();
     let before_uncached = rf_uncached.stats().bytes;
     for start in (0..entries as u64).step_by(1_000) {
-        let _ = rf_uncached.read_fields(&nt_u, &paths, start, (start + 1_000).min(entries as u64)).unwrap();
+        let _ = rf_uncached
+            .read_fields(&nt_u, &paths, start, (start + 1_000).min(entries as u64))
+            .unwrap();
     }
     let bytes_uncached = rf_uncached.stats().bytes - before_uncached;
 
@@ -691,7 +972,9 @@ fn p3_f8_persistent_batch_reader_fetches_each_page_once() {
     let mut x_acc = Vec::new();
     for start in (0..entries as u64).step_by(1_000) {
         let end = (start + 1_000).min(entries as u64);
-        let FieldData::Values(v) = reader.read_field("x", start, end).unwrap() else { panic!() };
+        let FieldData::Values(v) = reader.read_field("x", start, end).unwrap() else {
+            panic!()
+        };
         x_acc.extend_from_slice(&v.bytes);
     }
     let bytes_s = rf_single.stats().bytes - before_s;
@@ -699,16 +982,22 @@ fn p3_f8_persistent_batch_reader_fetches_each_page_once() {
         bytes_s, x_exact_bytes,
         "FieldReader must fetch every page of `x` EXACTLY ONCE across 25 sequential batches!"
     );
-    let FieldData::Values(ref expected_x) = expected[0] else { panic!() };
+    let FieldData::Values(ref expected_x) = expected[0] else {
+        panic!()
+    };
     assert_eq!(x_acc, expected_x.bytes);
 
     // Verify every field yielded by RNTupleBatches matches full one-shot read_fields bit-for-bit.
-    let reference = rf_cached.read_fields(&nt, &paths, 0, entries as u64).unwrap();
+    let reference = rf_cached
+        .read_fields(&nt, &paths, 0, entries as u64)
+        .unwrap();
     let got_final: Vec<FieldData> = got_all.into_iter().map(Option::unwrap).collect();
     assert_eq!(got_final, reference);
 
     // Verify rntuple_batches_range over a subrange crossing cluster boundaries (8_500..12_345).
-    let range_iter = rf_cached.rntuple_batches_range(&nt, &["x", "label"], 8_500, 12_345, 1_000).unwrap();
+    let range_iter = rf_cached
+        .rntuple_batches_range(&nt, &["x", "label"], 8_500, 12_345, 1_000)
+        .unwrap();
     let mut got_r: Vec<Option<FieldData>> = vec![None, None];
     for res in range_iter {
         for (dst, src) in got_r.iter_mut().zip(res.unwrap()) {
@@ -718,11 +1007,17 @@ fn p3_f8_persistent_batch_reader_fetches_each_page_once() {
             });
         }
     }
-    let ref_r = rf_cached.read_fields(&nt, &["x", "label"], 8_500, 12_345).unwrap();
-    assert_eq!(got_r.into_iter().map(Option::unwrap).collect::<Vec<_>>(), ref_r);
+    let ref_r = rf_cached
+        .read_fields(&nt, &["x", "label"], 8_500, 12_345)
+        .unwrap();
+    assert_eq!(
+        got_r.into_iter().map(Option::unwrap).collect::<Vec<_>>(),
+        ref_r
+    );
 
     // Verify FieldReader works on Structure::Streamer fixture too.
-    let sf = RootFile::open(LocalFile::open(fixture_path("rntuple_streamer.root")).unwrap()).unwrap();
+    let sf =
+        RootFile::open(LocalFile::open(fixture_path("rntuple_streamer.root")).unwrap()).unwrap();
     let snt = sf.rntuple_at("streamer").unwrap();
     let mut sr = sf.rntuple_reader(&snt);
     for i in 0..5u64 {
@@ -737,20 +1032,47 @@ fn merge_fd(mut a: FieldData, b: FieldData) -> FieldData {
             va.bytes.extend(vb.bytes);
             a
         }
-        (FieldData::Strings { offsets: ao, bytes: ab }, FieldData::Strings { offsets: bo, bytes: bb }) => {
+        (
+            FieldData::Strings {
+                offsets: ao,
+                bytes: ab,
+            },
+            FieldData::Strings {
+                offsets: bo,
+                bytes: bb,
+            },
+        ) => {
             let base = *ao.last().unwrap_or(&0);
             ao.extend(bo.into_iter().skip(1).map(|o| o + base));
             ab.extend(bb);
             a
         }
-        (FieldData::Collection { offsets: ao, items: ai }, FieldData::Collection { offsets: bo, items: bi }) => {
+        (
+            FieldData::Collection {
+                offsets: ao,
+                items: ai,
+            },
+            FieldData::Collection {
+                offsets: bo,
+                items: bi,
+            },
+        ) => {
             let base = *ao.last().unwrap_or(&0);
             ao.extend(bo.into_iter().skip(1).map(|o| o + base));
             let merged = merge_fd((**ai).clone(), *bi);
             **ai = merged;
             a
         }
-        (FieldData::Record { len: al, fields: af }, FieldData::Record { len: bl, fields: bf }) => {
+        (
+            FieldData::Record {
+                len: al,
+                fields: af,
+            },
+            FieldData::Record {
+                len: bl,
+                fields: bf,
+            },
+        ) => {
             *al += bl;
             for ((_, fa), (_, fb)) in af.iter_mut().zip(bf) {
                 *fa = merge_fd(fa.clone(), fb);
@@ -783,10 +1105,19 @@ fn f8_storage_report_and_variant_subpath_io_isolation() {
             .with_compression(comp)
             .with_checksums(checksums)
             .with_cluster_entries(50);
-        let mut w = RNTupleFileWriter::new(Cursor::new(Vec::new()), "rep.root", "rep", schema.clone(), opts).unwrap();
+        let mut w = RNTupleFileWriter::new(
+            Cursor::new(Vec::new()),
+            "rep.root",
+            "rep",
+            schema.clone(),
+            opts,
+        )
+        .unwrap();
         for i in 0..100usize {
             let pts: Vec<EntryValue> = (0..(i % 4))
-                .map(|k| EntryValue::Record(vec![EntryValue::F32(k as f32), EntryValue::F64(i as f64)]))
+                .map(|k| {
+                    EntryValue::Record(vec![EntryValue::F32(k as f32), EntryValue::F64(i as f64)])
+                })
                 .collect();
             w.fill(&[
                 EntryValue::Bool(i % 2 == 0),
@@ -800,13 +1131,20 @@ fn f8_storage_report_and_variant_subpath_io_isolation() {
         let nt = rf.rntuple_at("rep").unwrap();
         let reqs_before = rf.stats().requests;
         let report = nt.storage_report();
-        assert_eq!(rf.stats().requests, reqs_before, "storage_report must perform zero I/O");
+        assert_eq!(
+            rf.stats().requests,
+            reqs_before,
+            "storage_report must perform zero I/O"
+        );
         report
     };
 
     let uncomp = write_rep(Compression::None, true);
     assert_eq!((uncomp.entries, uncomp.clusters), (100, 2));
-    assert_eq!(uncomp.total_compressed_bytes, uncomp.total_uncompressed_bytes);
+    assert_eq!(
+        uncomp.total_compressed_bytes,
+        uncomp.total_uncompressed_bytes
+    );
     assert_eq!(uncomp.total_checksum_bytes, uncomp.total_pages * 8);
     assert!((uncomp.compression_ratio() - 1.0).abs() < 1e-12);
     // Exact per-field uncompressed bytes:
@@ -824,42 +1162,69 @@ fn f8_storage_report_and_variant_subpath_io_isolation() {
     assert_eq!(pts_rep.uncompressed_bytes, 800 + 600 + 1200);
     // Top-level field sum equals total (no double-counting)!
     assert_eq!(
-        uncomp.top_fields().iter().map(|f| f.uncompressed_bytes).sum::<u64>(),
+        uncomp
+            .top_fields()
+            .iter()
+            .map(|f| f.uncompressed_bytes)
+            .sum::<u64>(),
         uncomp.total_uncompressed_bytes
     );
 
     // Compressed Zstd without checksums: compressed < uncompressed, ratio > 1, checksum_bytes == 0.
     let comp = write_rep(Compression::Zstd(1), false);
-    assert_eq!(comp.total_uncompressed_bytes, uncomp.total_uncompressed_bytes);
+    assert_eq!(
+        comp.total_uncompressed_bytes,
+        uncomp.total_uncompressed_bytes
+    );
     assert!(comp.total_compressed_bytes < comp.total_uncompressed_bytes);
     assert!(comp.compression_ratio() > 1.0);
     assert_eq!(comp.total_checksum_bytes, 0);
     assert_eq!(
-        comp.top_fields().iter().map(|f| f.compressed_bytes).sum::<u64>(),
+        comp.top_fields()
+            .iter()
+            .map(|f| f.compressed_bytes)
+            .sum::<u64>(),
         comp.total_compressed_bytes
     );
 
     // 2. Real ROOT 6.38 fixtures: projected fields do NOT double-count storage, and empty RNTuple has 0 bytes!
-    let proj_file = RootFile::open(LocalFile::open(fixture_path("rntuple_projected.root")).unwrap()).unwrap();
+    let proj_file =
+        RootFile::open(LocalFile::open(fixture_path("rntuple_projected.root")).unwrap()).unwrap();
     let proj_nt = proj_file.rntuple_at("projected").unwrap();
     let proj_rep = proj_nt.storage_report();
     let missing_et = proj_rep.field("missing_et").unwrap();
     assert!(missing_et.is_projected);
-    assert_eq!((missing_et.compressed_bytes, missing_et.uncompressed_bytes), (0, 0));
+    assert_eq!(
+        (missing_et.compressed_bytes, missing_et.uncompressed_bytes),
+        (0, 0)
+    );
     assert!(proj_rep.field("met").unwrap().uncompressed_bytes > 0);
     assert_eq!(
-        proj_rep.top_fields().iter().map(|f| f.compressed_bytes).sum::<u64>(),
+        proj_rep
+            .top_fields()
+            .iter()
+            .map(|f| f.compressed_bytes)
+            .sum::<u64>(),
         proj_rep.total_compressed_bytes
     );
 
-    let empty_file = RootFile::open(LocalFile::open(fixture_path("rntuple_empty.root")).unwrap()).unwrap();
+    let empty_file =
+        RootFile::open(LocalFile::open(fixture_path("rntuple_empty.root")).unwrap()).unwrap();
     let empty_rep = empty_file.rntuple_at("empty").unwrap().storage_report();
-    assert_eq!((empty_rep.entries, empty_rep.total_pages, empty_rep.total_compressed_bytes), (0, 0, 0));
+    assert_eq!(
+        (
+            empty_rep.entries,
+            empty_rep.total_pages,
+            empty_rep.total_compressed_bytes
+        ),
+        (0, 0, 0)
+    );
     assert_eq!(empty_rep.compression_ratio(), 1.0);
 
     // 3. Variant sub-path I/O isolation on real ROOT 6.38 `rntuple_types.root`:
     //    reading `var._1` reads fewer bytes / excludes `var._0` and `var._2` page offsets!
-    let types_file = RootFile::open(LocalFile::open(fixture_path("rntuple_types.root")).unwrap()).unwrap();
+    let types_file =
+        RootFile::open(LocalFile::open(fixture_path("rntuple_types.root")).unwrap()).unwrap();
     let types_nt = types_file.rntuple_at("types").unwrap();
     types_file.trace_ranges(true);
     let before = types_file.stats().ranges.len();
@@ -878,7 +1243,12 @@ fn f8_storage_report_and_variant_subpath_io_isolation() {
         .iter()
         .chain(&alt1_f.columns)
         .flat_map(|&c| types_nt.clusters[0].pages(c))
-        .map(|p| (p.locator.offset, (p.locator.size + if p.checksum { 8 } else { 0 }) as usize))
+        .map(|p| {
+            (
+                p.locator.offset,
+                (p.locator.size + if p.checksum { 8 } else { 0 }) as usize,
+            )
+        })
         .collect();
     // Two waves (switch column first, then alt1 index column, then alt1 char column), so every
     // range fetched MUST start at a page of `var` or `var._1` (never at `var._0` or `var._2`)!
@@ -921,8 +1291,14 @@ fn generate_wave3_root638_oracle_files() {
             )
             .field("id", FieldSpec::I32.with_description("event id"))
             .field("tag", FieldSpec::String.with_description("trigger label"))
-            .field("opt_w", FieldSpec::optional(FieldSpec::F64).with_description("optional weight"))
-            .field("vals", FieldSpec::rvec(FieldSpec::F32).with_description("jet pts"));
+            .field(
+                "opt_w",
+                FieldSpec::optional(FieldSpec::F64).with_description("optional weight"),
+            )
+            .field(
+                "vals",
+                FieldSpec::rvec(FieldSpec::F32).with_description("jet pts"),
+            );
 
         let opts = RNTupleWriteOptions::default()
             .with_compression(Compression::Zstd(1))
@@ -931,7 +1307,9 @@ fn generate_wave3_root638_oracle_files() {
             .with_cluster_bytes(4 * 1024)
             .with_checksums(true);
 
-        let mut w = RNTupleFileWriter::create(dir.join("cluster_bytes.root"), "events", schema, opts).unwrap();
+        let mut w =
+            RNTupleFileWriter::create(dir.join("cluster_bytes.root"), "events", schema, opts)
+                .unwrap();
         for i in 0..400usize {
             let opt = (i % 2 == 1).then_some(i as f64 * 0.25);
             let vals: Vec<f32> = (0..(i % 4)).map(|k| i as f32 + 0.5 * k as f32).collect();
@@ -960,12 +1338,18 @@ fn generate_wave3_root638_oracle_files() {
                 "tmp.root",
                 "ev",
                 schema.clone(),
-                RNTupleWriteOptions::default().with_compression(comp).with_page_size(128),
+                RNTupleWriteOptions::default()
+                    .with_compression(comp)
+                    .with_page_size(128),
             )
             .unwrap();
             for i in range {
-                w.fill(&[EntryValue::I32(i), EntryValue::F64(i as f64 * 1.25), EntryValue::from(format!("s{i}"))])
-                    .unwrap();
+                w.fill(&[
+                    EntryValue::I32(i),
+                    EntryValue::F64(i as f64 * 1.25),
+                    EntryValue::from(format!("s{i}")),
+                ])
+                .unwrap();
             }
             w.finish().unwrap().into_inner()
         };
@@ -990,7 +1374,9 @@ fn generate_wave3_root638_oracle_files() {
                                 elements: p.elements,
                                 checksum: p.checksum,
                                 payload: raw[st..st + len].to_vec(),
-                                uncompressed_len: ((p.elements as u64 * col.bits as u64) + 7) as usize / 8,
+                                uncompressed_len: ((p.elements as u64 * col.bits as u64) + 7)
+                                    as usize
+                                    / 8,
                             }
                         })
                         .collect(),
@@ -1004,14 +1390,20 @@ fn generate_wave3_root638_oracle_files() {
             dir.join("sealed_mixed.root"),
             "ev",
             schema,
-            RNTupleWriteOptions::default().with_compression(Compression::Lz4(1)).with_page_size(128),
+            RNTupleWriteOptions::default()
+                .with_compression(Compression::Lz4(1))
+                .with_page_size(128),
         )
         .unwrap();
         w.append_sealed_cluster(n0, &c0).unwrap();
         w.append_sealed_cluster(n1, &c1).unwrap();
         for i in 60..90i32 {
-            w.fill(&[EntryValue::I32(i), EntryValue::F64(i as f64 * 1.25), EntryValue::from(format!("s{i}"))])
-                .unwrap();
+            w.fill(&[
+                EntryValue::I32(i),
+                EntryValue::F64(i as f64 * 1.25),
+                EntryValue::from(format!("s{i}")),
+            ])
+            .unwrap();
         }
         w.finish().unwrap();
     }

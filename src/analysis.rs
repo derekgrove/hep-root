@@ -14,7 +14,10 @@ use crate::file::{Key, RootFile};
 use crate::histogram::{Axis, AxisAttributes};
 use crate::members::{normalise, parse_object_deep, Object, StreamedObject, StreamerTable, Value};
 use crate::source::ByteSource;
-use crate::streamed::{array_f64, count, counted_version, exact, finish, object_strings, pointer, skip_pointer, tnamed, tobject, values, Pointer};
+use crate::streamed::{
+    array_f64, count, counted_version, exact, finish, object_strings, pointer, skip_pointer,
+    tnamed, tobject, values, Pointer,
+};
 
 // ---------------------------------------------------------------------------
 // TParameter<T>
@@ -100,7 +103,8 @@ fn param_kind(class: &str) -> Option<ParamKind> {
         "int" | "Int_t" | "int32_t" => ParamKind::I32,
         "unsigned int" | "unsigned" | "UInt_t" | "uint32_t" => ParamKind::U32,
         "long" | "long int" | "long long" | "Long_t" | "Long64_t" | "int64_t" => ParamKind::I64,
-        "unsigned long" | "unsigned long int" | "unsigned long long" | "ULong_t" | "ULong64_t" | "uint64_t" => ParamKind::U64,
+        "unsigned long" | "unsigned long int" | "unsigned long long" | "ULong_t" | "ULong64_t"
+        | "uint64_t" => ParamKind::U64,
         "float" | "Float_t" => ParamKind::F32,
         "double" | "Double_t" => ParamKind::F64,
         _ => return None,
@@ -114,11 +118,14 @@ pub fn is_parameter(class: &str) -> bool {
 
 /// Parse a `TParameter<T>` (versions 1 and 2) from a key's uncompressed object bytes.
 pub fn parse_parameter(class: &str, object: &[u8], origin: u64) -> Result<Parameter> {
-    let kind = param_kind(class).ok_or_else(|| Error::Unsupported(format!("{class} is not a supported TParameter<T>")))?;
+    let kind = param_kind(class)
+        .ok_or_else(|| Error::Unsupported(format!("{class} is not a supported TParameter<T>")))?;
     let mut c = Cursor::new(object, origin);
     let (version, end) = counted_version(&mut c, class)?;
     if !(1..=2).contains(&version) {
-        return Err(Error::Unsupported(format!("{class} class version {version}")));
+        return Err(Error::Unsupported(format!(
+            "{class} class version {version}"
+        )));
     }
     let (_, bits) = tobject(&mut c)?;
     let name = c.string()?;
@@ -136,7 +143,12 @@ pub fn parse_parameter(class: &str, object: &[u8], origin: u64) -> Result<Parame
         ParamKind::F64 => ParameterValue::Float(c.f64()?),
     };
     exact(&mut c, end, class, version)?;
-    Ok(Parameter { class_name: class.to_string(), name, value, bits })
+    Ok(Parameter {
+        class_name: class.to_string(),
+        name,
+        value,
+        bits,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -157,7 +169,9 @@ pub fn parse_obj_string(class: &str, object: &[u8], origin: u64) -> Result<ObjSt
     }
     let (version, end) = counted_version(&mut c, "TObjString")?;
     if version != 1 {
-        return Err(Error::Unsupported(format!("TObjString class version {version}")));
+        return Err(Error::Unsupported(format!(
+            "TObjString class version {version}"
+        )));
     }
     let (unique_id, _) = tobject(&mut c)?;
     let value = c.string()?;
@@ -180,7 +194,9 @@ pub fn parse_named(class: &str, object: &[u8], origin: u64) -> Result<Named> {
     }
     let (version, end) = counted_version(&mut c, "TNamed")?;
     if version != 1 {
-        return Err(Error::Unsupported(format!("TNamed class version {version}")));
+        return Err(Error::Unsupported(format!(
+            "TNamed class version {version}"
+        )));
     }
     tobject(&mut c)?;
     let name = c.string()?;
@@ -202,7 +218,10 @@ pub struct Vector {
 
 /// Whether `class` is a `TVectorT<float>` / `TVectorT<double>` (or `TVectorF` / `TVectorD`).
 pub fn is_vector(class: &str) -> bool {
-    matches!(normalise(class).as_str(), "TVectorT<double>" | "TVectorT<float>" | "TVectorD" | "TVectorF")
+    matches!(
+        normalise(class).as_str(),
+        "TVectorT<double>" | "TVectorT<float>" | "TVectorD" | "TVectorF"
+    )
 }
 
 /// Parse a `TVectorT<float>` or `TVectorT<double>` (versions 2 to 4) from a key's object bytes.
@@ -211,12 +230,19 @@ pub fn parse_vector(class: &str, object: &[u8], origin: u64) -> Result<Vector> {
     let is_float = match norm.as_str() {
         "TVectorT<double>" | "TVectorD" => false,
         "TVectorT<float>" | "TVectorF" => true,
-        _ => return Err(Error::format(origin, format!("{class} is not a TVectorT<float> or TVectorT<double>"))),
+        _ => {
+            return Err(Error::format(
+                origin,
+                format!("{class} is not a TVectorT<float> or TVectorT<double>"),
+            ))
+        }
     };
     let mut c = Cursor::new(object, origin);
     let (version, end) = counted_version(&mut c, class)?;
     if !(2..=4).contains(&version) {
-        return Err(Error::Unsupported(format!("{class} class version {version}")));
+        return Err(Error::Unsupported(format!(
+            "{class} class version {version}"
+        )));
     }
     tobject(&mut c)?;
     let nrows = count(&mut c, &format!("{class}::fNrows"))?;
@@ -228,12 +254,20 @@ pub fn parse_vector(class: &str, object: &[u8], origin: u64) -> Result<Vector> {
         }
         Vec::new()
     } else if is_float {
-        values(&mut c, nrows, 4, &format!("{class}::fElements"), |c| Ok(c.f32()? as f64))?
+        values(&mut c, nrows, 4, &format!("{class}::fElements"), |c| {
+            Ok(c.f32()? as f64)
+        })?
     } else {
-        values(&mut c, nrows, 8, &format!("{class}::fElements"), |c| c.f64())?
+        values(&mut c, nrows, 8, &format!("{class}::fElements"), |c| {
+            c.f64()
+        })?
     };
     exact(&mut c, end, class, version)?;
-    Ok(Vector { class_name: class.to_string(), row_lower_bound, values: elems })
+    Ok(Vector {
+        class_name: class.to_string(),
+        row_lower_bound,
+        values: elems,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -289,10 +323,16 @@ struct MatrixBase {
 }
 
 fn read_matrix_base(c: &mut Cursor, is_float: bool) -> Result<MatrixBase> {
-    let base_name = if is_float { "TMatrixTBase<float>" } else { "TMatrixTBase<double>" };
+    let base_name = if is_float {
+        "TMatrixTBase<float>"
+    } else {
+        "TMatrixTBase<double>"
+    };
     let (version, end) = counted_version(c, base_name)?;
     if !(3..=5).contains(&version) {
-        return Err(Error::Unsupported(format!("{base_name} class version {version}")));
+        return Err(Error::Unsupported(format!(
+            "{base_name} class version {version}"
+        )));
     }
     tobject(c)?;
     let rows = count(c, &format!("{base_name}::fNrows"))?;
@@ -304,9 +344,18 @@ fn read_matrix_base(c: &mut Cursor, is_float: bool) -> Result<MatrixBase> {
     let tolerance = if is_float { c.f32()? as f64 } else { c.f64()? };
     exact(c, end, base_name, version)?;
     if rows.checked_mul(cols) != Some(nelems) {
-        return Err(c.error(format!("{base_name} of {rows} x {cols} claims {nelems} elements")));
+        return Err(c.error(format!(
+            "{base_name} of {rows} x {cols} claims {nelems} elements"
+        )));
     }
-    Ok(MatrixBase { rows, cols, row_lower_bound, col_lower_bound, nelems, tolerance })
+    Ok(MatrixBase {
+        rows,
+        cols,
+        row_lower_bound,
+        col_lower_bound,
+        nelems,
+        tolerance,
+    })
 }
 
 /// Parse a `TMatrixT<float/double>` (versions 3 to 4) or `TMatrixTSym<float/double>` (with
@@ -318,25 +367,47 @@ pub fn parse_matrix(class: &str, object: &[u8], origin: u64) -> Result<Matrix> {
         "TMatrixT<float>" | "TMatrixF" => (true, false),
         "TMatrixTSym<double>" | "TMatrixDSym" => (false, true),
         "TMatrixTSym<float>" | "TMatrixFSym" => (true, true),
-        _ => return Err(Error::format(origin, format!("{class} is not a TMatrixT or TMatrixTSym"))),
+        _ => {
+            return Err(Error::format(
+                origin,
+                format!("{class} is not a TMatrixT or TMatrixTSym"),
+            ))
+        }
     };
     let mut c = Cursor::new(object, origin);
     if !symmetric {
         let (version, end) = counted_version(&mut c, class)?;
         if !(3..=4).contains(&version) {
-            return Err(Error::Unsupported(format!("{class} class version {version}")));
+            return Err(Error::Unsupported(format!(
+                "{class} class version {version}"
+            )));
         }
         let base = read_matrix_base(&mut c, is_float)?;
         let present = c.u8()?;
         let elems = if present == 0 {
             if base.nelems > 0 {
-                return Err(c.error(format!("{class}::fElements missing for {} elements", base.nelems)));
+                return Err(c.error(format!(
+                    "{class}::fElements missing for {} elements",
+                    base.nelems
+                )));
             }
             Vec::new()
         } else if is_float {
-            values(&mut c, base.nelems, 4, &format!("{class}::fElements"), |c| Ok(c.f32()? as f64))?
+            values(
+                &mut c,
+                base.nelems,
+                4,
+                &format!("{class}::fElements"),
+                |c| Ok(c.f32()? as f64),
+            )?
         } else {
-            values(&mut c, base.nelems, 8, &format!("{class}::fElements"), |c| c.f64())?
+            values(
+                &mut c,
+                base.nelems,
+                8,
+                &format!("{class}::fElements"),
+                |c| c.f64(),
+            )?
         };
         exact(&mut c, end, class, version)?;
         Ok(Matrix {
@@ -352,17 +423,32 @@ pub fn parse_matrix(class: &str, object: &[u8], origin: u64) -> Result<Matrix> {
     } else {
         let base = read_matrix_base(&mut c, is_float)?;
         if base.rows != base.cols {
-            return Err(c.error(format!("{class} of {} x {} is not square", base.rows, base.cols)));
+            return Err(c.error(format!(
+                "{class} of {} x {} is not square",
+                base.rows, base.cols
+            )));
         }
         let triangle = base
             .rows
             .checked_add(1)
             .and_then(|r| base.rows.checked_mul(r))
             .map(|p| p / 2)
-            .ok_or_else(|| c.error(format!("{class} of {} rows overflows triangle count", base.rows)))?;
+            .ok_or_else(|| {
+                c.error(format!(
+                    "{class} of {} rows overflows triangle count",
+                    base.rows
+                ))
+            })?;
         let width = if is_float { 4 } else { 8 };
-        if triangle.checked_mul(width).is_none_or(|b| b > c.remaining()) {
-            return Err(c.error(format!("{class} of {} rows needs {triangle} values, {} bytes remain", base.rows, c.remaining())));
+        if triangle
+            .checked_mul(width)
+            .is_none_or(|b| b > c.remaining())
+        {
+            return Err(c.error(format!(
+                "{class} of {} rows needs {triangle} values, {} bytes remain",
+                base.rows,
+                c.remaining()
+            )));
         }
         let mut elems = vec![0.0; base.nelems];
         for i in 0..base.rows {
@@ -373,7 +459,10 @@ pub fn parse_matrix(class: &str, object: &[u8], origin: u64) -> Result<Matrix> {
             }
         }
         if !c.at_end() {
-            return Err(c.error(format!("{class}: {} bytes left after upper triangle", c.remaining())));
+            return Err(c.error(format!(
+                "{class}: {} bytes left after upper triangle",
+                c.remaining()
+            )));
         }
         Ok(Matrix {
             class_name: class.to_string(),
@@ -437,28 +526,50 @@ fn pointer_index(v: &Value, what: &str) -> Result<Option<usize>> {
     match v {
         Value::Null => Ok(None),
         Value::Pointer(idx) => Ok(Some(*idx)),
-        _ => Err(Error::Unsupported(format!("{what}: expected an object pointer or null"))),
+        _ => Err(Error::Unsupported(format!(
+            "{what}: expected an object pointer or null"
+        ))),
     }
 }
 
 /// Parse a `TList`, `THashList`, or `TObjArray` using a pre-built [`StreamerTable`].
-pub fn parse_collection(table: &StreamerTable, class: &str, object: &[u8], origin: u64) -> Result<ObjectList> {
+pub fn parse_collection(
+    table: &StreamerTable,
+    class: &str,
+    object: &[u8],
+    origin: u64,
+) -> Result<ObjectList> {
     if !is_collection(class) {
-        return Err(Error::format(origin, format!("{class} is not a TList, THashList or TObjArray")));
+        return Err(Error::format(
+            origin,
+            format!("{class} is not a TList, THashList or TObjArray"),
+        ));
     }
     let store = parse_object_deep(table, class, object, origin)?;
     let root = store.root();
     let name = root.get_str("fName").unwrap_or_default().to_string();
     let lower_bound = root.get_i64("fLowerBound").unwrap_or(0) as i32;
-    let objects = root.get_array("objects").ok_or_else(|| Error::format(origin, format!("{class}: missing objects array")))?;
+    let objects = root
+        .get_array("objects")
+        .ok_or_else(|| Error::format(origin, format!("{class}: missing objects array")))?;
     let options = root.get_array("options").unwrap_or(&[]);
     let mut items = Vec::with_capacity(objects.len());
     for (i, val) in objects.iter().enumerate() {
         let idx = pointer_index(val, class)?;
-        let opt = options.get(i).and_then(Value::as_str).unwrap_or_default().to_string();
+        let opt = options
+            .get(i)
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
         items.push((idx, opt));
     }
-    Ok(ObjectList { class_name: class.to_string(), name, lower_bound, items, store })
+    Ok(ObjectList {
+        class_name: class.to_string(),
+        name,
+        lower_bound,
+        items,
+        store,
+    })
 }
 
 /// A `TMap` of `(key, value)` object pairs together with its streamed pointer table.
@@ -494,23 +605,42 @@ impl ObjectMap {
 }
 
 /// Parse a `TMap` using a pre-built [`StreamerTable`].
-pub fn parse_map(table: &StreamerTable, class: &str, object: &[u8], origin: u64) -> Result<ObjectMap> {
+pub fn parse_map(
+    table: &StreamerTable,
+    class: &str,
+    object: &[u8],
+    origin: u64,
+) -> Result<ObjectMap> {
     if class != "TMap" {
         return Err(Error::format(origin, format!("{class} is not a TMap")));
     }
     let store = parse_object_deep(table, class, object, origin)?;
     let root = store.root();
     let name = root.get_str("fName").unwrap_or_default().to_string();
-    let keys = root.get_array("keys").ok_or_else(|| Error::format(origin, "TMap: missing keys array"))?;
-    let vals = root.get_array("values").ok_or_else(|| Error::format(origin, "TMap: missing values array"))?;
+    let keys = root
+        .get_array("keys")
+        .ok_or_else(|| Error::format(origin, "TMap: missing keys array"))?;
+    let vals = root
+        .get_array("values")
+        .ok_or_else(|| Error::format(origin, "TMap: missing values array"))?;
     if keys.len() != vals.len() {
-        return Err(Error::format(origin, format!("TMap: {} keys for {} values", keys.len(), vals.len())));
+        return Err(Error::format(
+            origin,
+            format!("TMap: {} keys for {} values", keys.len(), vals.len()),
+        ));
     }
     let mut entries = Vec::with_capacity(keys.len());
     for (k, v) in keys.iter().zip(vals.iter()) {
-        entries.push((pointer_index(k, "TMap key")?, pointer_index(v, "TMap value")?));
+        entries.push((
+            pointer_index(k, "TMap key")?,
+            pointer_index(v, "TMap value")?,
+        ));
     }
-    Ok(ObjectMap { name, entries, store })
+    Ok(ObjectMap {
+        name,
+        entries,
+        store,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -612,7 +742,8 @@ fn nd_element_kind(class: &str) -> Option<NdElementKind> {
         "THnT<double>" | "THnT<Double_t>" | "THnD" => NdElementKind::F64,
         "THnT<float>" | "THnT<Float_t>" | "THnF" => NdElementKind::F32,
         "THnT<int>" | "THnT<Int_t>" | "THnI" => NdElementKind::I32,
-        "THnT<Long64_t>" | "THnT<long long>" | "THnT<long>" | "THnT<Long_t>" | "THnL" | "THnL64" => NdElementKind::I64,
+        "THnT<Long64_t>" | "THnT<long long>" | "THnT<long>" | "THnT<Long_t>" | "THnL"
+        | "THnL64" => NdElementKind::I64,
         "THnT<short>" | "THnT<Short_t>" | "THnS" => NdElementKind::I16,
         "THnT<char>" | "THnT<Char_t>" | "THnC" => NdElementKind::I8,
         _ => return None,
@@ -673,12 +804,24 @@ fn parse_taxis(c: &mut Cursor) -> Result<Axis> {
         )));
     }
     if !edges.is_empty() && bins.checked_add(1) != Some(edges.len()) {
-        return Err(c.error(format!("axis {name}: {} edges for {bins} bins", edges.len())));
+        return Err(c.error(format!(
+            "axis {name}: {} edges for {bins} bins",
+            edges.len()
+        )));
     }
     let mut labels = Vec::new();
     if version < 9 {
         finish(c, end, "TAxis")?;
-        return Ok(Axis { name, title, bins, min, max, edges, labels, attributes });
+        return Ok(Axis {
+            name,
+            title,
+            bins,
+            min,
+            max,
+            edges,
+            labels,
+            attributes,
+        });
     }
     let _first = c.i32()?;
     let _last = c.i32()?;
@@ -698,7 +841,16 @@ fn parse_taxis(c: &mut Cursor) -> Result<Axis> {
         skip_pointer(c)?;
     }
     exact(c, end, "TAxis", version)?;
-    Ok(Axis { name, title, bins, min, max, edges, labels, attributes })
+    Ok(Axis {
+        name,
+        title,
+        bins,
+        min,
+        max,
+        edges,
+        labels,
+        attributes,
+    })
 }
 
 struct ThnBase {
@@ -715,7 +867,9 @@ struct ThnBase {
 fn read_thn_base(c: &mut Cursor) -> Result<ThnBase> {
     let (version, end) = counted_version(c, "THnBase")?;
     if version != 1 {
-        return Err(Error::Unsupported(format!("THnBase class version {version}")));
+        return Err(Error::Unsupported(format!(
+            "THnBase class version {version}"
+        )));
     }
     let (name, title, _) = tnamed(c)?;
     let ndim = count(c, "THnBase::fNdimensions")?;
@@ -736,14 +890,22 @@ fn read_thn_base(c: &mut Cursor) -> Result<ThnBase> {
         return Err(c.error(format!("THnBase: {naxes} axes for fNdimensions={ndim}")));
     }
     if naxes > c.remaining() / 4 {
-        return Err(c.error(format!("THnBase: {naxes} axes in {} remaining bytes", c.remaining())));
+        return Err(c.error(format!(
+            "THnBase: {naxes} axes in {} remaining bytes",
+            c.remaining()
+        )));
     }
     let mut axes = Vec::with_capacity(naxes);
     for _ in 0..naxes {
         match pointer(c)? {
-            Pointer::Object { class, end: ptr_end } => {
+            Pointer::Object {
+                class,
+                end: ptr_end,
+            } => {
                 if class != "TAxis" {
-                    return Err(c.error(format!("THnBase::fAxes element of class {class}, expected TAxis")));
+                    return Err(c.error(format!(
+                        "THnBase::fAxes element of class {class}, expected TAxis"
+                    )));
                 }
                 axes.push(parse_taxis(c)?);
                 finish(c, ptr_end, "TAxis")?;
@@ -760,7 +922,16 @@ fn read_thn_base(c: &mut Cursor) -> Result<ThnBase> {
     let tsumwx = array_f64(c, "THnBase::fTsumwx")?;
     let tsumwx2 = array_f64(c, "THnBase::fTsumwx2")?;
     exact(c, end, "THnBase", version)?;
-    Ok(ThnBase { name, title, axes, entries, tsumw, tsumw2, tsumwx, tsumwx2 })
+    Ok(ThnBase {
+        name,
+        title,
+        axes,
+        entries,
+        tsumw,
+        tsumw2,
+        tsumwx,
+        tsumwx2,
+    })
 }
 
 /// Read a `TArrayC/S/I/L/L64/F/D` body (no version header: `fN`, then `fN` values) widened to `f64`.
@@ -773,7 +944,9 @@ fn read_tarray_as_f64(c: &mut Cursor, class: &str) -> Result<Vec<f64>> {
         "TArrayS" => values(c, n, 2, class, |c| Ok(c.i16()? as f64)),
         "TArrayI" => values(c, n, 4, class, |c| Ok(c.i32()? as f64)),
         "TArrayL" | "TArrayL64" => values(c, n, 8, class, |c| Ok(c.i64()? as f64)),
-        _ => Err(Error::Unsupported(format!("THnSparse chunk content array class {class}"))),
+        _ => Err(Error::Unsupported(format!(
+            "THnSparse chunk content array class {class}"
+        ))),
     }
 }
 
@@ -808,28 +981,43 @@ fn unpack_sparse_coords(bytes: &[u8], axis_bits: &[usize]) -> Vec<i32> {
 /// `THnSparseC`) from a key's uncompressed object bytes.
 pub fn parse_sparse_histogram(class: &str, object: &[u8], origin: u64) -> Result<SparseHistogram> {
     if !is_sparse_histogram(class) {
-        return Err(Error::format(origin, format!("{class} is not a THnSparse histogram")));
+        return Err(Error::format(
+            origin,
+            format!("{class} is not a THnSparse histogram"),
+        ));
     }
     let mut c = Cursor::new(object, origin);
     let (outer_ver, outer_end) = counted_version(&mut c, class)?;
     if outer_ver != 1 {
-        return Err(Error::Unsupported(format!("{class} class version {outer_ver}")));
+        return Err(Error::Unsupported(format!(
+            "{class} class version {outer_ver}"
+        )));
     }
     let (sparse_ver, sparse_end) = counted_version(&mut c, "THnSparse")?;
     if sparse_ver != 3 {
-        return Err(Error::Unsupported(format!("THnSparse class version {sparse_ver}")));
+        return Err(Error::Unsupported(format!(
+            "THnSparse class version {sparse_ver}"
+        )));
     }
     let base = read_thn_base(&mut c)?;
     let _chunk_size = count(&mut c, "THnSparse::fChunkSize")?;
     let filled_bins_i64 = c.i64()?;
-    let filled_bins = usize::try_from(filled_bins_i64).map_err(|_| c.error(format!("THnSparse::fFilledBins {filled_bins_i64}")))?;
+    let filled_bins = usize::try_from(filled_bins_i64)
+        .map_err(|_| c.error(format!("THnSparse::fFilledBins {filled_bins_i64}")))?;
 
     // Compute per-axis bit widths and expected compact coordinate byte width.
     let mut axis_bits = Vec::with_capacity(base.axes.len());
     let mut total_bits = 0usize;
     for a in &base.axes {
-        let bits = sparse_axis_bits(a.bins).ok_or_else(|| c.error(format!("axis {} with {} bins overflows coordinate bits", a.name, a.bins)))?;
-        total_bits = total_bits.checked_add(bits).ok_or_else(|| c.error("THnSparse coordinate bit width overflow"))?;
+        let bits = sparse_axis_bits(a.bins).ok_or_else(|| {
+            c.error(format!(
+                "axis {} with {} bins overflows coordinate bits",
+                a.name, a.bins
+            ))
+        })?;
+        total_bits = total_bits
+            .checked_add(bits)
+            .ok_or_else(|| c.error("THnSparse coordinate bit width overflow"))?;
         axis_bits.push(bits);
     }
     let expected_coord_size = total_bits.div_ceil(8);
@@ -848,47 +1036,72 @@ pub fn parse_sparse_histogram(class: &str, object: &[u8], origin: u64) -> Result
     let nchunks = count(&mut c, "THnSparse::fBinContent")?;
     let _lower_bound = c.i32()?;
     if nchunks > c.remaining() / 4 {
-        return Err(c.error(format!("THnSparse: {nchunks} chunks in {} remaining bytes", c.remaining())));
+        return Err(c.error(format!(
+            "THnSparse: {nchunks} chunks in {} remaining bytes",
+            c.remaining()
+        )));
     }
 
     let mut bins = Vec::new();
     for _ in 0..nchunks {
         match pointer(&mut c)? {
             Pointer::Null => continue,
-            Pointer::Reference => return Err(c.error("THnSparse::fBinContent contains a back-reference")),
-            Pointer::Object { class: chunk_class, end: ptr_end } => {
+            Pointer::Reference => {
+                return Err(c.error("THnSparse::fBinContent contains a back-reference"))
+            }
+            Pointer::Object {
+                class: chunk_class,
+                end: ptr_end,
+            } => {
                 if chunk_class != "THnSparseArrayChunk" {
-                    return Err(c.error(format!("THnSparse::fBinContent chunk of class {chunk_class}")));
+                    return Err(c.error(format!(
+                        "THnSparse::fBinContent chunk of class {chunk_class}"
+                    )));
                 }
                 let (chunk_ver, chunk_end) = counted_version(&mut c, "THnSparseArrayChunk")?;
                 if chunk_ver != 1 {
-                    return Err(Error::Unsupported(format!("THnSparseArrayChunk class version {chunk_ver}")));
+                    return Err(Error::Unsupported(format!(
+                        "THnSparseArrayChunk class version {chunk_ver}"
+                    )));
                 }
                 tobject(&mut c)?;
-                let single_coord_size = count(&mut c, "THnSparseArrayChunk::fSingleCoordinateSize")?;
+                let single_coord_size =
+                    count(&mut c, "THnSparseArrayChunk::fSingleCoordinateSize")?;
                 let coords_size = count(&mut c, "THnSparseArrayChunk::fCoordinatesSize")?;
                 let present = c.u8()?;
                 let coord_bytes = if present == 0 {
                     if coords_size > 0 {
-                        return Err(c.error(format!("THnSparseArrayChunk::fCoordinates missing for {coords_size} bytes")));
+                        return Err(c.error(format!(
+                            "THnSparseArrayChunk::fCoordinates missing for {coords_size} bytes"
+                        )));
                     }
                     &[][..]
                 } else {
                     c.bytes(coords_size)?
                 };
                 let content = match pointer(&mut c)? {
-                    Pointer::Object { class: arr_class, end: content_end } => {
+                    Pointer::Object {
+                        class: arr_class,
+                        end: content_end,
+                    } => {
                         let vals = read_tarray_as_f64(&mut c, &arr_class)?;
                         exact(&mut c, content_end, &arr_class, 1)?;
                         vals
                     }
                     Pointer::Null => Vec::new(),
-                    Pointer::Reference => return Err(c.error("THnSparseArrayChunk::fContent is a back-reference")),
+                    Pointer::Reference => {
+                        return Err(c.error("THnSparseArrayChunk::fContent is a back-reference"))
+                    }
                 };
                 let sumw2 = match pointer(&mut c)? {
                     Pointer::Null => None,
-                    Pointer::Reference => return Err(c.error("THnSparseArrayChunk::fSumw2 is a back-reference")),
-                    Pointer::Object { class: err_class, end: err_end } => {
+                    Pointer::Reference => {
+                        return Err(c.error("THnSparseArrayChunk::fSumw2 is a back-reference"))
+                    }
+                    Pointer::Object {
+                        class: err_class,
+                        end: err_end,
+                    } => {
                         if err_class != "TArrayD" {
                             return Err(c.error(format!("THnSparseArrayChunk::fSumw2 of class {err_class}, expected TArrayD")));
                         }
@@ -915,18 +1128,28 @@ pub fn parse_sparse_histogram(class: &str, object: &[u8], origin: u64) -> Result
                 }
                 let entries = coords_size / single_coord_size;
                 if entries > content.len() {
-                    return Err(c.error(format!("THnSparseArrayChunk has {entries} coordinates for {} contents", content.len())));
+                    return Err(c.error(format!(
+                        "THnSparseArrayChunk has {entries} coordinates for {} contents",
+                        content.len()
+                    )));
                 }
                 if let Some(ref s2) = sumw2 {
                     if entries > s2.len() {
-                        return Err(c.error(format!("THnSparseArrayChunk has {entries} coordinates for {} sumw2 entries", s2.len())));
+                        return Err(c.error(format!(
+                            "THnSparseArrayChunk has {entries} coordinates for {} sumw2 entries",
+                            s2.len()
+                        )));
                     }
                 }
                 bins.reserve(entries);
                 for e in 0..entries {
                     let raw = &coord_bytes[e * single_coord_size..(e + 1) * single_coord_size];
                     let coords = unpack_sparse_coords(raw, &axis_bits);
-                    bins.push(SparseBin { coords, content: content[e], sumw2: sumw2.as_ref().map(|s| s[e]) });
+                    bins.push(SparseBin {
+                        coords,
+                        content: content[e],
+                        sumw2: sumw2.as_ref().map(|s| s[e]),
+                    });
                 }
             }
         }
@@ -936,7 +1159,10 @@ pub fn parse_sparse_histogram(class: &str, object: &[u8], origin: u64) -> Result
     exact(&mut c, outer_end, class, outer_ver)?;
 
     if bins.len() != filled_bins {
-        return Err(c.error(format!("THnSparse: fFilledBins={filled_bins} but chunks hold {} bins", bins.len())));
+        return Err(c.error(format!(
+            "THnSparse: fFilledBins={filled_bins} but chunks hold {} bins",
+            bins.len()
+        )));
     }
 
     Ok(SparseHistogram {
@@ -954,7 +1180,12 @@ pub fn parse_sparse_histogram(class: &str, object: &[u8], origin: u64) -> Result
 }
 
 /// Read an STL `std::vector<T>` record (object-wise basic type: version header, count, raw elements).
-fn read_stl_basic_vec<T>(c: &mut Cursor, width: usize, what: &str, read: impl Fn(&mut Cursor) -> Result<T>) -> Result<Vec<T>> {
+fn read_stl_basic_vec<T>(
+    c: &mut Cursor,
+    width: usize,
+    what: &str,
+    read: impl Fn(&mut Cursor) -> Result<T>,
+) -> Result<Vec<T>> {
     let (version, end) = counted_version(c, what)?;
     if version & STREAMED_MEMBER_WISE != 0 {
         return Err(Error::Unsupported(format!("{what} streamed member-wise")));
@@ -973,18 +1204,35 @@ fn read_nd_array(c: &mut Cursor, kind: NdElementKind, what: &str) -> Result<(Vec
     }
     let (base_ver, base_end) = counted_version(c, "TNDArray")?;
     if base_ver != 2 {
-        return Err(Error::Unsupported(format!("TNDArray class version {base_ver}")));
+        return Err(Error::Unsupported(format!(
+            "TNDArray class version {base_ver}"
+        )));
     }
     tobject(c)?;
     let sizes = read_stl_basic_vec(c, 8, "TNDArray::fSizes", |c| c.i64())?;
     exact(c, base_end, "TNDArray", base_ver)?;
     let data = match kind {
         NdElementKind::F64 => read_stl_basic_vec(c, 8, &format!("{what}::fData"), |c| c.f64())?,
-        NdElementKind::F32 => read_stl_basic_vec(c, 4, &format!("{what}::fData"), |c| Ok(c.f32()? as f64))?,
-        NdElementKind::I64 => read_stl_basic_vec(c, 8, &format!("{what}::fData"), |c| Ok(c.i64()? as f64))?,
-        NdElementKind::I32 => read_stl_basic_vec(c, 4, &format!("{what}::fData"), |c| Ok(c.i32()? as f64))?,
-        NdElementKind::I16 => read_stl_basic_vec(c, 2, &format!("{what}::fData"), |c| Ok(c.i16()? as f64))?,
-        NdElementKind::I8 => read_stl_basic_vec(c, 1, &format!("{what}::fData"), |c| Ok(c.u8()? as i8 as f64))?,
+        NdElementKind::F32 => {
+            read_stl_basic_vec(c, 4, &format!("{what}::fData"), |c| Ok(c.f32()? as f64))?
+        }
+        NdElementKind::I64 => {
+            read_stl_basic_vec(c, 8, &format!("{what}::fData"), |c| Ok(c.i64()? as f64))?
+        }
+        NdElementKind::I32 => {
+            read_stl_basic_vec(c, 4, &format!("{what}::fData"), |c| Ok(c.i32()? as f64))?
+        }
+        NdElementKind::I16 => {
+            read_stl_basic_vec(c, 2, &format!("{what}::fData"), |c| Ok(c.i16()? as f64))?
+        }
+        NdElementKind::I8 => {
+            read_stl_basic_vec(
+                c,
+                1,
+                &format!("{what}::fData"),
+                |c| Ok(c.u8()? as i8 as f64),
+            )?
+        }
     };
     exact(c, end, what, ver)?;
     Ok((sizes, data))
@@ -993,11 +1241,14 @@ fn read_nd_array(c: &mut Cursor, kind: NdElementKind, what: &str) -> Result<(Vec
 /// Parse a dense N-dimensional histogram `THnT<T>` (`THnD`, `THnF`, `THnI`, `THnL`, `THnS`, `THnC`)
 /// from a key's uncompressed object bytes.
 pub fn parse_nd_histogram(class: &str, object: &[u8], origin: u64) -> Result<NdHistogram> {
-    let kind = nd_element_kind(class).ok_or_else(|| Error::format(origin, format!("{class} is not a THn histogram")))?;
+    let kind = nd_element_kind(class)
+        .ok_or_else(|| Error::format(origin, format!("{class} is not a THn histogram")))?;
     let mut c = Cursor::new(object, origin);
     let (outer_ver, outer_end) = counted_version(&mut c, class)?;
     if outer_ver != 1 {
-        return Err(Error::Unsupported(format!("{class} class version {outer_ver}")));
+        return Err(Error::Unsupported(format!(
+            "{class} class version {outer_ver}"
+        )));
     }
     let (thn_ver, thn_end) = counted_version(&mut c, "THn")?;
     if thn_ver != 1 {
@@ -1017,20 +1268,33 @@ pub fn parse_nd_histogram(class: &str, object: &[u8], origin: u64) -> Result<NdH
             .ok()
             .and_then(|b| b.checked_add(2))
             .ok_or_else(|| c.error("THn axis bin count overflow"))?;
-        expected_sizes[i] = expected_sizes[i + 1].checked_mul(stride).ok_or_else(|| c.error("THn total bin count overflow"))?;
+        expected_sizes[i] = expected_sizes[i + 1]
+            .checked_mul(stride)
+            .ok_or_else(|| c.error("THn total bin count overflow"))?;
     }
-    let expected_total = usize::try_from(expected_sizes[0]).map_err(|_| c.error("THn total bin count overflow"))?;
+    let expected_total =
+        usize::try_from(expected_sizes[0]).map_err(|_| c.error("THn total bin count overflow"))?;
     if !arr_sizes.is_empty() && arr_sizes != expected_sizes {
-        return Err(c.error(format!("THn fArray sizes {arr_sizes:?} disagree with axes ({expected_sizes:?})")));
+        return Err(c.error(format!(
+            "THn fArray sizes {arr_sizes:?} disagree with axes ({expected_sizes:?})"
+        )));
     }
     if !contents.is_empty() && contents.len() != expected_total {
-        return Err(c.error(format!("THn fArray has {} cells for {expected_total} expected cells", contents.len())));
+        return Err(c.error(format!(
+            "THn fArray has {} cells for {expected_total} expected cells",
+            contents.len()
+        )));
     }
     if !sumw2_sizes.is_empty() && sumw2_sizes != expected_sizes {
-        return Err(c.error(format!("THn fSumw2 sizes {sumw2_sizes:?} disagree with axes ({expected_sizes:?})")));
+        return Err(c.error(format!(
+            "THn fSumw2 sizes {sumw2_sizes:?} disagree with axes ({expected_sizes:?})"
+        )));
     }
     if !sumw2.is_empty() && sumw2.len() != expected_total {
-        return Err(c.error(format!("THn fSumw2 has {} cells for {expected_total} expected cells", sumw2.len())));
+        return Err(c.error(format!(
+            "THn fSumw2 has {} cells for {expected_total} expected cells",
+            sumw2.len()
+        )));
     }
 
     Ok(NdHistogram {
@@ -1053,8 +1317,13 @@ pub fn parse_nd_histogram(class: &str, object: &[u8], origin: u64) -> Result<NdH
 
 fn with_key_context(key: &Key, err: Error) -> Error {
     match err {
-        Error::Format { offset, message } => Error::format(offset, format!("{} {}: {message}", key.class_name, key.name)),
-        Error::Unsupported(message) => Error::Unsupported(format!("{} {}: {message}", key.class_name, key.name)),
+        Error::Format { offset, message } => Error::format(
+            offset,
+            format!("{} {}: {message}", key.class_name, key.name),
+        ),
+        Error::Unsupported(message) => {
+            Error::Unsupported(format!("{} {}: {message}", key.class_name, key.name))
+        }
         other => other,
     }
 }
@@ -1119,7 +1388,8 @@ impl<S: ByteSource> RootFile<S> {
     pub fn collection(&self, key: &Key) -> Result<ObjectList> {
         let table = self.streamer_table()?;
         let (object, origin) = self.read_object(key)?;
-        parse_collection(&table, &key.class_name, &object, origin).map_err(|e| with_key_context(key, e))
+        parse_collection(&table, &key.class_name, &object, origin)
+            .map_err(|e| with_key_context(key, e))
     }
 
     /// The `TList`, `THashList`, or `TObjArray` at `path`, found as `key_at` finds it.

@@ -186,7 +186,8 @@ pub struct StreamerInfo {
 
 /// `TClassEdit::GetLong64_Name`: `long long` as `Long64_t`, `unsigned long long` as `ULong64_t`.
 fn long64_name(name: &str) -> String {
-    name.replace("unsigned long long", "ULong64_t").replace("long long", "Long64_t")
+    name.replace("unsigned long long", "ULong64_t")
+        .replace("long long", "Long64_t")
 }
 
 /// The size in memory of a basic type `code` (`OFFSET_L` removed), which `TStreamerBasicType::Streamer` sets as the
@@ -206,7 +207,9 @@ fn basic_size(code: i32) -> Option<i32> {
 fn element_base(c: &mut Cursor, kind: ElementKind) -> Result<StreamerElement> {
     let (version, end) = counted_version(c, "TStreamerElement")?;
     if !(2..=4).contains(&version) {
-        return Err(Error::Unsupported(format!("TStreamerElement version {version}")));
+        return Err(Error::Unsupported(format!(
+            "TStreamerElement version {version}"
+        )));
     }
     let (name, title, _) = crate::streamed::tnamed(c)?;
     let mut type_code = c.i32()?;
@@ -226,12 +229,26 @@ fn element_base(c: &mut Cursor, kind: ElementKind) -> Result<StreamerElement> {
         c.skip(24)?;
     }
     exact(c, end, "TStreamerElement", version)?;
-    Ok(StreamerElement { kind, name, title, type_code, type_name, size, array_length, array_dim, max_index, counter: None, base_version: None, stl: None })
+    Ok(StreamerElement {
+        kind,
+        name,
+        title,
+        type_code,
+        type_name,
+        size,
+        array_length,
+        array_dim,
+        max_index,
+        counter: None,
+        base_version: None,
+        stl: None,
+    })
 }
 
 /// The element record of class `class` at the cursor, ending at `end`.
 fn element(c: &mut Cursor, class: &str, end: usize) -> Result<StreamerElement> {
-    let kind = ElementKind::of(class).ok_or_else(|| Error::Unsupported(format!("streamer element class {class}")))?;
+    let kind = ElementKind::of(class)
+        .ok_or_else(|| Error::Unsupported(format!("streamer element class {class}")))?;
     if kind == ElementKind::Artificial {
         return Err(Error::Unsupported("TStreamerArtificial element".into()));
     }
@@ -239,7 +256,9 @@ fn element(c: &mut Cursor, class: &str, end: usize) -> Result<StreamerElement> {
     if kind == ElementKind::StlString {
         // TStreamerSTLstring (version 2): a TStreamerSTL record and nothing else.
         if version != 2 {
-            return Err(Error::Unsupported(format!("TStreamerSTLstring version {version}")));
+            return Err(Error::Unsupported(format!(
+                "TStreamerSTLstring version {version}"
+            )));
         }
         let (stl_version, stl_end) = counted_version(c, "TStreamerSTL")?;
         let mut e = stl_element(c, stl_version, stl_end)?;
@@ -255,15 +274,25 @@ fn element(c: &mut Cursor, class: &str, end: usize) -> Result<StreamerElement> {
             match kind {
                 ElementKind::Base => {
                     if version < 3 {
-                        return Err(Error::Unsupported(format!("TStreamerBase version {version} (without fBaseVersion)")));
+                        return Err(Error::Unsupported(format!(
+                            "TStreamerBase version {version} (without fBaseVersion)"
+                        )));
                     }
                     e.base_version = Some(c.i32()?);
                 }
                 ElementKind::BasicType => {
-                    let code = if types::OFFSET_L < e.type_code && e.type_code < types::OFFSET_P { e.type_code - types::OFFSET_L } else { e.type_code };
+                    let code = if types::OFFSET_L < e.type_code && e.type_code < types::OFFSET_P {
+                        e.type_code - types::OFFSET_L
+                    } else {
+                        e.type_code
+                    };
                     if let Some(size) = basic_size(code) {
                         // ROOT's `int` product, which wraps for a length no real member has.
-                        e.size = if e.array_length != 0 { size.wrapping_mul(e.array_length) } else { size };
+                        e.size = if e.array_length != 0 {
+                            size.wrapping_mul(e.array_length)
+                        } else {
+                            size
+                        };
                     }
                 }
                 ElementKind::BasicPointer | ElementKind::Loop => {
@@ -273,7 +302,11 @@ fn element(c: &mut Cursor, class: &str, end: usize) -> Result<StreamerElement> {
                     let version = c.i32()?;
                     let name = c.string()?;
                     let class = c.string()?;
-                    e.counter = Some(Counter { name, class, version });
+                    e.counter = Some(Counter {
+                        name,
+                        class,
+                        version,
+                    });
                 }
                 _ => {}
             }
@@ -288,7 +321,9 @@ fn element(c: &mut Cursor, class: &str, end: usize) -> Result<StreamerElement> {
 /// A `TStreamerSTL` record's body (version 2 or 3) after its version header, with ROOT's corrections on reading.
 fn stl_element(c: &mut Cursor, version: u16, end: usize) -> Result<StreamerElement> {
     if !(2..=3).contains(&version) {
-        return Err(Error::Unsupported(format!("TStreamerSTL version {version}")));
+        return Err(Error::Unsupported(format!(
+            "TStreamerSTL version {version}"
+        )));
     }
     let mut e = element_base(c, ElementKind::Stl)?;
     let mut stl_type = c.i32()?;
@@ -307,7 +342,11 @@ fn stl_element(c: &mut Cursor, version: u16, end: usize) -> Result<StreamerEleme
             stl_type = stl::MULTIMAP;
         }
     }
-    e.type_code = if e.type_name.ends_with('*') { types::STL_POINTER } else { types::STL };
+    e.type_code = if e.type_name.ends_with('*') {
+        types::STL_POINTER
+    } else {
+        types::STL
+    };
     if e.array_length > 0 {
         e.type_code += types::OFFSET_L;
     }
@@ -318,7 +357,9 @@ fn stl_element(c: &mut Cursor, version: u16, end: usize) -> Result<StreamerEleme
 /// A `TStreamerInfo` record (version 2 to 10; its class's version and byte count already read; the body ends at `end`).
 fn streamer_info(c: &mut Cursor, version: u16, end: usize) -> Result<StreamerInfo> {
     if !(2..=10).contains(&version) {
-        return Err(Error::Unsupported(format!("TStreamerInfo version {version}")));
+        return Err(Error::Unsupported(format!(
+            "TStreamerInfo version {version}"
+        )));
     }
     let (name, _, _) = crate::streamed::tnamed(c)?;
     let checksum = c.u32()?;
@@ -326,14 +367,20 @@ fn streamer_info(c: &mut Cursor, version: u16, end: usize) -> Result<StreamerInf
     let mut elements = Vec::new();
     match pointer(c)? {
         Pointer::Null => {}
-        Pointer::Reference => return Err(c.error(format!("streamer info of {name}: its elements are a reference"))),
+        Pointer::Reference => {
+            return Err(c.error(format!(
+                "streamer info of {name}: its elements are a reference"
+            )))
+        }
         Pointer::Object { class, end } => {
             if class != "TObjArray" {
                 return Err(c.error(format!("streamer info of {name}: elements in a {class}")));
             }
             let (array_version, array_end) = counted_version(c, "TObjArray")?;
             if array_version != 3 {
-                return Err(Error::Unsupported(format!("TObjArray version {array_version}")));
+                return Err(Error::Unsupported(format!(
+                    "TObjArray version {array_version}"
+                )));
             }
             tobject(c)?;
             let _name = c.string()?;
@@ -342,7 +389,11 @@ fn streamer_info(c: &mut Cursor, version: u16, end: usize) -> Result<StreamerInf
             for _ in 0..n {
                 match pointer(c)? {
                     Pointer::Null => {}
-                    Pointer::Reference => return Err(c.error(format!("streamer info of {name}: an element is a reference"))),
+                    Pointer::Reference => {
+                        return Err(c.error(format!(
+                            "streamer info of {name}: an element is a reference"
+                        )))
+                    }
                     Pointer::Object { class, end } => elements.push(element(c, &class, end)?),
                 }
             }
@@ -351,7 +402,12 @@ fn streamer_info(c: &mut Cursor, version: u16, end: usize) -> Result<StreamerInf
         }
     }
     exact(c, end, "TStreamerInfo", version)?;
-    Ok(StreamerInfo { class: long64_name(&name), version: class_version, checksum, elements })
+    Ok(StreamerInfo {
+        class: long64_name(&name),
+        version: class_version,
+        checksum,
+        elements,
+    })
 }
 
 /// The streamer infos in the `TList` of a streamer-info record's object bytes; other objects in the list (ROOT's
@@ -394,7 +450,8 @@ impl<S: ByteSource> RootFile<S> {
             return Ok(Vec::new());
         }
         let raw = self.read(header.seek_info, header.nbytes_info as usize)?;
-        let key = parse_key(&mut Cursor::new(&raw, 0)).map_err(|e| Error::format(header.seek_info, format!("streamer info key: {e}")))?;
+        let key = parse_key(&mut Cursor::new(&raw, 0))
+            .map_err(|e| Error::format(header.seek_info, format!("streamer info key: {e}")))?;
         let (object, origin) = object_from_raw(&key, &raw)?;
         parse_streamer_infos(&object, origin)
     }
@@ -406,7 +463,9 @@ mod tests {
 
     /// A record with a byte count and version around `body`.
     fn record(version: u16, body: &[u8]) -> Vec<u8> {
-        let mut out = (0x4000_0000u32 | (body.len() as u32 + 2)).to_be_bytes().to_vec();
+        let mut out = (0x4000_0000u32 | (body.len() as u32 + 2))
+            .to_be_bytes()
+            .to_vec();
         out.extend(version.to_be_bytes());
         out.extend(body);
         out
@@ -437,11 +496,24 @@ mod tests {
     #[test]
     fn a_basic_type_size_is_its_array_length_times_its_width() {
         let bytes = basic_type(3);
-        let e = element(&mut Cursor::new(&bytes, 0), "TStreamerBasicType", bytes.len()).unwrap();
-        assert_eq!((e.name.as_str(), e.type_code, e.array_length, e.size), ("fValues", 28, 3, 24));
+        let e = element(
+            &mut Cursor::new(&bytes, 0),
+            "TStreamerBasicType",
+            bytes.len(),
+        )
+        .unwrap();
+        assert_eq!(
+            (e.name.as_str(), e.type_code, e.array_length, e.size),
+            ("fValues", 28, 3, 24)
+        );
         // A length no real member has wraps as ROOT's `int` product does, instead of overflowing.
         let bytes = basic_type(i32::MAX);
-        let e = element(&mut Cursor::new(&bytes, 0), "TStreamerBasicType", bytes.len()).unwrap();
+        let e = element(
+            &mut Cursor::new(&bytes, 0),
+            "TStreamerBasicType",
+            bytes.len(),
+        )
+        .unwrap();
         assert_eq!(e.size, i32::MAX.wrapping_mul(8));
     }
 }

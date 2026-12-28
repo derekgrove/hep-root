@@ -38,18 +38,21 @@ use crate::file::{latest_cycles, parse_key, Key, RootFile};
 use crate::graph::Graph as ReadGraph;
 use crate::histogram::{AnyHistogram, Axis as ReadAxis, Histogram1D, Histogram2D, Histogram3D};
 use crate::objects::{classify, ObjectKind};
-use crate::profile::{Profile as ReadProfile, Profile2D as ReadProfile2D, Profile3D as ReadProfile3D, ProfileBins};
+use crate::profile::{
+    Profile as ReadProfile, Profile2D as ReadProfile2D, Profile3D as ReadProfile3D, ProfileBins,
+};
 use crate::rntuple::{
-    read_blobs, xxh3, ColumnEncoding, ColumnType, Field as RNTupleField, FieldSpec, RNTuple, RNTupleSchema,
-    RNTupleWriteOptions, SealedColumn, SealedPage, Structure, MAX_FIELD_DEPTH,
+    read_blobs, xxh3, ColumnEncoding, ColumnType, Field as RNTupleField, FieldSpec, RNTuple,
+    RNTupleSchema, RNTupleWriteOptions, SealedColumn, SealedPage, Structure, MAX_FIELD_DEPTH,
 };
 use crate::source::{ByteSource, LocalFile};
 use crate::tree::{Branch, Tree as ReadTree};
 use crate::write::{
-    BranchKind, BranchSpec, Column, Compression, Efficiency as WriteEfficiency, FileWriter, Graph as WriteGraph,
-    GraphClass, Histogram as WriteHistogram, HistogramClass, Named as WriteNamed, ObjString as WriteObjString,
-    Options as WriteOptions, Parameter as WriteParameter, ParameterValue as WriteParameterValue,
-    Profile as WriteProfile, WriteError, DEFAULT_BASKET_SIZE, MAX_OBJECT_SIZE,
+    BranchKind, BranchSpec, Column, Compression, Efficiency as WriteEfficiency, FileWriter,
+    Graph as WriteGraph, GraphClass, Histogram as WriteHistogram, HistogramClass,
+    Named as WriteNamed, ObjString as WriteObjString, Options as WriteOptions,
+    Parameter as WriteParameter, ParameterValue as WriteParameterValue, Profile as WriteProfile,
+    WriteError, DEFAULT_BASKET_SIZE, MAX_OBJECT_SIZE,
 };
 
 /// Maximum nested `TDirectory` depth accepted during merging.
@@ -312,7 +315,11 @@ pub struct MergeReport {
 trait InputSet {
     type Source: ByteSource;
     fn len(&self) -> usize;
-    fn with_file<R>(&self, idx: usize, f: impl FnOnce(&RootFile<Self::Source>) -> Result<R>) -> Result<R>;
+    fn with_file<R>(
+        &self,
+        idx: usize,
+        f: impl FnOnce(&RootFile<Self::Source>) -> Result<R>,
+    ) -> Result<R>;
 }
 
 impl<S: ByteSource> InputSet for [RootFile<S>] {
@@ -373,7 +380,10 @@ struct LazyLocalFiles {
 
 impl LazyLocalFiles {
     fn new(paths: Vec<PathBuf>) -> Self {
-        LazyLocalFiles { paths, cache: RefCell::new(LocalFileCache::default()) }
+        LazyLocalFiles {
+            paths,
+            cache: RefCell::new(LocalFileCache::default()),
+        }
     }
 
     fn close_all(&self) {
@@ -388,7 +398,11 @@ impl InputSet for LazyLocalFiles {
         self.paths.len()
     }
 
-    fn with_file<R>(&self, idx: usize, f: impl FnOnce(&RootFile<LocalFile>) -> Result<R>) -> Result<R> {
+    fn with_file<R>(
+        &self,
+        idx: usize,
+        f: impl FnOnce(&RootFile<LocalFile>) -> Result<R>,
+    ) -> Result<R> {
         let hit = self.cache.borrow_mut().get(idx);
         let rf = match hit {
             Some(rf) => rf,
@@ -430,7 +444,11 @@ fn validate_merge_options(options: &MergeOptions) -> Result<()> {
         let _ = c.setting().map_err(map_write_err)?;
     }
     let _ = options.write.compression.setting().map_err(map_write_err)?;
-    let _ = options.rntuple.compression.setting().map_err(map_write_err)?;
+    let _ = options
+        .rntuple
+        .compression
+        .setting()
+        .map_err(map_write_err)?;
     Ok(())
 }
 
@@ -471,21 +489,35 @@ pub fn merge_files<P: AsRef<Path>>(
     options: &MergeOptions,
 ) -> Result<MergeReport> {
     if inputs.is_empty() {
-        return Err(Error::Unsupported("merge requires at least one input ROOT file".into()));
+        return Err(Error::Unsupported(
+            "merge requires at least one input ROOT file".into(),
+        ));
     }
     validate_merge_options(options)?;
     #[cfg(feature = "remote")]
     {
-        if inputs.iter().any(|p| p.as_ref().to_str().is_some_and(crate::source::is_remote_url)) {
+        if inputs.iter().any(|p| {
+            p.as_ref()
+                .to_str()
+                .is_some_and(crate::source::is_remote_url)
+        }) {
             let locs: Vec<String> = inputs
                 .iter()
                 .map(|p| p.as_ref().to_string_lossy().into_owned())
                 .collect();
-            return merge_files_with_remote(&locs, output, options, &crate::remote::RemoteOptions::default());
+            return merge_files_with_remote(
+                &locs,
+                output,
+                options,
+                &crate::remote::RemoteOptions::default(),
+            );
         }
     }
     let out_path = output.as_ref();
-    let file_name = out_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
+    let file_name = out_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
     let paths: Vec<PathBuf> = inputs
         .iter()
         .map(|p| {
@@ -506,10 +538,11 @@ pub fn merge_files<P: AsRef<Path>>(
         |p| Error::Unsupported(format!("output path {} matches an input file", p.display())),
         move |file| {
             let lazy = LazyLocalFiles::new(open_paths);
-            let (mut writer, report) = merge_input_set(&lazy, BufWriter::new(file), &file_name, options)?;
-            writer
-                .flush()
-                .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", out_path.display())))?;
+            let (mut writer, report) =
+                merge_input_set(&lazy, BufWriter::new(file), &file_name, options)?;
+            writer.flush().map_err(|e| {
+                std::io::Error::new(e.kind(), format!("{}: {e}", out_path.display()))
+            })?;
             drop(writer);
             lazy.close_all();
             drop(lazy);
@@ -529,12 +562,20 @@ pub fn merge_files_with_remote<S: AsRef<str>>(
     remote: &crate::remote::RemoteOptions,
 ) -> Result<MergeReport> {
     if inputs.is_empty() {
-        return Err(Error::Unsupported("merge requires at least one input ROOT file".into()));
+        return Err(Error::Unsupported(
+            "merge requires at least one input ROOT file".into(),
+        ));
     }
     validate_merge_options(options)?;
     let out_path = output.as_ref();
-    let file_name = out_path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let local_paths: Vec<PathBuf> = inputs.iter().filter_map(|s| local_input_path(s.as_ref())).collect();
+    let file_name = out_path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let local_paths: Vec<PathBuf> = inputs
+        .iter()
+        .filter_map(|s| local_input_path(s.as_ref()))
+        .collect();
     let local_refs: Vec<&Path> = local_paths.iter().map(PathBuf::as_path).collect();
 
     crate::write::write_replacing(
@@ -547,10 +588,11 @@ pub fn merge_files_with_remote<S: AsRef<str>>(
                 .into_iter()
                 .map(RootFile::open)
                 .collect::<Result<Vec<_>>>()?;
-            let (mut writer, report) = merge_input_set(opened.as_slice(), BufWriter::new(file), &file_name, options)?;
-            writer
-                .flush()
-                .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", out_path.display())))?;
+            let (mut writer, report) =
+                merge_input_set(opened.as_slice(), BufWriter::new(file), &file_name, options)?;
+            writer.flush().map_err(|e| {
+                std::io::Error::new(e.kind(), format!("{}: {e}", out_path.display()))
+            })?;
             drop(writer);
             drop(opened);
             Ok(report)
@@ -575,7 +617,9 @@ fn merge_input_set<I: InputSet + ?Sized, W: Write + Seek>(
     options: &MergeOptions,
 ) -> Result<(W, MergeReport)> {
     if inputs.len() == 0 {
-        return Err(Error::Unsupported("merge requires at least one input ROOT file".into()));
+        return Err(Error::Unsupported(
+            "merge requires at least one input ROOT file".into(),
+        ));
     }
     validate_merge_options(options)?;
 
@@ -598,11 +642,24 @@ fn merge_input_set<I: InputSet + ?Sized, W: Write + Seek>(
 
     let (plan, objects_skipped) = build_merge_plan(inputs, options.unsupported_policy)?;
     let mut fw = FileWriter::new(writer, file_name, &eff_write).map_err(map_write_err)?;
-    let mut report = MergeReport { files_merged: inputs.len(), objects_skipped, ..MergeReport::default() };
+    let mut report = MergeReport {
+        files_merged: inputs.len(),
+        objects_skipped,
+        ..MergeReport::default()
+    };
 
     schema_agnostic_tree::merge_input_streamer_infos(inputs, &mut fw)?;
 
-    execute_dir_plan(inputs, &plan, "", &mut fw, options, eff_write.compression, &eff_rntuple, &mut report)?;
+    execute_dir_plan(
+        inputs,
+        &plan,
+        "",
+        &mut fw,
+        options,
+        eff_write.compression,
+        &eff_rntuple,
+        &mut report,
+    )?;
 
     let out_writer = fw.finish().map_err(map_write_err)?;
     Ok((out_writer, report))
@@ -611,10 +668,12 @@ fn merge_input_set<I: InputSet + ?Sized, W: Write + Seek>(
 fn map_write_err(e: WriteError) -> Error {
     match e {
         WriteError::Io(io) => Error::Io(io),
-        WriteError::Invalid(msg) => Error::Unsupported(format!("cannot write merged output: {msg}")),
-        WriteError::TooLarge { bytes, limit } => {
-            Error::Unsupported(format!("merged output reached {bytes} bytes, exceeding limit {limit}"))
+        WriteError::Invalid(msg) => {
+            Error::Unsupported(format!("cannot write merged output: {msg}"))
         }
+        WriteError::TooLarge { bytes, limit } => Error::Unsupported(format!(
+            "merged output reached {bytes} bytes, exceeding limit {limit}"
+        )),
     }
 }
 
@@ -646,7 +705,11 @@ struct ObjPlan {
 
 impl DirPlan {
     fn new(name: String) -> Self {
-        DirPlan { name, entries: Vec::new(), index: HashMap::new() }
+        DirPlan {
+            name,
+            entries: Vec::new(),
+            index: HashMap::new(),
+        }
     }
 }
 
@@ -735,10 +798,15 @@ fn collect_dir_keys<S: ByteSource>(
                     *total_dirs = total_dirs
                         .checked_add(1)
                         .filter(|&n| n <= MAX_DIRECTORIES)
-                        .ok_or_else(|| Error::Unsupported(format!("directory count exceeds merge limit ({MAX_DIRECTORIES})")))?;
+                        .ok_or_else(|| {
+                            Error::Unsupported(format!(
+                                "directory count exceeds merge limit ({MAX_DIRECTORIES})"
+                            ))
+                        })?;
                     let idx = plan.entries.len();
                     plan.index.insert(key.name.clone(), idx);
-                    plan.entries.push(DirEntryPlan::Dir(DirPlan::new(key.name.clone())));
+                    plan.entries
+                        .push(DirEntryPlan::Dir(DirPlan::new(key.name.clone())));
                     idx
                 }
             };
@@ -872,11 +940,18 @@ fn should_merge_tree(full_path: &str, key_name: &str, options: &MergeOptions) ->
         return false;
     }
     if !options.include_trees.is_empty()
-        && !options.include_trees.iter().any(|p| tree_matches_pattern(full_path, key_name, p))
+        && !options
+            .include_trees
+            .iter()
+            .any(|p| tree_matches_pattern(full_path, key_name, p))
     {
         return false;
     }
-    if options.exclude_trees.iter().any(|p| tree_matches_pattern(full_path, key_name, p)) {
+    if options
+        .exclude_trees
+        .iter()
+        .any(|p| tree_matches_pattern(full_path, key_name, p))
+    {
         return false;
     }
     true
@@ -899,21 +974,53 @@ fn execute_dir_plan<I: InputSet + ?Sized, W: Write + Seek>(
                 let sub_path = join_path(dir_path, &sub.name);
                 fw.mkdir(&sub_path).map_err(map_write_err)?;
                 report.directories_created += 1;
-                execute_dir_plan(inputs, sub, &sub_path, fw, options, eff_compression, eff_rntuple, report)?;
+                execute_dir_plan(
+                    inputs,
+                    sub,
+                    &sub_path,
+                    fw,
+                    options,
+                    eff_compression,
+                    eff_rntuple,
+                    report,
+                )?;
             }
             DirEntryPlan::Obj(obj) => {
                 let full_path = join_path(dir_path, &obj.name);
                 match obj.kind {
                     ObjectKind::Histogram { dimension } => {
-                        merge_histograms(inputs, dir_path, &full_path, &obj.name, dimension, &obj.sources, fw)?;
+                        merge_histograms(
+                            inputs,
+                            dir_path,
+                            &full_path,
+                            &obj.name,
+                            dimension,
+                            &obj.sources,
+                            fw,
+                        )?;
                         report.objects_merged += 1;
                     }
                     ObjectKind::Profile { dimension } => {
-                        merge_profiles(inputs, dir_path, &full_path, &obj.name, dimension, &obj.sources, fw)?;
+                        merge_profiles(
+                            inputs,
+                            dir_path,
+                            &full_path,
+                            &obj.name,
+                            dimension,
+                            &obj.sources,
+                            fw,
+                        )?;
                         report.objects_merged += 1;
                     }
                     ObjectKind::Efficiency => {
-                        merge_efficiencies(inputs, dir_path, &full_path, &obj.name, &obj.sources, fw)?;
+                        merge_efficiencies(
+                            inputs,
+                            dir_path,
+                            &full_path,
+                            &obj.name,
+                            &obj.sources,
+                            fw,
+                        )?;
                         report.objects_merged += 1;
                     }
                     ObjectKind::Graph => {
@@ -921,15 +1028,38 @@ fn execute_dir_plan<I: InputSet + ?Sized, W: Write + Seek>(
                         report.objects_merged += 1;
                     }
                     ObjectKind::Parameter => {
-                        merge_parameters(inputs, dir_path, &full_path, &obj.name, &obj.sources, fw)?;
+                        merge_parameters(
+                            inputs,
+                            dir_path,
+                            &full_path,
+                            &obj.name,
+                            &obj.sources,
+                            fw,
+                        )?;
                         report.objects_merged += 1;
                     }
                     ObjectKind::ObjString => {
-                        merge_obj_strings(inputs, dir_path, &full_path, &obj.name, &obj.sources, options, fw)?;
+                        merge_obj_strings(
+                            inputs,
+                            dir_path,
+                            &full_path,
+                            &obj.name,
+                            &obj.sources,
+                            options,
+                            fw,
+                        )?;
                         report.objects_merged += 1;
                     }
                     ObjectKind::Named => {
-                        merge_nameds(inputs, dir_path, &full_path, &obj.name, &obj.sources, options, fw)?;
+                        merge_nameds(
+                            inputs,
+                            dir_path,
+                            &full_path,
+                            &obj.name,
+                            &obj.sources,
+                            options,
+                            fw,
+                        )?;
                         report.objects_merged += 1;
                     }
                     ObjectKind::Tree => {
@@ -955,15 +1085,28 @@ fn execute_dir_plan<I: InputSet + ?Sized, W: Write + Seek>(
                                 report.trees_reencoded += 1;
                             }
                             TreeMergeResult::Skipped => {
-                                report.objects_skipped.push((full_path, obj.first_class.clone()));
+                                report
+                                    .objects_skipped
+                                    .push((full_path, obj.first_class.clone()));
                             }
                         }
                     }
                     ObjectKind::RNTuple => {
-                        if merge_rntuples(inputs, dir_path, &full_path, &obj.name, &obj.sources, options, eff_rntuple, fw)? {
+                        if merge_rntuples(
+                            inputs,
+                            dir_path,
+                            &full_path,
+                            &obj.name,
+                            &obj.sources,
+                            options,
+                            eff_rntuple,
+                            fw,
+                        )? {
                             report.rntuples_merged += 1;
                         } else {
-                            report.objects_skipped.push((full_path, obj.first_class.clone()));
+                            report
+                                .objects_skipped
+                                .push((full_path, obj.first_class.clone()));
                         }
                     }
                     _ => {
@@ -987,7 +1130,8 @@ fn axes_equal(a: &ReadAxis, b: &ReadAxis) -> bool {
     if a.bins != b.bins || !f64_eq(a.min, b.min) || !f64_eq(a.max, b.max) {
         return false;
     }
-    if a.edges.len() != b.edges.len() || !a.edges.iter().zip(&b.edges).all(|(&x, &y)| f64_eq(x, y)) {
+    if a.edges.len() != b.edges.len() || !a.edges.iter().zip(&b.edges).all(|(&x, &y)| f64_eq(x, y))
+    {
         return false;
     }
     if a.labels.len() != b.labels.len() {
@@ -1003,7 +1147,12 @@ fn axes_equal(a: &ReadAxis, b: &ReadAxis) -> bool {
     la == lb
 }
 
-fn check_axis_compat(path: &str, axis_name: &str, expected: &ReadAxis, got: &ReadAxis) -> Result<()> {
+fn check_axis_compat(
+    path: &str,
+    axis_name: &str,
+    expected: &ReadAxis,
+    got: &ReadAxis,
+) -> Result<()> {
     if !axes_equal(expected, got) {
         return Err(Error::Unsupported(format!(
             "path {path:?}: incompatible {axis_name} axis across input files ({} bins [{}, {}] vs {} bins [{}, {}])",
@@ -1054,17 +1203,29 @@ impl HistAccum {
                 let class = HistogramClass::from_name(&h.class_name)
                     .filter(|c| c.dimension() == 1)
                     .ok_or_else(|| {
-                        Error::Unsupported(format!("path {full_path:?}: unsupported histogram class {}", h.class_name))
+                        Error::Unsupported(format!(
+                            "path {full_path:?}: unsupported histogram class {}",
+                            h.class_name
+                        ))
                     })?;
                 let mut tmpl = WriteHistogram::from(h);
                 tmpl.class = class;
-                (h.class_name.clone(), vec![h.x_axis.clone()], tmpl, h.contents.len(), 4usize)
+                (
+                    h.class_name.clone(),
+                    vec![h.x_axis.clone()],
+                    tmpl,
+                    h.contents.len(),
+                    4usize,
+                )
             }
             AnyHistogram::Two(h) => {
                 let class = HistogramClass::from_name(&h.class_name)
                     .filter(|c| c.dimension() == 2)
                     .ok_or_else(|| {
-                        Error::Unsupported(format!("path {full_path:?}: unsupported histogram class {}", h.class_name))
+                        Error::Unsupported(format!(
+                            "path {full_path:?}: unsupported histogram class {}",
+                            h.class_name
+                        ))
                     })?;
                 let mut tmpl = WriteHistogram::from(h);
                 tmpl.class = class;
@@ -1080,7 +1241,10 @@ impl HistAccum {
                 let class = HistogramClass::from_name(&h.class_name)
                     .filter(|c| c.dimension() == 3)
                     .ok_or_else(|| {
-                        Error::Unsupported(format!("path {full_path:?}: unsupported histogram class {}", h.class_name))
+                        Error::Unsupported(format!(
+                            "path {full_path:?}: unsupported histogram class {}",
+                            h.class_name
+                        ))
                     })?;
                 let mut tmpl = WriteHistogram::from(h);
                 tmpl.class = class;
@@ -1203,7 +1367,11 @@ impl HistAccum {
 
     fn finish(mut self) -> WriteHistogram {
         self.template.contents = self.contents;
-        self.template.sumw2 = if self.has_sumw2 { self.sumw2 } else { Vec::new() };
+        self.template.sumw2 = if self.has_sumw2 {
+            self.sumw2
+        } else {
+            Vec::new()
+        };
         self.template.entries = Some(self.entries);
         self.template.stats = Some(self.stats);
         self.template
@@ -1228,7 +1396,9 @@ fn h2_stats(h: &Histogram2D) -> Vec<f64> {
         wh.stats = None;
         wh.statistics().1
     } else {
-        vec![h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2, h.tsumwy, h.tsumwy2, h.tsumwxy]
+        vec![
+            h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2, h.tsumwy, h.tsumwy2, h.tsumwxy,
+        ]
     }
 }
 
@@ -1239,8 +1409,8 @@ fn h3_stats(h: &Histogram3D) -> Vec<f64> {
         wh.statistics().1
     } else {
         vec![
-            h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2, h.tsumwy, h.tsumwy2, h.tsumwxy, h.tsumwz, h.tsumwz2, h.tsumwxz,
-            h.tsumwyz,
+            h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2, h.tsumwy, h.tsumwy2, h.tsumwxy, h.tsumwz,
+            h.tsumwz2, h.tsumwxz, h.tsumwyz,
         ]
     }
 }
@@ -1310,7 +1480,10 @@ impl ProfileBinsAccum {
                 self.error_mode, b.error_mode
             )));
         }
-        if b.sum_wy.len() != self.cells || b.sum_wy2.len() != self.cells || b.bin_entries.len() != self.cells {
+        if b.sum_wy.len() != self.cells
+            || b.sum_wy2.len() != self.cells
+            || b.bin_entries.len() != self.cells
+        {
             return Err(Error::Unsupported(format!(
                 "path {full_path:?}: profile cell count mismatch across files"
             )));
@@ -1334,7 +1507,11 @@ impl ProfileBinsAccum {
             self.bin_entries[i] += b.bin_entries[i];
         }
         if self.has_bin_sumw2 {
-            let src = if b.bin_sumw2.is_empty() { &b.bin_entries } else { &b.bin_sumw2 };
+            let src = if b.bin_sumw2.is_empty() {
+                &b.bin_entries
+            } else {
+                &b.bin_sumw2
+            };
             for (dst, &val) in self.bin_sumw2.iter_mut().zip(src) {
                 *dst += val;
             }
@@ -1361,7 +1538,10 @@ fn p2_stats(p: &ReadProfile2D) -> Vec<f64> {
         wp.histogram.stats = None;
         wp.statistics().1
     } else {
-        vec![h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2, h.tsumwy, h.tsumwy2, h.tsumwxy, p.tsumwz, p.tsumwz2]
+        vec![
+            h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2, h.tsumwy, h.tsumwy2, h.tsumwxy, p.tsumwz,
+            p.tsumwz2,
+        ]
     }
 }
 
@@ -1373,8 +1553,8 @@ fn p3_stats(p: &ReadProfile3D) -> Vec<f64> {
         wp.statistics().1
     } else {
         vec![
-            h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2, h.tsumwy, h.tsumwy2, h.tsumwxy, h.tsumwz, h.tsumwz2, h.tsumwxz,
-            h.tsumwyz, p.tsumwt, p.tsumwt2,
+            h.tsumw, h.tsumw2, h.tsumwx, h.tsumwx2, h.tsumwy, h.tsumwy2, h.tsumwxy, h.tsumwz,
+            h.tsumwz2, h.tsumwxz, h.tsumwyz, p.tsumwt, p.tsumwt2,
         ]
     }
 }
@@ -1422,7 +1602,11 @@ fn merge_profiles<I: InputSet + ?Sized, W: Write + Seek>(
             out.histogram.entries = Some(entries);
             out.histogram.stats = Some(stats.to_vec());
             out.bin_entries = mb.bin_entries;
-            out.bin_sumw2 = if mb.has_bin_sumw2 { mb.bin_sumw2 } else { Vec::new() };
+            out.bin_sumw2 = if mb.has_bin_sumw2 {
+                mb.bin_sumw2
+            } else {
+                Vec::new()
+            };
             out
         }
         2 => {
@@ -1460,7 +1644,11 @@ fn merge_profiles<I: InputSet + ?Sized, W: Write + Seek>(
             out.histogram.entries = Some(entries);
             out.histogram.stats = Some(stats.to_vec());
             out.bin_entries = mb.bin_entries;
-            out.bin_sumw2 = if mb.has_bin_sumw2 { mb.bin_sumw2 } else { Vec::new() };
+            out.bin_sumw2 = if mb.has_bin_sumw2 {
+                mb.bin_sumw2
+            } else {
+                Vec::new()
+            };
             out
         }
         3 => {
@@ -1500,7 +1688,11 @@ fn merge_profiles<I: InputSet + ?Sized, W: Write + Seek>(
             out.histogram.entries = Some(entries);
             out.histogram.stats = Some(stats.to_vec());
             out.bin_entries = mb.bin_entries;
-            out.bin_sumw2 = if mb.has_bin_sumw2 { mb.bin_sumw2 } else { Vec::new() };
+            out.bin_sumw2 = if mb.has_bin_sumw2 {
+                mb.bin_sumw2
+            } else {
+                Vec::new()
+            };
             out
         }
         other => {
@@ -1518,7 +1710,10 @@ fn merge_profiles<I: InputSet + ?Sized, W: Write + Seek>(
 // ---------------------------------------------------------------------------
 
 fn beta_params_eq(a: &[(f64, f64)], b: &[(f64, f64)]) -> bool {
-    a.len() == b.len() && a.iter().zip(b).all(|(&(a1, b1), &(a2, b2))| f64_eq(a1, a2) && f64_eq(b1, b2))
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|(&(a1, b1), &(a2, b2))| f64_eq(a1, a2) && f64_eq(b1, b2))
 }
 
 fn merge_efficiencies<I: InputSet + ?Sized, W: Write + Seek>(
@@ -1621,11 +1816,17 @@ fn merge_graphs<I: InputSet + ?Sized, W: Write + Seek>(
         total_pts = total_pts
             .checked_add(gx.len())
             .filter(|&n| n <= i32::MAX as usize)
-            .ok_or_else(|| Error::Unsupported(format!("path {full_path:?}: merged graph point count overflows")))?;
+            .ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "path {full_path:?}: merged graph point count overflows"
+                ))
+            })?;
         let est_bytes = (total_pts as u64)
             .checked_mul(8 * arrays_per_pt)
             .and_then(|b| b.checked_add(1024))
-            .ok_or_else(|| Error::Unsupported(format!("path {full_path:?}: merged graph size overflows")))?;
+            .ok_or_else(|| {
+                Error::Unsupported(format!("path {full_path:?}: merged graph size overflows"))
+            })?;
         if est_bytes > MAX_OBJECT_SIZE as u64 {
             return Err(Error::Unsupported(format!(
                 "path {full_path:?}: merged graph would take ~{est_bytes} bytes, exceeding single-object limit {MAX_OBJECT_SIZE}"
@@ -1667,10 +1868,19 @@ fn merge_graphs<I: InputSet + ?Sized, W: Write + Seek>(
 
     let mut out = match class {
         GraphClass::TGraph => WriteGraph::new(key_name, &first_title, x, y),
-        GraphClass::TGraphErrors => WriteGraph::with_errors(key_name, &first_title, x, y, ex_low, ey_low),
-        GraphClass::TGraphAsymmErrors => {
-            WriteGraph::with_asymmetric_errors(key_name, &first_title, x, y, ex_low, ex_high, ey_low, ey_high)
+        GraphClass::TGraphErrors => {
+            WriteGraph::with_errors(key_name, &first_title, x, y, ex_low, ey_low)
         }
+        GraphClass::TGraphAsymmErrors => WriteGraph::with_asymmetric_errors(
+            key_name,
+            &first_title,
+            x,
+            y,
+            ex_low,
+            ex_high,
+            ey_low,
+            ey_high,
+        ),
     };
     out.minimum = first_min;
     out.maximum = first_max;
@@ -1690,7 +1900,9 @@ fn write_param_value_eq(a: WriteParameterValue, b: WriteParameterValue) -> bool 
         (WriteParameterValue::Bool(x), WriteParameterValue::Bool(y)) => x == y,
         (WriteParameterValue::I32(x), WriteParameterValue::I32(y)) => x == y,
         (WriteParameterValue::I64(x), WriteParameterValue::I64(y)) => x == y,
-        (WriteParameterValue::F32(x), WriteParameterValue::F32(y)) => x == y || (x.is_nan() && y.is_nan()),
+        (WriteParameterValue::F32(x), WriteParameterValue::F32(y)) => {
+            x == y || (x.is_nan() && y.is_nan())
+        }
         (WriteParameterValue::F64(x), WriteParameterValue::F64(y)) => f64_eq(x, y),
         _ => false,
     }
@@ -1730,9 +1942,17 @@ fn merge_param_values(
                     ))
                 })?
             } else if max {
-                if b > a { b } else { a }
+                if b > a {
+                    b
+                } else {
+                    a
+                }
             } else if min {
-                if b < a { b } else { a }
+                if b < a {
+                    b
+                } else {
+                    a
+                }
             } else if last {
                 b
             } else if !first {
@@ -1754,9 +1974,17 @@ fn merge_param_values(
                     ))
                 })?
             } else if max {
-                if b > a { b } else { a }
+                if b > a {
+                    b
+                } else {
+                    a
+                }
             } else if min {
-                if b < a { b } else { a }
+                if b < a {
+                    b
+                } else {
+                    a
+                }
             } else if last {
                 b
             } else if !first {
@@ -1774,9 +2002,17 @@ fn merge_param_values(
             let v = if multiply {
                 a * b
             } else if max {
-                if b > a { b } else { a }
+                if b > a {
+                    b
+                } else {
+                    a
+                }
             } else if min {
-                if b < a { b } else { a }
+                if b < a {
+                    b
+                } else {
+                    a
+                }
             } else if last {
                 b
             } else if !first {
@@ -1790,9 +2026,17 @@ fn merge_param_values(
             let v = if multiply {
                 a * b
             } else if max {
-                if b > a { b } else { a }
+                if b > a {
+                    b
+                } else {
+                    a
+                }
             } else if min {
-                if b < a { b } else { a }
+                if b < a {
+                    b
+                } else {
+                    a
+                }
             } else if last {
                 b
             } else if !first {
@@ -1872,7 +2116,8 @@ fn merge_obj_strings<I: InputSet + ?Sized, W: Write + Seek>(
         }
     }
     let out = WriteObjString::from(&first);
-    fw.add_obj_string(dir_path, key_name, &out).map_err(map_write_err)
+    fw.add_obj_string(dir_path, key_name, &out)
+        .map_err(map_write_err)
 }
 
 fn merge_nameds<I: InputSet + ?Sized, W: Write + Seek>(
@@ -1900,7 +2145,8 @@ fn merge_nameds<I: InputSet + ?Sized, W: Write + Seek>(
         }
     }
     let out = WriteNamed::from(&first);
-    fw.add_named_as(dir_path, key_name, &out).map_err(map_write_err)
+    fw.add_named_as(dir_path, key_name, &out)
+        .map_err(map_write_err)
 }
 
 // ---------------------------------------------------------------------------
@@ -1947,7 +2193,11 @@ fn codec_family(setting: i32) -> CodecFamily {
 /// ROOT `TBranch::fCompress`: `< 0` (`-1`) inherits the enclosing file's `fCompress`, while `>= 0`
 /// is an explicit per-branch setting (`0` = explicitly uncompressed).
 fn effective_branch_codec(file_compress: u32, branch_compress: i32) -> CodecFamily {
-    let setting = if branch_compress >= 0 { branch_compress } else { file_compress as i32 };
+    let setting = if branch_compress >= 0 {
+        branch_compress
+    } else {
+        file_compress as i32
+    };
     codec_family(setting)
 }
 
@@ -1963,9 +2213,8 @@ fn basic_cpp_kind(name: &str) -> Option<Kind> {
         "int" | "Int_t" | "int32_t" => Kind::I32,
         "unsigned int" | "unsigned" | "UInt_t" | "uint32_t" => Kind::U32,
         "long" | "long int" | "long long" | "Long_t" | "Long64_t" | "int64_t" => Kind::I64,
-        "unsigned long" | "unsigned long int" | "unsigned long long" | "ULong_t" | "ULong64_t" | "uint64_t" => {
-            Kind::U64
-        }
+        "unsigned long" | "unsigned long int" | "unsigned long long" | "ULong_t" | "ULong64_t"
+        | "uint64_t" => Kind::U64,
         "float" | "Float_t" => Kind::F32,
         "double" | "Double_t" => Kind::F64,
         _ => return None,
@@ -2087,7 +2336,10 @@ fn branch_to_spec(full_path: &str, branch: &Branch) -> Result<BranchSpec> {
                 branch.name, leaf.len
             )));
         }
-        BranchKind::CountedArray { kind, counter: counter.clone() }
+        BranchKind::CountedArray {
+            kind,
+            counter: counter.clone(),
+        }
     } else if leaf.len > 1 {
         let len = usize::try_from(leaf.len).map_err(|_| {
             Error::Unsupported(format!(
@@ -2122,7 +2374,9 @@ fn tree_to_specs(full_path: &str, tree: &ReadTree) -> Result<Vec<BranchSpec>> {
         )));
     }
     if tree.branches.is_empty() {
-        return Err(Error::Unsupported(format!("tree {full_path:?}: tree has no branches")));
+        return Err(Error::Unsupported(format!(
+            "tree {full_path:?}: tree has no branches"
+        )));
     }
     let mut specs = Vec::with_capacity(tree.branches.len());
     let mut seen: HashSet<&str> = HashSet::with_capacity(tree.branches.len());
@@ -2171,7 +2425,11 @@ fn magic_matches_codec(magic: &[u8], target: CodecFamily) -> bool {
     }
 }
 
-fn verify_compressed_blocks(payload: &[u8], expected_obj_len: usize, required_codec: Option<CodecFamily>) -> bool {
+fn verify_compressed_blocks(
+    payload: &[u8],
+    expected_obj_len: usize,
+    required_codec: Option<CodecFamily>,
+) -> bool {
     let mut pos = 0usize;
     let mut total_uncomp = 0usize;
     while pos < payload.len() {
@@ -2223,7 +2481,10 @@ impl Deref for SpanSlice {
 
 /// Read byte spans `(offset, length)` with zero gap joining so preflight basket-header probes
 /// never pull intervening basket payloads into memory or over the network.
-fn read_spans_zero_gap<S: ByteSource>(file: &RootFile<S>, spans: &[(u64, u64)]) -> Result<Vec<SpanSlice>> {
+fn read_spans_zero_gap<S: ByteSource>(
+    file: &RootFile<S>,
+    spans: &[(u64, u64)],
+) -> Result<Vec<SpanSlice>> {
     if spans.is_empty() {
         return Ok(Vec::new());
     }
@@ -2243,7 +2504,11 @@ fn read_spans_zero_gap<S: ByteSource>(file: &RootFile<S>, spans: &[(u64, u64)]) 
         asked.push((offset, len_usize));
     }
     let ranges = crate::source::joined(&asked, 0);
-    let raws: Vec<Arc<Vec<u8>>> = source.read_ranges(&ranges)?.into_iter().map(Arc::new).collect();
+    let raws: Vec<Arc<Vec<u8>>> = source
+        .read_ranges(&ranges)?
+        .into_iter()
+        .map(Arc::new)
+        .collect();
     if raws.len() != ranges.len() {
         return Err(Error::SourceChanged(format!(
             "source returned {} ranges for {} requested",
@@ -2271,7 +2536,10 @@ fn read_spans_zero_gap<S: ByteSource>(file: &RootFile<S>, spans: &[(u64, u64)]) 
                     ranges[at].0
                 )));
             }
-            Ok(SpanSlice { buf: Arc::clone(&raws[at]), range: from..end })
+            Ok(SpanSlice {
+                buf: Arc::clone(&raws[at]),
+                range: from..end,
+            })
         })
         .collect()
 }
@@ -2311,7 +2579,10 @@ fn preflight_fast_copy<I: InputSet + ?Sized>(
             0
         };
         let tree_entries = u64::try_from(tree.entries).map_err(|_| {
-            Error::format(0, format!("tree {key_name:?} has negative entries {}", tree.entries))
+            Error::format(
+                0,
+                format!("tree {key_name:?} has negative entries {}", tree.entries),
+            )
         })?;
         for (b_idx, spec) in specs.iter().enumerate() {
             let branch = &tree.branches[bmap[b_idx]];
@@ -2357,18 +2628,33 @@ fn preflight_fast_copy<I: InputSet + ?Sized>(
                 }
                 let expected_nev = next - first;
                 let global_first = global_offset.checked_add(first as u64).ok_or_else(|| {
-                    Error::Unsupported(format!("tree {key_name:?}: merged entry count overflows u64"))
+                    Error::Unsupported(format!(
+                        "tree {key_name:?}: merged entry count overflows u64"
+                    ))
                 })?;
-                pending.push((file_idx, b_idx, bi, seek as u64, nbytes as usize, global_first, expected_nev));
+                pending.push((
+                    file_idx,
+                    b_idx,
+                    bi,
+                    seek as u64,
+                    nbytes as usize,
+                    global_first,
+                    expected_nev,
+                ));
             }
         }
         global_offset = global_offset.checked_add(tree_entries).ok_or_else(|| {
-            Error::Unsupported(format!("tree {key_name:?}: merged entry count overflows u64"))
+            Error::Unsupported(format!(
+                "tree {key_name:?}: merged entry count overflows u64"
+            ))
         })?;
     }
 
     // 2. Deterministic zero-gap header preflight per file in bounded chunks (does not load full basket payloads).
-    let dst_key_lens: Vec<usize> = specs.iter().map(|s| dst_basket_key_len(&s.name, key_name)).collect();
+    let dst_key_lens: Vec<usize> = specs
+        .iter()
+        .map(|s| dst_basket_key_len(&s.name, key_name))
+        .collect();
     let mut verified = Vec::with_capacity(pending.len());
 
     // Group indices by file_idx in deterministic BTreeMap order while preserving chronological order in `verified`.
@@ -2428,8 +2714,14 @@ fn preflight_fast_copy<I: InputSet + ?Sized>(
                     {
                         return Ok(false);
                     }
-                    let (Ok(tb_ver), Ok(buf_size), Ok(nev_buf_size), Ok(nev_buf), Ok(src_last), Ok(flag)) =
-                        (c.u16(), c.i32(), c.i32(), c.i32(), c.i32(), c.u8())
+                    let (
+                        Ok(tb_ver),
+                        Ok(buf_size),
+                        Ok(nev_buf_size),
+                        Ok(nev_buf),
+                        Ok(src_last),
+                        Ok(flag),
+                    ) = (c.u16(), c.i32(), c.i32(), c.i32(), c.i32(), c.u8())
                     else {
                         return Ok(false);
                     };
@@ -2448,7 +2740,10 @@ fn preflight_fast_copy<I: InputSet + ?Sized>(
                     if obj_len > MAX_OBJECT_SIZE || payload_len > obj_len {
                         return Ok(false);
                     }
-                    let Some(src_data_len) = usize::try_from(src_last).ok().and_then(|l| l.checked_sub(src_kl)) else {
+                    let Some(src_data_len) = usize::try_from(src_last)
+                        .ok()
+                        .and_then(|l| l.checked_sub(src_kl))
+                    else {
                         return Ok(false);
                     };
                     if src_data_len > obj_len {
@@ -2517,8 +2812,13 @@ fn preflight_fast_copy<I: InputSet + ?Sized>(
                                     }
                                 } else if end0 < payload_len {
                                     // Multi-block (>16 MiB) compressed basket: verify full block chain.
-                                    let full_payload = file.read(seek + src_kl as u64, payload_len)?;
-                                    if !verify_compressed_blocks(&full_payload, obj_len, required_codec) {
+                                    let full_payload =
+                                        file.read(seek + src_kl as u64, payload_len)?;
+                                    if !verify_compressed_blocks(
+                                        &full_payload,
+                                        obj_len,
+                                        required_codec,
+                                    ) {
                                         return Ok(false);
                                     }
                                 } else {
@@ -2529,7 +2829,11 @@ fn preflight_fast_copy<I: InputSet + ?Sized>(
                         _ => return Ok(false),
                     }
 
-                    let buffer_size = if buf_size > 0 { buf_size as usize } else { DEFAULT_BASKET_SIZE };
+                    let buffer_size = if buf_size > 0 {
+                        buf_size as usize
+                    } else {
+                        DEFAULT_BASKET_SIZE
+                    };
                     results[p] = Some(VerifiedRawBasket {
                         file_idx,
                         branch_idx: b_idx,
@@ -2702,7 +3006,15 @@ fn scan_branches_for_counter_maxima(
                     if bver.version >= 13 {
                         c.skip_versioned("TIOFeatures")?;
                     }
-                    let _ = (c.i32()?, c.i32()?, c.i32()?, c.i64()?, c.i64()?, c.i64()?, c.i64()?);
+                    let _ = (
+                        c.i32()?,
+                        c.i32()?,
+                        c.i32()?,
+                        c.i64()?,
+                        c.i64()?,
+                        c.i64()?,
+                        c.i64()?,
+                    );
                     // Skip fBranches (TObjArray)
                     let sb = c.version()?;
                     if let Some(sb_end) = sb.end {
@@ -2717,8 +3029,17 @@ fn scan_branches_for_counter_maxima(
                     let _ = c.i32()?;
                     let want = counter_names.contains(bname.as_str());
                     for _ in 0..ln {
-                        if let RawObjAny::Object { class: lcls, end: lend } = scan_object_any(c, classes)? {
-                            if want && matches!(lcls.as_str(), "TLeafB" | "TLeafS" | "TLeafI" | "TLeafL" | "TLeafG") {
+                        if let RawObjAny::Object {
+                            class: lcls,
+                            end: lend,
+                        } = scan_object_any(c, classes)?
+                        {
+                            if want
+                                && matches!(
+                                    lcls.as_str(),
+                                    "TLeafB" | "TLeafS" | "TLeafI" | "TLeafL" | "TLeafG"
+                                )
+                            {
                                 let lv = c.version()?;
                                 if lv.version == 1 {
                                     let base = c.version()?;
@@ -2816,7 +3137,9 @@ fn merge_trees<I: InputSet + ?Sized, W: Write + Seek>(
     for (fi, _) in sources {
         match inputs.with_file(*fi, |f| f.tree_at(full_path)) {
             Ok(t) => trees.push(t),
-            Err(Error::Unsupported(_)) if options.unsupported_policy == UnsupportedObjectPolicy::Skip => {
+            Err(Error::Unsupported(_))
+                if options.unsupported_policy == UnsupportedObjectPolicy::Skip =>
+            {
                 return Ok(TreeMergeResult::Skipped);
             }
             Err(e) => return Err(e),
@@ -2825,7 +3148,15 @@ fn merge_trees<I: InputSet + ?Sized, W: Write + Seek>(
 
     if options.fast_tree_copy
         && schema_agnostic_tree::try_schema_agnostic_tree_merge(
-            inputs, dir_path, full_path, key_name, sources, &trees, options, eff_compression, fw,
+            inputs,
+            dir_path,
+            full_path,
+            key_name,
+            sources,
+            &trees,
+            options,
+            eff_compression,
+            fw,
         )?
         .is_some()
     {
@@ -2835,7 +3166,9 @@ fn merge_trees<I: InputSet + ?Sized, W: Write + Seek>(
     // Validate first tree's branch specs (skippable under UnsupportedObjectPolicy::Skip).
     let specs = match tree_to_specs(full_path, &trees[0]) {
         Ok(s) => s,
-        Err(Error::Unsupported(_)) if options.unsupported_policy == UnsupportedObjectPolicy::Skip => {
+        Err(Error::Unsupported(_))
+            if options.unsupported_policy == UnsupportedObjectPolicy::Skip =>
+        {
             return Ok(TreeMergeResult::Skipped);
         }
         Err(e) => return Err(e),
@@ -2848,7 +3181,9 @@ fn merge_trees<I: InputSet + ?Sized, W: Write + Seek>(
     for (idx, t) in trees.iter().enumerate().skip(1) {
         let other_specs = match tree_to_specs(full_path, t) {
             Ok(s) => s,
-            Err(Error::Unsupported(_)) if options.unsupported_policy == UnsupportedObjectPolicy::Skip => {
+            Err(Error::Unsupported(_))
+                if options.unsupported_policy == UnsupportedObjectPolicy::Skip =>
+            {
                 return Ok(TreeMergeResult::Skipped);
             }
             Err(e) => return Err(e),
@@ -2914,12 +3249,19 @@ fn merge_trees<I: InputSet + ?Sized, W: Write + Seek>(
     let mut total_entries = 0u64;
     for t in &trees {
         let e = u64::try_from(t.entries).map_err(|_| {
-            Error::format(0, format!("tree {full_path:?} has negative entry count {}", t.entries))
+            Error::format(
+                0,
+                format!("tree {full_path:?} has negative entry count {}", t.entries),
+            )
         })?;
         total_entries = total_entries
             .checked_add(e)
             .filter(|&sum| sum <= i64::MAX as u64)
-            .ok_or_else(|| Error::Unsupported(format!("tree {full_path:?}: merged entry count overflows i64")))?;
+            .ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "tree {full_path:?}: merged entry count overflows i64"
+                ))
+            })?;
     }
     let tree_title = trees[0].title.clone();
 
@@ -2971,7 +3313,8 @@ fn merge_trees<I: InputSet + ?Sized, W: Write + Seek>(
             if !used_counters.is_empty() {
                 for (((fi, key), tree), bmap) in sources.iter().zip(&trees).zip(&branch_maps) {
                     inputs.with_file(*fi, |file| {
-                        let parsed = extract_counter_maxima_from_tree_record(file, key, &used_counters)?;
+                        let parsed =
+                            extract_counter_maxima_from_tree_record(file, key, &used_counters)?;
                         for &cname in &used_counters {
                             let Some(&(b_idx, kind)) = counter_branch_indices.get(cname) else {
                                 continue;
@@ -3024,7 +3367,10 @@ fn merge_trees<I: InputSet + ?Sized, W: Write + Seek>(
                     let raws = file.read_span_slices(&spans)?;
                     for (bk, raw) in plan[cursor..batch_end].iter().zip(raws) {
                         let payload = raw.as_slice().get(bk.src_key_len..).ok_or_else(|| {
-                            Error::format(bk.seek, "raw basket shorter than its key header during fast copy")
+                            Error::format(
+                                bk.seek,
+                                "raw basket shorter than its key header during fast copy",
+                            )
                         })?;
                         tw.append_raw_basket(
                             bk.branch_idx,
@@ -3077,7 +3423,9 @@ fn merge_trees<I: InputSet + ?Sized, W: Write + Seek>(
         .map_err(map_write_err)?;
     tw.basket_size = inherited_basket_size;
 
-    let batch_size = i64::try_from(options.tree_batch_entries).unwrap_or(i64::MAX).max(1);
+    let batch_size = i64::try_from(options.tree_batch_entries)
+        .unwrap_or(i64::MAX)
+        .max(1);
     for (((fi, _), tree), bmap) in sources.iter().zip(&trees).zip(&branch_maps) {
         if tree.entries == 0 {
             continue;
@@ -3100,8 +3448,12 @@ fn merge_trees<I: InputSet + ?Sized, W: Write + Seek>(
                     for &si in &string_spec_indices {
                         let branch = &tree.branches[bmap[si]];
                         let col = match &specs[si].kind {
-                            BranchKind::StdString => Column::StdString(file.read_strings(branch, start, stop)?),
-                            BranchKind::TString => Column::TString(file.read_strings(branch, start, stop)?),
+                            BranchKind::StdString => {
+                                Column::StdString(file.read_strings(branch, start, stop)?)
+                            }
+                            BranchKind::TString => {
+                                Column::TString(file.read_strings(branch, start, stop)?)
+                            }
                             BranchKind::VectorString => {
                                 Column::VectorString(file.read_string_vectors(branch, start, stop)?)
                             }
@@ -3109,7 +3461,10 @@ fn merge_trees<I: InputSet + ?Sized, W: Write + Seek>(
                         };
                         col_slots[si] = Some(col);
                     }
-                    let cols: Vec<Column> = col_slots.into_iter().map(|c| c.expect("every column populated")).collect();
+                    let cols: Vec<Column> = col_slots
+                        .into_iter()
+                        .map(|c| c.expect("every column populated"))
+                        .collect();
                     tw.fill_batch(&cols).map_err(map_write_err)?;
                 }
             } else {
@@ -3119,8 +3474,12 @@ fn merge_trees<I: InputSet + ?Sized, W: Write + Seek>(
                     for &si in &string_spec_indices {
                         let branch = &tree.branches[bmap[si]];
                         let col = match &specs[si].kind {
-                            BranchKind::StdString => Column::StdString(file.read_strings(branch, start, stop)?),
-                            BranchKind::TString => Column::TString(file.read_strings(branch, start, stop)?),
+                            BranchKind::StdString => {
+                                Column::StdString(file.read_strings(branch, start, stop)?)
+                            }
+                            BranchKind::TString => {
+                                Column::TString(file.read_strings(branch, start, stop)?)
+                            }
                             BranchKind::VectorString => {
                                 Column::VectorString(file.read_string_vectors(branch, start, stop)?)
                             }
@@ -3128,7 +3487,10 @@ fn merge_trees<I: InputSet + ?Sized, W: Write + Seek>(
                         };
                         col_slots[si] = Some(col);
                     }
-                    let cols: Vec<Column> = col_slots.into_iter().map(|c| c.expect("every column populated")).collect();
+                    let cols: Vec<Column> = col_slots
+                        .into_iter()
+                        .map(|c| c.expect("every column populated"))
+                        .collect();
                     tw.fill_batch(&cols).map_err(map_write_err)?;
                 }
             }
@@ -3154,7 +3516,10 @@ fn scan_counter_branch_max<S: ByteSource>(
         let vals = batch_vals.pop().expect("single branch batch");
         let update_signed = |v: i64, max_val: &mut i32| -> Result<()> {
             if v < 0 {
-                return Err(Error::format(0, format!("counter branch {:?} has negative count {v}", branch.name)));
+                return Err(Error::format(
+                    0,
+                    format!("counter branch {:?} has negative count {v}", branch.name),
+                ));
             }
             let clamped = (v as u64).min(i32::MAX as u64) as i32;
             if clamped > *max_val {
@@ -3239,18 +3604,37 @@ fn values_to_scalar_column(vals: Values, kind: Kind) -> Result<Column> {
 fn values_to_branch_column(branch: &Branch, spec: &BranchSpec, vals: Values) -> Result<Column> {
     match &spec.kind {
         BranchKind::Scalar(kind) => values_to_scalar_column(vals, *kind),
-        BranchKind::FixedArray { kind, len } => Ok(Column::FixedArray { kind: *kind, len: *len, values: vals.bytes }),
+        BranchKind::FixedArray { kind, len } => Ok(Column::FixedArray {
+            kind: *kind,
+            len: *len,
+            values: vals.bytes,
+        }),
         BranchKind::CountedArray { kind, counter } => {
-            let counts = vals
-                .counts
-                .ok_or_else(|| Error::format(0, format!("counted branch {:?} read without entry counts", branch.name)))?;
-            Ok(Column::Counted { counter: counter.clone(), kind: *kind, counts, values: vals.bytes })
+            let counts = vals.counts.ok_or_else(|| {
+                Error::format(
+                    0,
+                    format!("counted branch {:?} read without entry counts", branch.name),
+                )
+            })?;
+            Ok(Column::Counted {
+                counter: counter.clone(),
+                kind: *kind,
+                counts,
+                values: vals.bytes,
+            })
         }
         BranchKind::Vector(kind) => {
-            let counts = vals
-                .counts
-                .ok_or_else(|| Error::format(0, format!("vector branch {:?} read without entry counts", branch.name)))?;
-            Ok(Column::Vector { kind: *kind, counts, values: vals.bytes })
+            let counts = vals.counts.ok_or_else(|| {
+                Error::format(
+                    0,
+                    format!("vector branch {:?} read without entry counts", branch.name),
+                )
+            })?;
+            Ok(Column::Vector {
+                kind: *kind,
+                counts,
+                values: vals.bytes,
+            })
         }
         _ => unreachable!("values_to_branch_column only called for numeric branch kinds"),
     }
@@ -3424,7 +3808,10 @@ fn reconstruct_field_spec(
 fn is_index_column_type(ct: ColumnType) -> bool {
     matches!(
         ct,
-        ColumnType::Index32 | ColumnType::Index64 | ColumnType::SplitIndex32 | ColumnType::SplitIndex64
+        ColumnType::Index32
+            | ColumnType::Index64
+            | ColumnType::SplitIndex32
+            | ColumnType::SplitIndex64
     )
 }
 
@@ -3461,9 +3848,10 @@ fn apply_agreed_encoding(
     let first_ct = primary_column_type(&ntuples[0], &ntuples[0].fields[field_ids[0]])
         .filter(|&ct| is_writable_column_type(ct));
     let agreed_ct = first_ct.filter(|&ct| {
-        ntuples[1..].iter().zip(&field_ids[1..]).all(|(nt, &fid)| {
-            primary_column_type(nt, &nt.fields[fid]) == Some(ct)
-        })
+        ntuples[1..]
+            .iter()
+            .zip(&field_ids[1..])
+            .all(|(nt, &fid)| primary_column_type(nt, &nt.fields[fid]) == Some(ct))
     });
     match spec {
         FieldSpec::Array { size, item } => {
@@ -3485,10 +3873,16 @@ fn apply_agreed_encoding(
                         .zip(field_ids)
                         .map(|(nt, &fid)| nt.fields[fid].children[idx])
                         .collect();
-                    (mname, apply_agreed_encoding(ntuples, &child_ids, mspec, depth + 1))
+                    (
+                        mname,
+                        apply_agreed_encoding(ntuples, &child_ids, mspec, depth + 1),
+                    )
                 })
                 .collect();
-            FieldSpec::Record { type_name, fields: new_fields }
+            FieldSpec::Record {
+                type_name,
+                fields: new_fields,
+            }
         }
         FieldSpec::Vector(item) => {
             let child_ids: Vec<usize> = ntuples
@@ -3552,7 +3946,13 @@ fn reconstruct_rntuple_schema(nt: &RNTuple, full_path: &str) -> Result<RNTupleSc
     Ok(schema)
 }
 
-fn rntuple_field_trees_equal(a: &RNTuple, a_id: usize, b: &RNTuple, b_id: usize, depth: usize) -> bool {
+fn rntuple_field_trees_equal(
+    a: &RNTuple,
+    a_id: usize,
+    b: &RNTuple,
+    b_id: usize,
+    depth: usize,
+) -> bool {
     if depth > MAX_FIELD_DEPTH {
         return false;
     }
@@ -3601,7 +4001,10 @@ fn expected_rntuple_columns(schema: &RNTupleSchema) -> Option<Vec<ColumnType>> {
         let mut encoding: Option<ColumnEncoding> = None;
         loop {
             match spec {
-                FieldSpec::Encoded { spec: inner, encoding: enc } => {
+                FieldSpec::Encoded {
+                    spec: inner,
+                    encoding: enc,
+                } => {
                     if encoding.is_some() {
                         return None;
                     }
@@ -3674,13 +4077,16 @@ fn input_rntuple_sealed_column_map(
     expected_cols: &[ColumnType],
 ) -> Option<Vec<usize>> {
     let top = nt.top_fields();
-    if top.len() != top_names.len()
-        || !top.iter().zip(top_names).all(|(f, name)| f.name == *name)
-    {
+    if top.len() != top_names.len() || !top.iter().zip(top_names).all(|(f, name)| f.name == *name) {
         return None;
     }
 
-    fn check_col(nt: &RNTuple, cid: usize, expected_index: u16, expected_ct: ColumnType) -> Option<usize> {
+    fn check_col(
+        nt: &RNTuple,
+        cid: usize,
+        expected_index: u16,
+        expected_ct: ColumnType,
+    ) -> Option<usize> {
         let col = nt.columns.get(cid)?;
         let expected_bits = expected_ct.fixed_bits()?;
         if col.representation != 0
@@ -3765,10 +4171,7 @@ fn input_rntuple_sealed_column_map(
 }
 
 fn rntuple_packed_page_len(elements: u32, bits: u16) -> Option<usize> {
-    let bytes = (elements as u64)
-        .checked_mul(bits as u64)?
-        .checked_add(7)?
-        / 8;
+    let bytes = (elements as u64).checked_mul(bits as u64)?.checked_add(7)? / 8;
     usize::try_from(bytes).ok()
 }
 
@@ -3801,7 +4204,10 @@ fn preflight_rntuple_sealed_copy(
             if matches!(fam, CodecFamily::Lzma | CodecFamily::Other(_)) {
                 return Ok(None);
             }
-            let eff = eff_rntuple.compression.effective_setting().map_err(map_write_err)? as u32;
+            let eff = eff_rntuple
+                .compression
+                .effective_setting()
+                .map_err(map_write_err)? as u32;
             (Some(fam), Some(eff))
         }
     };
@@ -3864,7 +4270,11 @@ fn preflight_rntuple_sealed_copy(
         col_maps.push(col_map);
     }
 
-    Ok(Some(SealedRNTuplePlan { col_maps, required_codec, empty_col_compression }))
+    Ok(Some(SealedRNTuplePlan {
+        col_maps,
+        required_codec,
+        empty_col_compression,
+    }))
 }
 
 /// Merge a Format 1.0 `ROOT::RNTuple`. Returns `Ok(true)` when merged, `Ok(false)` when skipped
@@ -3884,7 +4294,9 @@ fn merge_rntuples<I: InputSet + ?Sized, W: Write + Seek>(
     for (fi, key) in sources {
         match inputs.with_file(*fi, |f| f.rntuple(key)) {
             Ok(nt) => ntuples.push(nt),
-            Err(Error::Unsupported(_)) if options.unsupported_policy == UnsupportedObjectPolicy::Skip => {
+            Err(Error::Unsupported(_))
+                if options.unsupported_policy == UnsupportedObjectPolicy::Skip =>
+            {
                 return Ok(false);
             }
             Err(e) => return Err(e),
@@ -3892,7 +4304,9 @@ fn merge_rntuples<I: InputSet + ?Sized, W: Write + Seek>(
     }
     let base_schema = match reconstruct_rntuple_schema(&ntuples[0], full_path) {
         Ok(s) => s,
-        Err(Error::Unsupported(_)) if options.unsupported_policy == UnsupportedObjectPolicy::Skip => {
+        Err(Error::Unsupported(_))
+            if options.unsupported_policy == UnsupportedObjectPolicy::Skip =>
+        {
             return Ok(false);
         }
         Err(e) => return Err(e),
@@ -3902,7 +4316,9 @@ fn merge_rntuples<I: InputSet + ?Sized, W: Write + Seek>(
         // honor UnsupportedObjectPolicy::Skip cleanly.
         match reconstruct_rntuple_schema(nt, full_path) {
             Ok(_) => {}
-            Err(Error::Unsupported(_)) if options.unsupported_policy == UnsupportedObjectPolicy::Skip => {
+            Err(Error::Unsupported(_))
+                if options.unsupported_policy == UnsupportedObjectPolicy::Skip =>
+            {
                 return Ok(false);
             }
             Err(e) => return Err(e),
@@ -3917,7 +4333,12 @@ fn merge_rntuples<I: InputSet + ?Sized, W: Write + Seek>(
     // Map each input RNTuple's top-level field names to field IDs for name-aligned encoding checks.
     let top_id_maps: Vec<HashMap<&str, usize>> = ntuples
         .iter()
-        .map(|nt| nt.top_fields().into_iter().map(|f| (f.name.as_str(), f.id)).collect())
+        .map(|nt| {
+            nt.top_fields()
+                .into_iter()
+                .map(|f| (f.name.as_str(), f.id))
+                .collect()
+        })
         .collect();
 
     // Preserve agreed writable column encodings when all inputs use the same column types.
@@ -3925,14 +4346,18 @@ fn merge_rntuples<I: InputSet + ?Sized, W: Write + Seek>(
     for (fname, fspec) in base_schema.fields {
         let top_ids: Vec<usize> = top_id_maps
             .iter()
-            .map(|m| *m.get(fname.as_str()).expect("validated matching top-level field names"))
+            .map(|m| {
+                *m.get(fname.as_str())
+                    .expect("validated matching top-level field names")
+            })
             .collect();
         let encoded_spec = apply_agreed_encoding(&ntuples, &top_ids, fspec, 1);
         final_schema.add_field(fname, encoded_spec);
     }
 
     let top_names: Vec<String> = final_schema.fields.iter().map(|(n, _)| n.clone()).collect();
-    let sealed_plan = preflight_rntuple_sealed_copy(&ntuples, &top_names, &final_schema, options, eff_rntuple)?;
+    let sealed_plan =
+        preflight_rntuple_sealed_copy(&ntuples, &top_names, &final_schema, options, eff_rntuple)?;
 
     let top_refs: Vec<&str> = top_names.iter().map(String::as_str).collect();
     let mut stream = fw
@@ -4043,12 +4468,15 @@ fn merge_rntuples<I: InputSet + ?Sized, W: Write + Seek>(
                     // (avoids infinite loop on huge cluster.entries and preserves entry counts on valid empty RNTuples).
                     stream.fill_empty(cluster.entries).map_err(map_write_err)?;
                 } else {
-                    let cluster_end = cluster.first_entry.checked_add(cluster.entries).ok_or_else(|| {
-                        Error::format(
-                            nt.anchor.seek_footer,
-                            format!("RNTuple {full_path:?}: cluster entry range overflow"),
-                        )
-                    })?;
+                    let cluster_end = cluster
+                        .first_entry
+                        .checked_add(cluster.entries)
+                        .ok_or_else(|| {
+                            Error::format(
+                                nt.anchor.seek_footer,
+                                format!("RNTuple {full_path:?}: cluster entry range overflow"),
+                            )
+                        })?;
                     let mut cur = cluster.first_entry;
                     while cur < cluster_end {
                         let next = cur.saturating_add(chunk_entries).min(cluster_end);
@@ -4173,12 +4601,15 @@ mod schema_agnostic_tree {
             title: &str,
             build_record: impl FnOnce(usize) -> std::result::Result<Vec<u8>, WriteError>,
         ) -> Result<()> {
-            FileWriter::add_raw_object(self, dir, class, name, title, build_record).map_err(map_write_err)
+            FileWriter::add_raw_object(self, dir, class, name, title, build_record)
+                .map_err(map_write_err)
         }
     }
 
     /// Read the decompressed raw `StreamerInfo` `TList` payload and its key-length origin from `file`.
-    pub(super) fn read_raw_streamer_info<S: ByteSource>(file: &RootFile<S>) -> Result<Option<(Vec<u8>, usize)>> {
+    pub(super) fn read_raw_streamer_info<S: ByteSource>(
+        file: &RootFile<S>,
+    ) -> Result<Option<(Vec<u8>, usize)>> {
         let hdr = file.header();
         if hdr.seek_info == 0 || hdr.nbytes_info == 0 {
             return Ok(None);
@@ -4194,7 +4625,12 @@ mod schema_agnostic_tree {
             crate::decompress::decompress(body, key.obj_len as usize)?
         } else {
             body.get(..key.obj_len as usize)
-                .ok_or_else(|| Error::format(hdr.seek_info, "uncompressed StreamerInfo shorter than obj_len"))?
+                .ok_or_else(|| {
+                    Error::format(
+                        hdr.seek_info,
+                        "uncompressed StreamerInfo shorter than obj_len",
+                    )
+                })?
                 .to_vec()
         };
         Ok(Some((obj, kl)))
@@ -4242,12 +4678,18 @@ mod schema_agnostic_tree {
                 if !seen.insert(path_key.clone()) {
                     return None;
                 }
-                out.push(FlatBranch { path_key: path_key.clone(), branch: b });
+                out.push(FlatBranch {
+                    path_key: path_key.clone(),
+                    branch: b,
+                });
                 visit(&b.branches, &path_key, depth + 1, seen, out)?;
             }
             Some(())
         }
-        if tree.branches.is_empty() || !tree.unread_branches.is_empty() || !(16..=20).contains(&tree.version) {
+        if tree.branches.is_empty()
+            || !tree.unread_branches.is_empty()
+            || !(16..=20).contains(&tree.version)
+        {
             return None;
         }
         let mut out = Vec::new();
@@ -4325,7 +4767,11 @@ mod schema_agnostic_tree {
         leaf_ranges_by_name: HashMap<String, LeafRange>,
     }
 
-    fn read_leaf_range_values(c: &mut Cursor, cls: &str, unsigned: bool) -> Result<Option<LeafRange>> {
+    fn read_leaf_range_values(
+        c: &mut Cursor,
+        cls: &str,
+        unsigned: bool,
+    ) -> Result<Option<LeafRange>> {
         Ok(match cls {
             "TLeafB" => {
                 let min = c.u8()?;
@@ -4369,7 +4815,11 @@ mod schema_agnostic_tree {
 
     /// Scan one `TTree`/`TNtuple`/`TNtupleD` decompressed record to collect `fSavedBytes`, `fFlushedBytes`,
     /// `TBranchElement::fMaximum`, `TLeaf*::fMinimum/fMaximum`, and external-file (`fFileName`) flags.
-    fn extract_tree_bookkeeping(object: &[u8], origin: u64, class_name: &str) -> Result<Option<TreeRecordExtras>> {
+    fn extract_tree_bookkeeping(
+        object: &[u8],
+        origin: u64,
+        class_name: &str,
+    ) -> Result<Option<TreeRecordExtras>> {
         let (slice, slice_origin) = match class_name {
             "TTree" => (object, origin),
             "TNtuple" | "TNtupleD" => {
@@ -4420,7 +4870,11 @@ mod schema_agnostic_tree {
         if hdr.version >= 20 {
             c.skip_versioned("TIOFeatures")?;
         }
-        let mut extras = TreeRecordExtras { saved_bytes, flushed_bytes, ..TreeRecordExtras::default() };
+        let mut extras = TreeRecordExtras {
+            saved_bytes,
+            flushed_bytes,
+            ..TreeRecordExtras::default()
+        };
         if !scan_branch_array_bookkeeping(&mut c, &mut classes, "", 0, &mut extras)? {
             return Ok(None);
         }
@@ -4653,7 +5107,11 @@ mod schema_agnostic_tree {
         if emb.nev_buf <= 0 {
             return None;
         }
-        let tb_title = if emb.key.title.is_empty() { key_name.to_string() } else { emb.key.title.clone() };
+        let tb_title = if emb.key.title.is_empty() {
+            key_name.to_string()
+        } else {
+            emb.key.title.clone()
+        };
         let dst_kl = dst_basket_key_len(&branch.name, &tb_title);
         if dst_kl > i16::MAX as usize {
             return None;
@@ -4710,9 +5168,17 @@ mod schema_agnostic_tree {
             return None;
         }
         let obj_len = uncomp.len();
-        let payload = crate::write::compress::pack(&uncomp, compression, crate::write::compress::COMPRESS_ABOVE)
-            .into_owned();
-        let buffer_size = if branch.basket_size > 0 { branch.basket_size as usize } else { DEFAULT_BASKET_SIZE };
+        let payload = crate::write::compress::pack(
+            &uncomp,
+            compression,
+            crate::write::compress::COMPRESS_ABOVE,
+        )
+        .into_owned();
+        let buffer_size = if branch.basket_size > 0 {
+            branch.basket_size as usize
+        } else {
+            DEFAULT_BASKET_SIZE
+        };
         Some(PlannedBasket::Embedded {
             branch_idx: 0, // filled by caller
             branch_name: branch.name.clone(),
@@ -4760,7 +5226,11 @@ mod schema_agnostic_tree {
                 if ends.len() >= MAX_PATCH_CLUSTER_RANGES {
                     return None;
                 }
-                let fallback_sz = if t.auto_flush > 0 { t.auto_flush } else { t.entries };
+                let fallback_sz = if t.auto_flush > 0 {
+                    t.auto_flush
+                } else {
+                    t.entries
+                };
                 let shifted = cum.checked_add(t.entries - 1)?;
                 ends.push(shifted);
                 sizes.push(fallback_sz);
@@ -4870,7 +5340,8 @@ mod schema_agnostic_tree {
             if b.len() < 255 {
                 self.u8(b.len() as u8);
             } else {
-                let len = i32::try_from(b.len()).map_err(|_| PatchErr::Overflow("TString length overflow".into()))?;
+                let len = i32::try_from(b.len())
+                    .map_err(|_| PatchErr::Overflow("TString length overflow".into()))?;
                 self.u8(255);
                 self.i32(len);
             }
@@ -4951,7 +5422,8 @@ mod schema_agnostic_tree {
             };
             let class = if tag == NEW_CLASS_TAG {
                 let name = c.cstring().map_err(|_| PatchErr::Bail)?;
-                self.src_classes.insert(tag_pos.saturating_add(MAP_OFFSET), name.clone());
+                self.src_classes
+                    .insert(tag_pos.saturating_add(MAP_OFFSET), name.clone());
                 name
             } else {
                 let key = (tag & !CLASS_MASK) as u64;
@@ -4978,7 +5450,9 @@ mod schema_agnostic_tree {
                 let tag = u32::try_from(new_tag_pos + MAP_OFFSET)
                     .map_err(|_| PatchErr::Overflow("class tag overflows u32".into()))?;
                 if tag & CLASS_MASK != 0 || tag & BYTE_COUNT_MASK != 0 {
-                    return Err(PatchErr::Overflow("class tag exceeds 30-bit ROOT limit".into()));
+                    return Err(PatchErr::Overflow(
+                        "class tag exceeds 30-bit ROOT limit".into(),
+                    ));
                 }
                 self.dst_class_tags.insert(class.to_string(), tag);
                 self.u32(NEW_CLASS_TAG);
@@ -4994,7 +5468,9 @@ mod schema_agnostic_tree {
             let r = u32::try_from(new_ref)
                 .map_err(|_| PatchErr::Overflow("object reference overflows u32".into()))?;
             if r == 0 || r & CLASS_MASK != 0 || r & BYTE_COUNT_MASK != 0 {
-                return Err(PatchErr::Overflow("object reference exceeds 30-bit ROOT limit".into()));
+                return Err(PatchErr::Overflow(
+                    "object reference exceeds 30-bit ROOT limit".into(),
+                ));
             }
             self.u32(r);
             Ok(())
@@ -5004,7 +5480,11 @@ mod schema_agnostic_tree {
     enum SrcObjAny {
         Null,
         Ref(u64),
-        Object { class: String, end: usize, old_id: u64 },
+        Object {
+            class: String,
+            end: usize,
+            old_id: u64,
+        },
     }
 
     fn write_leaf_range_values(p: &mut PatchBuf, cls: &str, range: LeafRange) -> PatchResult<()> {
@@ -5135,7 +5615,10 @@ mod schema_agnostic_tree {
 
                 if is_range != 0
                     && lv.version == 1
-                    && matches!(class.as_str(), "TLeafB" | "TLeafS" | "TLeafI" | "TLeafL" | "TLeafG")
+                    && matches!(
+                        class.as_str(),
+                        "TLeafB" | "TLeafS" | "TLeafI" | "TLeafL" | "TLeafG"
+                    )
                 {
                     let src_range = read_leaf_range_values(c, &class, unsigned)
                         .map_err(|_| PatchErr::Bail)?
@@ -5291,7 +5774,8 @@ mod schema_agnostic_tree {
 
         let patch = &branch_patches[b_idx];
         let written = patch.baskets.len();
-        let written_i32 = i32::try_from(written).map_err(|_| PatchErr::Overflow("basket count overflows i32".into()))?;
+        let written_i32 = i32::try_from(written)
+            .map_err(|_| PatchErr::Overflow("basket count overflows i32".into()))?;
 
         // TNamed, TAttFill
         p.copy_versioned(c)?;
@@ -5322,8 +5806,8 @@ mod schema_agnostic_tree {
                 .ok_or_else(|| PatchErr::Overflow("fMaxBaskets overflow".into()))?
                 .max(10)
         };
-        let dst_max_baskets_i32 =
-            i32::try_from(dst_max_baskets).map_err(|_| PatchErr::Overflow("fMaxBaskets overflows i32".into()))?;
+        let dst_max_baskets_i32 = i32::try_from(dst_max_baskets)
+            .map_err(|_| PatchErr::Overflow("fMaxBaskets overflows i32".into()))?;
         p.i32(dst_max_baskets_i32);
         // fSplitLevel
         p.copy_bytes(c, 4)?;
@@ -5338,7 +5822,14 @@ mod schema_agnostic_tree {
         p.i64(patch.zip_bytes);
 
         // fBranches (recursive!)
-        patch_branch_array(c, p, branch_patches, next_branch_idx, global_leaf_ranges, depth)?;
+        patch_branch_array(
+            c,
+            p,
+            branch_patches,
+            next_branch_idx,
+            global_leaf_ranges,
+            depth,
+        )?;
         // fLeaves
         patch_leaf_array(c, p, Some(&patch.leaf_ranges), global_leaf_ranges)?;
 
@@ -5367,7 +5858,8 @@ mod schema_agnostic_tree {
         let dst_basket_slots: i32 = if written == 0 {
             0
         } else {
-            i32::try_from(written + 1).map_err(|_| PatchErr::Overflow("fBaskets slot count overflows i32".into()))?
+            i32::try_from(written + 1)
+                .map_err(|_| PatchErr::Overflow("fBaskets slot count overflows i32".into()))?
         };
         p.i32(dst_basket_slots);
         p.i32(src_blb);
@@ -5403,7 +5895,8 @@ mod schema_agnostic_tree {
             // fBasketBytes
             p.u8(1);
             for bk in &patch.baskets {
-                let nb = i32::try_from(bk.nbytes).map_err(|_| PatchErr::Overflow("basket nbytes overflows i32".into()))?;
+                let nb = i32::try_from(bk.nbytes)
+                    .map_err(|_| PatchErr::Overflow("basket nbytes overflows i32".into()))?;
                 p.i32(nb);
             }
             for _ in written..dst_max_baskets {
@@ -5417,8 +5910,9 @@ mod schema_agnostic_tree {
                 }
             } else {
                 for bk in &patch.baskets {
-                    let fe = i64::try_from(bk.first_entry)
-                        .map_err(|_| PatchErr::Overflow("basket first_entry overflows i64".into()))?;
+                    let fe = i64::try_from(bk.first_entry).map_err(|_| {
+                        PatchErr::Overflow("basket first_entry overflows i64".into())
+                    })?;
                     p.i64(fe);
                 }
                 p.i64(patch.entries);
@@ -5429,7 +5923,8 @@ mod schema_agnostic_tree {
             // fBasketSeek
             p.u8(1);
             for bk in &patch.baskets {
-                let sk = i64::try_from(bk.seek).map_err(|_| PatchErr::Overflow("basket seek overflows i64".into()))?;
+                let sk = i64::try_from(bk.seek)
+                    .map_err(|_| PatchErr::Overflow("basket seek overflows i64".into()))?;
                 p.i64(sk);
             }
             for _ in written..dst_max_baskets {
@@ -5492,7 +5987,8 @@ mod schema_agnostic_tree {
     }
 
     fn is_pointer_free_metadata_class(cls: &str) -> bool {
-        matches!(cls, "TNamed" | "TObjString" | "TString" | "TObject") || cls.starts_with("TParameter<")
+        matches!(cls, "TNamed" | "TObjString" | "TString" | "TObject")
+            || cls.starts_with("TParameter<")
     }
 
     fn patch_optional_tlist(c: &mut Cursor, p: &mut PatchBuf, depth: usize) -> PatchResult<()> {
@@ -5527,7 +6023,11 @@ mod schema_agnostic_tree {
                     match p.read_src_obj_any(c)? {
                         SrcObjAny::Null => p.u32(0),
                         SrcObjAny::Ref(old_ref) => p.emit_rebased_ref(old_ref)?,
-                        SrcObjAny::Object { class: icls, end: iend, old_id: iid } => {
+                        SrcObjAny::Object {
+                            class: icls,
+                            end: iend,
+                            old_id: iid,
+                        } => {
                             if icls == "TList" || icls == "THashList" {
                                 // Recurse by rewinding? No, handle nested list body inline cleanly:
                                 let nested_at = p.begin_dst_obj(&icls, iid)?;
@@ -5569,7 +6069,12 @@ mod schema_agnostic_tree {
         }
     }
 
-    fn patch_tlist_body(c: &mut Cursor, p: &mut PatchBuf, end: usize, depth: usize) -> PatchResult<()> {
+    fn patch_tlist_body(
+        c: &mut Cursor,
+        p: &mut PatchBuf,
+        end: usize,
+        depth: usize,
+    ) -> PatchResult<()> {
         if depth > MAX_TLIST_DEPTH {
             return Err(PatchErr::Bail);
         }
@@ -5590,7 +6095,11 @@ mod schema_agnostic_tree {
             match p.read_src_obj_any(c)? {
                 SrcObjAny::Null => p.u32(0),
                 SrcObjAny::Ref(old_ref) => p.emit_rebased_ref(old_ref)?,
-                SrcObjAny::Object { class: icls, end: iend, old_id: iid } => {
+                SrcObjAny::Object {
+                    class: icls,
+                    end: iend,
+                    old_id: iid,
+                } => {
                     if icls == "TList" || icls == "THashList" {
                         let nested_at = p.begin_dst_obj(&icls, iid)?;
                         patch_tlist_body(c, p, iend, depth + 1)?;
@@ -5925,24 +6434,31 @@ mod schema_agnostic_tree {
         }
 
         // 2. Read input 0 template record and collect bookkeeping extras across all inputs.
-        let (template_bytes, template_origin) = inputs.with_file(sources[0].0, |f| f.read_object(&sources[0].1))?;
+        let (template_bytes, template_origin) =
+            inputs.with_file(sources[0].0, |f| f.read_object(&sources[0].1))?;
         let mut total_entries = 0i64;
         let mut total_saved = 0i64;
         let mut total_flushed = 0i64;
         let mut branch_elem_max: Vec<Option<i32>> = vec![None; n_branches];
-        let mut branch_leaf_ranges: Vec<HashMap<usize, LeafRange>> = vec![HashMap::new(); n_branches];
+        let mut branch_leaf_ranges: Vec<HashMap<usize, LeafRange>> =
+            vec![HashMap::new(); n_branches];
         let mut global_leaf_ranges: HashMap<String, LeafRange> = HashMap::new();
 
         for (in_idx, ((fi, key), tree)) in sources.iter().zip(trees).enumerate() {
             if tree.entries < 0 {
                 return Err(Error::format(
                     key.seek_key,
-                    format!("tree {full_path:?} has negative entry count {}", tree.entries),
+                    format!(
+                        "tree {full_path:?} has negative entry count {}",
+                        tree.entries
+                    ),
                 ));
             }
-            total_entries = total_entries
-                .checked_add(tree.entries)
-                .ok_or_else(|| Error::Unsupported(format!("tree {full_path:?}: merged entry count overflows i64")))?;
+            total_entries = total_entries.checked_add(tree.entries).ok_or_else(|| {
+                Error::Unsupported(format!(
+                    "tree {full_path:?}: merged entry count overflows i64"
+                ))
+            })?;
 
             let extras_opt = if in_idx == 0 {
                 extract_tree_bookkeeping(&template_bytes, template_origin, class_name)?
@@ -5963,7 +6479,8 @@ mod schema_agnostic_tree {
 
             for (b_idx, fb) in base_flat.iter().enumerate() {
                 if let Some(&m) = extras.element_max.get(&fb.path_key) {
-                    branch_elem_max[b_idx] = Some(branch_elem_max[b_idx].map_or(m, |prev| prev.max(m)));
+                    branch_elem_max[b_idx] =
+                        Some(branch_elem_max[b_idx].map_or(m, |prev| prev.max(m)));
                 }
                 for li in 0..fb.branch.leaves.len() {
                     if let Some(&r) = extras.leaf_ranges.get(&(fb.path_key.clone(), li)) {
@@ -6030,10 +6547,18 @@ mod schema_agnostic_tree {
                 }
                 branch_entries_sum[b_idx] = branch_entries_sum[b_idx]
                     .checked_add(branch.entries)
-                    .ok_or_else(|| Error::Unsupported(format!("tree {full_path:?}: branch entry count overflows i64")))?;
+                    .ok_or_else(|| {
+                    Error::Unsupported(format!(
+                        "tree {full_path:?}: branch entry count overflows i64"
+                    ))
+                })?;
                 branch_entry_num_sum[b_idx] = branch_entry_num_sum[b_idx]
                     .checked_add(branch.entry_number)
-                    .ok_or_else(|| Error::Unsupported(format!("tree {full_path:?}: branch entry number overflows i64")))?;
+                    .ok_or_else(|| {
+                        Error::Unsupported(format!(
+                            "tree {full_path:?}: branch entry number overflows i64"
+                        ))
+                    })?;
 
                 let wb = branch.write_basket as usize;
                 let has_disk = wb > 0;
@@ -6051,7 +6576,9 @@ mod schema_agnostic_tree {
                     if branch_has_baskets[b_idx] == Some(true) {
                         return Ok(None);
                     }
-                    if branch.branches.is_empty() && (branch.tot_bytes != 0 || branch.zip_bytes != 0) {
+                    if branch.branches.is_empty()
+                        && (branch.tot_bytes != 0 || branch.zip_bytes != 0)
+                    {
                         return Ok(None);
                     }
                     branch_has_baskets[b_idx] = Some(false);
@@ -6096,9 +6623,12 @@ mod schema_agnostic_tree {
                     if seek <= 0 || nbytes <= 0 || first < 0 || next <= first {
                         return Ok(None);
                     }
-                    let global_first = global_offset.checked_add(first as u64).ok_or_else(|| {
-                        Error::Unsupported(format!("tree {full_path:?}: merged entry count overflows u64"))
-                    })?;
+                    let global_first =
+                        global_offset.checked_add(first as u64).ok_or_else(|| {
+                            Error::Unsupported(format!(
+                                "tree {full_path:?}: merged entry count overflows u64"
+                            ))
+                        })?;
                     pending.push(PendingItem::Disk {
                         file_idx,
                         branch_idx: b_idx,
@@ -6117,9 +6647,14 @@ mod schema_agnostic_tree {
                     if emb.first_entry != cursor_entry || emb.nev_buf <= 0 {
                         return Ok(None);
                     }
-                    let global_first = global_offset.checked_add(cursor_entry as u64).ok_or_else(|| {
-                        Error::Unsupported(format!("tree {full_path:?}: merged entry count overflows u64"))
-                    })?;
+                    let global_first =
+                        global_offset
+                            .checked_add(cursor_entry as u64)
+                            .ok_or_else(|| {
+                                Error::Unsupported(format!(
+                                    "tree {full_path:?}: merged entry count overflows u64"
+                                ))
+                            })?;
                     let Some(mut planned) = materialize_embedded_basket(
                         branch,
                         emb,
@@ -6129,20 +6664,29 @@ mod schema_agnostic_tree {
                     ) else {
                         return Ok(None);
                     };
-                    if let PlannedBasket::Embedded { ref mut branch_idx, .. } = planned {
+                    if let PlannedBasket::Embedded {
+                        ref mut branch_idx, ..
+                    } = planned
+                    {
                         *branch_idx = b_idx;
                     }
                     pending.push(PendingItem::Embedded(planned));
-                    cursor_entry = cursor_entry.checked_add(i64::from(emb.nev_buf)).ok_or_else(|| {
-                        Error::Unsupported(format!("tree {full_path:?}: embedded basket entry count overflows i64"))
-                    })?;
+                    cursor_entry = cursor_entry
+                        .checked_add(i64::from(emb.nev_buf))
+                        .ok_or_else(|| {
+                            Error::Unsupported(format!(
+                                "tree {full_path:?}: embedded basket entry count overflows i64"
+                            ))
+                        })?;
                 }
                 if cursor_entry != tree.entries {
                     return Ok(None);
                 }
             }
             global_offset = global_offset.checked_add(tree_entries_u64).ok_or_else(|| {
-                Error::Unsupported(format!("tree {full_path:?}: merged entry count overflows u64"))
+                Error::Unsupported(format!(
+                    "tree {full_path:?}: merged entry count overflows u64"
+                ))
             })?;
         }
 
@@ -6179,7 +6723,9 @@ mod schema_agnostic_tree {
                     let spans: Vec<(u64, u64)> = chunk
                         .iter()
                         .map(|&p| match &pending[p] {
-                            PendingItem::Disk { seek, nbytes, .. } => (*seek, (*nbytes).min(BASKET_HEADER_PROBE) as u64),
+                            PendingItem::Disk { seek, nbytes, .. } => {
+                                (*seek, (*nbytes).min(BASKET_HEADER_PROBE) as u64)
+                            }
                             PendingItem::Embedded(_) => unreachable!(),
                         })
                         .collect();
@@ -6231,8 +6777,14 @@ mod schema_agnostic_tree {
                         {
                             return Ok(false);
                         }
-                        let (Ok(tb_ver), Ok(buf_size), Ok(nev_buf_size), Ok(nev_buf), Ok(src_last), Ok(flag)) =
-                            (c.u16(), c.i32(), c.i32(), c.i32(), c.i32(), c.u8())
+                        let (
+                            Ok(tb_ver),
+                            Ok(buf_size),
+                            Ok(nev_buf_size),
+                            Ok(nev_buf),
+                            Ok(src_last),
+                            Ok(flag),
+                        ) = (c.u16(), c.i32(), c.i32(), c.i32(), c.i32(), c.u8())
                         else {
                             return Ok(false);
                         };
@@ -6251,7 +6803,9 @@ mod schema_agnostic_tree {
                         if obj_len > MAX_OBJECT_SIZE || payload_len > obj_len {
                             return Ok(false);
                         }
-                        let Some(src_data_len) = usize::try_from(src_last).ok().and_then(|l| l.checked_sub(src_kl))
+                        let Some(src_data_len) = usize::try_from(src_last)
+                            .ok()
+                            .and_then(|l| l.checked_sub(src_kl))
                         else {
                             return Ok(false);
                         };
@@ -6286,7 +6840,8 @@ mod schema_agnostic_tree {
                                     return Ok(false);
                                 }
                             }
-                            Some(CodecFamily::Zlib | CodecFamily::Lz4 | CodecFamily::Zstd) | None => {
+                            Some(CodecFamily::Zlib | CodecFamily::Lz4 | CodecFamily::Zstd)
+                            | None => {
                                 if is_compressed {
                                     let Some(first_hdr) = hdr_slice.get(src_kl..src_kl + 9) else {
                                         return Ok(false);
@@ -6312,8 +6867,13 @@ mod schema_agnostic_tree {
                                             return Ok(false);
                                         }
                                     } else if end0 < payload_len {
-                                        let full_payload = file.read(seek + src_kl as u64, payload_len)?;
-                                        if !verify_compressed_blocks(&full_payload, obj_len, required_codec) {
+                                        let full_payload =
+                                            file.read(seek + src_kl as u64, payload_len)?;
+                                        if !verify_compressed_blocks(
+                                            &full_payload,
+                                            obj_len,
+                                            required_codec,
+                                        ) {
                                             return Ok(false);
                                         }
                                     } else {
@@ -6324,7 +6884,11 @@ mod schema_agnostic_tree {
                             _ => return Ok(false),
                         }
 
-                        let buffer_size = if buf_size > 0 { buf_size as usize } else { DEFAULT_BASKET_SIZE };
+                        let buffer_size = if buf_size > 0 {
+                            buf_size as usize
+                        } else {
+                            DEFAULT_BASKET_SIZE
+                        };
                         resolved[p] = Some(PlannedBasket::OnDisk {
                             file_idx,
                             branch_idx,
@@ -6372,12 +6936,20 @@ mod schema_agnostic_tree {
             .collect();
         for pb in &plan {
             let (b_idx, nbytes, obj_len, first_entry) = match pb {
-                PlannedBasket::OnDisk { branch_idx, nbytes, obj_len, global_first_entry, .. } => {
-                    (*branch_idx, *nbytes, *obj_len, *global_first_entry)
-                }
-                PlannedBasket::Embedded { branch_idx, payload, obj_len, global_first_entry, .. } => {
-                    (*branch_idx, payload.len(), *obj_len, *global_first_entry)
-                }
+                PlannedBasket::OnDisk {
+                    branch_idx,
+                    nbytes,
+                    obj_len,
+                    global_first_entry,
+                    ..
+                } => (*branch_idx, *nbytes, *obj_len, *global_first_entry),
+                PlannedBasket::Embedded {
+                    branch_idx,
+                    payload,
+                    obj_len,
+                    global_first_entry,
+                    ..
+                } => (*branch_idx, payload.len(), *obj_len, *global_first_entry),
             };
             dry_patches[b_idx].baskets.push(PlacedRawBasket {
                 seek: 100,
@@ -6451,13 +7023,20 @@ mod schema_agnostic_tree {
                     let mut batch_end = cursor;
                     let mut budget = 0usize;
                     while batch_end < plan.len() {
-                        let PlannedBasket::OnDisk { file_idx: f2, nbytes, .. } = &plan[batch_end] else {
+                        let PlannedBasket::OnDisk {
+                            file_idx: f2,
+                            nbytes,
+                            ..
+                        } = &plan[batch_end]
+                        else {
                             break;
                         };
                         if *f2 != cur_file {
                             break;
                         }
-                        if batch_end > cursor && budget.saturating_add(*nbytes) > FAST_COPY_READ_BUDGET {
+                        if batch_end > cursor
+                            && budget.saturating_add(*nbytes) > FAST_COPY_READ_BUDGET
+                        {
                             break;
                         }
                         budget = budget.saturating_add(*nbytes);
@@ -6491,9 +7070,13 @@ mod schema_agnostic_tree {
                                 unreachable!();
                             };
                             let payload = raw.as_slice().get(*src_key_len..).ok_or_else(|| {
-                                Error::format(*seek, "raw basket shorter than its key header during fast copy")
+                                Error::format(
+                                    *seek,
+                                    "raw basket shorter than its key header during fast copy",
+                                )
                             })?;
-                            let cycle = placed_by_branch[*branch_idx].len().min(i16::MAX as usize) as i16;
+                            let cycle =
+                                placed_by_branch[*branch_idx].len().min(i16::MAX as usize) as i16;
                             let placed = sink.write_raw_basket_payload(
                                 branch_name,
                                 tb_title,
@@ -6522,8 +7105,12 @@ mod schema_agnostic_tree {
         let mut branch_patches = Vec::with_capacity(n_branches);
         for b_idx in 0..n_branches {
             let baskets = std::mem::take(&mut placed_by_branch[b_idx]);
-            let b_tot: i64 = baskets.iter().fold(0i64, |acc, bk| acc.saturating_add(bk.tot_bytes as i64));
-            let b_zip: i64 = baskets.iter().fold(0i64, |acc, bk| acc.saturating_add(bk.nbytes as i64));
+            let b_tot: i64 = baskets
+                .iter()
+                .fold(0i64, |acc, bk| acc.saturating_add(bk.tot_bytes as i64));
+            let b_zip: i64 = baskets
+                .iter()
+                .fold(0i64, |acc, bk| acc.saturating_add(bk.nbytes as i64));
             tree_tot_bytes = tree_tot_bytes.saturating_add(b_tot);
             tree_zip_bytes = tree_zip_bytes.saturating_add(b_zip);
             branch_patches.push(PatchedBranchData {
@@ -6557,7 +7144,11 @@ mod schema_agnostic_tree {
                 &final_stats,
                 &branch_patches,
             )?
-            .ok_or_else(|| WriteError::Invalid(format!("tree {full_path:?}: failed to patch template record")))
+            .ok_or_else(|| {
+                WriteError::Invalid(format!(
+                    "tree {full_path:?}: failed to patch template record"
+                ))
+            })
         })?;
 
         Ok(Some(()))
@@ -6679,7 +7270,8 @@ mod tests {
             for k in &self.keys {
                 kl_body.extend_from_slice(k);
             }
-            let kl_hdr_len = 34 + Self::tstr_len("TFile") + Self::tstr_len(&self.file_name) + Self::tstr_len("");
+            let kl_hdr_len =
+                34 + Self::tstr_len("TFile") + Self::tstr_len(&self.file_name) + Self::tstr_len("");
             let nbytes_keys = kl_hdr_len + kl_body.len();
             let kl_hdr = Self::key_hdr(
                 true,
@@ -6696,41 +7288,46 @@ mod tests {
             self.buf.extend_from_slice(&kl_body);
 
             // 2. Write StreamerInfo (matching source origin key_len so internal class tags stay valid!)
-            let (seek_info, nbytes_info) = if let Some((si_data, si_origin)) = self.streamer_info.take() {
-                let si_large = si_origin == 72;
-                let si_kl = (if si_large { 34 } else { 26 })
-                    + Self::tstr_len("TList")
-                    + Self::tstr_len("StreamerInfo")
-                    + Self::tstr_len("Doubly linked list");
-                assert_eq!(si_kl, si_origin, "StreamerInfo key_len must match source origin");
-                let seek = self.buf.len() as u64;
-                let packed = crate::write::compress::pack(
-                    &si_data,
-                    self.compression,
-                    crate::write::compress::COMPRESS_ABOVE,
-                );
-                let nbytes = si_kl + packed.len();
-                let hdr = Self::key_hdr(
-                    si_large,
-                    nbytes,
-                    si_data.len(),
-                    1,
-                    seek,
-                    100,
-                    "TList",
-                    "StreamerInfo",
-                    "Doubly linked list",
-                );
-                self.buf.extend_from_slice(&hdr);
-                self.buf.extend_from_slice(&packed);
-                (seek, nbytes as u32)
-            } else {
-                (0u64, 0u32)
-            };
+            let (seek_info, nbytes_info) =
+                if let Some((si_data, si_origin)) = self.streamer_info.take() {
+                    let si_large = si_origin == 72;
+                    let si_kl = (if si_large { 34 } else { 26 })
+                        + Self::tstr_len("TList")
+                        + Self::tstr_len("StreamerInfo")
+                        + Self::tstr_len("Doubly linked list");
+                    assert_eq!(
+                        si_kl, si_origin,
+                        "StreamerInfo key_len must match source origin"
+                    );
+                    let seek = self.buf.len() as u64;
+                    let packed = crate::write::compress::pack(
+                        &si_data,
+                        self.compression,
+                        crate::write::compress::COMPRESS_ABOVE,
+                    );
+                    let nbytes = si_kl + packed.len();
+                    let hdr = Self::key_hdr(
+                        si_large,
+                        nbytes,
+                        si_data.len(),
+                        1,
+                        seek,
+                        100,
+                        "TList",
+                        "StreamerInfo",
+                        "Doubly linked list",
+                    );
+                    self.buf.extend_from_slice(&hdr);
+                    self.buf.extend_from_slice(&packed);
+                    (seek, nbytes as u32)
+                } else {
+                    (0u64, 0u32)
+                };
 
             // 3. Write FreeSegments
             let seek_free = self.buf.len() as u64;
-            let free_kl = 34 + Self::tstr_len("TFile") + Self::tstr_len(&self.file_name) + Self::tstr_len("");
+            let free_kl =
+                34 + Self::tstr_len("TFile") + Self::tstr_len(&self.file_name) + Self::tstr_len("");
             let mut free_body = Vec::new();
             let end = seek_free + (free_kl + 18) as u64;
             free_body.extend_from_slice(&1001i16.to_be_bytes());
@@ -6754,7 +7351,8 @@ mod tests {
             assert_eq!(actual_end, end);
 
             // 4. Patch top TDirectory record (v1005 64-bit, 60 bytes)
-            let top_kl = 26 + Self::tstr_len("TFile") + Self::tstr_len(&self.file_name) + Self::tstr_len("");
+            let top_kl =
+                26 + Self::tstr_len("TFile") + Self::tstr_len(&self.file_name) + Self::tstr_len("");
             let top_names_len = Self::tstr_len(&self.file_name) + Self::tstr_len("");
             let nbytes_name = top_kl + top_names_len;
             let mut dir = Vec::with_capacity(60);
@@ -6795,7 +7393,10 @@ mod tests {
 
     impl RawTreeSink for TestRawFileSink {
         fn dir_seek(&mut self, dir: &str) -> Result<u64> {
-            assert!(dir.is_empty(), "TestRawFileSink only supports root directory");
+            assert!(
+                dir.is_empty(),
+                "TestRawFileSink only supports root directory"
+            );
             Ok(100)
         }
 
@@ -6846,7 +7447,12 @@ mod tests {
             self.buf.extend_from_slice(&h);
             self.buf.extend_from_slice(raw_payload);
             self.baskets_written += 1;
-            Ok(PlacedRawBasket { seek, nbytes, tot_bytes: kl + obj_len, first_entry })
+            Ok(PlacedRawBasket {
+                seek,
+                nbytes,
+                tot_bytes: kl + obj_len,
+                first_entry,
+            })
         }
 
         fn add_raw_object(
@@ -6905,7 +7511,10 @@ mod tests {
             &mut sink,
         )
         .unwrap();
-        assert!(merged.is_some(), "tree_v05.root must merge via F2 schema-agnostic fast copy");
+        assert!(
+            merged.is_some(),
+            "tree_v05.root must merge via F2 schema-agnostic fast copy"
+        );
 
         let out = RootFile::open(MemorySource(sink.finish())).unwrap();
         let ot = out.tree("Events").unwrap();
@@ -6928,7 +7537,12 @@ mod tests {
                     assert_eq!(mb.entries, orig_n * 2, "branch {}", ob.name);
                     for i in 0..orig_n {
                         let orig_bytes = f0.read_entry(ob, i).unwrap();
-                        assert_eq!(out.read_entry(mb, i).unwrap(), orig_bytes, "branch {} entry {i}", ob.name);
+                        assert_eq!(
+                            out.read_entry(mb, i).unwrap(),
+                            orig_bytes,
+                            "branch {} entry {i}",
+                            ob.name
+                        );
                         assert_eq!(
                             out.read_entry(mb, orig_n + i).unwrap(),
                             orig_bytes,
@@ -6944,8 +7558,18 @@ mod tests {
         }
         let orig_t = files[0].tree("Events").unwrap();
         let mut checked = 0usize;
-        check_branches(&files[0], &out, &orig_t.branches, &ot.branches, orig_n, &mut checked);
-        assert!(checked >= 10, "expected >= 10 data-bearing branches checked, got {checked}");
+        check_branches(
+            &files[0],
+            &out,
+            &orig_t.branches,
+            &ot.branches,
+            orig_n,
+            &mut checked,
+        );
+        assert!(
+            checked >= 10,
+            "expected >= 10 data-bearing branches checked, got {checked}"
+        );
     }
 
     #[test]
@@ -6978,7 +7602,10 @@ mod tests {
             &mut sink,
         )
         .unwrap();
-        assert!(merged.is_some(), "embedded_basket.root must merge via F2 materializing embedded baskets");
+        assert!(
+            merged.is_some(),
+            "embedded_basket.root must merge via F2 materializing embedded baskets"
+        );
 
         let out = RootFile::open(MemorySource(sink.finish())).unwrap();
         let ot = out.tree("Events").unwrap();
@@ -6987,12 +7614,23 @@ mod tests {
         for bname in &orig_branches {
             let ob = orig_t.branch(bname).unwrap();
             let mb = ot.branch(bname).unwrap();
-            assert!(mb.embedded_baskets.is_empty(), "branch {bname} must have cleared fBaskets");
-            assert!(mb.write_basket >= 2, "branch {bname} must have materialized baskets on disk");
+            assert!(
+                mb.embedded_baskets.is_empty(),
+                "branch {bname} must have cleared fBaskets"
+            );
+            assert!(
+                mb.write_basket >= 2,
+                "branch {bname} must have materialized baskets on disk"
+            );
             for i in 0..orig_n {
                 let raw = files[0].read_entry(ob, i).unwrap();
                 assert_eq!(out.read_entry(mb, i).unwrap(), raw, "{bname}[{i}]");
-                assert_eq!(out.read_entry(mb, orig_n + i).unwrap(), raw, "{bname}[{}]", orig_n + i);
+                assert_eq!(
+                    out.read_entry(mb, orig_n + i).unwrap(),
+                    raw,
+                    "{bname}[{}]",
+                    orig_n + i
+                );
             }
         }
 
@@ -7021,31 +7659,50 @@ mod tests {
         let n_b = files[0].tree("Events").unwrap().branches.len();
         let bpatches: Vec<_> = (0..n_b).map(|_| zero_branch(0)).collect();
         let shifted_orig = (src_orig as usize) + 8;
-        let rebased = patch_tree_record("TTree", &raw_rec, src_orig, shifted_orig, &stats, &bpatches)
-            .unwrap()
-            .expect("origin-shifted rebase must succeed");
+        let rebased =
+            patch_tree_record("TTree", &raw_rec, src_orig, shifted_orig, &stats, &bpatches)
+                .unwrap()
+                .expect("origin-shifted rebase must succeed");
         let parsed = crate::tree::parse_tree(&rebased, shifted_orig as u64).unwrap();
         assert_eq!(parsed.branches.len(), n_b);
 
         // Truncated template must bail cleanly without panicking.
         for cut in [0, 4, 10, raw_rec.len() / 2, raw_rec.len() - 1] {
-            let res = patch_tree_record("TTree", &raw_rec[..cut], src_orig, shifted_orig, &stats, &bpatches);
-            assert!(matches!(res, Ok(None)), "truncated len {cut} must cleanly bail");
+            let res = patch_tree_record(
+                "TTree",
+                &raw_rec[..cut],
+                src_orig,
+                shifted_orig,
+                &stats,
+                &bpatches,
+            );
+            assert!(
+                matches!(res, Ok(None)),
+                "truncated len {cut} must cleanly bail"
+            );
         }
     }
 
     #[test]
     fn f2_schema_agnostic_compatibility_reordered_branches_and_cluster_ranges() {
         // 1. Reordered branches + counted-array counter leaf fMaximum update across inputs
-        let make = |order_ab: bool, n_vals: Vec<i32>, pt_rows: Vec<Vec<f32>>| -> RootFile<MemorySource> {
-            let mut d = Directory::new();
-            let c_n = ("n".to_string(), Column::I32(n_vals));
-            let c_pt = ("pt".to_string(), Column::counted_f32("n", pt_rows));
-            let c_x = ("x".to_string(), Column::F64(vec![1.0; c_n.1.len()]));
-            let cols = if order_ab { vec![c_n, c_pt, c_x] } else { vec![c_x, c_n, c_pt] };
-            d.add_tree(WriteTree::new("T", cols)).unwrap();
-            RootFile::open(MemorySource(d.to_bytes("in.root", &Options::default()).unwrap())).unwrap()
-        };
+        let make =
+            |order_ab: bool, n_vals: Vec<i32>, pt_rows: Vec<Vec<f32>>| -> RootFile<MemorySource> {
+                let mut d = Directory::new();
+                let c_n = ("n".to_string(), Column::I32(n_vals));
+                let c_pt = ("pt".to_string(), Column::counted_f32("n", pt_rows));
+                let c_x = ("x".to_string(), Column::F64(vec![1.0; c_n.1.len()]));
+                let cols = if order_ab {
+                    vec![c_n, c_pt, c_x]
+                } else {
+                    vec![c_x, c_n, c_pt]
+                };
+                d.add_tree(WriteTree::new("T", cols)).unwrap();
+                RootFile::open(MemorySource(
+                    d.to_bytes("in.root", &Options::default()).unwrap(),
+                ))
+                .unwrap()
+            };
         let f1 = make(true, vec![2, 1], vec![vec![1.0, 2.0], vec![3.0]]);
         let f2 = make(false, vec![4], vec![vec![4.0, 5.0, 6.0, 7.0]]);
         let k1 = f1.key("T").unwrap().clone();
@@ -7074,11 +7731,15 @@ mod tests {
         assert_eq!(ot.entries, 3);
         let pts = out.read_range(ot.branch("pt").unwrap(), 0, 3).unwrap();
         assert_eq!(pts.counts.as_deref(), Some(&[2usize, 1, 4][..]));
-        assert_eq!(pts.to_f32_vec().unwrap(), vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]);
+        assert_eq!(
+            pts.to_f32_vec().unwrap(),
+            vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0]
+        );
         // Confirm TLeafI::fMaximum on counter branch `n` was raised to max(2, 4) = 4!
         let mut cset = HashSet::new();
         cset.insert("n");
-        let maxima = extract_counter_maxima_from_tree_record(&out, out.key("T").unwrap(), &cset).unwrap();
+        let maxima =
+            extract_counter_maxima_from_tree_record(&out, out.key("T").unwrap(), &cset).unwrap();
         assert_eq!(maxima.get("n").copied(), Some(4));
 
         // 2. Incompatible leaf type must return Ok(None) with ZERO baskets written
@@ -7093,27 +7754,28 @@ mod tests {
                 ],
             ))
             .unwrap();
-        let f_bad = RootFile::open(MemorySource(d_bad.to_bytes("bad.root", &Options::default()).unwrap())).unwrap();
+        let f_bad = RootFile::open(MemorySource(
+            d_bad.to_bytes("bad.root", &Options::default()).unwrap(),
+        ))
+        .unwrap();
         let kb = f_bad.key("T").unwrap().clone();
         let tb = f_bad.tree("T").unwrap();
         let k0 = files[0].key("T").unwrap().clone();
         let t0 = files[0].tree("T").unwrap();
         let bad_pair = [
-            RootFile::open(MemorySource(
-                {
-                    let mut d = Directory::new();
-                    d.add_tree(WriteTree::new(
-                        "T",
-                        vec![
-                            ("n".into(), Column::I32(vec![1])),
-                            ("pt".into(), Column::counted_f32("n", vec![vec![1.0]])),
-                            ("x".into(), Column::F64(vec![1.0])),
-                        ],
-                    ))
-                    .unwrap();
-                    d.to_bytes("ok.root", &Options::default()).unwrap()
-                },
-            ))
+            RootFile::open(MemorySource({
+                let mut d = Directory::new();
+                d.add_tree(WriteTree::new(
+                    "T",
+                    vec![
+                        ("n".into(), Column::I32(vec![1])),
+                        ("pt".into(), Column::counted_f32("n", vec![vec![1.0]])),
+                        ("x".into(), Column::F64(vec![1.0])),
+                    ],
+                ))
+                .unwrap();
+                d.to_bytes("ok.root", &Options::default()).unwrap()
+            }))
             .unwrap(),
             f_bad,
         ];
@@ -7131,7 +7793,10 @@ mod tests {
         )
         .unwrap();
         assert!(res.is_none());
-        assert_eq!(sink_bad.baskets_written, 0, "incompatible schema must write zero baskets");
+        assert_eq!(
+            sink_bad.baskets_written, 0,
+            "incompatible schema must write zero baskets"
+        );
 
         // 3. Cluster range splicing across ranged and unranged trees
         let mut tr1 = ReadTree::with_branches("T", &["x"]);
@@ -7168,9 +7833,16 @@ mod tests {
             let f1 = RootFile::open(LocalFile::open(path).unwrap()).unwrap();
             let f2 = RootFile::open(LocalFile::open(path).unwrap()).unwrap();
             let files = [f1, f2];
-            let mut sink = TestRawFileSink::new(&format!("{tag}_merged.root"), Compression::Zstd(1));
+            let mut sink =
+                TestRawFileSink::new(&format!("{tag}_merged.root"), Compression::Zstd(1));
             merge_input_streamer_infos(files.as_slice(), &mut sink).unwrap();
-            let tree_names = ["Events", "Runs", "LuminosityBlocks", "MetaData", "ParameterSets"];
+            let tree_names = [
+                "Events",
+                "Runs",
+                "LuminosityBlocks",
+                "MetaData",
+                "ParameterSets",
+            ];
             let mut orig_counts = Vec::new();
             for tn in tree_names {
                 let k1 = files[0].key(tn).unwrap().clone();
@@ -7190,11 +7862,18 @@ mod tests {
                     &mut sink,
                 )
                 .unwrap();
-                assert!(res.is_some(), "{tag}: tree {tn} must merge via F2 schema-agnostic fast copy");
+                assert!(
+                    res.is_some(),
+                    "{tag}: tree {tn} must merge via F2 schema-agnostic fast copy"
+                );
             }
             let out_bytes = sink.finish();
             if let Some(dir) = &dump_dir {
-                std::fs::write(Path::new(dir).join(format!("{tag}_merged.root")), &out_bytes).unwrap();
+                std::fs::write(
+                    Path::new(dir).join(format!("{tag}_merged.root")),
+                    &out_bytes,
+                )
+                .unwrap();
             }
             let out = RootFile::open(MemorySource(out_bytes)).unwrap();
             for (tn, orig_n) in orig_counts {
@@ -7239,7 +7918,11 @@ mod tests {
 
         // 2. Verify fWeight != 1.0 is preserved verbatim in patched TTree record.
         let mut d = Directory::new();
-        d.add_tree(WriteTree::new("W", vec![("x".into(), Column::F32(vec![1.0, 2.0]))])).unwrap();
+        d.add_tree(WriteTree::new(
+            "W",
+            vec![("x".into(), Column::F32(vec![1.0, 2.0]))],
+        ))
+        .unwrap();
         let mut raw_file = d.to_bytes("w.root", &Options::default()).unwrap();
         // Locate TTree record and patch fWeight (right after TNamed, TAttLine, TAttFill, TAttMarker,
         // fEntries, fTotBytes, fZipBytes, fSavedBytes, fFlushedBytes) from 1.0 to 3.75!
@@ -7258,7 +7941,10 @@ mod tests {
             }
             c.pos()
         };
-        assert_eq!(f64::from_be_bytes(rec[weight_off..weight_off + 8].try_into().unwrap()), 1.0);
+        assert_eq!(
+            f64::from_be_bytes(rec[weight_off..weight_off + 8].try_into().unwrap()),
+            1.0
+        );
         rec[weight_off..weight_off + 8].copy_from_slice(&3.75f64.to_be_bytes());
         // Write modified uncompressed TTree record back into raw_file
         let rec_start = wk.seek_key as usize + wk.key_len as usize;
@@ -7299,7 +7985,11 @@ mod tests {
         for _ in 0..4 {
             let _ = c.i64().unwrap();
         }
-        assert_eq!(c.f64().unwrap(), 3.75, "fWeight must be preserved verbatim by F2 patcher");
+        assert_eq!(
+            c.f64().unwrap(),
+            3.75,
+            "fWeight must be preserved verbatim by F2 patcher"
+        );
     }
 
     #[test]
@@ -7350,10 +8040,17 @@ mod tests {
             schema.add_field("opt", FieldSpec::optional(FieldSpec::I32));
             schema.add_field(
                 "rec",
-                FieldSpec::record("Hit", vec![("x", FieldSpec::F64), ("tag", FieldSpec::String)]),
+                FieldSpec::record(
+                    "Hit",
+                    vec![("x", FieldSpec::F64), ("tag", FieldSpec::String)],
+                ),
             );
-            let wopts = Options { compression: comp, ..Options::default() };
-            let mut fw = FileWriter::new(std::io::Cursor::new(Vec::new()), "nt.root", &wopts).unwrap();
+            let wopts = Options {
+                compression: comp,
+                ..Options::default()
+            };
+            let mut fw =
+                FileWriter::new(std::io::Cursor::new(Vec::new()), "nt.root", &wopts).unwrap();
             let nt_opts = RNTupleWriteOptions::default()
                 .with_compression(comp)
                 .with_page_size(256)
@@ -7366,7 +8063,10 @@ mod tests {
                     EntryValue::Bool(k % 2 == 0),
                     EntryValue::String(format!("s_{k:04}_compressible")),
                     EntryValue::List(vec![EntryValue::F32(k as f32 + 0.5)]),
-                    EntryValue::List(vec![EntryValue::I32(k as i32), EntryValue::I32((k * 2) as i32)]),
+                    EntryValue::List(vec![
+                        EntryValue::I32(k as i32),
+                        EntryValue::I32((k * 2) as i32),
+                    ]),
                     EntryValue::List(vec![
                         EntryValue::I16(k as i16),
                         EntryValue::I16((k + 1) as i16),

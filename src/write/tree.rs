@@ -47,7 +47,13 @@ impl BranchKind {
 
     /// Whether this branch is serialized as `TBranchElement` + `TLeafElement` (requiring `streamer_info_ext.bin`).
     pub(crate) fn uses_branch_element(&self) -> bool {
-        matches!(self, BranchKind::Vector(_) | BranchKind::StdString | BranchKind::TString | BranchKind::VectorString)
+        matches!(
+            self,
+            BranchKind::Vector(_)
+                | BranchKind::StdString
+                | BranchKind::TString
+                | BranchKind::VectorString
+        )
     }
 
     /// Byte width per entry for fixed-size branch kinds (`Scalar` and `FixedArray`).
@@ -77,7 +83,10 @@ pub struct BranchSpec {
 
 impl BranchSpec {
     pub fn new(name: impl Into<String>, kind: BranchKind) -> Self {
-        BranchSpec { name: name.into(), kind }
+        BranchSpec {
+            name: name.into(),
+            kind,
+        }
     }
 }
 
@@ -113,12 +122,25 @@ pub enum Column {
     /// `Double_t`, `x/D`.
     F64(Vec<f64>),
     /// Fixed-size array per entry (`x[len]/T`); `values` holds `entries * len * kind.size()` little-endian bytes.
-    FixedArray { kind: Kind, len: usize, values: Vec<u8> },
+    FixedArray {
+        kind: Kind,
+        len: usize,
+        values: Vec<u8>,
+    },
     /// Variable-size array counted by an earlier integer scalar column (`x[counter]/T`); `values` holds
     /// `counts.iter().sum::<usize>() * kind.size()` little-endian bytes.
-    Counted { counter: String, kind: Kind, counts: Vec<usize>, values: Vec<u8> },
+    Counted {
+        counter: String,
+        kind: Kind,
+        counts: Vec<usize>,
+        values: Vec<u8>,
+    },
     /// Unsplit `std::vector<T>`; `values` holds `counts.iter().sum::<usize>() * kind.size()` little-endian bytes.
-    Vector { kind: Kind, counts: Vec<usize>, values: Vec<u8> },
+    Vector {
+        kind: Kind,
+        counts: Vec<usize>,
+        values: Vec<u8>,
+    },
     /// Unsplit `std::string`.
     StdString(Vec<String>),
     /// Unsplit `TString`.
@@ -135,7 +157,10 @@ fn pack_le<T: Copy, const N: usize>(items: &[T], to_le: impl Fn(T) -> [u8; N]) -
     out
 }
 
-fn pack_jagged_le<T: Copy, const N: usize>(rows: &[Vec<T>], to_le: impl Fn(T) -> [u8; N]) -> (Vec<usize>, Vec<u8>) {
+fn pack_jagged_le<T: Copy, const N: usize>(
+    rows: &[Vec<T>],
+    to_le: impl Fn(T) -> [u8; N],
+) -> (Vec<usize>, Vec<u8>) {
     let total: usize = rows.iter().map(Vec::len).sum();
     let mut counts = Vec::with_capacity(rows.len());
     let mut values = Vec::with_capacity(total * N);
@@ -152,131 +177,274 @@ impl Column {
     // --- FixedArray constructors ---
 
     pub fn fixed_bool(len: usize, values: Vec<bool>) -> Self {
-        Column::FixedArray { kind: Kind::Bool, len, values: values.into_iter().map(|b| b as u8).collect() }
+        Column::FixedArray {
+            kind: Kind::Bool,
+            len,
+            values: values.into_iter().map(|b| b as u8).collect(),
+        }
     }
     pub fn fixed_i8(len: usize, values: Vec<i8>) -> Self {
-        Column::FixedArray { kind: Kind::I8, len, values: pack_le(&values, i8::to_le_bytes) }
+        Column::FixedArray {
+            kind: Kind::I8,
+            len,
+            values: pack_le(&values, i8::to_le_bytes),
+        }
     }
     pub fn fixed_u8(len: usize, values: Vec<u8>) -> Self {
-        Column::FixedArray { kind: Kind::U8, len, values }
+        Column::FixedArray {
+            kind: Kind::U8,
+            len,
+            values,
+        }
     }
     pub fn fixed_i16(len: usize, values: Vec<i16>) -> Self {
-        Column::FixedArray { kind: Kind::I16, len, values: pack_le(&values, i16::to_le_bytes) }
+        Column::FixedArray {
+            kind: Kind::I16,
+            len,
+            values: pack_le(&values, i16::to_le_bytes),
+        }
     }
     pub fn fixed_u16(len: usize, values: Vec<u16>) -> Self {
-        Column::FixedArray { kind: Kind::U16, len, values: pack_le(&values, u16::to_le_bytes) }
+        Column::FixedArray {
+            kind: Kind::U16,
+            len,
+            values: pack_le(&values, u16::to_le_bytes),
+        }
     }
     pub fn fixed_i32(len: usize, values: Vec<i32>) -> Self {
-        Column::FixedArray { kind: Kind::I32, len, values: pack_le(&values, i32::to_le_bytes) }
+        Column::FixedArray {
+            kind: Kind::I32,
+            len,
+            values: pack_le(&values, i32::to_le_bytes),
+        }
     }
     pub fn fixed_u32(len: usize, values: Vec<u32>) -> Self {
-        Column::FixedArray { kind: Kind::U32, len, values: pack_le(&values, u32::to_le_bytes) }
+        Column::FixedArray {
+            kind: Kind::U32,
+            len,
+            values: pack_le(&values, u32::to_le_bytes),
+        }
     }
     pub fn fixed_i64(len: usize, values: Vec<i64>) -> Self {
-        Column::FixedArray { kind: Kind::I64, len, values: pack_le(&values, i64::to_le_bytes) }
+        Column::FixedArray {
+            kind: Kind::I64,
+            len,
+            values: pack_le(&values, i64::to_le_bytes),
+        }
     }
     pub fn fixed_u64(len: usize, values: Vec<u64>) -> Self {
-        Column::FixedArray { kind: Kind::U64, len, values: pack_le(&values, u64::to_le_bytes) }
+        Column::FixedArray {
+            kind: Kind::U64,
+            len,
+            values: pack_le(&values, u64::to_le_bytes),
+        }
     }
     pub fn fixed_f32(len: usize, values: Vec<f32>) -> Self {
-        Column::FixedArray { kind: Kind::F32, len, values: pack_le(&values, f32::to_le_bytes) }
+        Column::FixedArray {
+            kind: Kind::F32,
+            len,
+            values: pack_le(&values, f32::to_le_bytes),
+        }
     }
     pub fn fixed_f64(len: usize, values: Vec<f64>) -> Self {
-        Column::FixedArray { kind: Kind::F64, len, values: pack_le(&values, f64::to_le_bytes) }
+        Column::FixedArray {
+            kind: Kind::F64,
+            len,
+            values: pack_le(&values, f64::to_le_bytes),
+        }
     }
 
     // --- Counted array constructors ---
 
     pub fn counted_bool(counter: impl Into<String>, rows: Vec<Vec<bool>>) -> Self {
         let (counts, values) = pack_jagged_le(&rows, |b| [b as u8]);
-        Column::Counted { counter: counter.into(), kind: Kind::Bool, counts, values }
+        Column::Counted {
+            counter: counter.into(),
+            kind: Kind::Bool,
+            counts,
+            values,
+        }
     }
     pub fn counted_i8(counter: impl Into<String>, rows: Vec<Vec<i8>>) -> Self {
         let (counts, values) = pack_jagged_le(&rows, i8::to_le_bytes);
-        Column::Counted { counter: counter.into(), kind: Kind::I8, counts, values }
+        Column::Counted {
+            counter: counter.into(),
+            kind: Kind::I8,
+            counts,
+            values,
+        }
     }
     pub fn counted_u8(counter: impl Into<String>, rows: Vec<Vec<u8>>) -> Self {
         let (counts, values) = pack_jagged_le(&rows, u8::to_le_bytes);
-        Column::Counted { counter: counter.into(), kind: Kind::U8, counts, values }
+        Column::Counted {
+            counter: counter.into(),
+            kind: Kind::U8,
+            counts,
+            values,
+        }
     }
     pub fn counted_i16(counter: impl Into<String>, rows: Vec<Vec<i16>>) -> Self {
         let (counts, values) = pack_jagged_le(&rows, i16::to_le_bytes);
-        Column::Counted { counter: counter.into(), kind: Kind::I16, counts, values }
+        Column::Counted {
+            counter: counter.into(),
+            kind: Kind::I16,
+            counts,
+            values,
+        }
     }
     pub fn counted_u16(counter: impl Into<String>, rows: Vec<Vec<u16>>) -> Self {
         let (counts, values) = pack_jagged_le(&rows, u16::to_le_bytes);
-        Column::Counted { counter: counter.into(), kind: Kind::U16, counts, values }
+        Column::Counted {
+            counter: counter.into(),
+            kind: Kind::U16,
+            counts,
+            values,
+        }
     }
     pub fn counted_i32(counter: impl Into<String>, rows: Vec<Vec<i32>>) -> Self {
         let (counts, values) = pack_jagged_le(&rows, i32::to_le_bytes);
-        Column::Counted { counter: counter.into(), kind: Kind::I32, counts, values }
+        Column::Counted {
+            counter: counter.into(),
+            kind: Kind::I32,
+            counts,
+            values,
+        }
     }
     pub fn counted_u32(counter: impl Into<String>, rows: Vec<Vec<u32>>) -> Self {
         let (counts, values) = pack_jagged_le(&rows, u32::to_le_bytes);
-        Column::Counted { counter: counter.into(), kind: Kind::U32, counts, values }
+        Column::Counted {
+            counter: counter.into(),
+            kind: Kind::U32,
+            counts,
+            values,
+        }
     }
     pub fn counted_i64(counter: impl Into<String>, rows: Vec<Vec<i64>>) -> Self {
         let (counts, values) = pack_jagged_le(&rows, i64::to_le_bytes);
-        Column::Counted { counter: counter.into(), kind: Kind::I64, counts, values }
+        Column::Counted {
+            counter: counter.into(),
+            kind: Kind::I64,
+            counts,
+            values,
+        }
     }
     pub fn counted_u64(counter: impl Into<String>, rows: Vec<Vec<u64>>) -> Self {
         let (counts, values) = pack_jagged_le(&rows, u64::to_le_bytes);
-        Column::Counted { counter: counter.into(), kind: Kind::U64, counts, values }
+        Column::Counted {
+            counter: counter.into(),
+            kind: Kind::U64,
+            counts,
+            values,
+        }
     }
     pub fn counted_f32(counter: impl Into<String>, rows: Vec<Vec<f32>>) -> Self {
         let (counts, values) = pack_jagged_le(&rows, f32::to_le_bytes);
-        Column::Counted { counter: counter.into(), kind: Kind::F32, counts, values }
+        Column::Counted {
+            counter: counter.into(),
+            kind: Kind::F32,
+            counts,
+            values,
+        }
     }
     pub fn counted_f64(counter: impl Into<String>, rows: Vec<Vec<f64>>) -> Self {
         let (counts, values) = pack_jagged_le(&rows, f64::to_le_bytes);
-        Column::Counted { counter: counter.into(), kind: Kind::F64, counts, values }
+        Column::Counted {
+            counter: counter.into(),
+            kind: Kind::F64,
+            counts,
+            values,
+        }
     }
 
     // --- Unsplit std::vector<T> constructors ---
 
     pub fn vec_bool(rows: Vec<Vec<bool>>) -> Self {
         let (counts, values) = pack_jagged_le(&rows, |b| [b as u8]);
-        Column::Vector { kind: Kind::Bool, counts, values }
+        Column::Vector {
+            kind: Kind::Bool,
+            counts,
+            values,
+        }
     }
     pub fn vec_i8(rows: Vec<Vec<i8>>) -> Self {
         let (counts, values) = pack_jagged_le(&rows, i8::to_le_bytes);
-        Column::Vector { kind: Kind::I8, counts, values }
+        Column::Vector {
+            kind: Kind::I8,
+            counts,
+            values,
+        }
     }
     pub fn vec_u8(rows: Vec<Vec<u8>>) -> Self {
         let (counts, values) = pack_jagged_le(&rows, u8::to_le_bytes);
-        Column::Vector { kind: Kind::U8, counts, values }
+        Column::Vector {
+            kind: Kind::U8,
+            counts,
+            values,
+        }
     }
     pub fn vec_i16(rows: Vec<Vec<i16>>) -> Self {
         let (counts, values) = pack_jagged_le(&rows, i16::to_le_bytes);
-        Column::Vector { kind: Kind::I16, counts, values }
+        Column::Vector {
+            kind: Kind::I16,
+            counts,
+            values,
+        }
     }
     pub fn vec_u16(rows: Vec<Vec<u16>>) -> Self {
         let (counts, values) = pack_jagged_le(&rows, u16::to_le_bytes);
-        Column::Vector { kind: Kind::U16, counts, values }
+        Column::Vector {
+            kind: Kind::U16,
+            counts,
+            values,
+        }
     }
     pub fn vec_i32(rows: Vec<Vec<i32>>) -> Self {
         let (counts, values) = pack_jagged_le(&rows, i32::to_le_bytes);
-        Column::Vector { kind: Kind::I32, counts, values }
+        Column::Vector {
+            kind: Kind::I32,
+            counts,
+            values,
+        }
     }
     pub fn vec_u32(rows: Vec<Vec<u32>>) -> Self {
         let (counts, values) = pack_jagged_le(&rows, u32::to_le_bytes);
-        Column::Vector { kind: Kind::U32, counts, values }
+        Column::Vector {
+            kind: Kind::U32,
+            counts,
+            values,
+        }
     }
     pub fn vec_i64(rows: Vec<Vec<i64>>) -> Self {
         let (counts, values) = pack_jagged_le(&rows, i64::to_le_bytes);
-        Column::Vector { kind: Kind::I64, counts, values }
+        Column::Vector {
+            kind: Kind::I64,
+            counts,
+            values,
+        }
     }
     pub fn vec_u64(rows: Vec<Vec<u64>>) -> Self {
         let (counts, values) = pack_jagged_le(&rows, u64::to_le_bytes);
-        Column::Vector { kind: Kind::U64, counts, values }
+        Column::Vector {
+            kind: Kind::U64,
+            counts,
+            values,
+        }
     }
     pub fn vec_f32(rows: Vec<Vec<f32>>) -> Self {
         let (counts, values) = pack_jagged_le(&rows, f32::to_le_bytes);
-        Column::Vector { kind: Kind::F32, counts, values }
+        Column::Vector {
+            kind: Kind::F32,
+            counts,
+            values,
+        }
     }
     pub fn vec_f64(rows: Vec<Vec<f64>>) -> Self {
         let (counts, values) = pack_jagged_le(&rows, f64::to_le_bytes);
-        Column::Vector { kind: Kind::F64, counts, values }
+        Column::Vector {
+            kind: Kind::F64,
+            counts,
+            values,
+        }
     }
 
     /// The number of entries in this column.
@@ -325,8 +493,14 @@ impl Column {
             Column::U64(_) => BranchKind::Scalar(Kind::U64),
             Column::F32(_) => BranchKind::Scalar(Kind::F32),
             Column::F64(_) => BranchKind::Scalar(Kind::F64),
-            Column::FixedArray { kind, len, .. } => BranchKind::FixedArray { kind: *kind, len: *len },
-            Column::Counted { counter, kind, .. } => BranchKind::CountedArray { kind: *kind, counter: counter.clone() },
+            Column::FixedArray { kind, len, .. } => BranchKind::FixedArray {
+                kind: *kind,
+                len: *len,
+            },
+            Column::Counted { counter, kind, .. } => BranchKind::CountedArray {
+                kind: *kind,
+                counter: counter.clone(),
+            },
             Column::Vector { kind, .. } => BranchKind::Vector(*kind),
             Column::StdString(_) => BranchKind::StdString,
             Column::TString(_) => BranchKind::TString,
@@ -343,10 +517,15 @@ impl Column {
         match self {
             Column::FixedArray { kind, len, values } => {
                 if *len == 0 || *len > i32::MAX as usize {
-                    return Err(WriteError::Invalid(format!("{what}: column {name:?} fixed array length {len} must be in 1..={}", i32::MAX)));
+                    return Err(WriteError::Invalid(format!(
+                        "{what}: column {name:?} fixed array length {len} must be in 1..={}",
+                        i32::MAX
+                    )));
                 }
                 let Some(stride) = len.checked_mul(kind.size()) else {
-                    return Err(WriteError::Invalid(format!("{what}: column {name:?} fixed array stride overflows")));
+                    return Err(WriteError::Invalid(format!(
+                        "{what}: column {name:?} fixed array stride overflows"
+                    )));
                 };
                 if stride > MAX_OBJECT_SIZE {
                     return Err(WriteError::Invalid(format!("{what}: column {name:?} fixed entry size {stride} exceeds {MAX_OBJECT_SIZE}")));
@@ -359,14 +538,28 @@ impl Column {
                     )));
                 }
             }
-            Column::Counted { kind, counts, values, .. } | Column::Vector { kind, counts, values } => {
+            Column::Counted {
+                kind,
+                counts,
+                values,
+                ..
+            }
+            | Column::Vector {
+                kind,
+                counts,
+                values,
+            } => {
                 let total_elems = counts
                     .iter()
                     .try_fold(0usize, |acc, &c| acc.checked_add(c))
-                    .ok_or_else(|| WriteError::Invalid(format!("{what}: column {name:?} element count overflows")))?;
-                let expected = total_elems
-                    .checked_mul(kind.size())
-                    .ok_or_else(|| WriteError::Invalid(format!("{what}: column {name:?} byte length overflows")))?;
+                    .ok_or_else(|| {
+                        WriteError::Invalid(format!(
+                            "{what}: column {name:?} element count overflows"
+                        ))
+                    })?;
+                let expected = total_elems.checked_mul(kind.size()).ok_or_else(|| {
+                    WriteError::Invalid(format!("{what}: column {name:?} byte length overflows"))
+                })?;
                 if values.len() != expected {
                     return Err(WriteError::Invalid(format!(
                         "{what}: column {name:?} has {} value bytes, expected {expected} for {total_elems} {} values",
@@ -390,7 +583,11 @@ impl Column {
 
     /// Append fixed-size entries `start..end` in big-endian basket order into `out`.
     pub(crate) fn append_fixed_range(&self, start: usize, end: usize, out: &mut Vec<u8>) {
-        fn push_be<T: Copy, const N: usize>(slice: &[T], out: &mut Vec<u8>, f: impl Fn(T) -> [u8; N]) {
+        fn push_be<T: Copy, const N: usize>(
+            slice: &[T],
+            out: &mut Vec<u8>,
+            f: impl Fn(T) -> [u8; N],
+        ) {
             out.reserve(slice.len() * N);
             for &x in slice {
                 out.extend_from_slice(&f(x));
@@ -521,7 +718,11 @@ pub(crate) struct ValidatedSpecs {
 }
 
 /// Validate a tree's name, title, and branch specs, resolving counted-array counter indices.
-pub(crate) fn validate_branch_specs(tree_name: &str, tree_title: &str, specs: &[BranchSpec]) -> Result<ValidatedSpecs, WriteError> {
+pub(crate) fn validate_branch_specs(
+    tree_name: &str,
+    tree_title: &str,
+    specs: &[BranchSpec],
+) -> Result<ValidatedSpecs, WriteError> {
     let what = format!("tree {tree_name:?}");
     check_name(tree_name, "tree")?;
     check_key("TTree", tree_name, tree_title)?;
@@ -534,21 +735,37 @@ pub(crate) fn validate_branch_specs(tree_name: &str, tree_title: &str, specs: &[
     for (i, spec) in specs.iter().enumerate() {
         check_name(&spec.name, &format!("{what}: branch"))?;
         if seen.contains_key(spec.name.as_str()) {
-            return Err(WriteError::Invalid(format!("{what}: two columns are named {:?}", spec.name)));
+            return Err(WriteError::Invalid(format!(
+                "{what}: two columns are named {:?}",
+                spec.name
+            )));
         }
         if basket_key_len(&spec.name, tree_name) > i16::MAX as usize {
-            return Err(WriteError::Invalid(format!("{what}: the branch and tree names of column {:?} are too long for a basket key", spec.name)));
+            return Err(WriteError::Invalid(format!(
+                "{what}: the branch and tree names of column {:?} are too long for a basket key",
+                spec.name
+            )));
         }
         match &spec.kind {
             BranchKind::FixedArray { kind, len } => {
                 if *len == 0 || *len > i32::MAX as usize {
-                    return Err(WriteError::Invalid(format!("{what}: branch {:?} fixed array length {len} must be in 1..={}", spec.name, i32::MAX)));
+                    return Err(WriteError::Invalid(format!(
+                        "{what}: branch {:?} fixed array length {len} must be in 1..={}",
+                        spec.name,
+                        i32::MAX
+                    )));
                 }
-                let stride = len
-                    .checked_mul(kind.size())
-                    .ok_or_else(|| WriteError::Invalid(format!("{what}: branch {:?} fixed array stride overflows", spec.name)))?;
+                let stride = len.checked_mul(kind.size()).ok_or_else(|| {
+                    WriteError::Invalid(format!(
+                        "{what}: branch {:?} fixed array stride overflows",
+                        spec.name
+                    ))
+                })?;
                 if stride > MAX_OBJECT_SIZE {
-                    return Err(WriteError::Invalid(format!("{what}: branch {:?} fixed entry size {stride} exceeds {MAX_OBJECT_SIZE}", spec.name)));
+                    return Err(WriteError::Invalid(format!(
+                        "{what}: branch {:?} fixed entry size {stride} exceeds {MAX_OBJECT_SIZE}",
+                        spec.name
+                    )));
                 }
             }
             BranchKind::CountedArray { counter, .. } => {
@@ -571,14 +788,21 @@ pub(crate) fn validate_branch_specs(tree_name: &str, tree_title: &str, specs: &[
         }
         seen.insert(spec.name.as_str(), i);
     }
-    Ok(ValidatedSpecs { counter_idx, is_counter })
+    Ok(ValidatedSpecs {
+        counter_idx,
+        is_counter,
+    })
 }
 
 impl Tree {
     /// A tree titled with its name, as Combine's trees are.
     pub fn new(name: impl Into<String>, columns: Vec<(String, Column)>) -> Self {
         let name = name.into();
-        Tree { title: name.clone(), name, columns }
+        Tree {
+            title: name.clone(),
+            name,
+            columns,
+        }
     }
 
     /// The number of entries: the length of the first column (0 without columns).
@@ -593,7 +817,10 @@ impl Tree {
 
     /// Build [`BranchSpec`]s for this tree's columns.
     pub(crate) fn branch_specs(&self) -> Vec<BranchSpec> {
-        self.columns.iter().map(|(name, col)| BranchSpec::new(name.clone(), col.branch_kind())).collect()
+        self.columns
+            .iter()
+            .map(|(name, col)| BranchSpec::new(name.clone(), col.branch_kind()))
+            .collect()
     }
 
     /// Validate for [`super::Directory::add_tree`]: preserves v0.4.1's single-basket byte cap on flat scalar trees.
@@ -603,7 +830,9 @@ impl Tree {
 
     /// Validate for streaming multi-basket writers ([`super::FileWriter::add_tree`], [`super::FileUpdater::add_tree`]):
     /// lifts the single-basket / 1 GiB cap on columns.
-    pub(crate) fn check_streaming(&self) -> Result<(Vec<BranchSpec>, ValidatedSpecs, Vec<i32>), WriteError> {
+    pub(crate) fn check_streaming(
+        &self,
+    ) -> Result<(Vec<BranchSpec>, ValidatedSpecs, Vec<i32>), WriteError> {
         self.check_inner(false)?;
         let specs = self.branch_specs();
         let validated = validate_branch_specs(&self.name, &self.title, &specs)?;
@@ -621,17 +850,26 @@ impl Tree {
         }
         let n = self.entries();
         if enforce_single_basket_scalar_limit && n > i32::MAX as usize {
-            return Err(WriteError::Invalid(format!("{what}: {n} entries; a basket holds at most {}", i32::MAX)));
+            return Err(WriteError::Invalid(format!(
+                "{what}: {n} entries; a basket holds at most {}",
+                i32::MAX
+            )));
         }
         let mut seen = HashSet::new();
         for (name, col) in &self.columns {
             check_name(name, &format!("{what}: branch"))?;
             if !seen.insert(name.as_str()) {
-                return Err(WriteError::Invalid(format!("{what}: two columns are named {name:?}")));
+                return Err(WriteError::Invalid(format!(
+                    "{what}: two columns are named {name:?}"
+                )));
             }
             col.check(&what, name)?;
             if col.len() != n {
-                return Err(WriteError::Invalid(format!("{what}: column {name:?} has {} values, column {:?} has {n}", col.len(), self.columns[0].0)));
+                return Err(WriteError::Invalid(format!(
+                    "{what}: column {name:?} has {} values, column {:?} has {n}",
+                    col.len(),
+                    self.columns[0].0
+                )));
             }
             if enforce_single_basket_scalar_limit {
                 if let Some(bytes) = col.scalar_byte_len() {
@@ -754,13 +992,26 @@ pub(crate) fn encode_tree_record(
     auto_flush: i64,
 ) -> Vec<u8> {
     let entries_i64 = entries as i64;
-    let tot: i64 = branches.iter().flat_map(|br| br.baskets.iter()).map(|b| b.tot_bytes as i64).sum();
-    let zip: i64 = branches.iter().flat_map(|br| br.baskets.iter()).map(|b| b.nbytes as i64).sum();
+    let tot: i64 = branches
+        .iter()
+        .flat_map(|br| br.baskets.iter())
+        .map(|b| b.tot_bytes as i64)
+        .sum();
+    let zip: i64 = branches
+        .iter()
+        .flat_map(|br| br.baskets.iter())
+        .map(|b| b.nbytes as i64)
+        .sum();
     let mut b = Buf::default();
     let mut class_at: Vec<(&'static str, usize)> = Vec::new();
     let mut leaf_at: Vec<usize> = Vec::with_capacity(branches.len());
     let tag = |pos: usize| (pos + keylen + 2) as u32;
-    let class_tag = |b: &mut Buf, class_at: &mut Vec<(&'static str, usize)>, class: &'static str| match class_at.iter().find(|c| c.0 == class) {
+    let class_tag = |b: &mut Buf,
+                     class_at: &mut Vec<(&'static str, usize)>,
+                     class: &'static str| match class_at
+        .iter()
+        .find(|c| c.0 == class)
+    {
         Some(c) => {
             b.u32(CLASS_MASK | tag(c.1));
         }
@@ -786,7 +1037,11 @@ pub(crate) fn encode_tree_record(
         // fTimerInterval, fScanField, fUpdate, fDefaultEntryOffsetLen, fNClusterRange
         b.i32(0).i32(25).i32(0).i32(ENTRY_OFFSET_LEN).i32(0);
         // fMaxEntries, fMaxEntryLoop, fMaxVirtualSize, fAutoSave, fAutoFlush, fEstimate
-        let recorded_auto_flush = if auto_flush > 0 { auto_flush } else { -30_000_000 };
+        let recorded_auto_flush = if auto_flush > 0 {
+            auto_flush
+        } else {
+            -30_000_000
+        };
         b.i64(1_000_000_000_000)
             .i64(1_000_000_000_000)
             .i64(0)
@@ -797,7 +1052,10 @@ pub(crate) fn encode_tree_record(
         io_features(b);
         // fBranches
         b.versioned(3, |b| {
-            b.tobject(1 << 14).string("").i32(branches.len() as i32).i32(0);
+            b.tobject(1 << 14)
+                .string("")
+                .i32(branches.len() as i32)
+                .i32(0);
             for br in branches {
                 let obj_at = b.len();
                 b.u32(0);
@@ -805,13 +1063,36 @@ pub(crate) fn encode_tree_record(
                     class_tag(b, &mut class_at, "TBranchElement");
                     let (elem_class, checksum, class_ver, elem_type) = element_branch_meta(br.kind);
                     b.versioned(10, |b| {
-                        write_tbranch_v13(b, &mut class_at, &mut leaf_at, tag, br, entries_i64, compress);
+                        write_tbranch_v13(
+                            b,
+                            &mut class_at,
+                            &mut leaf_at,
+                            tag,
+                            br,
+                            entries_i64,
+                            compress,
+                        );
                         b.string(elem_class).string("").string("");
-                        b.u32(checksum).i16(class_ver).i32(-1).i32(elem_type).i32(-1).i32(0).u32(0).u32(0);
+                        b.u32(checksum)
+                            .i16(class_ver)
+                            .i32(-1)
+                            .i32(elem_type)
+                            .i32(-1)
+                            .i32(0)
+                            .u32(0)
+                            .u32(0);
                     });
                 } else {
                     class_tag(b, &mut class_at, "TBranch");
-                    write_tbranch_v13(b, &mut class_at, &mut leaf_at, tag, br, entries_i64, compress);
+                    write_tbranch_v13(
+                        b,
+                        &mut class_at,
+                        &mut leaf_at,
+                        tag,
+                        br,
+                        entries_i64,
+                        compress,
+                    );
                 }
                 b.close_count(obj_at);
             }
@@ -840,7 +1121,12 @@ fn write_tbranch_v13(
     entries: i64,
     compress: i32,
 ) {
-    let class_tag = |b: &mut Buf, class_at: &mut Vec<(&'static str, usize)>, class: &'static str| match class_at.iter().find(|c| c.0 == class) {
+    let class_tag = |b: &mut Buf,
+                     class_at: &mut Vec<(&'static str, usize)>,
+                     class: &'static str| match class_at
+        .iter()
+        .find(|c| c.0 == class)
+    {
         Some(c) => {
             b.u32(CLASS_MASK | tag(c.1));
         }
@@ -853,15 +1139,28 @@ fn write_tbranch_v13(
     let branch_title = match br.kind {
         BranchKind::Scalar(k) => format!("{bname}/{}", kind_leaf(*k).1),
         BranchKind::FixedArray { kind, len } => format!("{bname}[{len}]/{}", kind_leaf(*kind).1),
-        BranchKind::CountedArray { kind, counter } => format!("{bname}[{counter}]/{}", kind_leaf(*kind).1),
-        BranchKind::Vector(_) | BranchKind::StdString | BranchKind::TString | BranchKind::VectorString => bname.to_string(),
+        BranchKind::CountedArray { kind, counter } => {
+            format!("{bname}[{counter}]/{}", kind_leaf(*kind).1)
+        }
+        BranchKind::Vector(_)
+        | BranchKind::StdString
+        | BranchKind::TString
+        | BranchKind::VectorString => bname.to_string(),
     };
-    let entry_offset_len = if br.kind.is_variable() { ENTRY_OFFSET_LEN } else { 0 };
+    let entry_offset_len = if br.kind.is_variable() {
+        ENTRY_OFFSET_LEN
+    } else {
+        0
+    };
     let written = br.baskets.len();
     let max_baskets = BASKET_ARRAY.max(written + 1);
     let tot_bytes: i64 = br.baskets.iter().map(|bk| bk.tot_bytes as i64).sum();
     let zip_bytes: i64 = br.baskets.iter().map(|bk| bk.nbytes as i64).sum();
-    let bsize = if br.basket_size == 0 { DEFAULT_BASKET_SIZE } else { br.basket_size };
+    let bsize = if br.basket_size == 0 {
+        DEFAULT_BASKET_SIZE
+    } else {
+        br.basket_size
+    };
     let bsize_i32 = bsize.min(i32::MAX as usize) as i32;
 
     b.versioned(13, |b| {
@@ -870,10 +1169,20 @@ fn write_tbranch_v13(
             b.i16(0).i16(1001); // TAttFill
         });
         // fCompress, fBasketSize, fEntryOffsetLen, fWriteBasket, fEntryNumber
-        b.i32(compress).i32(bsize_i32).i32(entry_offset_len).i32(written as i32).i64(entries);
+        b.i32(compress)
+            .i32(bsize_i32)
+            .i32(entry_offset_len)
+            .i32(written as i32)
+            .i64(entries);
         io_features(b);
         // fOffset, fMaxBaskets, fSplitLevel, fEntries, fFirstEntry, fTotBytes, fZipBytes
-        b.i32(0).i32(max_baskets as i32).i32(0).i64(entries).i64(0).i64(tot_bytes).i64(zip_bytes);
+        b.i32(0)
+            .i32(max_baskets as i32)
+            .i32(0)
+            .i64(entries)
+            .i64(0)
+            .i64(tot_bytes)
+            .i64(zip_bytes);
         object_array(b, 0, |_| {}); // fBranches
         object_array(b, 1, |b| {
             // fLeaves: one leaf
@@ -894,8 +1203,12 @@ fn write_tbranch_v13(
             } else {
                 let (kind, leaf_title, leaf_len) = match br.kind {
                     BranchKind::Scalar(k) => (*k, bname.to_string(), 1i32),
-                    BranchKind::FixedArray { kind, len } => (*kind, format!("{bname}[{len}]"), *len as i32),
-                    BranchKind::CountedArray { kind, counter } => (*kind, format!("{bname}[{counter}]"), 1i32),
+                    BranchKind::FixedArray { kind, len } => {
+                        (*kind, format!("{bname}[{len}]"), *len as i32)
+                    }
+                    BranchKind::CountedArray { kind, counter } => {
+                        (*kind, format!("{bname}[{counter}]"), 1i32)
+                    }
                     _ => unreachable!(),
                 };
                 let (leaf_class, _, size, unsigned) = kind_leaf(kind);
@@ -905,7 +1218,12 @@ fn write_tbranch_v13(
                     b.versioned(2, |b| {
                         b.tnamed(bname, &leaf_title, 0);
                         // fLen, fLenType, fOffset, fIsRange, fIsUnsigned, fLeafCount
-                        b.i32(leaf_len).i32(size as i32).i32(0).u8(br.is_counter as u8).u8(unsigned as u8).u32(leaf_count_ref);
+                        b.i32(leaf_len)
+                            .i32(size as i32)
+                            .i32(0)
+                            .u8(br.is_counter as u8)
+                            .u8(unsigned as u8)
+                            .u32(leaf_count_ref);
                     });
                     // fMinimum, fMaximum
                     if br.is_counter {
@@ -939,7 +1257,11 @@ fn write_tbranch_v13(
             }
             b.close_count(at);
         });
-        let basket_slots = if written == 0 { 0 } else { (written + 1) as i32 };
+        let basket_slots = if written == 0 {
+            0
+        } else {
+            (written + 1) as i32
+        };
         object_array(b, basket_slots, |b| {
             for _ in 0..basket_slots {
                 b.u32(0);
@@ -996,7 +1318,11 @@ fn object_array(b: &mut Buf, n: i32, body: impl FnOnce(&mut Buf)) {
 /// key fields, `TBasket`, the branch and tree names, and the 19-byte basket header (version, `fBufferSize`,
 /// `fNevBufSize`, `fNevBuf`, `fLast`, a flag).
 pub(crate) fn basket_key_len_for(is_large: bool, branch: &str, tree: &str) -> usize {
-    (if is_large { 34 } else { 26 }) + string_len("TBasket") + string_len(branch) + string_len(tree) + 19
+    (if is_large { 34 } else { 26 })
+        + string_len("TBasket")
+        + string_len(branch)
+        + string_len(tree)
+        + 19
 }
 
 /// The length of a 64-bit (v1004) basket's key.
@@ -1020,7 +1346,21 @@ pub(crate) fn basket_header(
     nev_buf: usize,
     last: usize,
 ) -> Vec<u8> {
-    basket_header_with_cycle(nbytes, objlen, dt, keylen, 0, seek, pdir, branch, tree, buffer_size, nev_buf_size, nev_buf, last)
+    basket_header_with_cycle(
+        nbytes,
+        objlen,
+        dt,
+        keylen,
+        0,
+        seek,
+        pdir,
+        branch,
+        tree,
+        buffer_size,
+        nev_buf_size,
+        nev_buf,
+        last,
+    )
 }
 
 /// Build a `TBasket` key + basket header (always v1004, 64-bit seeks) with an explicit cycle number.
@@ -1050,7 +1390,11 @@ pub(crate) fn basket_header_with_cycle(
         .i64(seek as i64)
         .i64(pdir as i64);
     key.string("TBasket").string(branch).string(tree);
-    let bsize = if buffer_size == 0 { DEFAULT_BASKET_SIZE } else { buffer_size };
+    let bsize = if buffer_size == 0 {
+        DEFAULT_BASKET_SIZE
+    } else {
+        buffer_size
+    };
     key.i16(3)
         .i32(bsize.min(i32::MAX as usize) as i32)
         .i32(nev_buf_size)
@@ -1079,14 +1423,18 @@ pub(crate) fn basket_header_with_ver(
     nev_buf: usize,
     last: usize,
 ) -> Result<Vec<u8>, WriteError> {
-    let nbytes_i32 = i32::try_from(nbytes)
-        .map_err(|_| WriteError::Invalid(format!("TBasket nbytes ({nbytes}) exceeds {}", i32::MAX)))?;
-    let objlen_i32 = i32::try_from(objlen)
-        .map_err(|_| WriteError::Invalid(format!("TBasket objlen ({objlen}) exceeds {}", i32::MAX)))?;
-    let kl_i16 = i16::try_from(keylen)
-        .map_err(|_| WriteError::Invalid(format!("TBasket keylen ({keylen}) exceeds {}", i16::MAX)))?;
-    let nev_buf_i32 = i32::try_from(nev_buf)
-        .map_err(|_| WriteError::Invalid(format!("TBasket nev_buf ({nev_buf}) exceeds {}", i32::MAX)))?;
+    let nbytes_i32 = i32::try_from(nbytes).map_err(|_| {
+        WriteError::Invalid(format!("TBasket nbytes ({nbytes}) exceeds {}", i32::MAX))
+    })?;
+    let objlen_i32 = i32::try_from(objlen).map_err(|_| {
+        WriteError::Invalid(format!("TBasket objlen ({objlen}) exceeds {}", i32::MAX))
+    })?;
+    let kl_i16 = i16::try_from(keylen).map_err(|_| {
+        WriteError::Invalid(format!("TBasket keylen ({keylen}) exceeds {}", i16::MAX))
+    })?;
+    let nev_buf_i32 = i32::try_from(nev_buf).map_err(|_| {
+        WriteError::Invalid(format!("TBasket nev_buf ({nev_buf}) exceeds {}", i32::MAX))
+    })?;
     let last_i32 = i32::try_from(last)
         .map_err(|_| WriteError::Invalid(format!("TBasket fLast ({last}) exceeds {}", i32::MAX)))?;
     let mut key = Buf::default();
@@ -1097,16 +1445,32 @@ pub(crate) fn basket_header_with_ver(
         .i16(kl_i16)
         .i16(cycle);
     if is_large {
-        let seek_i64 = i64::try_from(seek).map_err(|_| WriteError::TooLarge { bytes: seek, limit: i64::MAX as u64 })?;
-        let pdir_i64 = i64::try_from(pdir).map_err(|_| WriteError::TooLarge { bytes: pdir, limit: i64::MAX as u64 })?;
+        let seek_i64 = i64::try_from(seek).map_err(|_| WriteError::TooLarge {
+            bytes: seek,
+            limit: i64::MAX as u64,
+        })?;
+        let pdir_i64 = i64::try_from(pdir).map_err(|_| WriteError::TooLarge {
+            bytes: pdir,
+            limit: i64::MAX as u64,
+        })?;
         key.i64(seek_i64).i64(pdir_i64);
     } else {
-        let seek_i32 = i32::try_from(seek).map_err(|_| WriteError::TooLarge { bytes: seek, limit: i32::MAX as u64 })?;
-        let pdir_i32 = i32::try_from(pdir).map_err(|_| WriteError::TooLarge { bytes: pdir, limit: i32::MAX as u64 })?;
+        let seek_i32 = i32::try_from(seek).map_err(|_| WriteError::TooLarge {
+            bytes: seek,
+            limit: i32::MAX as u64,
+        })?;
+        let pdir_i32 = i32::try_from(pdir).map_err(|_| WriteError::TooLarge {
+            bytes: pdir,
+            limit: i32::MAX as u64,
+        })?;
         key.i32(seek_i32).i32(pdir_i32);
     }
     key.string("TBasket").string(branch).string(tree);
-    let bsize = if buffer_size == 0 { DEFAULT_BASKET_SIZE } else { buffer_size };
+    let bsize = if buffer_size == 0 {
+        DEFAULT_BASKET_SIZE
+    } else {
+        buffer_size
+    };
     key.i16(3)
         .i32(bsize.min(i32::MAX as usize) as i32)
         .i32(nev_buf_size)

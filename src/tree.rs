@@ -11,9 +11,9 @@ use std::ops::Range;
 use std::sync::{Arc, Mutex};
 
 use crate::cursor::{Cursor, BYTE_COUNT_MASK, CLASS_MASK, MAP_OFFSET, NEW_CLASS_TAG};
+use crate::decompress::decompress;
 use crate::error::{Error, Result};
 use crate::file::{parse_key, Key, RootFile};
-use crate::decompress::decompress;
 use crate::source::ByteSource;
 
 /// A branch stored in a `TTree` whose class is not `TBranch` or `TBranchElement`
@@ -120,36 +120,34 @@ impl Tree {
     /// is decided from branch names and basic numeric leaf types.
     #[cfg(test)]
     pub(crate) fn with_branches(name: &str, names: &[&str]) -> Tree {
-        let branch = |name: &str| {
-            Branch {
-                name: name.into(),
-                title: String::new(),
-                kind: "TBranch".into(),
-                version: 13,
-                class_name: String::new(),
-                compress: 0,
-                basket_size: 0,
-                entry_offset_len: 0,
-                write_basket: 0,
-                entry_number: 0,
-                split_level: 0,
-                entries: 0,
-                first_entry: 0,
-                tot_bytes: 0,
-                zip_bytes: 0,
-                basket_bytes: Vec::new(),
-                basket_entry: Vec::new(),
-                basket_seek: Vec::new(),
-                embedded_baskets: Vec::new(),
-                kept_unread: None,
-                branches: Vec::new(),
-                leaves: Vec::new(),
-                element_type: 0,
-                streamer_type: -1,
-                checksum: 0,
-                class_version: 0,
-                element_id: -1,
-            }
+        let branch = |name: &str| Branch {
+            name: name.into(),
+            title: String::new(),
+            kind: "TBranch".into(),
+            version: 13,
+            class_name: String::new(),
+            compress: 0,
+            basket_size: 0,
+            entry_offset_len: 0,
+            write_basket: 0,
+            entry_number: 0,
+            split_level: 0,
+            entries: 0,
+            first_entry: 0,
+            tot_bytes: 0,
+            zip_bytes: 0,
+            basket_bytes: Vec::new(),
+            basket_entry: Vec::new(),
+            basket_seek: Vec::new(),
+            embedded_baskets: Vec::new(),
+            kept_unread: None,
+            branches: Vec::new(),
+            leaves: Vec::new(),
+            element_type: 0,
+            streamer_type: -1,
+            checksum: 0,
+            class_version: 0,
+            element_id: -1,
         };
         Tree {
             name: name.into(),
@@ -191,7 +189,12 @@ impl Tree {
             }
             None
         }
-        let named = |name: &str| self.branches.iter().find(|b| b.name == name).or_else(|| find(&self.branches, name));
+        let named = |name: &str| {
+            self.branches
+                .iter()
+                .find(|b| b.name == name)
+                .or_else(|| find(&self.branches, name))
+        };
         if let Some(found) = named(path) {
             return Some(found);
         }
@@ -227,7 +230,10 @@ impl Tree {
     /// Performs zero upfront allocation regardless of `self.entries` or `cluster_size`, and guards
     /// against negative, zero, non-monotonic, or overflowing cluster metadata.
     pub fn cluster_ranges(&self, min_entries: i64) -> impl Iterator<Item = Range<i64>> + '_ {
-        ClusterCursor { tree: self, state: ClusterState::new(0, self.entries.max(0), min_entries) }
+        ClusterCursor {
+            tree: self,
+            state: ClusterState::new(0, self.entries.max(0), min_entries),
+        }
     }
 }
 
@@ -292,7 +298,9 @@ impl ClusterState {
             }
 
             if self.range_idx < n_ranges {
-                let end = tree.cluster_range_end[self.range_idx].saturating_add(1).min(self.total);
+                let end = tree.cluster_range_end[self.range_idx]
+                    .saturating_add(1)
+                    .min(self.total);
                 let size = tree.cluster_size[self.range_idx];
                 let next = if size > 0 {
                     advance_uniform(self.stretch_start, self.cursor, end, size, target)
@@ -309,7 +317,13 @@ impl ClusterState {
             }
 
             if tree.auto_flush > 0 {
-                let next = advance_uniform(self.stretch_start, self.cursor, self.total, tree.auto_flush, target);
+                let next = advance_uniform(
+                    self.stretch_start,
+                    self.cursor,
+                    self.total,
+                    tree.auto_flush,
+                    target,
+                );
                 debug_assert!(next > self.cursor && next <= self.total);
                 self.cursor = next;
                 continue;
@@ -329,7 +343,10 @@ impl ClusterState {
             self.fallback_walk_index = pick_fallback_branch_index(tree);
             self.fallback_resolved = true;
         }
-        if let Some(branch) = self.fallback_walk_index.and_then(|idx| branch_at_walk_index(tree, idx)) {
+        if let Some(branch) = self
+            .fallback_walk_index
+            .and_then(|idx| branch_at_walk_index(tree, idx))
+        {
             let wb = branch.write_basket.max(0) as usize;
             let n_entries = wb.saturating_add(1).min(branch.basket_entry.len());
             let mut last_valid: Option<i64> = None;
@@ -353,10 +370,14 @@ impl ClusterState {
                 if emb.nev_buf <= 0 {
                     continue;
                 }
-                let emb_end = emb.first_entry.saturating_add(i64::from(emb.nev_buf)).min(self.total);
+                let emb_end = emb
+                    .first_entry
+                    .saturating_add(i64::from(emb.nev_buf))
+                    .min(self.total);
                 if emb_end > self.cursor && emb_end <= limit {
                     if emb_end >= goal {
-                        best_embedded = Some(best_embedded.map_or(emb_end, |prev| prev.min(emb_end)));
+                        best_embedded =
+                            Some(best_embedded.map_or(emb_end, |prev| prev.min(emb_end)));
                     } else {
                         last_valid = Some(last_valid.map_or(emb_end, |prev| prev.max(emb_end)));
                     }
@@ -392,7 +413,12 @@ fn advance_uniform(stretch_start: i64, cursor: i64, limit: i64, step: i64, targe
 
 /// Find the DFS walk index of the branch with the richest basket-boundary table, allocating nothing.
 fn pick_fallback_branch_index(tree: &Tree) -> Option<usize> {
-    fn visit(branches: &[Branch], depth: usize, counter: &mut usize, best: &mut Option<(usize, usize)>) {
+    fn visit(
+        branches: &[Branch],
+        depth: usize,
+        counter: &mut usize,
+        best: &mut Option<(usize, usize)>,
+    ) {
         if depth > MAX_TREE_DEPTH {
             return;
         }
@@ -416,7 +442,12 @@ fn pick_fallback_branch_index(tree: &Tree) -> Option<usize> {
 
 /// Retrieve the branch at DFS walk index `target`, allocating nothing.
 fn branch_at_walk_index(tree: &Tree, target: usize) -> Option<&Branch> {
-    fn visit<'a>(branches: &'a [Branch], depth: usize, counter: &mut usize, target: usize) -> Option<&'a Branch> {
+    fn visit<'a>(
+        branches: &'a [Branch],
+        depth: usize,
+        counter: &mut usize,
+        target: usize,
+    ) -> Option<&'a Branch> {
         if depth > MAX_TREE_DEPTH {
             return None;
         }
@@ -460,12 +491,18 @@ impl Branch {
 
     /// Where basket `index` starts in the file (0 when it has no on-disk location): the basket cache's key.
     pub fn basket_position(&self, index: usize) -> u64 {
-        self.basket_seek.get(index).map_or(0, |s| (*s).max(0) as u64)
+        self.basket_seek
+            .get(index)
+            .map_or(0, |s| (*s).max(0) as u64)
     }
 
     /// Number of baskets actually written to the file.
     pub fn basket_count(&self) -> usize {
-        self.basket_seek.iter().take(self.write_basket.max(0) as usize).filter(|s| **s != 0).count()
+        self.basket_seek
+            .iter()
+            .take(self.write_basket.max(0) as usize)
+            .filter(|s| **s != 0)
+            .count()
     }
 
     /// Index of the basket holding `entry`.
@@ -477,20 +514,32 @@ impl Branch {
             let i = entries[..n]
                 .partition_point(|first| *first <= entry)
                 .checked_sub(1)
-                .ok_or_else(|| Error::format(0, format!("branch {} has unsorted fBasketEntry", self.name)))?;
+                .ok_or_else(|| {
+                    Error::format(0, format!("branch {} has unsorted fBasketEntry", self.name))
+                })?;
             if self.basket_seek.get(i).is_none_or(|seek| *seek <= 0) {
-                return Err(Error::Unsupported(format!("basket {i} of branch {} has no place in the file", self.name)));
+                return Err(Error::Unsupported(format!(
+                    "basket {i} of branch {} has no place in the file",
+                    self.name
+                )));
             }
             return Ok(i);
         }
-        let embedded = self
-            .embedded_baskets
-            .iter()
-            .find(|b| b.nev_buf > 0 && b.first_entry <= entry && entry < b.first_entry.saturating_add(i64::from(b.nev_buf)));
+        let embedded = self.embedded_baskets.iter().find(|b| {
+            b.nev_buf > 0
+                && b.first_entry <= entry
+                && entry < b.first_entry.saturating_add(i64::from(b.nev_buf))
+        });
         match (embedded, &self.kept_unread) {
             (Some(basket), _) => Ok(basket.index),
-            (None, Some(why)) => Err(Error::Unsupported(format!("entry {entry} of branch {}: {why}", self.name))),
-            (None, None) => Err(Error::NoBasket { branch: self.name.clone(), entry }),
+            (None, Some(why)) => Err(Error::Unsupported(format!(
+                "entry {entry} of branch {}: {why}",
+                self.name
+            ))),
+            (None, None) => Err(Error::NoBasket {
+                branch: self.name.clone(),
+                entry,
+            }),
         }
     }
 
@@ -532,15 +581,28 @@ impl Basket {
         let local = entry
             .checked_sub(self.first_entry)
             .filter(|&local| local >= 0 && local < self.nev_buf as i64)
-            .ok_or_else(|| Error::NoBasket { branch: branch.name.clone(), entry })?;
-        let local = usize::try_from(local).map_err(|_| Error::NoBasket { branch: branch.name.clone(), entry })?;
+            .ok_or_else(|| Error::NoBasket {
+                branch: branch.name.clone(),
+                entry,
+            })?;
+        let local = usize::try_from(local).map_err(|_| Error::NoBasket {
+            branch: branch.name.clone(),
+            entry,
+        })?;
         let key_len = self.key.key_len as usize;
         let border = usize::try_from(self.last)
             .ok()
             .and_then(|last| last.checked_sub(key_len))
             .ok_or_else(|| Error::format(self.key.seek_key, "basket fLast precedes its key"))?;
         if border > self.data.len() {
-            return Err(Error::format(self.key.seek_key, format!("basket fLast {} beyond {} data bytes", self.last, self.data.len())));
+            return Err(Error::format(
+                self.key.seek_key,
+                format!(
+                    "basket fLast {} beyond {} data bytes",
+                    self.last,
+                    self.data.len()
+                ),
+            ));
         }
         if branch.entry_offset_len > 0 {
             let mut c = Cursor::new(&self.data, key_len as u64);
@@ -549,25 +611,41 @@ impl Basket {
             // final entry ends at fLast.
             let n = c.i32()?;
             if n < 0 || (n as usize) < self.nev_buf as usize {
-                return Err(c.error(format!("entry offset table has {n} entries, basket holds {}", self.nev_buf)));
+                return Err(c.error(format!(
+                    "entry offset table has {n} entries, basket holds {}",
+                    self.nev_buf
+                )));
             }
-            let skip = local.checked_mul(4).ok_or_else(|| c.error("entry offset index overflow"))?;
+            let skip = local
+                .checked_mul(4)
+                .ok_or_else(|| c.error("entry offset index overflow"))?;
             c.skip(skip)?;
             let start = c.i32()? as i64 - key_len as i64;
-            let end = if local + 1 < self.nev_buf as usize { c.i32()? as i64 - key_len as i64 } else { border as i64 };
+            let end = if local + 1 < self.nev_buf as usize {
+                c.i32()? as i64 - key_len as i64
+            } else {
+                border as i64
+            };
             if start < 0 || start > end || end > border as i64 {
-                return Err(c.error(format!("entry offsets {start}..{end} outside basket data {border}")));
+                return Err(c.error(format!(
+                    "entry offsets {start}..{end} outside basket data {border}"
+                )));
             }
             let (start, end) = (start as usize, end as usize);
             if start > end || end > border {
-                return Err(c.error(format!("entry offsets {start}..{end} outside basket data {border}")));
+                return Err(c.error(format!(
+                    "entry offsets {start}..{end} outside basket data {border}"
+                )));
             }
             Ok((start, end))
         } else {
             let n = self.nev_buf.max(1) as usize;
             let size = border / n;
             if size * n != border {
-                return Err(Error::format(self.key.seek_key, format!("fixed-size basket of {border} bytes is not divisible by {n} entries")));
+                return Err(Error::format(
+                    self.key.seek_key,
+                    format!("fixed-size basket of {border} bytes is not divisible by {n} entries"),
+                ));
             }
             Ok((local * size, (local + 1) * size))
         }
@@ -576,23 +654,50 @@ impl Basket {
 
 /// Parse and decompress a basket from its on-disk bytes (`basket_bytes[index]` from `basket_seek[index]`).
 pub(crate) fn parse_basket_raw(branch: &Branch, index: usize, raw: &[u8]) -> Result<Basket> {
-    let seek = *branch.basket_seek.get(index).ok_or_else(|| Error::NoBasket { branch: branch.name.clone(), entry: -1 })?;
-    let nbytes = *branch.basket_bytes.get(index).ok_or_else(|| Error::NoBasket { branch: branch.name.clone(), entry: -1 })?;
-    let first_entry = *branch.basket_entry.get(index).ok_or_else(|| Error::NoBasket { branch: branch.name.clone(), entry: -1 })?;
+    let seek = *branch
+        .basket_seek
+        .get(index)
+        .ok_or_else(|| Error::NoBasket {
+            branch: branch.name.clone(),
+            entry: -1,
+        })?;
+    let nbytes = *branch
+        .basket_bytes
+        .get(index)
+        .ok_or_else(|| Error::NoBasket {
+            branch: branch.name.clone(),
+            entry: -1,
+        })?;
+    let first_entry = *branch
+        .basket_entry
+        .get(index)
+        .ok_or_else(|| Error::NoBasket {
+            branch: branch.name.clone(),
+            entry: -1,
+        })?;
     let mut c = Cursor::new(raw, seek.max(0) as u64);
     let key = parse_key(&mut c)?;
     if key.seek_key != seek as u64 || key.nbytes != nbytes as u32 {
-        return Err(Error::SourceChanged(format!("basket {index} of {} at {seek}: key header does not match the branch bookkeeping", branch.name)));
+        return Err(Error::SourceChanged(format!(
+            "basket {index} of {} at {seek}: key header does not match the branch bookkeeping",
+            branch.name
+        )));
     }
     if key.name != branch.name {
-        return Err(Error::SourceChanged(format!("basket at {seek} belongs to branch {} not {}", key.name, branch.name)));
+        return Err(Error::SourceChanged(format!(
+            "basket at {seek} belongs to branch {} not {}",
+            key.name, branch.name
+        )));
     }
     let _version = c.u16()?;
     let _buffer_size = c.i32()?;
     let _nev_buf_size = c.i32()?;
     let nev_buf = c.i32()?;
     if nev_buf < 0 {
-        return Err(c.error(format!("basket {index} of {} has negative fNevBuf {nev_buf}", branch.name)));
+        return Err(c.error(format!(
+            "basket {index} of {} has negative fNevBuf {nev_buf}",
+            branch.name
+        )));
     }
     let last = c.i32()?;
     let _flag = c.u8()?;
@@ -600,9 +705,12 @@ pub(crate) fn parse_basket_raw(branch: &Branch, index: usize, raw: &[u8]) -> Res
     if c.pos() > key_len {
         return Err(c.error("basket header longer than its key length"));
     }
-    let body = raw
-        .get(key_len..)
-        .ok_or_else(|| c.error(format!("basket shorter than its key length ({key_len} > {})", raw.len())))?;
+    let body = raw.get(key_len..).ok_or_else(|| {
+        c.error(format!(
+            "basket shorter than its key length ({key_len} > {})",
+            raw.len()
+        ))
+    })?;
     let data = if key.compressed() {
         decompress(body, key.obj_len as usize).map_err(|e| match e {
             Error::Compression { algorithm, message } => {
@@ -614,10 +722,22 @@ pub(crate) fn parse_basket_raw(branch: &Branch, index: usize, raw: &[u8]) -> Res
     } else {
         let obj_len = key.obj_len as usize;
         body.get(..obj_len)
-            .ok_or_else(|| Error::format(seek.max(0) as u64, "uncompressed basket shorter than its object length"))?
+            .ok_or_else(|| {
+                Error::format(
+                    seek.max(0) as u64,
+                    "uncompressed basket shorter than its object length",
+                )
+            })?
             .to_vec()
     };
-    Ok(Basket { index, key, nev_buf, last, first_entry, data })
+    Ok(Basket {
+        index,
+        key,
+        nev_buf,
+        last,
+        first_entry,
+        data,
+    })
 }
 
 impl<S: ByteSource> RootFile<S> {
@@ -625,10 +745,25 @@ impl<S: ByteSource> RootFile<S> {
         if let Some(basket) = branch.embedded(index) {
             return Ok((**basket).clone());
         }
-        let seek = *branch.basket_seek.get(index).ok_or_else(|| Error::NoBasket { branch: branch.name.clone(), entry: -1 })?;
-        let nbytes = *branch.basket_bytes.get(index).ok_or_else(|| Error::NoBasket { branch: branch.name.clone(), entry: -1 })?;
+        let seek = *branch
+            .basket_seek
+            .get(index)
+            .ok_or_else(|| Error::NoBasket {
+                branch: branch.name.clone(),
+                entry: -1,
+            })?;
+        let nbytes = *branch
+            .basket_bytes
+            .get(index)
+            .ok_or_else(|| Error::NoBasket {
+                branch: branch.name.clone(),
+                entry: -1,
+            })?;
         if seek <= 0 || nbytes <= 0 {
-            return Err(Error::Unsupported(format!("basket {index} of {} has no on-disk location", branch.name)));
+            return Err(Error::Unsupported(format!(
+                "basket {index} of {} has no on-disk location",
+                branch.name
+            )));
         }
         let raw = self.read(seek as u64, nbytes as usize)?;
         parse_basket_raw(branch, index, &raw)
@@ -656,14 +791,23 @@ impl<S: ByteSource> RootFile<S> {
     pub fn prefetch(&self, branches: &[&Branch], entry: i64) -> Result<()> {
         let mut wanted: Vec<(&Branch, usize)> = Vec::new();
         for branch in branches {
-            let Ok(index) = branch.basket_for(entry) else { continue };
+            let Ok(index) = branch.basket_for(entry) else {
+                continue;
+            };
             let position = branch.basket_position(index);
-            if position > 0 && branch.basket_bytes.get(index).copied().unwrap_or(0) > 0 && !self.baskets.contains(position) && !wanted.iter().any(|(b, i)| b.basket_position(*i) == position) {
+            if position > 0
+                && branch.basket_bytes.get(index).copied().unwrap_or(0) > 0
+                && !self.baskets.contains(position)
+                && !wanted
+                    .iter()
+                    .any(|(b, i)| b.basket_position(*i) == position)
+            {
                 wanted.push((branch, index));
             }
         }
         for ((branch, index), basket) in wanted.iter().zip(self.read_baskets(&wanted)?) {
-            self.baskets.insert(branch.basket_position(*index), Arc::new(basket));
+            self.baskets
+                .insert(branch.basket_position(*index), Arc::new(basket));
         }
         Ok(())
     }
@@ -679,16 +823,29 @@ impl<S: ByteSource> RootFile<S> {
         let mut spans: Vec<(u64, u64)> = Vec::new();
         for &(branch, index) in wanted {
             if branch.embedded(index).is_none() {
-                let (seek, nbytes) = (*branch.basket_seek.get(index).unwrap_or(&0), *branch.basket_bytes.get(index).unwrap_or(&0));
+                let (seek, nbytes) = (
+                    *branch.basket_seek.get(index).unwrap_or(&0),
+                    *branch.basket_bytes.get(index).unwrap_or(&0),
+                );
                 if seek <= 0 || nbytes <= 0 {
-                    return Err(Error::Unsupported(format!("basket {index} of {} has no on-disk location", branch.name)));
+                    return Err(Error::Unsupported(format!(
+                        "basket {index} of {} has no on-disk location",
+                        branch.name
+                    )));
                 }
                 disk_targets.push((branch, index));
                 spans.push((seek as u64, nbytes as u64));
             }
         }
-        let raws = if spans.is_empty() { Vec::new() } else { self.read_span_slices(&spans)? };
-        let total_bytes: usize = raws.iter().map(|r| r.len()).fold(0usize, usize::saturating_add);
+        let raws = if spans.is_empty() {
+            Vec::new()
+        } else {
+            self.read_span_slices(&spans)?
+        };
+        let total_bytes: usize = raws
+            .iter()
+            .map(|r| r.len())
+            .fold(0usize, usize::saturating_add);
         let items: Vec<(&Branch, usize, crate::file::SpanBytes)> = disk_targets
             .into_iter()
             .zip(raws)
@@ -733,13 +890,18 @@ impl<S: ByteSource> RootFile<S> {
     /// needs no cache).
     pub fn retain_basket(&self, branch: &Branch, basket: Arc<Basket>) {
         if branch.embedded(basket.index).is_none() {
-            self.baskets.insert(branch.basket_position(basket.index), basket);
+            self.baskets
+                .insert(branch.basket_position(basket.index), basket);
         }
     }
 
     /// The baskets of each branch holding `entries` (sorted), each with the entries it holds;
     /// those not in the basket cache are read at once.
-    pub fn baskets_for_entries(&self, branches: &[&Branch], entries: &[i64]) -> Result<Vec<Vec<Held>>> {
+    pub fn baskets_for_entries(
+        &self,
+        branches: &[&Branch],
+        entries: &[i64],
+    ) -> Result<Vec<Vec<Held>>> {
         let mut out: Vec<Vec<(Arc<Basket>, Vec<i64>)>> = vec![Vec::new(); branches.len()];
         // (branch number, basket index, entries) of the baskets not in the cache.
         let mut missing = Vec::new();
@@ -753,13 +915,18 @@ impl<S: ByteSource> RootFile<S> {
                 }
             }
             for (index, group) in groups {
-                match branch.embedded(index).cloned().or_else(|| self.baskets.get(branch.basket_position(index))) {
+                match branch
+                    .embedded(index)
+                    .cloned()
+                    .or_else(|| self.baskets.get(branch.basket_position(index)))
+                {
                     Some(basket) => out[b].push((basket, group)),
                     None => missing.push((b, index, group)),
                 }
             }
         }
-        let wanted: Vec<(&Branch, usize)> = missing.iter().map(|(b, i, _)| (branches[*b], *i)).collect();
+        let wanted: Vec<(&Branch, usize)> =
+            missing.iter().map(|(b, i, _)| (branches[*b], *i)).collect();
         for ((b, _, group), basket) in missing.into_iter().zip(self.read_baskets(&wanted)?) {
             out[b].push((Arc::new(basket), group));
         }
@@ -819,7 +986,10 @@ impl BasketCacheInner {
 
 impl BasketCache {
     pub fn new(capacity: usize) -> Self {
-        BasketCache { capacity: capacity.max(1).into(), inner: Mutex::new(BasketCacheInner::default()) }
+        BasketCache {
+            capacity: capacity.max(1).into(),
+            inner: Mutex::new(BasketCacheInner::default()),
+        }
     }
 
     /// The basket starting at `position` in the file.
@@ -840,7 +1010,11 @@ impl BasketCache {
 
     /// Whether a basket is resident (without counting a hit or miss).
     pub fn contains(&self, position: u64) -> bool {
-        self.inner.lock().expect("basket cache lock").map.contains_key(&position)
+        self.inner
+            .lock()
+            .expect("basket cache lock")
+            .map
+            .contains_key(&position)
     }
 
     pub fn insert(&self, position: u64, basket: Arc<Basket>) {
@@ -855,7 +1029,9 @@ impl BasketCache {
         }
         inner.touch(position);
         let capacity = self.capacity.load(std::sync::atomic::Ordering::Relaxed);
-        while inner.order.len() > capacity || (inner.bytes > MAX_BASKET_CACHE_BYTES && !inner.order.is_empty()) {
+        while inner.order.len() > capacity
+            || (inner.bytes > MAX_BASKET_CACHE_BYTES && !inner.order.is_empty())
+        {
             if let Some((_, old)) = inner.order.pop_first() {
                 if let Some((b, _)) = inner.map.remove(&old) {
                     inner.bytes -= b.data.len();
@@ -865,12 +1041,14 @@ impl BasketCache {
     }
 
     pub fn set_capacity(&self, capacity: usize) {
-        self.capacity.store(capacity.max(1), std::sync::atomic::Ordering::Relaxed);
+        self.capacity
+            .store(capacity.max(1), std::sync::atomic::Ordering::Relaxed);
     }
 
     /// The bound becomes `capacity` unless it is higher already.
     pub fn raise_capacity(&self, capacity: usize) {
-        self.capacity.fetch_max(capacity, std::sync::atomic::Ordering::Relaxed);
+        self.capacity
+            .fetch_max(capacity, std::sync::atomic::Ordering::Relaxed);
     }
 
     pub fn stats(&self) -> (u64, u64, usize) {
@@ -902,7 +1080,11 @@ enum Element {
     /// A reference to an object already in the buffer, by its position tag.
     Reference(u64),
     /// A new object; `at` is its position tag (what later references to it hold).
-    Object { class: String, end: usize, at: u64 },
+    Object {
+        class: String,
+        end: usize,
+        at: u64,
+    },
 }
 
 /// Maximum nesting depth of sub-branches or counter-leaf chains in a `TTree` record.
@@ -937,11 +1119,15 @@ fn read_object_any(c: &mut Cursor, refs: &mut Refs) -> Result<Element> {
     };
     let class = if tag == NEW_CLASS_TAG {
         let name = c.cstring()?;
-        refs.classes.insert(tag_position.saturating_add(MAP_OFFSET), name.clone());
+        refs.classes
+            .insert(tag_position.saturating_add(MAP_OFFSET), name.clone());
         name
     } else {
         let key = (tag & !CLASS_MASK) as u64;
-        refs.classes.get(&key).cloned().unwrap_or_else(|| format!("<unregistered class ref {key}>"))
+        refs.classes
+            .get(&key)
+            .cloned()
+            .unwrap_or_else(|| format!("<unregistered class ref {key}>"))
     };
     let at = beginning.saturating_add(MAP_OFFSET);
     refs.classes.insert(at, class.clone());
@@ -978,13 +1164,23 @@ fn peek_unread_branch_name(c: &Cursor, end: usize) -> String {
 }
 
 /// Parse a `TObjArray` of branches; unsupported branch classes are recorded in `unread` and skipped by byte count.
-fn parse_branch_array(c: &mut Cursor, refs: &mut Refs, depth: usize, unread: &mut Vec<UnreadBranch>) -> Result<Vec<Branch>> {
+fn parse_branch_array(
+    c: &mut Cursor,
+    refs: &mut Refs,
+    depth: usize,
+    unread: &mut Vec<UnreadBranch>,
+) -> Result<Vec<Branch>> {
     if depth > MAX_TREE_DEPTH {
-        return Err(c.error(format!("branches nested deeper than {MAX_TREE_DEPTH} levels")));
+        return Err(c.error(format!(
+            "branches nested deeper than {MAX_TREE_DEPTH} levels"
+        )));
     }
     let header = c.version()?;
     if header.version != 3 {
-        return Err(Error::Unsupported(format!("TObjArray version {}", header.version)));
+        return Err(Error::Unsupported(format!(
+            "TObjArray version {}",
+            header.version
+        )));
     }
     c.tobject()?;
     let _name = c.string()?;
@@ -1000,7 +1196,11 @@ fn parse_branch_array(c: &mut Cursor, refs: &mut Refs, depth: usize, unread: &mu
                 } else {
                     let name = peek_unread_branch_name(c, end);
                     let reason = format!("branch class {class} is not supported (only TBranch and TBranchElement are read)");
-                    unread.push(UnreadBranch { name, class_name: class, reason });
+                    unread.push(UnreadBranch {
+                        name,
+                        class_name: class,
+                        reason,
+                    });
                 }
                 c.seek(end)?;
             }
@@ -1012,19 +1212,32 @@ fn parse_branch_array(c: &mut Cursor, refs: &mut Refs, depth: usize, unread: &mu
     Ok(out)
 }
 
-fn parse_branch(c: &mut Cursor, refs: &mut Refs, class: &str, end: usize, depth: usize, unread: &mut Vec<UnreadBranch>) -> Result<Branch> {
+fn parse_branch(
+    c: &mut Cursor,
+    refs: &mut Refs,
+    class: &str,
+    end: usize,
+    depth: usize,
+    unread: &mut Vec<UnreadBranch>,
+) -> Result<Branch> {
     let element = class == "TBranchElement";
     let outer = c.version()?;
     let (kind_version, branch_version) = if element {
         if !(8..=10).contains(&outer.version) {
-            return Err(Error::Unsupported(format!("TBranchElement version {}", outer.version)));
+            return Err(Error::Unsupported(format!(
+                "TBranchElement version {}",
+                outer.version
+            )));
         }
         (outer.version, c.version()?)
     } else {
         (outer.version, outer)
     };
     if !(11..=13).contains(&branch_version.version) {
-        return Err(Error::Unsupported(format!("TBranch version {}", branch_version.version)));
+        return Err(Error::Unsupported(format!(
+            "TBranch version {}",
+            branch_version.version
+        )));
     }
     let (name, title) = c.tnamed()?;
     c.skip_versioned("TAttFill")?;
@@ -1045,21 +1258,39 @@ fn parse_branch(c: &mut Cursor, refs: &mut Refs, class: &str, end: usize, depth:
     let zip_bytes = c.i64()?;
     let branches = parse_branch_array(c, refs, depth, unread)?;
     let leaves = parse_leaf_array(c, refs)?;
-    let (mut embedded, kept_unread) = parse_basket_array(c, refs, write_basket.max(0) as usize, &name)?;
+    let (mut embedded, kept_unread) =
+        parse_basket_array(c, refs, write_basket.max(0) as usize, &name)?;
     if max_baskets < 0 {
         return Err(c.error(format!("negative fMaxBaskets {max_baskets}")));
     }
     let max_baskets = max_baskets as usize;
-    let basket_bytes = if c.u8()? == 0 { Vec::new() } else { c.i32_array(max_baskets)? };
-    let basket_entry = if c.u8()? == 0 { Vec::new() } else { c.i64_array(max_baskets)? };
+    let basket_bytes = if c.u8()? == 0 {
+        Vec::new()
+    } else {
+        c.i32_array(max_baskets)?
+    };
+    let basket_entry = if c.u8()? == 0 {
+        Vec::new()
+    } else {
+        c.i64_array(max_baskets)?
+    };
     let basket_seek = match c.u8()? {
         0 => Vec::new(),
         1 | 2 => c.i64_array(max_baskets)?,
-        flag => return Err(c.error(format!("branch {name}: unexpected fBasketSeek array flag {flag}"))),
+        flag => {
+            return Err(c.error(format!(
+                "branch {name}: unexpected fBasketSeek array flag {flag}"
+            )))
+        }
     };
     // The kept baskets follow the last one in the file, and end the branch.
-    let kept: i64 = embedded.iter().fold(0i64, |acc, b| acc.saturating_add(i64::from(b.nev_buf)));
-    let mut next = basket_entry.get(write_basket.max(0) as usize).copied().unwrap_or_else(|| entries.saturating_sub(kept));
+    let kept: i64 = embedded
+        .iter()
+        .fold(0i64, |acc, b| acc.saturating_add(i64::from(b.nev_buf)));
+    let mut next = basket_entry
+        .get(write_basket.max(0) as usize)
+        .copied()
+        .unwrap_or_else(|| entries.saturating_sub(kept));
     for basket in &mut embedded {
         basket.first_entry = next;
         next = next.saturating_add(i64::from(basket.nev_buf));
@@ -1069,21 +1300,35 @@ fn parse_branch(c: &mut Cursor, refs: &mut Refs, class: &str, end: usize, depth:
     if let Some(branch_end) = branch_version.end {
         c.seek(branch_end)?;
     }
-    let (class_name, checksum, class_version, element_id, element_type, streamer_type) = if element {
+    let (class_name, checksum, class_version, element_id, element_type, streamer_type) = if element
+    {
         let class_name = c.string()?;
         let _parent = c.string()?;
         let _clones = c.string()?;
         let checksum = c.u32()?;
         // TBranchElement v8 and v9 store fClassVersion as Int_t (i32); v10 narrowed it to Version_t (i16).
-        let class_version = if kind_version >= 10 { c.i16()? as i32 } else { c.i32()? };
+        let class_version = if kind_version >= 10 {
+            c.i16()? as i32
+        } else {
+            c.i32()?
+        };
         let element_id = c.i32()?;
-        (class_name, checksum, class_version, element_id, c.i32()?, c.i32()?)
+        (
+            class_name,
+            checksum,
+            class_version,
+            element_id,
+            c.i32()?,
+            c.i32()?,
+        )
     } else {
         (String::new(), 0, 0, -1, 0, -1)
     };
     c.seek(end)?;
     if write_basket < 0 || (write_basket as usize) > max_baskets {
-        return Err(c.error(format!("branch {name}: fWriteBasket {write_basket} exceeds fMaxBaskets {max_baskets}")));
+        return Err(c.error(format!(
+            "branch {name}: fWriteBasket {write_basket} exceeds fMaxBaskets {max_baskets}"
+        )));
     }
     Ok(Branch {
         name,
@@ -1141,7 +1386,9 @@ fn parse_leaf_array(c: &mut Cursor, refs: &mut Refs) -> Result<Vec<Leaf>> {
 /// for a null, an unknown reference or an object that is not a `TLeaf*`.
 fn read_leaf(c: &mut Cursor, refs: &mut Refs, depth: usize) -> Result<Option<Leaf>> {
     if depth > MAX_TREE_DEPTH {
-        return Err(c.error(format!("leaf counter chain nested deeper than {MAX_TREE_DEPTH} levels")));
+        return Err(c.error(format!(
+            "leaf counter chain nested deeper than {MAX_TREE_DEPTH} levels"
+        )));
     }
     let (class, end, at) = match read_object_any(c, refs)? {
         Element::Null => return Ok(None),
@@ -1175,7 +1422,18 @@ fn read_leaf(c: &mut Cursor, refs: &mut Refs, depth: usize) -> Result<Option<Lea
         element_type = c.i32()?;
     }
     c.seek(end)?;
-    let leaf = Leaf { name, title, class, len, offset, unsigned, element_type, count, at, leaf_count_at };
+    let leaf = Leaf {
+        name,
+        title,
+        class,
+        len,
+        offset,
+        unsigned,
+        element_type,
+        count,
+        at,
+        leaf_count_at,
+    };
     refs.leaves.insert(at, leaf.clone());
     Ok(Some(leaf))
 }
@@ -1183,7 +1441,12 @@ fn read_leaf(c: &mut Cursor, refs: &mut Refs, depth: usize) -> Result<Option<Lea
 /// The `TObjArray` `fBaskets`: null where a basket went to the file, a `TBasket` from slot `fWriteBasket` on where
 /// ROOT kept one in the record (the last basket, still in memory at close). A kept basket this reader cannot
 /// interpret is left out, with why, said when its entries are asked for.
-fn parse_basket_array(c: &mut Cursor, refs: &mut Refs, write_basket: usize, branch: &str) -> Result<(Vec<Basket>, Option<String>)> {
+fn parse_basket_array(
+    c: &mut Cursor,
+    refs: &mut Refs,
+    write_basket: usize,
+    branch: &str,
+) -> Result<(Vec<Basket>, Option<String>)> {
     let header = c.version()?;
     c.tobject()?;
     let _name = c.string()?;
@@ -1195,7 +1458,11 @@ fn parse_basket_array(c: &mut Cursor, refs: &mut Refs, write_basket: usize, bran
             if class == "TBasket" && slot >= write_basket {
                 match embedded_basket(c, slot, branch) {
                     Ok(basket) if c.pos() <= end => out.push(basket),
-                    Ok(_) => unread = Some(format!("basket {slot} kept in the branch record runs past its end")),
+                    Ok(_) => {
+                        unread = Some(format!(
+                            "basket {slot} kept in the branch record runs past its end"
+                        ))
+                    }
                     Err(e) => unread = Some(e.to_string()),
                 }
             }
@@ -1214,7 +1481,10 @@ fn parse_basket_array(c: &mut Cursor, refs: &mut Refs, write_basket: usize, bran
 fn embedded_basket(c: &mut Cursor, index: usize, branch: &str) -> Result<Basket> {
     let key = parse_key(c)?;
     if key.name != branch {
-        return Err(c.error(format!("basket {index} kept in the record of branch {branch} belongs to branch {}", key.name)));
+        return Err(c.error(format!(
+            "basket {index} kept in the record of branch {branch} belongs to branch {}",
+            key.name
+        )));
     }
     let version = c.u16()?;
     let _buffer_size = c.i32()?;
@@ -1229,17 +1499,25 @@ fn embedded_basket(c: &mut Cursor, index: usize, branch: &str) -> Result<Basket>
     // The flag: 80 and up, offsets left for the reader to rebuild; under 11, no buffer kept (1: offsets alone); else
     // ending in 1, offsets stored, and in 2, entries of one size.
     if version < 2 || !(11..80).contains(&flag) || nev_buf < 0 || last < key_len as i32 {
-        return Err(c.error(format!("basket {index} kept in the branch record is not one this reader reads (flag {flag})")));
+        return Err(c.error(format!(
+            "basket {index} kept in the branch record is not one this reader reads (flag {flag})"
+        )));
     }
     let mut table = Vec::new();
     if flag % 10 != 2 && nev_buf > 0 {
         let n = c.i32()?;
         if n < nev_buf || n as usize > c.remaining() / 4 {
-            return Err(c.error(format!("basket {index}: {n} entry offsets for {nev_buf} entries")));
+            return Err(c.error(format!(
+                "basket {index}: {n} entry offsets for {nev_buf} entries"
+            )));
         }
         table.extend_from_slice(&n.to_be_bytes());
         // Offsets once carried a displacement in their top byte (flags 21 to 39).
-        let mask = if (21..40).contains(&flag) { 0x00ff_ffff } else { -1 };
+        let mask = if (21..40).contains(&flag) {
+            0x00ff_ffff
+        } else {
+            -1
+        };
         for _ in 0..n {
             table.extend_from_slice(&(c.i32()? & mask).to_be_bytes());
         }
@@ -1252,7 +1530,14 @@ fn embedded_basket(c: &mut Cursor, index: usize, branch: &str) -> Result<Basket>
     let buffer = c.bytes(last as usize)?;
     let mut data = buffer[key_len..].to_vec();
     data.extend(table);
-    Ok(Basket { index, key, nev_buf, last, first_entry: 0, data })
+    Ok(Basket {
+        index,
+        key,
+        nev_buf,
+        last,
+        first_entry: 0,
+        data,
+    })
 }
 
 /// A TTree's fEntries from the start of its record alone (a few hundred bytes are enough): the
@@ -1310,9 +1595,17 @@ pub fn parse_tree(object: &[u8], origin: u64) -> Result<Tree> {
             return Err(c.error(format!("negative fNClusterRange {n_cluster_range}")));
         }
         let has_end = c.u8()?;
-        let ends = if has_end != 0 { c.i64_array(n_cluster_range as usize)? } else { Vec::new() };
+        let ends = if has_end != 0 {
+            c.i64_array(n_cluster_range as usize)?
+        } else {
+            Vec::new()
+        };
         let has_size = c.u8()?;
-        let sizes = if has_size != 0 { c.i64_array(n_cluster_range as usize)? } else { Vec::new() };
+        let sizes = if has_size != 0 {
+            c.i64_array(n_cluster_range as usize)?
+        } else {
+            Vec::new()
+        };
         (ends, sizes)
     } else {
         (Vec::new(), Vec::new())
@@ -1340,8 +1633,27 @@ pub fn parse_tree(object: &[u8], origin: u64) -> Result<Tree> {
 mod tests {
     use super::*;
     fn basket(bytes: usize) -> Arc<Basket> {
-        let key = Key { nbytes: 0, version: 0, obj_len: 0, datime: 0, key_len: 0, cycle: 0, seek_key: 0, seek_pdir: 0, class_name: String::new(), name: String::new(), title: String::new() };
-        Arc::new(Basket { index: 0, key, nev_buf: 0, last: 0, first_entry: 0, data: vec![0; bytes] })
+        let key = Key {
+            nbytes: 0,
+            version: 0,
+            obj_len: 0,
+            datime: 0,
+            key_len: 0,
+            cycle: 0,
+            seek_key: 0,
+            seek_pdir: 0,
+            class_name: String::new(),
+            name: String::new(),
+            title: String::new(),
+        };
+        Arc::new(Basket {
+            index: 0,
+            key,
+            nev_buf: 0,
+            last: 0,
+            first_entry: 0,
+            data: vec![0; bytes],
+        })
     }
     #[test]
     fn basket_cache_is_bounded_by_count_and_bytes() {
@@ -1354,7 +1666,12 @@ mod tests {
         // A hit makes a basket the most recent: the next insert evicts the least recently used one instead.
         assert!(cache.get(1002).is_some());
         cache.insert(1005, basket(10));
-        assert!(cache.contains(1002) && !cache.contains(1003) && cache.contains(1004) && cache.contains(1005));
+        assert!(
+            cache.contains(1002)
+                && !cache.contains(1003)
+                && cache.contains(1004)
+                && cache.contains(1005)
+        );
         // Replacing a resident basket keeps one copy and its bytes right.
         cache.insert(1005, basket(20));
         assert_eq!((cache.stats().2, cache.bytes()), (3, 40));
@@ -1380,15 +1697,39 @@ mod tests {
     #[test]
     fn aliases_are_strict() {
         let mut tree = Tree::with_branches("analysis", &["jet_pt", "Jet_pt", "run", "evt"]);
-        assert_eq!(tree.branch("Jet_pt").map(|b| b.name.as_str()), Some("Jet_pt"));
-        tree.aliases = Some([("Jet_pt".to_string(), "jet_pt".to_string()), ("event".to_string(), "evt".to_string()), ("Muon_pt".to_string(), "absent".to_string())].into_iter().collect());
+        assert_eq!(
+            tree.branch("Jet_pt").map(|b| b.name.as_str()),
+            Some("Jet_pt")
+        );
+        tree.aliases = Some(
+            [
+                ("Jet_pt".to_string(), "jet_pt".to_string()),
+                ("event".to_string(), "evt".to_string()),
+                ("Muon_pt".to_string(), "absent".to_string()),
+            ]
+            .into_iter()
+            .collect(),
+        );
         // A canonical name finds its stored branch; an unmapped name finds nothing, even where the tree has a branch
         // of that name (run), and a stored name is not a canonical one.
-        assert_eq!(tree.branch("Jet_pt").map(|b| b.name.as_str()), Some("jet_pt"));
+        assert_eq!(
+            tree.branch("Jet_pt").map(|b| b.name.as_str()),
+            Some("jet_pt")
+        );
         assert_eq!(tree.branch("event").map(|b| b.name.as_str()), Some("evt"));
-        assert!(tree.branch("run").is_none() && tree.branch("evt").is_none() && tree.branch("Muon_pt").is_none());
+        assert!(
+            tree.branch("run").is_none()
+                && tree.branch("evt").is_none()
+                && tree.branch("Muon_pt").is_none()
+        );
         // The stored branches stay reachable by their own names.
-        assert_eq!(tree.stored_branch("run").map(|b| b.name.as_str()), Some("run"));
-        assert_eq!(tree.stored_branch("Jet_pt").map(|b| b.name.as_str()), Some("Jet_pt"));
+        assert_eq!(
+            tree.stored_branch("run").map(|b| b.name.as_str()),
+            Some("run")
+        );
+        assert_eq!(
+            tree.stored_branch("Jet_pt").map(|b| b.name.as_str()),
+            Some("Jet_pt")
+        );
     }
 }

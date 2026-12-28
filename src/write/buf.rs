@@ -103,11 +103,19 @@ pub(crate) struct Classes {
 
 impl Classes {
     pub(crate) fn new(origin: usize) -> Self {
-        Classes { origin, seen: Vec::new() }
+        Classes {
+            origin,
+            seen: Vec::new(),
+        }
     }
 
     /// An object of `class` behind a pointer: its byte count, its class tag, then what `body` writes.
-    pub(crate) fn object(&mut self, b: &mut Buf, class: &'static str, body: impl FnOnce(&mut Buf, &mut Classes)) {
+    pub(crate) fn object(
+        &mut self,
+        b: &mut Buf,
+        class: &'static str,
+        body: impl FnOnce(&mut Buf, &mut Classes),
+    ) {
         let at = b.len();
         b.u32(0);
         match self.seen.iter().find(|c| c.0 == class) {
@@ -133,11 +141,19 @@ pub(crate) struct DynClasses {
 
 impl DynClasses {
     pub(crate) fn new(origin: usize) -> Self {
-        DynClasses { origin, seen: std::collections::HashMap::new() }
+        DynClasses {
+            origin,
+            seen: std::collections::HashMap::new(),
+        }
     }
 
     /// An object of dynamic `class` behind a pointer: its byte count, its class tag, then what `body` writes.
-    pub(crate) fn object(&mut self, b: &mut Buf, class: &str, body: impl FnOnce(&mut Buf, &mut DynClasses)) {
+    pub(crate) fn object(
+        &mut self,
+        b: &mut Buf,
+        class: &str,
+        body: impl FnOnce(&mut Buf, &mut DynClasses),
+    ) {
         let at = b.len();
         b.u32(0);
         match self.seen.get(class).copied() {

@@ -31,11 +31,14 @@
 //! these numbers again.
 
 use crate::cursor::Cursor;
+use crate::cursor::STREAMED_MEMBER_WISE;
 use crate::error::{Error, Result};
 use crate::histogram::{read_histogram, AnyHistogram, Layout};
+use crate::special::{
+    beta_cdf, beta_cdf_c, beta_pdf, beta_quantile, beta_quantile_c, binomial_pdf, brent_minimum,
+    normal_quantile, normal_quantile_c,
+};
 use crate::streamed::{count, counted_version, exact, finish, pointer, tnamed, values, Pointer};
-use crate::cursor::STREAMED_MEMBER_WISE;
-use crate::special::{beta_cdf, beta_cdf_c, beta_pdf, beta_quantile, beta_quantile_c, binomial_pdf, brent_minimum, normal_quantile, normal_quantile_c};
 
 /// `TEfficiency::EStatOption`: how ROOT computes the confidence interval.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -127,8 +130,14 @@ impl Efficiency {
     /// than `MOST_FELDMAN_COUSINS` total events.
     pub fn interval(&self, bin: usize) -> Result<EfficiencyInterval> {
         let cells = self.total.contents().len();
-        let (Some(&total), Some(&passed)) = (self.total.contents().get(bin), self.passed.contents().get(bin)) else {
-            return Err(Error::Interval(format!("TEfficiency {}: bin {bin} outside its {cells} cells", self.name)));
+        let (Some(&total), Some(&passed)) = (
+            self.total.contents().get(bin),
+            self.passed.contents().get(bin),
+        ) else {
+            return Err(Error::Interval(format!(
+                "TEfficiency {}: bin {bin} outside its {cells} cells",
+                self.name
+            )));
         };
         // TArrayD::At outside the array (no fSumw2) is 0.
         let tw2 = self.total.sumw2().get(bin).copied().unwrap_or(0.0);
@@ -146,19 +155,44 @@ impl Efficiency {
                 Some((passed * norm + alpha, (total - passed) * norm + beta))
             };
             let Some((a, b)) = posterior else {
-                return Ok(EfficiencyInterval { efficiency: passed / total, error_low: 0.0, error_up: 0.0 });
+                return Ok(EfficiencyInterval {
+                    efficiency: passed / total,
+                    error_low: 0.0,
+                    error_up: 0.0,
+                });
             };
-            let efficiency = if self.posterior_mode { beta_mode(a, b) } else { beta_mean(a, b) };
-            let (low, up) = if self.shortest_interval { beta_shortest_interval(level, a, b) } else { beta_central_interval(level, a, b) };
+            let efficiency = if self.posterior_mode {
+                beta_mode(a, b)
+            } else {
+                beta_mean(a, b)
+            };
+            let (low, up) = if self.shortest_interval {
+                beta_shortest_interval(level, a, b)
+            } else {
+                beta_central_interval(level, a, b)
+            };
             (efficiency, low, up)
         } else {
             let efficiency = if total != 0.0 { passed / total } else { 0.0 };
             if self.uses_weights {
-                let variance = (pw2 * (1.0 - 2.0 * efficiency) + tw2 * efficiency * efficiency) / (total * total);
+                let variance = (pw2 * (1.0 - 2.0 * efficiency) + tw2 * efficiency * efficiency)
+                    / (total * total);
                 let delta = normal_quantile_c(0.5 * (1.0 - level), variance.sqrt());
-                let error_low = if efficiency - delta < 0.0 { efficiency } else { delta };
-                let error_up = if efficiency + delta > 1.0 { 1.0 - efficiency } else { delta };
-                return Ok(EfficiencyInterval { efficiency, error_low, error_up });
+                let error_low = if efficiency - delta < 0.0 {
+                    efficiency
+                } else {
+                    delta
+                };
+                let error_up = if efficiency + delta > 1.0 {
+                    1.0 - efficiency
+                } else {
+                    delta
+                };
+                return Ok(EfficiencyInterval {
+                    efficiency,
+                    error_low,
+                    error_up,
+                });
             }
             use EfficiencyStatistic::*;
             let (low, up) = match self.statistic {
@@ -167,16 +201,24 @@ impl Efficiency {
                 AgrestiCoull => agresti_coull(total, passed, level),
                 FeldmanCousins => feldman_cousins(total, passed, level)?,
                 MidP => mid_p(total, passed, level),
-                ClopperPearson | BayesianJeffrey | BayesianUniform | Bayesian => clopper_pearson(total, passed, level),
+                ClopperPearson | BayesianJeffrey | BayesianUniform | Bayesian => {
+                    clopper_pearson(total, passed, level)
+                }
             };
             (efficiency, low, up)
         };
-        Ok(EfficiencyInterval { efficiency, error_low: efficiency - low, error_up: up - efficiency })
+        Ok(EfficiencyInterval {
+            efficiency,
+            error_low: efficiency - low,
+            error_up: up - efficiency,
+        })
     }
 
     /// `interval` of every global bin, underflow and overflow included, in global-bin order.
     pub fn intervals(&self) -> Result<Vec<EfficiencyInterval>> {
-        (0..self.total.contents().len()).map(|bin| self.interval(bin)).collect()
+        (0..self.total.contents().len())
+            .map(|bin| self.interval(bin))
+            .collect()
     }
 }
 
@@ -187,8 +229,16 @@ pub fn clopper_pearson(total: f64, passed: f64, level: f64) -> (f64, f64) {
         return (f64::NAN, f64::NAN);
     }
     let alpha = (1.0 - level) / 2.0;
-    let low = if passed == 0.0 { 0.0 } else { beta_quantile(alpha, passed, total - passed + 1.0) };
-    let up = if passed == total { 1.0 } else { beta_quantile(1.0 - alpha, passed + 1.0, total - passed) };
+    let low = if passed == 0.0 {
+        0.0
+    } else {
+        beta_quantile(alpha, passed, total - passed + 1.0)
+    };
+    let up = if passed == total {
+        1.0
+    } else {
+        beta_quantile(1.0 - alpha, passed + 1.0, total - passed)
+    };
     (low, up)
 }
 
@@ -202,7 +252,18 @@ pub fn normal(total: f64, passed: f64, level: f64) -> (f64, f64) {
     let average = passed / total;
     let sigma = (average * (1.0 - average) / total).sqrt();
     let delta = normal_quantile(1.0 - alpha, sigma);
-    (if average - delta < 0.0 { 0.0 } else { average - delta }, if average + delta > 1.0 { 1.0 } else { average + delta })
+    (
+        if average - delta < 0.0 {
+            0.0
+        } else {
+            average - delta
+        },
+        if average + delta > 1.0 {
+            1.0
+        } else {
+            average + delta
+        },
+    )
 }
 
 /// `TEfficiency::Wilson`: the Wilson score interval, clipped to [0, 1]; [0, 1] when `total` is 0.
@@ -214,8 +275,20 @@ pub fn wilson(total: f64, passed: f64, level: f64) -> (f64, f64) {
     let average = passed / total;
     let kappa = normal_quantile(1.0 - alpha, 1.0);
     let mode = (passed + 0.5 * kappa * kappa) / (total + kappa * kappa);
-    let delta = kappa / (total + kappa * kappa) * (total * average * (1.0 - average) + kappa * kappa / 4.0).sqrt();
-    (if mode - delta < 0.0 { 0.0 } else { mode - delta }, if mode + delta > 1.0 { 1.0 } else { mode + delta })
+    let delta = kappa / (total + kappa * kappa)
+        * (total * average * (1.0 - average) + kappa * kappa / 4.0).sqrt();
+    (
+        if mode - delta < 0.0 {
+            0.0
+        } else {
+            mode - delta
+        },
+        if mode + delta > 1.0 {
+            1.0
+        } else {
+            mode + delta
+        },
+    )
 }
 
 /// `TEfficiency::AgrestiCoull`: the Agresti-Coull interval, clipped to [0, 1].
@@ -224,7 +297,18 @@ pub fn agresti_coull(total: f64, passed: f64, level: f64) -> (f64, f64) {
     let kappa = normal_quantile(1.0 - alpha, 1.0);
     let mode = (passed + 0.5 * kappa * kappa) / (total + kappa * kappa);
     let delta = kappa * (mode * (1.0 - mode) / (total + kappa * kappa)).sqrt();
-    (if mode - delta < 0.0 { 0.0 } else { mode - delta }, if mode + delta > 1.0 { 1.0 } else { mode + delta })
+    (
+        if mode - delta < 0.0 {
+            0.0
+        } else {
+            mode - delta
+        },
+        if mode + delta > 1.0 {
+            1.0
+        } else {
+            mode + delta
+        },
+    )
 }
 
 /// The most total events `feldman_cousins` computes an interval for: ROOT's Neyman construction sorts the `total + 1`
@@ -281,13 +365,17 @@ fn acceptance(rho: f64, n: i32, alpha: f64) -> (i32, i32) {
 /// `MOST_FELDMAN_COUSINS` total events.
 pub fn feldman_cousins(total: f64, passed: f64, level: f64) -> Result<(f64, f64)> {
     if !total.is_finite() || total < 0.0 {
-        return Err(Error::Interval(format!("Feldman-Cousins interval of {total} total events (must be finite and non-negative)")));
+        return Err(Error::Interval(format!(
+            "Feldman-Cousins interval of {total} total events (must be finite and non-negative)"
+        )));
     }
     if !passed.is_finite() || !level.is_finite() {
         return Err(Error::Interval(format!("Feldman-Cousins interval requires finite passed ({passed}) and confidence level ({level})")));
     }
     if total > MOST_FELDMAN_COUSINS {
-        return Err(Error::Interval(format!("Feldman-Cousins interval of {total} total events (at most {MOST_FELDMAN_COUSINS})")));
+        return Err(Error::Interval(format!(
+            "Feldman-Cousins interval of {total} total events (at most {MOST_FELDMAN_COUSINS})"
+        )));
     }
     let n = total as i32;
     let alpha = 1.0 - level;
@@ -348,7 +436,10 @@ fn mid_p_edge(total: f64, passed: f64, level: f64, upper: bool) -> f64 {
 
 /// `TEfficiency::MidPInterval`: the mid-P Lancaster interval (equal-tailed).
 pub fn mid_p(total: f64, passed: f64, level: f64) -> (f64, f64) {
-    (mid_p_edge(total, passed, level, false), mid_p_edge(total, passed, level, true))
+    (
+        mid_p_edge(total, passed, level, false),
+        mid_p_edge(total, passed, level, true),
+    )
 }
 
 /// `TEfficiency::BetaMean`: `a / (a + b)`, 0 unless both are positive, `NaN` on non-finite inputs.
@@ -392,7 +483,10 @@ pub fn beta_central_interval(level: f64, a: f64, b: f64) -> (f64, f64) {
         return (f64::NAN, f64::NAN);
     }
     if a > 0.0 && b > 0.0 {
-        (beta_quantile((1.0 - level) / 2.0, a, b), beta_quantile((1.0 + level) / 2.0, a, b))
+        (
+            beta_quantile((1.0 - level) / 2.0, a, b),
+            beta_quantile((1.0 + level) / 2.0, a, b),
+        )
     } else {
         (0.0, 1.0)
     }
@@ -459,7 +553,9 @@ fn statistic(c: &Cursor, option: i32) -> Result<EfficiencyStatistic> {
 fn pairs(c: &mut Cursor) -> Result<Vec<(f64, f64)>> {
     let (version, end) = counted_version(c, "TEfficiency::fBeta_bin_params")?;
     if version & STREAMED_MEMBER_WISE == 0 {
-        return Err(Error::Unsupported(format!("TEfficiency::fBeta_bin_params written object-wise (version {version})")));
+        return Err(Error::Unsupported(format!(
+            "TEfficiency::fBeta_bin_params written object-wise (version {version})"
+        )));
     }
     // TBufferFile::ReadVersion / ReadVersionForMemberWise: optional 4-byte byte count
     // (`kByteCountVMask` = 0x4000 in the high 16 bits), then the pair's class version, and its
@@ -467,7 +563,9 @@ fn pairs(c: &mut Cursor) -> Result<Vec<(f64, f64)>> {
     let pair_hdr = c.version()?;
     if let Some(inner_end) = pair_hdr.end {
         if inner_end > end {
-            return Err(c.error("TEfficiency::fBeta_bin_params element byte count runs past container end"));
+            return Err(c.error(
+                "TEfficiency::fBeta_bin_params element byte count runs past container end",
+            ));
         }
     }
     if (pair_hdr.version as i16) <= 0 {
@@ -487,7 +585,9 @@ fn histogram_pointer(c: &mut Cursor, what: &str) -> Result<AnyHistogram> {
         Pointer::Object { class, end } => {
             let (h, layout) = read_histogram(c, &class)?;
             if layout != Layout::Root {
-                return Err(Error::Unsupported(format!("TEfficiency {what}: a {class} without byte counts")));
+                return Err(Error::Unsupported(format!(
+                    "TEfficiency {what}: a {class} without byte counts"
+                )));
             }
             if c.pos() != end {
                 return Err(c.error(format!("TEfficiency {what}: the {class} does not end where its pointer's byte count does")));
@@ -495,7 +595,9 @@ fn histogram_pointer(c: &mut Cursor, what: &str) -> Result<AnyHistogram> {
             Ok(h)
         }
         Pointer::Null => Err(c.error(format!("TEfficiency without {what}"))),
-        Pointer::Reference => Err(c.error(format!("TEfficiency {what} is a reference to an earlier object"))),
+        Pointer::Reference => Err(c.error(format!(
+            "TEfficiency {what} is a reference to an earlier object"
+        ))),
     }
 }
 
@@ -507,7 +609,9 @@ pub fn parse_efficiency(class: &str, object: &[u8], origin: u64) -> Result<Effic
     }
     let (version, end) = counted_version(&mut c, "TEfficiency")?;
     if version != 2 {
-        return Err(Error::Unsupported(format!("TEfficiency class version {version}")));
+        return Err(Error::Unsupported(format!(
+            "TEfficiency class version {version}"
+        )));
     }
     let (name, title, bits) = tnamed(&mut c)?;
     c.skip_versioned("TAttLine")?;
@@ -524,8 +628,11 @@ pub fn parse_efficiency(class: &str, object: &[u8], origin: u64) -> Result<Effic
     let total = histogram_pointer(&mut c, "fTotalHistogram")?;
     let weight = c.f64()?;
     exact(&mut c, end, "TEfficiency", version)?;
-    if passed.dimension() != total.dimension() || passed.contents().len() != total.contents().len() {
-        return Err(c.error(format!("TEfficiency {name}: passed and total histograms of different binning")));
+    if passed.dimension() != total.dimension() || passed.contents().len() != total.contents().len()
+    {
+        return Err(c.error(format!(
+            "TEfficiency {name}: passed and total histograms of different binning"
+        )));
     }
     let bit = |n: u32| bits & (1 << n) != 0;
     Ok(Efficiency {

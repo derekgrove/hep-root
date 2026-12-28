@@ -17,7 +17,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use hep_root::columns::Kind;
-use hep_root::rntuple::{FieldData, FieldSpec, RNTupleFileWriter, RNTupleSchema, RNTupleWriteOptions};
+use hep_root::rntuple::{
+    FieldData, FieldSpec, RNTupleFileWriter, RNTupleSchema, RNTupleWriteOptions,
+};
 use hep_root::write::{BranchKind, BranchSpec, Column, Compression, FileWriter, Options};
 use hep_root::{
     merge_files, tree_to_rntuple_file, ConvertOptions, LocalFile, MergeOptions, RootFile, Values,
@@ -83,10 +85,14 @@ fn parse_args() -> Result<Config, String> {
                     .map_err(|_| "invalid --basket-size")?;
             }
             "--work-dir" => {
-                cfg.work_dir = Some(PathBuf::from(args.next().ok_or("--work-dir requires a value")?));
+                cfg.work_dir = Some(PathBuf::from(
+                    args.next().ok_or("--work-dir requires a value")?,
+                ));
             }
             "--roofit" => {
-                cfg.roofit_path = Some(PathBuf::from(args.next().ok_or("--roofit requires a value")?));
+                cfg.roofit_path = Some(PathBuf::from(
+                    args.next().ok_or("--roofit requires a value")?,
+                ));
             }
             "--json" => cfg.json_out = true,
             other => return Err(format!("unknown argument: {other}")),
@@ -223,7 +229,13 @@ fn write_ttree(
             BranchSpec::new("met", BranchKind::Scalar(Kind::F32)),
             BranchSpec::new("weight", BranchKind::Scalar(Kind::F64)),
             BranchSpec::new("nJet", BranchKind::Scalar(Kind::I32)),
-            BranchSpec::new("Jet_pt", BranchKind::CountedArray { kind: Kind::F32, counter: "nJet".into() }),
+            BranchSpec::new(
+                "Jet_pt",
+                BranchKind::CountedArray {
+                    kind: Kind::F32,
+                    counter: "nJet".into(),
+                },
+            ),
             BranchSpec::new("Jet_eta", BranchKind::Vector(Kind::F32)),
         ],
     )?;
@@ -399,7 +411,12 @@ fn checksum_ttree(cols: &[Values]) -> Checksum {
         + sum_le_f64(&cols[6].bytes);
     let jet_count = (cols[8].bytes.len() / 4) as i64;
     let jet_sum = sum_le_f32(&cols[8].bytes) + sum_le_f32(&cols[9].bytes);
-    Checksum { event_sum, jet_count, scalar_sum, jet_sum }
+    Checksum {
+        event_sum,
+        jet_count,
+        scalar_sum,
+        jet_sum,
+    }
 }
 
 fn checksum_rntuple(fields: &[FieldData]) -> Checksum {
@@ -426,7 +443,12 @@ fn checksum_rntuple(fields: &[FieldData]) -> Checksum {
     let jeta = c(8);
     let jet_count = (jpt.bytes.len() / 4) as i64;
     let jet_sum = sum_le_f32(&jpt.bytes) + sum_le_f32(&jeta.bytes);
-    Checksum { event_sum, jet_count, scalar_sum, jet_sum }
+    Checksum {
+        event_sum,
+        jet_count,
+        scalar_sum,
+        jet_sum,
+    }
 }
 
 fn time_median<T>(repeats: usize, mut f: impl FnMut() -> T) -> (Duration, T) {
@@ -445,7 +467,11 @@ fn time_median<T>(repeats: usize, mut f: impl FnMut() -> T) -> (Duration, T) {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = parse_args().map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?;
     let cpus = std::thread::available_parallelism().map_or(1, |n| n.get());
-    let mt = if cfg.threads == 0 { cpus.min(8) } else { cfg.threads };
+    let mt = if cfg.threads == 0 {
+        cpus.min(8)
+    } else {
+        cfg.threads
+    };
     let cluster_entries = (cfg.entries / 4).clamp(10_000, 50_000) as u64;
 
     let (work_dir, owned_tmp) = match &cfg.work_dir {
@@ -494,12 +520,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             mt
         );
         println!();
-        println!("| Workload | File (MB) | 1T (ms / MB/s) | {mt}T (ms / MB/s) | Parallel scaling |");
+        println!(
+            "| Workload | File (MB) | 1T (ms / MB/s) | {mt}T (ms / MB/s) | Parallel scaling |"
+        );
         println!("| :--- | ---: | ---: | ---: | ---: |");
     }
 
-    let all_branches = ["event", "pt", "eta", "phi", "mass", "met", "weight", "nJet", "Jet_pt", "Jet_eta"];
-    let all_fields = ["event", "pt", "eta", "phi", "mass", "met", "weight", "Jet_pt", "Jet_eta"];
+    let all_branches = [
+        "event", "pt", "eta", "phi", "mass", "met", "weight", "nJet", "Jet_pt", "Jet_eta",
+    ];
+    let all_fields = [
+        "event", "pt", "eta", "phi", "mass", "met", "weight", "Jet_pt", "Jet_eta",
+    ];
 
     let mut lz4_tree_path = PathBuf::new();
     let mut json_reads = Vec::new();
@@ -516,7 +548,10 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let rf = RootFile::open(LocalFile::open(&t_path)?)?;
             rf.set_decompression_threads(threads);
             let tree = rf.tree("Events")?;
-            let refs: Vec<_> = all_branches.iter().map(|n| tree.branch(n).unwrap()).collect();
+            let refs: Vec<_> = all_branches
+                .iter()
+                .map(|n| tree.branch(n).unwrap())
+                .collect();
             let cols = rf.read_branches(&refs, 0, tree.entries)?;
             Ok(checksum_ttree(&cols))
         };
@@ -626,7 +661,9 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             let rf = RootFile::open(LocalFile::open(rf_path).unwrap()).unwrap();
             let ws = rf.workspace_at("w").unwrap();
             let dh = ws.data_hist("data_obs").unwrap();
-            let inv = rf.hypo_test_inverter_result_at("standalone_htir_asym").unwrap();
+            let inv = rf
+                .hypo_test_inverter_result_at("standalone_htir_asym")
+                .unwrap();
             (dh.sum_entries, inv.upper_limit)
         });
         Some(json!({
