@@ -12,12 +12,13 @@
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::iter::FusedIterator;
+use std::ops::Range;
 use std::sync::Arc;
 
 use super::column::{
     append_decoded_slice, compatible, decode_page, packed_len, ColumnType, DecodedPage,
 };
-use super::format::xxh3;
+use super::format::{xxh3, Locator};
 use super::{
     inflate, read_blobs, representations, BlobBytes, Field, RNTuple, Structure, MAX_ZEROS_PER_READ,
 };
@@ -110,134 +111,101 @@ impl FieldData {
 
     /// Append the values of `other`, read from the same field, validating matching shapes across files.
     pub(crate) fn extend_checked(&mut self, other: FieldData) -> Result<()> {
-        fn offsets(a: &mut Vec<u64>, b: Vec<u64>) {
-            let base = *a.last().unwrap_or(&0);
-            a.extend(b.into_iter().skip(1).map(|o| o + base));
+        use FieldData::*;
+        fn append_offsets(own: &mut Vec<u64>, more: Vec<u64>) {
+            let base = *own.last().unwrap_or(&0);
+            own.extend(more.into_iter().skip(1).map(|offset| offset + base));
         }
+        let differ = |what: String| Err(Error::Unsupported(format!("RNTuple {what}")));
         match (self, other) {
-            (FieldData::Values(a), FieldData::Values(b)) => {
-                if a.kind != b.kind {
-                    return Err(Error::Unsupported(format!(
-                        "RNTuple field type mismatch across files: {:?} vs {:?}",
-                        a.kind, b.kind
-                    )));
-                }
-                a.bytes.extend(b.bytes);
-                Ok(())
-            }
-            (
-                FieldData::Strings {
-                    offsets: ao,
-                    bytes: ab,
-                },
-                FieldData::Strings {
-                    offsets: bo,
-                    bytes: bb,
-                },
-            ) => {
-                offsets(ao, bo);
-                ab.extend(bb);
-                Ok(())
-            }
-            (
-                FieldData::Collection {
-                    offsets: ao,
-                    items: ai,
-                },
-                FieldData::Collection {
-                    offsets: bo,
-                    items: bi,
-                },
-            ) => {
-                offsets(ao, bo);
-                ai.extend_checked(*bi)
-            }
-            (
-                FieldData::Optional {
-                    valid: av,
-                    items: ai,
-                },
-                FieldData::Optional {
-                    valid: bv,
-                    items: bi,
-                },
-            ) => {
-                av.extend(bv);
-                ai.extend_checked(*bi)
-            }
-            (
-                FieldData::Array {
-                    size: asz,
-                    items: ai,
-                },
-                FieldData::Array {
-                    size: bsz,
-                    items: bi,
-                },
-            ) => {
-                if *asz != bsz {
-                    return Err(Error::Unsupported(format!(
-                        "RNTuple fixed-array size mismatch across files: {asz} vs {bsz}"
-                    )));
-                }
-                ai.extend_checked(*bi)
-            }
-            (
-                FieldData::Record {
-                    len: al,
-                    fields: af,
-                },
-                FieldData::Record {
-                    len: bl,
-                    fields: bf,
-                },
-            ) => {
-                if af.len() != bf.len() || af.iter().zip(&bf).any(|((an, _), (bn, _))| an != bn) {
-                    return Err(Error::Unsupported(
-                        "RNTuple record fields differ across files".into(),
+            (Values(own), Values(more)) => {
+                if own.kind != more.kind {
+                    let (own, more) = (own.kind, more.kind);
+                    return differ(format!(
+                        "field type mismatch across files: {own:?} vs {more:?}"
                     ));
                 }
-                *al += bl;
-                for ((_, a), (_, b)) in af.iter_mut().zip(bf) {
-                    a.extend_checked(b)?;
-                }
-                Ok(())
+                own.bytes.extend(more.bytes);
             }
             (
-                FieldData::Variant {
-                    tags: at,
-                    alternatives: aa,
-                },
-                FieldData::Variant {
-                    tags: bt,
-                    alternatives: ba,
+                Strings { offsets, bytes },
+                Strings {
+                    offsets: more,
+                    bytes: more_bytes,
                 },
             ) => {
-                if aa.len() != ba.len() {
-                    return Err(Error::Unsupported(
-                        "RNTuple variant alternatives differ across files".into(),
+                append_offsets(offsets, more);
+                bytes.extend(more_bytes);
+            }
+            (
+                Collection { offsets, items },
+                Collection {
+                    offsets: more,
+                    items: more_items,
+                },
+            ) => {
+                append_offsets(offsets, more);
+                items.extend_checked(*more_items)?;
+            }
+            (
+                Optional { valid, items },
+                Optional {
+                    valid: more,
+                    items: more_items,
+                },
+            ) => {
+                valid.extend(more);
+                items.extend_checked(*more_items)?;
+            }
+            (
+                Array { size, items },
+                Array {
+                    size: other,
+                    items: more,
+                },
+            ) => {
+                if *size != other {
+                    return differ(format!(
+                        "fixed-array size mismatch across files: {size} vs {other}"
                     ));
                 }
-                at.extend(bt);
-                for (a, b) in aa.iter_mut().zip(ba) {
-                    a.extend_checked(b)?;
+                items.extend_checked(*more)?;
+            }
+            (
+                Record { len, fields },
+                Record {
+                    len: more,
+                    fields: others,
+                },
+            ) => {
+                let names = |(own, other): (&(String, _), &(String, _))| own.0 == other.0;
+                if fields.len() != others.len() || !fields.iter().zip(&others).all(names) {
+                    return differ("record fields differ across files".into());
                 }
-                Ok(())
+                *len += more;
+                for ((_, own), (_, more)) in fields.iter_mut().zip(others) {
+                    own.extend_checked(more)?;
+                }
             }
-            (FieldData::Streamed(a), FieldData::Streamed(b)) => {
-                a.extend(b);
-                Ok(())
+            (
+                Variant { tags, alternatives },
+                Variant {
+                    tags: more,
+                    alternatives: others,
+                },
+            ) => {
+                if alternatives.len() != others.len() {
+                    return differ("variant alternatives differ across files".into());
+                }
+                tags.extend(more);
+                for (own, more) in alternatives.iter_mut().zip(others) {
+                    own.extend_checked(more)?;
+                }
             }
-            _ => Err(Error::Unsupported(
-                "RNTuple field structure differs across files".into(),
-            )),
+            (Streamed(own), Streamed(more)) => own.extend(more),
+            _ => return differ("field structure differs across files".into()),
         }
-    }
-
-    /// Append the values of `other`, read from the same field.
-    fn extend(&mut self, other: FieldData) {
-        self.extend_checked(other)
-            .expect("one field reads to one shape");
+        Ok(())
     }
 }
 
@@ -288,30 +256,25 @@ fn kind_of(type_name: &str) -> Option<(Kind, bool)> {
 /// A field's shape, from its structural role, type, columns and subfields; a combination not checked against ROOT
 /// is refused.
 fn shape(nt: &RNTuple, f: &Field) -> Result<Shape> {
+    let type_name = f.type_name.as_str();
     let name = || {
-        format!(
-            "RNTuple {}, field {} ({})",
-            nt.name,
-            nt.path(f.id),
-            if f.type_name.is_empty() {
-                "untyped"
-            } else {
-                &f.type_name
-            }
-        )
+        let type_name = if type_name.is_empty() {
+            "untyped"
+        } else {
+            type_name
+        };
+        format!("{} ({type_name})", nt.describe(f.id))
     };
     let refuse = |why: String| Err(Error::Unsupported(format!("{}: {why}", name())));
     let malformed = |why: String| {
-        Err(Error::format(
-            nt.anchor.seek_header,
-            format!("{}: {why}", name()),
-        ))
+        let why = format!("{}: {why}", name());
+        Err(Error::format(nt.anchor.seek_header, why))
     };
     let reps = representations(nt, f);
     if reps.keys().enumerate().any(|(i, r)| i != *r as usize) {
+        let numbers: Vec<_> = reps.keys().collect();
         return malformed(format!(
-            "column representations {:?} are not numbered from 0",
-            reps.keys().collect::<Vec<_>>()
+            "column representations {numbers:?} are not numbered from 0"
         ));
     }
     let width = reps.values().next().map_or(0, Vec::len);
@@ -320,26 +283,18 @@ fn shape(nt: &RNTuple, f: &Field) -> Result<Shape> {
     }
     for &c in &f.columns {
         let column = &nt.columns[c];
-        match column.column_type.bit_range() {
-            None => {
-                return refuse(format!(
-                    "column {c} is of type {:?}, which this format version does not define",
-                    column.column_type
-                ))
-            }
-            Some((lo, hi)) if column.bits < lo || column.bits > hi => {
-                return malformed(format!(
-                    "column {c} of type {:?} has {} bits per element",
-                    column.column_type, column.bits
-                ))
-            }
-            _ => {}
+        let column_type = column.column_type;
+        let Some((lo, hi)) = column_type.bit_range() else {
+            let why = "which this format version does not define";
+            return refuse(format!("column {c} is of type {column_type:?}, {why}"));
+        };
+        if !(lo..=hi).contains(&column.bits) {
+            return malformed(format!(
+                "column {c} of type {column_type:?} has {} bits per element",
+                column.bits
+            ));
         }
-        if column.column_type == ColumnType::Real32Quant
-            && !column
-                .value_range
-                .is_some_and(|(min, max)| min.is_finite() && max.is_finite() && min < max)
-        {
+        if column_type == ColumnType::Real32Quant && !super::is_range(column.value_range) {
             return malformed(format!(
                 "quantized column {c} has the value range {:?}",
                 column.value_range
@@ -348,115 +303,99 @@ fn shape(nt: &RNTuple, f: &Field) -> Result<Shape> {
     }
     // The type of the `i`-th column of every representation.
     let types = |i: usize| reps.values().map(move |r| nt.columns[r[i]].column_type);
-    let index = || width == 1 && types(0).all(ColumnType::is_index);
+    // Whether the columns are an index, and `held` for the bytes it divides.
+    let indexed = |held: Option<ColumnType>| {
+        width == 1 + usize::from(held.is_some())
+            && types(0).all(ColumnType::is_index)
+            && held.is_none_or(|held| types(1).all(|t| t == held))
+    };
+    let column_types = || -> Vec<_> {
+        let columns = f.columns.iter();
+        columns.map(|&c| nt.columns[c].column_type).collect()
+    };
     let children = f.children.len();
-    match f.structure {
+    Ok(match f.structure {
+        Structure::Streamer if children == 0 && indexed(Some(ColumnType::Byte)) => Shape::Streamer,
         Structure::Streamer => {
-            if width == 2
-                && children == 0
-                && types(0).all(ColumnType::is_index)
-                && types(1).all(|t| t == ColumnType::Byte)
-            {
-                Ok(Shape::Streamer)
-            } else {
-                refuse(format!(
-                    "a streamer field with {children} subfields and columns {:?}",
-                    f.columns
-                        .iter()
-                        .map(|&c| nt.columns[c].column_type)
-                        .collect::<Vec<_>>()
-                ))
-            }
+            return refuse(format!(
+                "a streamer field with {children} subfields and columns {:?}",
+                column_types()
+            ))
         }
-        Structure::Unknown(code) => refuse(format!(
-            "structural role {code:#x}, which this format version does not define"
-        )),
-        Structure::Collection if index() && children == 1 => {
-            let optional = f.type_name.starts_with("std::optional<")
-                || f.type_name.starts_with("std::unique_ptr<");
-            Ok(if optional {
+        Structure::Unknown(code) => {
+            return refuse(format!(
+                "structural role {code:#x}, which this format version does not define"
+            ))
+        }
+        Structure::Collection if children == 1 && indexed(None) => {
+            let optional = ["std::optional<", "std::unique_ptr<"];
+            if optional.iter().any(|name| type_name.starts_with(name)) {
                 Shape::Optional
             } else {
                 Shape::Collection
-            })
+            }
         }
-        Structure::Record if width == 0 => Ok(Shape::Record),
+        Structure::Record if width == 0 => Shape::Record,
         Structure::Variant
             if width == 1
                 && types(0).all(|t| t == ColumnType::Switch)
                 && (1..=125).contains(&children) =>
         {
-            Ok(Shape::Variant)
+            Shape::Variant
         }
         Structure::Plain if f.repetitions > 0 => {
-            let size = usize::try_from(f.repetitions).map_err(|_| {
-                Error::Unsupported(format!("{}: {} repetitions", name(), f.repetitions))
-            })?;
+            let Ok(size) = usize::try_from(f.repetitions) else {
+                return refuse(format!("{} repetitions", f.repetitions));
+            };
             if width == 0 && children == 1 {
-                Ok(Shape::Array(size))
+                Shape::Array(size)
             } else if width == 1
                 && children == 0
-                && f.type_name.starts_with("std::bitset<")
+                && type_name.starts_with("std::bitset<")
                 && types(0).all(|t| compatible(Kind::Bool, false, t))
             {
-                Ok(Shape::Bits(size))
+                Shape::Bits(size)
             } else {
-                refuse(format!(
+                return refuse(format!(
                     "a repetitive field with {width} columns and {children} subfields"
-                ))
+                ));
             }
         }
-        Structure::Plain if f.type_name == "std::string" => {
-            if width == 2
-                && children == 0
-                && types(0).all(ColumnType::is_index)
-                && types(1).all(|t| t == ColumnType::Char)
-            {
-                Ok(Shape::String)
-            } else {
-                refuse(format!(
-                    "a string with columns {:?}",
-                    f.columns
-                        .iter()
-                        .map(|&c| nt.columns[c].column_type)
-                        .collect::<Vec<_>>()
-                ))
+        Structure::Plain if type_name == "std::string" => {
+            if children > 0 || !indexed(Some(ColumnType::Char)) {
+                return refuse(format!("a string with columns {:?}", column_types()));
             }
+            Shape::String
         }
-        Structure::Plain if f.type_name.starts_with("ROOT::RNTupleCardinality<") => {
-            match f.type_name.as_str() {
-                "ROOT::RNTupleCardinality<std::uint32_t>" if index() => {
-                    Ok(Shape::Cardinality(Kind::U32))
-                }
-                "ROOT::RNTupleCardinality<std::uint64_t>" if index() => {
-                    Ok(Shape::Cardinality(Kind::U64))
-                }
-                _ => refuse(format!("a cardinality of {width} columns")),
+        Structure::Plain if type_name.starts_with("ROOT::RNTupleCardinality<") => match type_name {
+            "ROOT::RNTupleCardinality<std::uint32_t>" if indexed(None) => {
+                Shape::Cardinality(Kind::U32)
             }
-        }
-        Structure::Plain if width == 0 && children == 1 => Ok(Shape::Wrapper),
-        Structure::Plain if width == 1 && children == 0 => match kind_of(&f.type_name) {
-            Some((kind, byte)) if types(0).all(|t| compatible(kind, byte, t)) => {
-                Ok(Shape::Leaf(kind))
+            "ROOT::RNTupleCardinality<std::uint64_t>" if indexed(None) => {
+                Shape::Cardinality(Kind::U64)
             }
-            Some((kind, byte)) => refuse(format!(
-                "a number stored in a {:?} column",
-                types(0).find(|&t| !compatible(kind, byte, t)).unwrap()
-            )),
-            None => refuse("a type this reader does not interpret".into()),
+            _ => return refuse(format!("a cardinality of {width} columns")),
         },
-        _ => refuse(format!(
-            "a {:?} field with {width} columns and {children} subfields",
-            f.structure
-        )),
-    }
+        Structure::Plain if width == 0 && children == 1 => Shape::Wrapper,
+        Structure::Plain if width == 1 && children == 0 => {
+            let Some((kind, byte)) = kind_of(type_name) else {
+                return refuse("a type this reader does not interpret".into());
+            };
+            if let Some(other) = types(0).find(|&t| !compatible(kind, byte, t)) {
+                return refuse(format!("a number stored in a {other:?} column"));
+            }
+            Shape::Leaf(kind)
+        }
+        other => {
+            return refuse(format!(
+                "a {other:?} field with {width} columns and {children} subfields"
+            ))
+        }
+    })
 }
 
 /// `(physical_column_id, page_index)` within the currently active cluster.
 type ClusterPageKey = (usize, usize);
-
-/// Decoded `(index, tag)` switch entries paired with the first page's on-disk offset.
-type SwitchSlice = (Vec<(u64, u32)>, u64);
 
 /// Deduplication key for identical on-disk pages decoded identically (within or across clusters).
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
@@ -470,10 +409,21 @@ struct DecodeKey {
     value_range: Option<(u64, u64)>,
 }
 
-/// Cached file-level `StreamerTable` / `StreamerInfo` loaders passed from `RootFile`.
-pub(crate) struct FileStreamerFallback<'a> {
-    pub(crate) table: &'a dyn Fn() -> Result<Arc<StreamerTable>>,
-    pub(crate) infos: &'a dyn Fn() -> Result<Arc<Vec<StreamerInfo>>>,
+/// The `TStreamerInfo`s of the file around an RNTuple, for streamed objects of classes that the RNTuple itself does
+/// not describe.
+pub(crate) trait FileStreamers {
+    fn table(&self) -> Result<Arc<StreamerTable>>;
+    fn infos(&self) -> Result<Arc<Vec<StreamerInfo>>>;
+}
+
+impl<S: ByteSource> FileStreamers for RootFile<S> {
+    fn table(&self) -> Result<Arc<StreamerTable>> {
+        self.streamer_table()
+    }
+
+    fn infos(&self) -> Result<Arc<Vec<StreamerInfo>>> {
+        self.cached_streamer_infos()
+    }
 }
 
 /// Persistent single-cluster decoded-page cache & lazily initialized schema/streamer state.
@@ -485,1132 +435,734 @@ struct CachedState {
     pages: HashMap<ClusterPageKey, Arc<DecodedPage>>,
     /// Cached field shapes (`field_id -> Shape`).
     shapes: HashMap<usize, Shape>,
-    /// Streamer table built lazily from `nt.streamer_infos` (only when non-empty).
-    nt_streamer_table: Option<StreamerTable>,
-    /// Cached file-level streamer table fetched via `RootFile::streamer_table` on fallback.
-    file_streamer_table: Option<Arc<StreamerTable>>,
-    /// Combined table of `nt.streamer_infos` + cached file-level infos, built only when needed.
-    merged_streamer_table: Option<StreamerTable>,
+    /// The table of the RNTuple's own streamer infos, that of the file's, and that of both together: each built once
+    /// an object needs it.
+    own_table: Option<StreamerTable>,
+    file_table: Option<Arc<StreamerTable>>,
+    merged_table: Option<StreamerTable>,
 }
 
-/// Per-cluster reading state borrowing `CachedState` and cross-cluster shared-page map.
-struct ClusterPass<'a, B: ByteSource + ?Sized> {
+impl CachedState {
+    fn drop_pages(&mut self) {
+        self.pages.clear();
+        self.cluster = None;
+    }
+}
+
+/// Why a pass over a cluster has no values: it only looks for the pages that are missing, or it failed.
+enum Halt {
+    Pending,
+    Failed(Error),
+}
+
+impl From<Error> for Halt {
+    fn from(error: Error) -> Self {
+        Halt::Failed(error)
+    }
+}
+
+type Step<T> = std::result::Result<T, Halt>;
+
+/// What a step read, or `None` when it is pending.
+fn if_read<T>(step: Step<T>) -> Result<Option<T>> {
+    match step {
+        Ok(read) => Ok(Some(read)),
+        Err(Halt::Pending) => Ok(None),
+        Err(Halt::Failed(error)) => Err(error),
+    }
+}
+
+/// Some elements of a column in one cluster: zeros (a column added while writing), then parts of pages.
+#[derive(Default)]
+struct Run {
+    column: usize,
+    /// Where the column's first page is, for errors.
+    at: u64,
+    zeros: usize,
+    pages: Vec<(Arc<DecodedPage>, Range<usize>)>,
+}
+
+/// The items that a run of values holds, from the index column of a field.
+struct Items {
+    /// Where the index column's first page is, for errors.
+    at: u64,
+    /// The items of all the values, in the cluster.
+    start: u64,
+    end: u64,
+    /// Where each value's items start, then the end, counted from the first value's.
+    offsets: Vec<u64>,
+}
+
+/// Reads fields over a range of entries, one cluster after the other. Each cluster is walked once per nesting level
+/// to find the pages missing, which are then fetched together, and once more to build the values.
+struct RangeReader<'a, B: ByteSource + ?Sized> {
     source: &'a B,
     nt: &'a RNTuple,
+    file: Option<&'a dyn FileStreamers>,
+    threads: usize,
     state: &'a mut CachedState,
-    /// Cross-cluster shared pages (populated ONLY when distinct clusters reuse identical page locators).
-    shared_pages: &'a mut HashMap<DecodeKey, Arc<DecodedPage>>,
-    /// Set of `(offset, size)` page spans appearing in >= 2 clusters of this read.
-    duplicated_spans: &'a HashSet<(u64, u64)>,
-    /// Pages found missing on the current discovery pass (within the active cluster).
+    /// The page spans `(offset, size)` that several clusters of this read share, and those pages once decoded.
+    repeated_spans: HashSet<(u64, u64)>,
+    shared_pages: HashMap<DecodeKey, Arc<DecodedPage>>,
+    /// The cluster being read.
+    cluster: usize,
+    /// Pages found missing on the current discovery pass.
     wanted: BTreeSet<ClusterPageKey>,
     /// Whether this pass builds `FieldData` values or only discovers missing pages.
     building: bool,
     /// Cumulative deferred-column zero elements across the current read call (<= `MAX_ZEROS_PER_READ`).
     zeros: u64,
-    file_fallback: Option<&'a FileStreamerFallback<'a>>,
-    threads: usize,
 }
 
-impl<B: ByteSource + ?Sized> ClusterPass<'_, B> {
-    fn name(&self, field: usize) -> String {
-        format!("RNTuple {}, field {}", self.nt.name, self.nt.path(field))
+impl<'a, B: ByteSource + ?Sized> RangeReader<'a, B> {
+    fn new(
+        source: &'a B,
+        nt: &'a RNTuple,
+        file: Option<&'a dyn FileStreamers>,
+        threads: usize,
+        state: &'a mut CachedState,
+    ) -> Self {
+        RangeReader {
+            source,
+            nt,
+            file,
+            threads,
+            state,
+            repeated_spans: HashSet::new(),
+            shared_pages: HashMap::new(),
+            cluster: 0,
+            wanted: BTreeSet::new(),
+            building: false,
+            zeros: 0,
+        }
+    }
+
+    /// Entries `first..last` of the field at the end of each of `chains`. The pages of the last cluster stay in the
+    /// state.
+    fn read(mut self, chains: &[Vec<usize>], first: u64, last: u64) -> Result<Vec<FieldData>> {
+        let nt = self.nt;
+        nt.check_entries(first, last)?;
+        if chains.is_empty() {
+            return Ok(Vec::new());
+        }
+        let clusters = &nt.clusters;
+        let from = clusters.partition_point(|c| c.first_entry + c.entries <= first);
+        let to = from + clusters[from..].partition_point(|c| c.first_entry < last);
+        let parts: Vec<usize> = (from..to).filter(|&c| clusters[c].entries > 0).collect();
+        if parts.is_empty() {
+            self.building = true;
+            return self.walk_all(chains, 0, 0);
+        }
+        self.repeated_spans = repeated_spans(nt, chains, &parts);
+        let mut out = Vec::new();
+        for &part in &parts {
+            if self.state.cluster != Some(part) {
+                self.state.drop_pages();
+                self.state.cluster = Some(part);
+            }
+            self.cluster = part;
+            let c = &clusters[part];
+            let from = first.saturating_sub(c.first_entry);
+            let to = c.entries.min(last - c.first_entry);
+            let zeros = self.zeros;
+            loop {
+                self.walk_all(chains, from, to)?;
+                self.zeros = zeros;
+                if self.wanted.is_empty() {
+                    break;
+                }
+                self.fetch()?;
+            }
+            self.building = true;
+            let values = self.walk_all(chains, from, to)?;
+            self.building = false;
+            if out.is_empty() {
+                out = values;
+                continue;
+            }
+            for (own, more) in out.iter_mut().zip(values) {
+                own.extend_checked(more)
+                    .expect("one field reads to one shape");
+            }
+        }
+        Ok(out)
     }
 
     fn shape(&mut self, field: usize) -> Result<Shape> {
-        if let Some(&s) = self.state.shapes.get(&field) {
-            return Ok(s);
+        if let Some(&shape) = self.state.shapes.get(&field) {
+            return Ok(shape);
         }
-        let s = shape(self.nt, &self.nt.fields[field])?;
-        self.state.shapes.insert(field, s);
-        Ok(s)
+        let shape = shape(self.nt, &self.nt.fields[field])?;
+        self.state.shapes.insert(field, shape);
+        Ok(shape)
     }
 
-    /// The columns of the representation of `field` that holds `cluster` (exactly one does).
-    fn columns(&self, field: usize, cluster: usize) -> Result<Vec<usize>> {
-        let (nt, c) = (self.nt, &self.nt.clusters[cluster]);
+    /// The columns of the representation of `field` that holds the cluster (exactly one does).
+    fn columns(&self, field: usize) -> Result<Vec<usize>> {
+        let (nt, cluster) = (self.nt, self.cluster);
+        let malformed = |why: String| {
+            let why = format!("{}: {why}", nt.describe(field));
+            Err(Error::format(nt.anchor.seek_footer, why))
+        };
         let mut primary = Vec::new();
         for (r, columns) in representations(nt, &nt.fields[field]) {
-            let suppressed = columns
-                .iter()
-                .map(|&id| c.range(nt, id).map(|r| r.suppressed as usize))
-                .sum::<Result<usize>>()?;
+            let mut suppressed = 0;
+            for &column in &columns {
+                let range = nt.clusters[cluster].range(nt, column)?;
+                suppressed += usize::from(range.suppressed);
+            }
             if suppressed == 0 {
                 primary.push(columns);
             } else if suppressed < columns.len() {
-                return Err(Error::format(
-                    self.nt.anchor.seek_footer,
-                    format!(
-                        "{}: representation {r} is suppressed in part in cluster {cluster}",
-                        self.name(field)
-                    ),
+                return malformed(format!(
+                    "representation {r} is suppressed in part in cluster {cluster}"
                 ));
             }
         }
-        match primary.len() {
-            1 => Ok(primary.pop().unwrap()),
-            n => Err(Error::format(
-                self.nt.anchor.seek_footer,
-                format!(
-                    "{}: {n} column representations hold cluster {cluster}, one should",
-                    self.name(field)
-                ),
-            )),
+        if primary.len() != 1 {
+            return malformed(format!(
+                "{} column representations hold cluster {cluster}, one should",
+                primary.len()
+            ));
+        }
+        Ok(primary.remove(0))
+    }
+
+    /// Halts a pass that only looks for missing pages, once it knows those of a field.
+    fn check_building(&self) -> Step<()> {
+        if self.building {
+            Ok(())
+        } else {
+            Err(Halt::Pending)
         }
     }
 
-    /// Validate a column slice `from..to` in `cluster`, account for deferred zeros, and collect any
-    /// missing page keys into `self.wanted`. Returns `Ok(Some((col_id, at, n_zeros, first_page)))`
-    /// when all required pages are present in `self.state.pages`, or `Ok(None)` when pages were missing.
-    fn prepare_column(
-        &mut self,
-        field: usize,
-        cluster: usize,
-        index: usize,
-        from: u64,
-        to: u64,
-    ) -> Result<Option<(usize, u64, u64, usize)>> {
-        let nt = self.nt;
-        let id = self.columns(field, cluster)?[index];
-        let range = nt.clusters[cluster].range(nt, id)?;
+    /// Elements `from..to` (cluster-local) of column `index` of `field`, pending when pages of them are missing.
+    fn run(&mut self, field: usize, index: usize, from: u64, to: u64) -> Step<Run> {
+        if from == to {
+            return Ok(Run::default());
+        }
+        let (nt, cluster) = (self.nt, self.cluster);
+        let column = self.columns(field)?[index];
+        let c = &nt.clusters[cluster];
+        let range = c.range(nt, column)?;
         let at = range
             .pages
             .first()
             .map_or(nt.anchor.seek_footer, |p| p.locator.offset);
+        let refuse = |why: String| {
+            let why = format!("{}: {why}", nt.describe(field));
+            Err(Halt::Failed(Error::Unsupported(why)))
+        };
+        let entries = || format!("entries {} to {}", c.first_entry, c.first_entry + c.entries);
         if range.unknown_zeros {
-            return Err(Error::Unsupported(format!(
-                "{}: column {id} is deferred inside a collection or variant (format 1.1's nested deferred columns)",
-                self.name(field)
-            )));
+            return refuse(format!("column {column} is deferred inside a collection or variant (format 1.1's nested deferred columns)"));
         }
         if to > range.elements() {
-            let c = &nt.clusters[cluster];
-            let (held, name) = (range.elements(), self.name(field));
-            let entries = format!("entries {} to {}", c.first_entry, c.first_entry + c.entries);
-            return Err(Error::format(
-                at,
-                format!("{name}: column {id} holds {held} elements in cluster {cluster} ({entries}), elements {from} to {to} are asked for"),
-            ));
+            let (name, held, entries) = (nt.describe(field), range.elements(), entries());
+            let why = format!("{name}: column {column} holds {held} elements in cluster {cluster} ({entries}), elements {from} to {to} are asked for");
+            return Err(Error::format(at, why).into());
         }
-        let n_zeros = if from < range.zeros {
-            let n = to.min(range.zeros) - from;
-            self.zeros = self.zeros.saturating_add(n);
-            if self.zeros > MAX_ZEROS_PER_READ {
-                let c = &nt.clusters[cluster];
-                let entries = format!("entries {} to {}", c.first_entry, c.first_entry + c.entries);
-                return Err(Error::Unsupported(format!(
-                    "{}: the entries asked for hold more than {MAX_ZEROS_PER_READ} elements of columns added while writing, before their first (they read as zeros; cluster {cluster}, {entries}): ask for fewer entries per call",
-                    self.name(field)
-                )));
-            }
-            n
-        } else {
-            0
+        let zeros = to.min(range.zeros).saturating_sub(from);
+        self.zeros = self.zeros.saturating_add(zeros);
+        if self.zeros > MAX_ZEROS_PER_READ {
+            return refuse(format!("the entries asked for hold more than {MAX_ZEROS_PER_READ} elements of columns added while writing, before their first (they read as zeros; cluster {cluster}, {}): ask for fewer entries per call", entries()));
+        }
+        let mut run = Run {
+            column,
+            at,
+            zeros: zeros as usize,
+            pages: Vec::new(),
         };
-        let low = from.max(range.zeros);
+        let from = from.max(range.zeros);
+        if from >= to {
+            return Ok(run);
+        }
         let mut missing = false;
-        let mut first_page = 0usize;
-        if low < to {
-            first_page = range.starts.partition_point(|&s| s <= low) - 1;
-            for page in first_page..range.pages.len() {
-                if range.starts[page] >= to {
-                    break;
-                }
-                if !self.state.pages.contains_key(&(id, page)) {
-                    missing = true;
-                    self.wanted.insert((id, page));
-                }
+        let first = range.starts.partition_point(|&start| start <= from) - 1;
+        for (page, bounds) in range.starts.windows(2).enumerate().skip(first) {
+            let (start, end) = (bounds[0], bounds[1]);
+            if start >= to {
+                break;
+            }
+            if let Some(decoded) = self.state.pages.get(&(column, page)) {
+                let part = from.max(start) - start..to.min(end) - start;
+                let part = part.start as usize..part.end as usize;
+                run.pages.push((Arc::clone(decoded), part));
+            } else {
+                missing = true;
+                self.wanted.insert((column, page));
             }
         }
         if missing {
-            Ok(None)
-        } else {
-            Ok(Some((id, at, n_zeros, first_page)))
+            return Err(Halt::Pending);
         }
+        Ok(run)
     }
 
-    /// Read numeric/bool leaf values `from..to` directly at native width into `Values` (zero 8-byte widening).
-    fn read_values(
-        &mut self,
-        field: usize,
-        cluster: Option<usize>,
-        index: usize,
-        from: u64,
-        to: u64,
-        kind: Kind,
-    ) -> Result<Option<Values>> {
-        let (Some(cluster), true) = (cluster, from < to) else {
-            return Ok(Some(Values {
-                kind,
-                bytes: Vec::new(),
-                counts: None,
-            }));
-        };
-        let Some((id, at, n_zeros, first_page)) =
-            self.prepare_column(field, cluster, index, from, to)?
-        else {
-            return Ok(None);
-        };
-        if !self.building {
-            return Ok(None);
-        }
+    /// Numbers `from..to` of `field`, as `kind`.
+    fn numbers(&mut self, field: usize, from: u64, to: u64, kind: Kind) -> Step<FieldData> {
+        let run = self.run(field, 0, from, to)?;
+        self.check_building()?;
         let nt = self.nt;
-        let column = &nt.columns[id];
-        let range = nt.clusters[cluster].range(nt, id)?;
-        let total = usize::try_from(to - from).map_err(|_| {
-            Error::Unsupported(format!("{}: {} values", self.name(field), to - from))
-        })?;
-        let byte_cap = total.checked_mul(kind.size()).ok_or_else(|| {
-            Error::Unsupported(format!("{}: byte size overflows", self.name(field)))
-        })?;
-        let mut bytes = Vec::with_capacity(byte_cap);
-        if n_zeros > 0 {
-            // Logical zeros (0, 0.0, false) are all-zero bytes in little-endian for every Kind,
-            // including Real32Quant (which reads as logical 0.0 before its first element).
-            bytes.resize(n_zeros as usize * kind.size(), 0);
+        let len = usize::try_from(to - from)
+            .ok()
+            .and_then(|n| n.checked_mul(kind.size()))
+            .ok_or_else(|| {
+                Error::Unsupported(format!("{}: byte size overflows", nt.describe(field)))
+            })?;
+        let mut bytes = Vec::with_capacity(len);
+        // Zero is all zero bytes in every kind.
+        bytes.resize(run.zeros * kind.size(), 0);
+        for (page, part) in run.pages {
+            let column_type = nt.columns[run.column].column_type;
+            append_decoded_slice(&page, column_type, kind, part.start, part.end, &mut bytes)
+                .map_err(|m| Error::format(run.at, format!("{}: {m}", nt.describe(field))))?;
         }
-        let low = from.max(range.zeros);
-        if low < to {
-            for page in first_page..range.pages.len() {
-                let (start, end) = (range.starts[page], range.starts[page + 1]);
-                if start >= to {
-                    break;
-                }
-                let decoded = self.state.pages.get(&(id, page)).expect("page prepared");
-                let lo = (low.max(start) - start) as usize;
-                let hi = (to.min(end) - start) as usize;
-                append_decoded_slice(decoded, column.column_type, kind, lo, hi, &mut bytes)
-                    .map_err(|m| Error::format(at, format!("{}: {m}", self.name(field))))?;
-            }
-        }
-        Ok(Some(Values {
+        Ok(FieldData::Values(Values {
             kind,
             bytes,
             counts: None,
         }))
     }
 
-    /// Read raw byte elements `from..to` of a `Char` (string) or `Byte` (streamer) column directly
-    /// without 8-byte widening.
-    fn read_raw_bytes(
-        &mut self,
-        field: usize,
-        cluster: Option<usize>,
-        index: usize,
-        from: u64,
-        to: u64,
-    ) -> Result<Option<(Vec<u8>, u64)>> {
-        let (Some(cluster), true) = (cluster, from < to) else {
-            return Ok(Some((Vec::new(), 0)));
-        };
-        let Some((id, at, n_zeros, first_page)) =
-            self.prepare_column(field, cluster, index, from, to)?
-        else {
-            return Ok(None);
-        };
-        if !self.building {
-            return Ok(None);
+    /// The bytes of `items`, which are characters or streamed objects, and where the column's first page is.
+    fn item_bytes(&mut self, field: usize, items: &Items) -> Step<(Vec<u8>, u64)> {
+        let run = self.run(field, 1, items.start, items.end)?;
+        self.check_building()?;
+        let mut bytes = Vec::with_capacity((items.end - items.start) as usize);
+        bytes.resize(run.zeros, 0);
+        for (page, part) in run.pages {
+            let held = page.raw_bytes();
+            let held = held.expect("Char and Byte columns decode to 1-byte Native pages");
+            bytes.extend_from_slice(&held[part]);
         }
-        let nt = self.nt;
-        let range = nt.clusters[cluster].range(nt, id)?;
-        let total = usize::try_from(to - from).map_err(|_| {
-            Error::Unsupported(format!("{}: {} bytes", self.name(field), to - from))
-        })?;
-        let mut bytes = Vec::with_capacity(total);
-        if n_zeros > 0 {
-            bytes.resize(n_zeros as usize, 0);
-        }
-        let low = from.max(range.zeros);
-        if low < to {
-            for page in first_page..range.pages.len() {
-                let (start, end) = (range.starts[page], range.starts[page + 1]);
-                if start >= to {
-                    break;
-                }
-                let raw = self
-                    .state
-                    .pages
-                    .get(&(id, page))
-                    .expect("page prepared")
-                    .raw_bytes()
-                    .expect("Char/Byte columns decode to 1-byte Native pages");
-                let lo = (low.max(start) - start) as usize;
-                let hi = (to.min(end) - start) as usize;
-                bytes.extend_from_slice(&raw[lo..hi]);
-            }
-        }
-        Ok(Some((bytes, at)))
+        Ok((bytes, run.at))
     }
 
-    /// The offsets of an index column for values `from..to`: where the first value's items start and
-    /// where each value's end; `None` when a page is not read yet.
-    fn offsets(
-        &mut self,
-        field: usize,
-        cluster: Option<usize>,
-        from: u64,
-        to: u64,
-    ) -> Result<Option<(u64, Vec<u64>, u64)>> {
-        let (Some(cluster), true) = (cluster, from < to) else {
-            return Ok(Some((0, Vec::new(), 0)));
-        };
-        let req_from = from.saturating_sub(1);
-        let Some((id, at, n_zeros, first_page)) =
-            self.prepare_column(field, cluster, 0, req_from, to)?
-        else {
-            return Ok(None);
-        };
-        let nt = self.nt;
-        let range = nt.clusters[cluster].range(nt, id)?;
-        let n = usize::try_from(to - from).map_err(|_| {
-            Error::Unsupported(format!("{}: {} offsets", self.name(field), to - from))
-        })?;
-        let mut ends = Vec::with_capacity(n);
-        let mut have_start = from == 0;
-        let mut start_off = 0u64;
-        let mut last = 0u64;
-        let field_name = || self.name(field);
-        let mut push_val = |v: u64| -> Result<()> {
-            if !have_start {
-                start_off = v;
-                last = v;
-                have_start = true;
-                return Ok(());
-            }
-            if v < last {
-                return Err(Error::format(
-                    at,
-                    format!(
-                        "{}: collection offsets decrease ({last} then {v}) in cluster {cluster}",
-                        field_name()
-                    ),
-                ));
-            }
-            last = v;
-            ends.push(v);
-            Ok(())
-        };
-        for _ in 0..n_zeros {
-            push_val(0)?;
+    /// The items of values `from..to` of `field`, by its index column.
+    fn items(&mut self, field: usize, from: u64, to: u64) -> Step<Items> {
+        // The items of the first value start where those of the value before it end.
+        let before = from.saturating_sub(u64::from(from < to));
+        let run = self.run(field, 0, before, to)?;
+        let mut offsets = Vec::with_capacity((to - before) as usize + 1);
+        if before == from {
+            offsets.push(0);
         }
-        let low = req_from.max(range.zeros);
-        if low < to {
-            for page in first_page..range.pages.len() {
-                let (start, end) = (range.starts[page], range.starts[page + 1]);
-                if start >= to {
-                    break;
-                }
-                let slice = self
-                    .state
-                    .pages
-                    .get(&(id, page))
-                    .expect("page prepared")
-                    .index_values()
-                    .expect("index columns decode to Index pages");
-                let lo = (low.max(start) - start) as usize;
-                let hi = (to.min(end) - start) as usize;
-                for &v in &slice[lo..hi] {
-                    push_val(v)?;
-                }
-            }
+        offsets.resize(offsets.len() + run.zeros, 0);
+        for (page, part) in run.pages {
+            let ends = page.index_values();
+            offsets.extend_from_slice(&ends.expect("index columns decode to Index pages")[part]);
         }
-        Ok(Some((start_off, ends, at)))
+        let start = offsets[0];
+        let mut last = start;
+        for offset in &mut offsets {
+            if *offset < last {
+                let (name, cluster) = (self.nt.describe(field), self.cluster);
+                let why = format!("{name}: collection offsets decrease ({last} then {offset}) in cluster {cluster}");
+                return Err(Error::format(run.at, why).into());
+            }
+            last = *offset;
+            *offset -= start;
+        }
+        Ok(Items {
+            at: run.at,
+            start,
+            end: last,
+            offsets,
+        })
     }
 
-    /// Read `(index, tag)` switch entries `from..to` for a `std::variant` field.
-    fn read_switch(
-        &mut self,
-        field: usize,
-        cluster: Option<usize>,
-        from: u64,
-        to: u64,
-    ) -> Result<Option<SwitchSlice>> {
-        let (Some(cluster), true) = (cluster, from < to) else {
-            return Ok(Some((Vec::new(), 0)));
-        };
-        let Some((id, at, n_zeros, first_page)) =
-            self.prepare_column(field, cluster, 0, from, to)?
-        else {
-            return Ok(None);
-        };
-        let nt = self.nt;
-        let range = nt.clusters[cluster].range(nt, id)?;
-        let n = usize::try_from(to - from).map_err(|_| {
-            Error::Unsupported(format!("{}: {} switches", self.name(field), to - from))
-        })?;
-        let mut switch = Vec::with_capacity(n);
-        if n_zeros > 0 {
-            switch.resize(n_zeros as usize, (0u64, 0u32));
+    /// The `(index, tag)` pairs of values `from..to` of the variant `field`, and where the switch column's first page
+    /// is.
+    fn switches(&mut self, field: usize, from: u64, to: u64) -> Step<(Vec<(u64, u32)>, u64)> {
+        let run = self.run(field, 0, from, to)?;
+        let mut switches = Vec::with_capacity((to - from) as usize);
+        switches.resize(run.zeros, (0, 0));
+        for (page, part) in run.pages {
+            let held = page.switch_values();
+            let held = held.expect("Switch columns decode to Switch pages");
+            switches.extend_from_slice(&held[part]);
         }
-        let low = from.max(range.zeros);
-        if low < to {
-            for page in first_page..range.pages.len() {
-                let (start, end) = (range.starts[page], range.starts[page + 1]);
-                if start >= to {
-                    break;
-                }
-                let slice = self
-                    .state
-                    .pages
-                    .get(&(id, page))
-                    .expect("page prepared")
-                    .switch_values()
-                    .expect("Switch columns decode to Switch pages");
-                let lo = (low.max(start) - start) as usize;
-                let hi = (to.min(end) - start) as usize;
-                switch.extend_from_slice(&slice[lo..hi]);
-            }
-        }
-        Ok(Some((switch, at)))
+        Ok((switches, run.at))
     }
 
-    /// Fetch every page wanted in `cluster`, reusing any cross-cluster shared pages and
-    /// deduplicating identical locators/decode specs before coalesced I/O & parallel decode.
-    fn fetch(&mut self, cluster: usize) -> Result<()> {
-        let nt = self.nt;
-        let keys: Vec<ClusterPageKey> = std::mem::take(&mut self.wanted).into_iter().collect();
-        let mut unique_spans: Vec<(u64, u64)> = Vec::new();
-        let mut span_map: HashMap<(u64, u64), usize> = HashMap::new();
-        let mut unique_decodes: Vec<(ClusterPageKey, usize, DecodeKey, (u64, u64))> = Vec::new();
-        let mut decode_map: HashMap<DecodeKey, usize> = HashMap::new();
-        let mut pending_keys: Vec<(ClusterPageKey, usize)> = Vec::with_capacity(keys.len());
-
-        for (column, page_idx) in keys {
-            let page = &nt.clusters[cluster].columns[column].pages[page_idx];
-            let col = &nt.columns[column];
-            let size = page
-                .locator
-                .size
-                .checked_add(if page.checksum { 8 } else { 0 })
-                .ok_or_else(|| {
-                    Error::format(
-                        page.locator.offset,
-                        format!("{}: page size overflows", self.name(col.field)),
-                    )
-                })?;
-            let dkey = DecodeKey {
-                offset: page.locator.offset,
+    /// Fetch every page wanted, reusing any cross-cluster shared pages and deduplicating identical locators/decode
+    /// specs before coalesced I/O & parallel decode.
+    fn fetch(&mut self) -> Result<()> {
+        let (nt, cluster) = (self.nt, self.cluster);
+        let page_of =
+            |(column, page): ClusterPageKey| &nt.clusters[cluster].columns[column].pages[page];
+        // The distinct byte ranges to read, the distinct pages to decode from them (each with one of its keys and its
+        // range), and which of these pages each key gets.
+        let (mut spans, mut span_ids) = (Vec::new(), HashMap::new());
+        let (mut pages, mut page_ids) = (Vec::new(), HashMap::new());
+        let mut pending = Vec::with_capacity(self.wanted.len());
+        for key in std::mem::take(&mut self.wanted) {
+            let (page, column) = (page_of(key), &nt.columns[key.0]);
+            let Locator { offset, size } = page.locator;
+            let tail = if page.checksum { 8 } else { 0 };
+            let size = size.checked_add(tail).ok_or_else(|| {
+                let name = nt.describe(column.field);
+                Error::format(offset, format!("{name}: page size overflows"))
+            })?;
+            let decode = DecodeKey {
+                offset,
                 size,
                 checksum: page.checksum,
                 elements: page.elements,
-                column_type: col.column_type,
-                bits: col.bits,
-                value_range: col.value_range.map(|(a, b)| (a.to_bits(), b.to_bits())),
+                column_type: column.column_type,
+                bits: column.bits,
+                value_range: column.value_range.map(|(a, b)| (a.to_bits(), b.to_bits())),
             };
-            if let Some(cached) = self.shared_pages.get(&dkey) {
-                self.state
-                    .pages
-                    .insert((column, page_idx), Arc::clone(cached));
+            if let Some(shared) = self.shared_pages.get(&decode) {
+                self.state.pages.insert(key, Arc::clone(shared));
                 continue;
             }
-            let span = (page.locator.offset, size);
-            let raw_span = (page.locator.offset, page.locator.size);
-            let span_idx = match span_map.get(&span) {
-                Some(&idx) => idx,
-                None => {
-                    let idx = unique_spans.len();
-                    span_map.insert(span, idx);
-                    unique_spans.push(span);
-                    idx
-                }
-            };
-            let decode_idx = match decode_map.get(&dkey) {
-                Some(&idx) => idx,
-                None => {
-                    let idx = unique_decodes.len();
-                    decode_map.insert(dkey, idx);
-                    unique_decodes.push(((column, page_idx), span_idx, dkey, raw_span));
-                    idx
-                }
-            };
-            pending_keys.push(((column, page_idx), decode_idx));
+            let span = *span_ids.entry((offset, size)).or_insert_with(|| {
+                spans.push((offset, size));
+                spans.len() - 1
+            });
+            let id = *page_ids.entry(decode).or_insert_with(|| {
+                pages.push((key, span, decode));
+                pages.len() - 1
+            });
+            pending.push((key, id));
         }
-
-        if unique_decodes.is_empty() {
+        if pages.is_empty() {
             return Ok(());
         }
 
         let raws = read_blobs(
             self.source,
-            &unique_spans,
+            &spans,
             nt.anchor.max_key_size,
             "an RNTuple page",
         )?;
-        let total_bytes: usize = unique_decodes
+        let items: Vec<(ClusterPageKey, BlobBytes)> = pages
             .iter()
-            .map(|&(_, span_idx, _, _)| raws[span_idx].len())
-            .fold(0usize, usize::saturating_add);
-        let items: Vec<(ClusterPageKey, BlobBytes)> = unique_decodes
-            .iter()
-            .map(|&(pk, span_idx, _, _)| (pk, raws[span_idx].clone()))
+            .map(|&(key, span, _)| (key, raws[span].clone()))
             .collect();
-        let decoded: Vec<Arc<DecodedPage>> = crate::parallel::try_map_indexed(
-            self.threads,
-            total_bytes,
-            items,
-            |_, ((id, index), raw)| {
-                let page = nt.clusters[cluster].columns[id].pages[index];
-                let column = &nt.columns[id];
-                let what = format!(
-                    "RNTuple {}, field {}, page {index} of column {id} in cluster {cluster}",
-                    nt.name,
-                    nt.path(column.field)
-                );
-                let at = page.locator.offset;
-                let (body, tail) = raw.split_at(page.locator.size as usize);
-                if page.checksum {
-                    let stored = u64::from_le_bytes(tail.try_into().unwrap());
-                    let actual = xxh3(body);
-                    if actual != stored {
-                        return Err(Error::format(at, format!("{what}: checksum {stored:016x} does not match the page ({actual:016x})")));
-                    }
+        let lens = items.iter().map(|(_, raw)| raw.len());
+        let total_bytes = lens.fold(0, usize::saturating_add);
+        let decode = |_, (key, raw): (ClusterPageKey, BlobBytes)| {
+            let (page, column) = (page_of(key), &nt.columns[key.0]);
+            let what = format!(
+                "{}, page {} of column {} in cluster {cluster}",
+                nt.describe(column.field),
+                key.1,
+                key.0
+            );
+            let at = page.locator.offset;
+            let malformed = |why: String| Error::format(at, format!("{what}: {why}"));
+            let (body, tail) = raw.split_at(page.locator.size as usize);
+            if page.checksum {
+                let stored = u64::from_le_bytes(tail.try_into().expect("8 bytes"));
+                let actual = xxh3(body);
+                if actual != stored {
+                    return Err(malformed(format!(
+                        "checksum {stored:016x} does not match the page ({actual:016x})"
+                    )));
                 }
-                let len = packed_len(page.elements as u64, column.bits).ok_or_else(|| {
-                    Error::format(at, format!("{what}: {} elements", page.elements))
-                })?;
-                let data = inflate(body, len, &what, at)?;
-                let page_data = decode_page(
-                    column.column_type,
-                    column.bits,
-                    column.value_range,
-                    data,
-                    page.elements as usize,
-                )
-                .map_err(|m| Error::format(at, format!("{what}: {m}")))?;
-                Ok(Arc::new(page_data))
-            },
-        )?;
-        for (&(_, _, dkey, raw_span), page_arc) in unique_decodes.iter().zip(&decoded) {
-            if self.duplicated_spans.contains(&raw_span) {
-                self.shared_pages.insert(dkey, Arc::clone(page_arc));
+            }
+            let len = packed_len(page.elements as u64, column.bits)
+                .ok_or_else(|| malformed(format!("{} elements", page.elements)))?;
+            let data = inflate(body, len, &what, at)?;
+            let elements = page.elements as usize;
+            decode_page(
+                column.column_type,
+                column.bits,
+                column.value_range,
+                data,
+                elements,
+            )
+            .map(Arc::new)
+            .map_err(malformed)
+        };
+        let decoded = crate::parallel::try_map_indexed(self.threads, total_bytes, items, decode)?;
+        for ((key, _, decode), page) in pages.into_iter().zip(&decoded) {
+            let Locator { offset, size } = page_of(key).locator;
+            if self.repeated_spans.contains(&(offset, size)) {
+                self.shared_pages.insert(decode, Arc::clone(page));
             }
         }
-        for (key, decode_idx) in pending_keys {
-            self.state
-                .pages
-                .insert(key, Arc::clone(&decoded[decode_idx]));
-        }
+        let pending = pending.into_iter();
+        let held = pending.map(|(key, id)| (key, Arc::clone(&decoded[id])));
+        self.state.pages.extend(held);
         Ok(())
     }
 
-    /// Values `from..to` (cluster-local) of `field` in `cluster`, of `below` only when it is given (the IDs from
-    /// one of the field's subfields down to the one asked for). `None` on a pass that only finds pages.
-    fn walk(
-        &mut self,
-        field: usize,
-        below: &[usize],
-        cluster: Option<usize>,
-        from: u64,
-        to: u64,
-    ) -> Result<Option<FieldData>> {
-        let shape = self.shape(field)?;
+    /// Values `from..to` (cluster-local) of the field at the end of each of `chains`; nothing on a pass that only
+    /// finds pages.
+    fn walk_all(&mut self, chains: &[Vec<usize>], from: u64, to: u64) -> Result<Vec<FieldData>> {
+        let mut out = Vec::with_capacity(chains.len());
+        for chain in chains {
+            out.extend(if_read(self.walk(chain[0], &chain[1..], from, to))?);
+        }
+        Ok(out)
+    }
+
+    /// Values `from..to` (cluster-local) of `field`, of `below` only when it is given (the IDs from one of the
+    /// field's subfields down to the one asked for).
+    fn walk(&mut self, field: usize, below: &[usize], from: u64, to: u64) -> Step<FieldData> {
         let nt = self.nt;
         let f = &nt.fields[field];
-        let n = usize::try_from(to - from).map_err(|_| {
-            Error::Unsupported(format!("{}: {} values", self.name(field), to - from))
+        let shape = self.shape(field)?;
+        let len = usize::try_from(to - from).map_err(|_| {
+            Error::Unsupported(format!("{}: {} values", nt.describe(field), to - from))
         })?;
+        let malformed =
+            |at: u64, why: String| Error::format(at, format!("{}: {why}", nt.describe(field)));
         let times = |value: u64, size: usize| {
-            value.checked_mul(size as u64).ok_or_else(|| {
-                Error::format(
-                    0,
-                    format!("{}: {value} values of {size} overflow", self.name(field)),
-                )
-            })
+            value
+                .checked_mul(size as u64)
+                .ok_or_else(|| malformed(0, format!("{value} values of {size} overflow")))
         };
-        let child = |k: usize| -> (usize, &[usize]) {
-            match below.split_first() {
-                Some((&next, rest)) => (next, rest),
-                None => (f.children[k], &[]),
-            }
+        // The subfields to read, and the way on below them.
+        let (next, rest) = match below {
+            [] => (&f.children[..], below),
+            [_, rest @ ..] => (&below[..1], rest),
         };
         Ok(match shape {
-            Shape::Leaf(kind) => {
-                let Some(vals) = self.read_values(field, cluster, 0, from, to, kind)? else {
-                    return Ok(None);
-                };
-                self.building.then_some(FieldData::Values(vals))
-            }
+            Shape::Leaf(kind) => self.numbers(field, from, to, kind)?,
+            Shape::Wrapper => self.walk(next[0], rest, from, to)?,
             Shape::Bits(size) => {
-                let Some(vals) = self.read_values(
-                    field,
-                    cluster,
-                    0,
-                    times(from, size)?,
-                    times(to, size)?,
-                    Kind::Bool,
-                )?
-                else {
-                    return Ok(None);
-                };
-                self.building.then_some(FieldData::Array {
+                let bits = self.numbers(field, times(from, size)?, times(to, size)?, Kind::Bool)?;
+                FieldData::Array {
                     size,
-                    items: Box::new(FieldData::Values(vals)),
-                })
-            }
-            Shape::String => {
-                let Some((start, ends, _)) = self.offsets(field, cluster, from, to)? else {
-                    return Ok(None);
-                };
-                let end = *ends.last().unwrap_or(&start);
-                let Some((bytes, _)) = self.read_raw_bytes(field, cluster, 1, start, end)? else {
-                    return Ok(None);
-                };
-                self.building.then(|| FieldData::Strings {
-                    offsets: rebase(start, &ends),
-                    bytes,
-                })
-            }
-            Shape::Cardinality(kind) => {
-                let Some((start, ends, at)) = self.offsets(field, cluster, from, to)? else {
-                    return Ok(None);
-                };
-                if !self.building {
-                    return Ok(None);
-                }
-                let mut bytes = Vec::with_capacity(n * kind.size());
-                let mut last = start;
-                for end in ends {
-                    let size = end - last;
-                    last = end;
-                    match kind {
-                        Kind::U32 => {
-                            let wrong = || {
-                                Error::format(
-                                    at,
-                                    format!(
-                                        "{}: a collection of {size} items is not a 32-bit size",
-                                        self.name(field)
-                                    ),
-                                )
-                            };
-                            bytes.extend(u32::try_from(size).map_err(|_| wrong())?.to_le_bytes())
-                        }
-                        _ => bytes.extend(size.to_le_bytes()),
-                    }
-                }
-                Some(FieldData::Values(Values {
-                    kind,
-                    bytes,
-                    counts: None,
-                }))
-            }
-            Shape::Collection | Shape::Optional => {
-                let Some((start, ends, at)) = self.offsets(field, cluster, from, to)? else {
-                    return Ok(None);
-                };
-                let end = *ends.last().unwrap_or(&start);
-                let (id, rest) = child(0);
-                let Some(items) = self.walk(id, rest, cluster, start, end)? else {
-                    return Ok(None);
-                };
-                if !self.building {
-                    return Ok(None);
-                }
-                let offsets = rebase(start, &ends);
-                if shape == Shape::Collection {
-                    Some(FieldData::Collection {
-                        offsets,
-                        items: Box::new(items),
-                    })
-                } else {
-                    let counts = offsets.windows(2).map(|w| w[1] - w[0]);
-                    let valid = counts
-                        .map(|c| {
-                            if c <= 1 {
-                                Ok(c == 1)
-                            } else {
-                                Err(Error::format(
-                                    at,
-                                    format!(
-                                        "{}: an optional value holds {c} items",
-                                        self.name(field)
-                                    ),
-                                ))
-                            }
-                        })
-                        .collect::<Result<_>>()?;
-                    Some(FieldData::Optional {
-                        valid,
-                        items: Box::new(items),
-                    })
+                    items: Box::new(bits),
                 }
             }
             Shape::Array(size) => {
-                let (id, rest) = child(0);
-                let Some(items) =
-                    self.walk(id, rest, cluster, times(from, size)?, times(to, size)?)?
-                else {
-                    return Ok(None);
-                };
-                self.building.then_some(FieldData::Array {
+                let items = self.walk(next[0], rest, times(from, size)?, times(to, size)?)?;
+                FieldData::Array {
                     size,
                     items: Box::new(items),
-                })
+                }
             }
-            Shape::Wrapper => {
-                let (id, rest) = child(0);
-                self.walk(id, rest, cluster, from, to)?
-            }
-            Shape::Record => {
-                let members: Vec<(usize, &[usize])> = match below.split_first() {
-                    Some((&next, rest)) => vec![(next, rest)],
-                    None => f.children.iter().map(|&c| (c, &[][..])).collect(),
-                };
-                let mut fields = Vec::with_capacity(members.len());
-                let mut pending = false;
-                for (id, rest) in members {
-                    match self.walk(id, rest, cluster, from, to)? {
-                        Some(data) => fields.push((nt.fields[id].name.clone(), data)),
-                        None => pending = true,
-                    }
+            Shape::String => {
+                let items = self.items(field, from, to)?;
+                let (bytes, _) = self.item_bytes(field, &items)?;
+                FieldData::Strings {
+                    offsets: items.offsets,
+                    bytes,
                 }
-                (!pending && self.building).then_some(FieldData::Record { len: n, fields })
-            }
-            Shape::Variant => {
-                let Some((switch, at)) = self.read_switch(field, cluster, from, to)? else {
-                    return Ok(None);
-                };
-                if let Some((&next_id, rest)) = below.split_first() {
-                    // Single alternative selected by sub-path (e.g. `var._1` or `vvar._0._1`):
-                    // read only the switch column and the chosen alternative, returning
-                    // `FieldData::Optional { valid, items }` without touching other alternatives.
-                    let alt_idx =
-                        f.children
-                            .iter()
-                            .position(|&c| c == next_id)
-                            .ok_or_else(|| {
-                                Error::KeyNotFound(format!(
-                                    "{}: no variant alternative field {next_id}",
-                                    self.name(field)
-                                ))
-                            })?;
-                    let want_tag = (alt_idx + 1) as u32;
-                    let mut valid = if self.building {
-                        Vec::with_capacity(n)
-                    } else {
-                        Vec::new()
-                    };
-                    let mut range: Option<(u64, u64)> = None;
-                    for (index, tag) in switch {
-                        if tag as usize > f.children.len() {
-                            return Err(Error::format(
-                                at,
-                                format!(
-                                    "{}: variant tag {tag} of {} alternatives",
-                                    self.name(field),
-                                    f.children.len()
-                                ),
-                            ));
-                        }
-                        if tag == want_tag {
-                            let next = index.checked_add(1).ok_or_else(|| {
-                                Error::format(
-                                    at,
-                                    format!("{}: variant item index {index}", self.name(field)),
-                                )
-                            })?;
-                            match &mut range {
-                                Some((_, end)) if *end == index => *end = next,
-                                Some((start, end)) => {
-                                    return Err(Error::Unsupported(format!(
-                                        "{}: alternative {alt_idx} holds items {start} to {end} then {index}, not one run",
-                                        self.name(field)
-                                    )));
-                                }
-                                None => range = Some((index, next)),
-                            }
-                            if self.building {
-                                valid.push(true);
-                            }
-                        } else if self.building {
-                            valid.push(false);
-                        }
-                    }
-                    let (start, end) = range.unwrap_or((0, 0));
-                    let Some(items) = self.walk(next_id, rest, cluster, start, end)? else {
-                        return Ok(None);
-                    };
-                    return Ok(self.building.then_some(FieldData::Optional {
-                        valid,
-                        items: Box::new(items),
-                    }));
-                }
-                let mut tags = Vec::with_capacity(n);
-                let mut ranges: Vec<Option<(u64, u64)>> = vec![None; f.children.len()];
-                for (index, tag) in switch {
-                    if tag as usize > f.children.len() {
-                        return Err(Error::format(
-                            at,
-                            format!(
-                                "{}: variant tag {tag} of {} alternatives",
-                                self.name(field),
-                                f.children.len()
-                            ),
-                        ));
-                    }
-                    tags.push(tag as u8);
-                    if tag == 0 {
-                        continue;
-                    }
-                    let next = index.checked_add(1).ok_or_else(|| {
-                        Error::format(
-                            at,
-                            format!("{}: variant item index {index}", self.name(field)),
-                        )
-                    })?;
-                    // The items of one alternative follow each other within the cluster, as ROOT writes them.
-                    let range = &mut ranges[tag as usize - 1];
-                    match range {
-                        Some((_, end)) if *end == index => *end = next,
-                        Some((start, end)) => return Err(Error::Unsupported(format!("{}: alternative {} holds items {start} to {end} then {index}, not one run", self.name(field), tag - 1))),
-                        None => *range = Some((index, next)),
-                    }
-                }
-                let mut alternatives = Vec::with_capacity(f.children.len());
-                let mut pending = false;
-                for (k, range) in ranges.into_iter().enumerate() {
-                    let (start, end) = range.unwrap_or((0, 0));
-                    match self.walk(f.children[k], &[], cluster, start, end)? {
-                        Some(data) => alternatives.push(data),
-                        None => pending = true,
-                    }
-                }
-                (!pending && self.building).then_some(FieldData::Variant { tags, alternatives })
             }
             Shape::Streamer => {
-                let Some((start, ends, _)) = self.offsets(field, cluster, from, to)? else {
-                    return Ok(None);
-                };
-                let end = *ends.last().unwrap_or(&start);
-                let Some((bytes, at)) = self.read_raw_bytes(field, cluster, 1, start, end)? else {
-                    return Ok(None);
-                };
-                if !self.building {
-                    return Ok(None);
-                }
-                let offsets = rebase(start, &ends);
+                let items = self.items(field, from, to)?;
+                let (bytes, at) = self.item_bytes(field, &items)?;
                 let mut objects = Vec::new();
-                for w in offsets.windows(2) {
-                    let slice = &bytes[w[0] as usize..w[1] as usize];
-                    objects.push(self.parse_streamed(field, &f.type_name, slice, at)?);
+                for ends in items.offsets.windows(2) {
+                    let object = &bytes[ends[0] as usize..ends[1] as usize];
+                    objects.push(self.parse_streamed(field, object, at)?);
                 }
-                Some(FieldData::Streamed(objects))
+                FieldData::Streamed(objects)
+            }
+            Shape::Cardinality(kind) => {
+                let items = self.items(field, from, to)?;
+                self.check_building()?;
+                let mut bytes = Vec::with_capacity(len * kind.size());
+                for ends in items.offsets.windows(2) {
+                    let size = ends[1] - ends[0];
+                    if kind == Kind::U64 {
+                        bytes.extend(size.to_le_bytes());
+                        continue;
+                    }
+                    let size = u32::try_from(size).map_err(|_| {
+                        let why = format!("a collection of {size} items is not a 32-bit size");
+                        malformed(items.at, why)
+                    })?;
+                    bytes.extend(size.to_le_bytes());
+                }
+                FieldData::Values(Values {
+                    kind,
+                    bytes,
+                    counts: None,
+                })
+            }
+            Shape::Collection => {
+                let held = self.items(field, from, to)?;
+                let items = self.walk(next[0], rest, held.start, held.end)?;
+                FieldData::Collection {
+                    offsets: held.offsets,
+                    items: Box::new(items),
+                }
+            }
+            Shape::Optional => {
+                let held = self.items(field, from, to)?;
+                let items = self.walk(next[0], rest, held.start, held.end)?;
+                let mut valid = Vec::with_capacity(len);
+                for ends in held.offsets.windows(2) {
+                    let count = ends[1] - ends[0];
+                    if count > 1 {
+                        let why = format!("an optional value holds {count} items");
+                        return Err(malformed(held.at, why).into());
+                    }
+                    valid.push(count == 1);
+                }
+                FieldData::Optional {
+                    valid,
+                    items: Box::new(items),
+                }
+            }
+            Shape::Record => {
+                let mut fields = Vec::with_capacity(next.len());
+                for &id in next {
+                    let member = if_read(self.walk(id, rest, from, to))?;
+                    fields.extend(member.map(|data| (nt.fields[id].name.clone(), data)));
+                }
+                self.check_building()?;
+                FieldData::Record { len, fields }
+            }
+            Shape::Variant => {
+                let (switches, at) = self.switches(field, from, to)?;
+                let count = f.children.len();
+                // Every alternative is read, or only the one asked for (`var._1`).
+                let asked: Vec<bool> = f.children.iter().map(|id| next.contains(id)).collect();
+                let mut ranges = vec![(0, 0); count];
+                for &(index, tag) in &switches {
+                    let Some(alternative) = (tag as usize).checked_sub(1) else {
+                        continue;
+                    };
+                    if alternative >= count {
+                        let why = format!("variant tag {tag} of {count} alternatives");
+                        return Err(malformed(at, why).into());
+                    }
+                    if !asked[alternative] {
+                        continue;
+                    }
+                    let after = index
+                        .checked_add(1)
+                        .ok_or_else(|| malformed(at, format!("variant item index {index}")))?;
+                    // The items of one alternative follow each other within the cluster, as ROOT writes them.
+                    let (start, end) = &mut ranges[alternative];
+                    if start == end {
+                        *start = index;
+                    } else if *end != index {
+                        let name = nt.describe(field);
+                        let why = format!("{name}: alternative {alternative} holds items {start} to {end} then {index}, not one run");
+                        return Err(Error::Unsupported(why).into());
+                    }
+                    *end = after;
+                }
+                let mut alternatives = Vec::with_capacity(next.len());
+                for (alternative, (start, end)) in ranges.into_iter().enumerate() {
+                    if asked[alternative] {
+                        let id = f.children[alternative];
+                        alternatives.extend(if_read(self.walk(id, rest, start, end))?);
+                    }
+                }
+                self.check_building()?;
+                let tags = switches.into_iter().map(|(_, tag)| tag as u8);
+                if below.is_empty() {
+                    FieldData::Variant {
+                        tags: tags.collect(),
+                        alternatives,
+                    }
+                } else {
+                    let valid = tags.map(|tag| tag > 0 && asked[tag as usize - 1]);
+                    FieldData::Optional {
+                        valid: valid.collect(),
+                        items: Box::new(alternatives.remove(0)),
+                    }
+                }
             }
         })
     }
 
-    /// Decode one streamed object of `class` from `slice`, lazily building a [`StreamerTable`] from
-    /// `nt.streamer_infos` and falling back to the file's cached [`StreamerTable`] if a referenced
-    /// class is missing. Deferred `extra_type_info` streamer-info parse errors are surfaced only
-    /// when no table holds the needed class.
-    fn parse_streamed(
-        &mut self,
-        field: usize,
-        class: &str,
-        slice: &[u8],
-        at: u64,
-    ) -> Result<StreamedObject> {
+    /// Decode one streamed object of `field` from `bytes`, by the RNTuple's own streamer infos, or by the file's when a
+    /// class is missing there, or by both together when each describes a part. An error in reading the RNTuple's own
+    /// is surfaced only when no table holds the class.
+    fn parse_streamed(&mut self, field: usize, bytes: &[u8], at: u64) -> Result<StreamedObject> {
         let nt = self.nt;
-        let is_missing = |res: &Result<StreamedObject>| matches!(res, Err(Error::Unsupported(msg)) if msg.contains("no streamer info"));
-        let map_err = |e: Error| match e {
-            Error::Format { message, .. } => Error::format(
-                at,
-                format!("RNTuple {}, field {}: {message}", nt.name, nt.path(field)),
-            ),
-            other => other,
+        let own = &nt.streamer_infos;
+        let malformed = |why: &str| Error::format(at, format!("{}: {why}", nt.describe(field)));
+        let mut missing = String::new();
+        let mut parse = |table: &StreamerTable| match parse_object(
+            table,
+            &nt.fields[field].type_name,
+            bytes,
+            0,
+        ) {
+            Err(Error::Unsupported(why)) if why.contains("no streamer info") => {
+                missing = why;
+                Ok(None)
+            }
+            Err(Error::Format { message, .. }) => Err(malformed(&message)),
+            parsed => parsed.map(Some),
         };
-
-        let mut last_err: Option<Error> = None;
-
-        // 1. If a merged table was already built on an earlier entry, try it directly.
-        if let Some(table) = self.state.merged_streamer_table.as_ref() {
-            let res = parse_object(table, class, slice, 0);
-            if !is_missing(&res) {
-                return res.map_err(map_err);
-            }
-            last_err = res.err();
-        } else if !self.nt.streamer_infos.is_empty() {
-            // 2. Try the RNTuple's own extra_type_info StreamerInfos first.
-            if self.state.nt_streamer_table.is_none() {
-                self.state.nt_streamer_table = Some(StreamerTable::new(&self.nt.streamer_infos));
-            }
-            let res = parse_object(
-                self.state.nt_streamer_table.as_ref().unwrap(),
-                class,
-                slice,
-                0,
-            );
-            if !is_missing(&res) {
-                return res.map_err(map_err);
-            }
-            last_err = res.err();
-        }
-
-        // 3. Fall back to the file's cached StreamerTable (zero disk re-reads after first load).
-        if let Some(fb) = self.file_fallback {
-            if self.state.file_streamer_table.is_none() {
-                self.state.file_streamer_table = Some((fb.table)()?);
-            }
-            let res = parse_object(
-                self.state.file_streamer_table.as_ref().unwrap(),
-                class,
-                slice,
-                0,
-            );
-            if !is_missing(&res) {
-                return res.map_err(map_err);
-            }
-            last_err = res.err();
-
-            // 4. If both tables had partial definitions (e.g. outer class in RNTuple, inner in TFile), merge once.
-            if !self.nt.streamer_infos.is_empty() && self.state.merged_streamer_table.is_none() {
-                let file_infos = (fb.infos)()?;
-                let mut merged = self.nt.streamer_infos.clone();
-                merged.extend(file_infos.iter().cloned());
-                self.state.merged_streamer_table = Some(StreamerTable::new(&merged));
-                let res = parse_object(
-                    self.state.merged_streamer_table.as_ref().unwrap(),
-                    class,
-                    slice,
-                    0,
-                );
-                if !is_missing(&res) {
-                    return res.map_err(map_err);
-                }
-                last_err = res.err();
-            }
-        } else if last_err.is_none() {
-            let empty = StreamerTable::new(&[]);
-            let res = parse_object(&empty, class, slice, 0);
-            if !is_missing(&res) {
-                return res.map_err(map_err);
-            }
-            last_err = res.err();
-        }
-
-        // 5. If no table had the class and RNTuple extra_type_info had a deferred parse error, surface it now.
-        if let Some(ref extra_err) = self.nt.extra_streamer_info_error {
-            return Err(Error::format(
-                at,
-                format!("{}: {extra_err}", self.name(field)),
-            ));
-        }
-        Err(map_err(last_err.unwrap_or_else(|| {
-            Error::Unsupported(format!("no streamer info for {class}"))
-        })))
-    }
-}
-
-/// Offsets from 0: `start` and each end, less `start`.
-fn rebase(start: u64, ends: &[u64]) -> Vec<u64> {
-    std::iter::once(0)
-        .chain(ends.iter().map(|e| e - start))
-        .collect()
-}
-
-/// Identify any `(locator.offset, locator.size)` page spans referenced by >= 2 clusters in `parts`
-/// across the columns reachable from `chains`.
-///
-/// For normal RNTuples whose clusters occupy monotonically disjoint byte intervals on disk, returns
-/// an empty set with zero hash-table allocations.
-fn find_cross_cluster_duplicated_spans(
-    nt: &RNTuple,
-    chains: &[Vec<usize>],
-    parts: &[(usize, u64, u64)],
-) -> HashSet<(u64, u64)> {
-    if parts.len() <= 1 {
-        return HashSet::new();
-    }
-    let mut cols: Vec<usize> = Vec::new();
-    let mut stack: Vec<usize> = Vec::new();
-    for chain in chains {
-        if let Some((&leaf, ancestors)) = chain.split_last() {
-            for &anc in ancestors {
-                cols.extend_from_slice(&nt.fields[anc].columns);
-            }
-            stack.push(leaf);
-            while let Some(fid) = stack.pop() {
-                cols.extend_from_slice(&nt.fields[fid].columns);
-                stack.extend_from_slice(&nt.fields[fid].children);
+        let CachedState {
+            own_table,
+            file_table,
+            merged_table,
+            ..
+        } = &mut *self.state;
+        let mut object = match merged_table {
+            Some(table) => parse(table)?,
+            None if own.is_empty() && self.file.is_some() => None,
+            None => parse(own_table.get_or_insert_with(|| StreamerTable::new(own)))?,
+        };
+        if let (None, Some(file)) = (&object, self.file) {
+            let table = match file_table {
+                Some(table) => table,
+                None => file_table.insert(file.table()?),
+            };
+            object = parse(table)?;
+            if object.is_none() && !own.is_empty() && merged_table.is_none() {
+                let mut infos = own.clone();
+                infos.extend(file.infos()?.iter().cloned());
+                object = parse(merged_table.insert(StreamerTable::new(&infos)))?;
             }
         }
-    }
-    cols.sort_unstable();
-    cols.dedup();
-    if cols.is_empty() {
-        return HashSet::new();
-    }
-
-    // Fast path: check if cluster byte intervals are monotonically non-overlapping.
-    let mut prev_max_end = 0u64;
-    let mut any_overlap = false;
-    for &(cluster, _, _) in parts {
-        let mut c_min = u64::MAX;
-        let mut c_max = 0u64;
-        for &col_id in &cols {
-            for page in nt.clusters[cluster].pages(col_id) {
-                let end = page.locator.offset.saturating_add(page.locator.size);
-                c_min = c_min.min(page.locator.offset);
-                c_max = c_max.max(end);
-            }
-        }
-        if c_min < prev_max_end {
-            any_overlap = true;
-            break;
-        }
-        if c_max > prev_max_end {
-            prev_max_end = c_max;
-        }
-    }
-    if !any_overlap {
-        return HashSet::new();
-    }
-
-    // Slow path (overlapping or shared cluster locators): find spans shared across >= 2 clusters.
-    let mut seen: HashSet<(u64, u64)> = HashSet::new();
-    let mut duplicated: HashSet<(u64, u64)> = HashSet::new();
-    let mut in_cluster: HashSet<(u64, u64)> = HashSet::new();
-    for &(cluster, _, _) in parts {
-        in_cluster.clear();
-        for &col_id in &cols {
-            for page in nt.clusters[cluster].pages(col_id) {
-                in_cluster.insert((page.locator.offset, page.locator.size));
-            }
-        }
-        for &span in &in_cluster {
-            if !seen.insert(span) {
-                duplicated.insert(span);
-            }
-        }
-    }
-    duplicated
-}
-
-/// Core cluster-by-cluster multi-field reader shared by one-shot `read_field(s)` and persistent
-/// [`FieldReader`] / [`RNTupleBatches`].
-#[allow(clippy::too_many_arguments)]
-fn read_chains<B: ByteSource + ?Sized>(
-    source: &B,
-    nt: &RNTuple,
-    state: &mut CachedState,
-    chains: &[Vec<usize>],
-    first: u64,
-    last: u64,
-    file_fallback: Option<&FileStreamerFallback<'_>>,
-    threads: usize,
-    retain_last_cluster: bool,
-) -> Result<Vec<FieldData>> {
-    if first > last || last > nt.entries {
-        let entry = if first > last { first } else { last };
-        return Err(Error::EntryOutOfRange {
-            entry: entry.min(i64::MAX as u64) as i64,
-            entries: nt.entries.min(i64::MAX as u64) as i64,
-        });
-    }
-    if chains.is_empty() {
-        return Ok(Vec::new());
-    }
-    let at = nt
-        .clusters
-        .partition_point(|c| c.first_entry + c.entries <= first);
-    let parts: Vec<(usize, u64, u64)> = nt.clusters[at..]
-        .iter()
-        .enumerate()
-        .take_while(|(_, c)| c.first_entry < last)
-        .filter(|(_, c)| c.entries > 0)
-        .map(|(i, c)| {
-            (
-                at + i,
-                first.max(c.first_entry) - c.first_entry,
-                last.min(c.first_entry + c.entries) - c.first_entry,
-            )
+        object.ok_or_else(|| match &nt.extra_streamer_info_error {
+            Some(error) => malformed(error),
+            None => Error::Unsupported(missing),
         })
-        .collect();
-
-    if parts.is_empty() {
-        let mut shared_pages = HashMap::new();
-        let duplicated_spans = HashSet::new();
-        let mut pass = ClusterPass {
-            source,
-            nt,
-            state,
-            shared_pages: &mut shared_pages,
-            duplicated_spans: &duplicated_spans,
-            wanted: BTreeSet::new(),
-            building: true,
-            zeros: 0,
-            file_fallback,
-            threads,
-        };
-        let mut out = Vec::with_capacity(chains.len());
-        for chain in chains {
-            let (top, below) = (chain[0], &chain[1..]);
-            out.push(
-                pass.walk(top, below, None, 0, 0)?
-                    .expect("an empty range reads no page"),
-            );
-        }
-        return Ok(out);
     }
-
-    let duplicated_spans = find_cross_cluster_duplicated_spans(nt, chains, &parts);
-    let mut shared_pages: HashMap<DecodeKey, Arc<DecodedPage>> = HashMap::new();
-    let mut results: Vec<Option<FieldData>> = (0..chains.len()).map(|_| None).collect();
-    let mut total_zeros = 0u64;
-
-    for (part_idx, &(cluster, from, to)) in parts.iter().enumerate() {
-        if state.cluster != Some(cluster) {
-            state.pages.clear();
-            state.cluster = Some(cluster);
-        }
-        let mut pass = ClusterPass {
-            source,
-            nt,
-            state,
-            shared_pages: &mut shared_pages,
-            duplicated_spans: &duplicated_spans,
-            wanted: BTreeSet::new(),
-            building: false,
-            zeros: total_zeros,
-            file_fallback,
-            threads,
-        };
-        loop {
-            pass.zeros = total_zeros;
-            for chain in chains {
-                let (top, below) = (chain[0], &chain[1..]);
-                pass.walk(top, below, Some(cluster), from, to)?;
-            }
-            if pass.wanted.is_empty() {
-                break;
-            }
-            pass.fetch(cluster)?;
-        }
-        pass.building = true;
-        pass.zeros = total_zeros;
-        for (i, chain) in chains.iter().enumerate() {
-            let (top, below) = (chain[0], &chain[1..]);
-            let data = pass
-                .walk(top, below, Some(cluster), from, to)?
-                .expect("every page wanted is read");
-            match &mut results[i] {
-                Some(out) => out.extend(data),
-                None => results[i] = Some(data),
-            }
-        }
-        total_zeros = pass.zeros;
-        if !retain_last_cluster || part_idx + 1 < parts.len() {
-            state.pages.clear();
-            state.cluster = None;
-        }
-    }
-
-    Ok(results
-        .into_iter()
-        .map(|r| r.expect("non-empty parts"))
-        .collect())
 }
 
+/// The page spans `(locator.offset, locator.size)` that two or more of `clusters` share, in the columns read for
+/// `chains`. Finding none takes no table when the clusters follow each other on disk, as they do unless a writer
+/// merged equal pages.
+fn repeated_spans(nt: &RNTuple, chains: &[Vec<usize>], clusters: &[usize]) -> HashSet<(u64, u64)> {
+    let mut repeated = HashSet::new();
+    if clusters.len() <= 1 {
+        return repeated;
+    }
+    let mut columns: BTreeSet<usize> = BTreeSet::new();
+    for &field in chains.iter().flatten() {
+        columns.extend(&nt.fields[field].columns);
+    }
+    let mut subtree: Vec<usize> = chains.iter().filter_map(|c| c.last().copied()).collect();
+    while let Some(field) = subtree.pop() {
+        columns.extend(&nt.fields[field].columns);
+        subtree.extend(&nt.fields[field].children);
+    }
+    let spans = |cluster: usize| {
+        let pages = columns
+            .iter()
+            .flat_map(move |&column| nt.clusters[cluster].pages(column));
+        pages.map(|page| (page.locator.offset, page.locator.size))
+    };
+    let mut read = 0;
+    let apart = clusters.iter().all(|&cluster| {
+        let apart = spans(cluster).all(|(offset, _)| offset >= read);
+        let ends = spans(cluster).map(|(offset, size)| offset.saturating_add(size));
+        read = ends.fold(read, u64::max);
+        apart
+    });
+    if apart {
+        return repeated;
+    }
+    let mut seen = HashSet::new();
+    for &cluster in clusters {
+        let own: HashSet<_> = spans(cluster).collect();
+        repeated.extend(own.into_iter().filter(|&span| !seen.insert(span)));
+    }
+    repeated
+}
+
+/// `read_fields_with_options` for one field, without a file around the RNTuple.
 pub(crate) fn read_field<B: ByteSource + ?Sized>(
     source: &B,
     nt: &RNTuple,
@@ -1618,51 +1170,23 @@ pub(crate) fn read_field<B: ByteSource + ?Sized>(
     first: u64,
     last: u64,
 ) -> Result<FieldData> {
-    read_field_with_options(source, nt, path, first, last, None, 1)
+    let mut out = read_fields_with_options(source, nt, &[path], first, last, None, 1)?;
+    Ok(out.remove(0))
 }
 
-pub(crate) fn read_field_with_options<B: ByteSource + ?Sized>(
-    source: &B,
-    nt: &RNTuple,
-    path: &str,
-    first: u64,
-    last: u64,
-    file_fallback: Option<&FileStreamerFallback<'_>>,
-    threads: usize,
-) -> Result<FieldData> {
-    let mut out =
-        read_fields_with_options(source, nt, &[path], first, last, file_fallback, threads)?;
-    Ok(out.pop().expect("one field requested"))
-}
-
+/// The fields at `paths` over entries `first..last`, with `file` for the classes of streamed objects.
 pub(crate) fn read_fields_with_options<B: ByteSource + ?Sized>(
     source: &B,
     nt: &RNTuple,
     paths: &[&str],
     first: u64,
     last: u64,
-    file_fallback: Option<&FileStreamerFallback<'_>>,
+    file: Option<&dyn FileStreamers>,
     threads: usize,
 ) -> Result<Vec<FieldData>> {
-    let mut chains = Vec::with_capacity(paths.len());
-    for &path in paths {
-        let chain = nt.chain(path).ok_or_else(|| {
-            Error::KeyNotFound(format!("RNTuple {} has no field {path}", nt.name))
-        })?;
-        chains.push(chain);
-    }
+    let chains = nt.chains(paths)?;
     let mut state = CachedState::default();
-    read_chains(
-        source,
-        nt,
-        &mut state,
-        &chains,
-        first,
-        last,
-        file_fallback,
-        threads,
-        false,
-    )
+    RangeReader::new(source, nt, file, threads, &mut state).read(&chains, first, last)
 }
 
 /// Persistent single-cluster-cached reader for an [`RNTuple`].
@@ -1692,19 +1216,13 @@ impl<'a, S: ByteSource> FieldReader<'a, S> {
     /// active cluster.
     pub fn read_field(&mut self, path: &str, first: u64, last: u64) -> Result<FieldData> {
         let mut out = self.read_fields(&[path], first, last)?;
-        Ok(out.pop().expect("one field requested"))
+        Ok(out.remove(0))
     }
 
     /// Read multiple fields at `paths` over entries `first..last`, reusing any cached decoded pages
     /// of the active cluster.
     pub fn read_fields(&mut self, paths: &[&str], first: u64, last: u64) -> Result<Vec<FieldData>> {
-        let mut chains = Vec::with_capacity(paths.len());
-        for &path in paths {
-            let chain = self.nt.chain(path).ok_or_else(|| {
-                Error::KeyNotFound(format!("RNTuple {} has no field {path}", self.nt.name))
-            })?;
-            chains.push(chain);
-        }
+        let chains = self.nt.chains(paths)?;
         self.read_chains(&chains, first, last)
     }
 
@@ -1715,29 +1233,15 @@ impl<'a, S: ByteSource> FieldReader<'a, S> {
         first: u64,
         last: u64,
     ) -> Result<Vec<FieldData>> {
-        let table = || self.file.streamer_table();
-        let infos = || self.file.cached_streamer_infos();
-        let fallback = FileStreamerFallback {
-            table: &table,
-            infos: &infos,
-        };
-        read_chains(
-            self.file.source(),
-            self.nt,
-            &mut self.state,
-            chains,
-            first,
-            last,
-            Some(&fallback),
-            self.file.decompression_threads(),
-            true,
-        )
+        let threads = self.file.decompression_threads();
+        let source = self.file.source();
+        RangeReader::new(source, self.nt, Some(self.file), threads, &mut self.state)
+            .read(chains, first, last)
     }
 
     /// Drop all currently cached decoded pages.
     pub fn clear_cache(&mut self) {
-        self.state.pages.clear();
-        self.state.cluster = None;
+        self.state.drop_pages();
     }
 
     /// The cluster index whose pages are currently cached (`None` when the cache is empty).
@@ -1782,20 +1286,8 @@ impl<'a, S: ByteSource> RNTupleBatches<'a, S> {
         last: u64,
         batch_size: u64,
     ) -> Result<Self> {
-        if first > last || last > ntuple.entries {
-            let entry = if first > last { first } else { last };
-            return Err(Error::EntryOutOfRange {
-                entry: entry.min(i64::MAX as u64) as i64,
-                entries: ntuple.entries.min(i64::MAX as u64) as i64,
-            });
-        }
-        let mut chains = Vec::with_capacity(paths.len());
-        for &path in paths {
-            let chain = ntuple.chain(path).ok_or_else(|| {
-                Error::KeyNotFound(format!("RNTuple {} has no field {path}", ntuple.name))
-            })?;
-            chains.push(chain);
-        }
+        ntuple.check_entries(first, last)?;
+        let chains = ntuple.chains(paths)?;
         Ok(RNTupleBatches {
             reader: FieldReader::new(file, ntuple),
             chains,
