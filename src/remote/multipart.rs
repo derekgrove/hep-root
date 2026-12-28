@@ -106,25 +106,21 @@ pub fn parse_content_range(value: &str) -> Option<ContentRange> {
     if !rest.starts_with(|c: char| c.is_ascii_whitespace()) {
         return None;
     }
-    let (span, total_str) = rest.trim().split_once('/')?;
-    let total_str = total_str.trim();
-    let total = if total_str == "*" {
-        None
-    } else {
-        Some(total_str.parse::<u64>().ok()?)
+    let (span, total) = rest.trim().split_once('/')?;
+    let total = match total.trim() {
+        "*" => None,
+        known => Some(known.parse::<u64>().ok()?),
     };
     let span = span.trim();
     if span == "*" {
         return Some(ContentRange::Unsatisfied { total });
     }
-    let (first_s, last_s) = span.split_once('-')?;
-    let first = first_s.trim().parse::<u64>().ok()?;
-    let last = last_s.trim().parse::<u64>().ok()?;
+    let (first, last) = span.split_once('-')?;
+    let first = first.trim().parse::<u64>().ok()?;
+    let last = last.trim().parse::<u64>().ok()?;
     let length = last.checked_sub(first)?.checked_add(1)?;
-    if let Some(t) = total {
-        if first.checked_add(length)? > t {
-            return None;
-        }
+    if total.is_some_and(|total| last >= total) {
+        return None;
     }
     Some(ContentRange::Span {
         offset: first,
@@ -132,6 +128,9 @@ pub fn parse_content_range(value: &str) -> Option<ContentRange> {
         total,
     })
 }
+
+const TRUNCATED: &str = "multipart response truncated before closing boundary";
+const NOT_MULTIPART: &str = "response body is not valid multipart/byteranges";
 
 /// Read one LF-terminated line bounded to [`MAX_LINE_BYTES`], returning `None` at EOF.
 fn read_bounded_line(reader: &mut impl BufRead) -> Result<Option<String>, String> {
@@ -171,13 +170,12 @@ pub fn parse_parts(
     loop {
         let marker = loop {
             match read_bounded_line(&mut reader)? {
-                None => break None,
-                Some(line) if line.is_empty() => continue,
-                Some(line) => break Some(line),
+                Some(line) if line.is_empty() => {}
+                line => break line,
             }
         };
         match marker {
-            None => return Err("multipart response truncated before closing boundary".into()),
+            None => return Err(TRUNCATED.into()),
             Some(line) if line == close => {
                 // Drain a small trailing epilogue / chunked `0\r\n\r\n` terminator so HTTP/1.1
                 // keep-alive connection pools observe EOF and reuse the socket.
@@ -185,49 +183,62 @@ pub fn parse_parts(
                 return Ok(parts);
             }
             Some(line) if line == open => {}
-            Some(_) => return Err("response body is not valid multipart/byteranges".into()),
+            Some(_) => return Err(NOT_MULTIPART.into()),
         }
 
-        let mut span: Option<(u64, u64, Option<u64>)> = None;
+        let mut span = None;
         let mut header_lines = 0usize;
         while let Some(header) = read_bounded_line(&mut reader)?.filter(|h| !h.is_empty()) {
             header_lines += 1;
             if header_lines > 64 {
                 return Err("multipart part contains too many header lines".into());
             }
-            if let Some((name, value)) = header.split_once(':') {
-                if name.trim().eq_ignore_ascii_case("content-range") {
-                    if let Some(ContentRange::Span {
-                        offset,
-                        length,
-                        total,
-                    }) = parse_content_range(value)
-                    {
-                        span = Some((offset, length, total));
-                    }
-                }
+            let content_range = header
+                .split_once(':')
+                .filter(|(name, _)| name.trim().eq_ignore_ascii_case("content-range"))
+                .and_then(|(_, value)| parse_content_range(value));
+            if let Some(ContentRange::Span {
+                offset,
+                length,
+                total,
+            }) = content_range
+            {
+                span = Some((offset, length, total));
             }
         }
 
-        let (offset, length, total) = span
-            .ok_or_else(|| "multipart part is missing a valid Content-Range header".to_string())?;
+        let (offset, length, total) =
+            span.ok_or("multipart part is missing a valid Content-Range header")?;
         payload_total = payload_total.saturating_add(length);
         if payload_total > max_payload || parts.len() >= MAX_PARTS {
             return Err("multipart response exceeds allowed byte or part budget".into());
         }
-        let len_usize = usize::try_from(length)
-            .map_err(|_| "multipart part length overflows usize".to_string())?;
-        let mut bytes = Vec::with_capacity(len_usize.min(1 << 20));
+        let expected =
+            usize::try_from(length).map_err(|_| "multipart part length overflows usize")?;
+        let mut bytes = Vec::with_capacity(expected.min(1 << 20));
         reader
             .by_ref()
             .take(length)
             .read_to_end(&mut bytes)
             .map_err(|e| format!("multipart part body truncated ({})", e.kind()))?;
-        if bytes.len() != len_usize {
+        if bytes.len() != expected {
             return Err(format!(
-                "multipart part body truncated (expected {len_usize} bytes, got {})",
+                "multipart part body truncated (expected {expected} bytes, got {})",
                 bytes.len()
             ));
+        }
+        // The line break before the next boundary does not belong to the part. Without it the part is
+        // not as long as declared, and `bytes` ends in what was meant to separate the two.
+        let mut line_break = Vec::new();
+        reader
+            .by_ref()
+            .take(2)
+            .read_to_end(&mut line_break)
+            .map_err(|e| e.to_string())?;
+        match line_break[..] {
+            [b'\r', b'\n'] => {}
+            [_, _] => return Err(NOT_MULTIPART.into()),
+            _ => return Err(TRUNCATED.into()),
         }
         parts.push(Part {
             offset,
@@ -369,6 +380,52 @@ mod tests {
                 }
             ]
         );
+    }
+
+    #[test]
+    fn every_truncation_of_a_multipart_body_is_an_error() {
+        let wire = build_multipart(
+            &[(10, b"hello"), (500, b"\r\n--BOUND--\r\n"), (0, b"x")],
+            true,
+        );
+        let complete = wire.len() - "\r\n".len();
+        for end in 0..complete {
+            let err = parse_parts(&wire[..end], "BOUND", 64).unwrap_err();
+            // A boundary cut short looks like another one; everything else reads as cut off.
+            let known = ["truncated", "not valid", "missing a valid Content-Range"];
+            assert!(known.iter().any(|k| err.contains(k)), "{end}: {err}");
+        }
+        for end in complete..=wire.len() {
+            assert_eq!(parse_parts(&wire[..end], "BOUND", 64).unwrap().len(), 3);
+        }
+    }
+
+    #[test]
+    fn part_lengths_and_header_counts_are_bounded() {
+        let part = |range: &str, headers: usize| {
+            let padding = "X-Pad: 1\r\n".repeat(headers);
+            let wire =
+                format!("--B\r\n{padding}Content-Range: bytes {range}\r\n\r\nabc\r\n--B--\r\n");
+            parse_parts(wire.as_bytes(), "B", 3)
+        };
+        assert_eq!(part("0-2/3", 63).unwrap()[0].bytes, b"abc");
+        assert!(part("0-2/3", 64).unwrap_err().contains("too many header"));
+        // A part declared shorter or longer than it is must not be taken for the bytes of the file.
+        assert!(part("0-1/3", 0).unwrap_err().contains("not valid"));
+        assert!(part("0-3/4", 0).unwrap_err().contains("not valid"));
+        assert!(part("0-4/5", 0).unwrap_err().contains("not valid"));
+        assert!(part("0-99/100", 0).unwrap_err().contains("truncated"));
+        assert!(part("0-18446744073709551614/*", 0)
+            .unwrap_err()
+            .contains("budget"));
+        for invalid in ["0-18446744073709551615/*", "3-2/9", "0-3/3", "*/3", "0-2"] {
+            let err = part(invalid, 0).unwrap_err();
+            assert!(err.contains("missing a valid Content-Range"), "{err}");
+        }
+
+        let empty_budget = "--B\r\nContent-Range: bytes 0-0/1\r\n\r\nx\r\n".repeat(MAX_PARTS + 1);
+        let err = parse_parts(empty_budget.as_bytes(), "B", 1).unwrap_err();
+        assert!(err.contains("budget"), "{err}");
     }
 
     #[test]
