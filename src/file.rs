@@ -146,14 +146,17 @@ impl Deref for SpanBytes {
     }
 }
 
-/// Read byte spans `(offset, length)` from `source`, coalescing spans within 8 KiB into ranges of
-/// at most `MOST_JOINED`, returning zero-copy [`SpanBytes`] views into shared joined buffers.
-pub(crate) fn read_span_slices_from<B: ByteSource + ?Sized>(
+/// How far apart two spans are read as one: one more read costs about what 8 kB more of one does, from the page cache.
+pub(crate) const READ_GAP: u64 = 8 * 1024;
+
+/// Read byte spans `(offset, length)` from `source`, joining spans at most `gap` bytes apart into ranges of at most
+/// `MOST_JOINED`; returns zero-copy [`SpanBytes`] views into the shared buffers.
+pub(crate) fn read_spans_from<B: ByteSource + ?Sized>(
     source: &B,
     spans: &[(u64, u64)],
+    gap: u64,
     what: &str,
 ) -> Result<Vec<SpanBytes>> {
-    const GAP: u64 = 8 * 1024;
     if spans.is_empty() {
         return Ok(Vec::new());
     }
@@ -168,7 +171,7 @@ pub(crate) fn read_span_slices_from<B: ByteSource + ?Sized>(
             })?;
         asked.push((offset, len_usize));
     }
-    let ranges = crate::source::joined(&asked, GAP);
+    let ranges = crate::source::joined(&asked, gap);
     let raws: Vec<Arc<Vec<u8>>> = source
         .read_ranges(&ranges)?
         .into_iter()
@@ -944,7 +947,7 @@ impl<S: ByteSource> RootFile<S> {
 
     /// Read byte spans `(offset, length)` as zero-copy [`SpanBytes`] views into shared coalesced buffers.
     pub(crate) fn read_span_slices(&self, spans: &[(u64, u64)]) -> Result<Vec<SpanBytes>> {
-        read_span_slices_from(&self.source, spans, "read")
+        read_spans_from(&self.source, spans, READ_GAP, "read")
     }
 
     /// Read byte spans `(offset, length)`, merging spans at most 8 kB apart
@@ -1466,7 +1469,7 @@ mod tests {
         let data: Vec<u8> = (0..4096u32).map(|i| (i * 37 % 251) as u8).collect();
         let src = crate::source::MemorySource(data.clone());
         let spans: Vec<(u64, u64)> = (0..200u64).map(|i| (i, 2000 - i)).collect();
-        let slices = read_span_slices_from(&src, &spans, "test").unwrap();
+        let slices = read_spans_from(&src, &spans, READ_GAP, "test").unwrap();
         assert_eq!(slices.len(), 200);
         for (i, s) in slices.iter().enumerate() {
             assert!(

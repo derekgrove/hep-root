@@ -40,7 +40,7 @@ pub use write::{
 
 use crate::decompress::decompress;
 use crate::error::{Error, Result};
-use crate::file::{read_span_slices_from, Key, RootFile, SpanBytes};
+use crate::file::{read_spans_from, Key, RootFile, SpanBytes, READ_GAP};
 use crate::source::ByteSource;
 use crate::streamer_info::StreamerInfo;
 use format::{
@@ -957,23 +957,12 @@ impl PartialEq<Vec<u8>> for BlobBytes {
     }
 }
 
-/// Bytes `(offset, length)` of `source`, each checked to lie inside it before anything is read, read as
-/// `RootFile::read_span_slices` reads them: joined where less than 8 kB apart, returned as zero-copy views
-/// into shared `Arc<Vec<u8>>` buffers.
-pub(crate) fn read_spans<B: ByteSource + ?Sized>(
-    source: &B,
-    spans: &[(u64, u64)],
-    what: &str,
-) -> Result<Vec<SpanBytes>> {
-    read_span_slices_from(source, spans, what)
-}
-
 /// Blobs `(offset, size)` of `source`, reassembling any blob longer than `max_key_size` across its continuation
 /// keys (`RMiniFileReader::ReadBuffer` / `RNTupleFileWriter::WriteBlob`): when `max_key_size > 0` and
 /// `size > max_key_size`, the first key at `offset` holds `max_key_size` bytes whose tail carries `n` little-endian
 /// `u64` offsets to the extra chunks (`n = ceil((size - m) / (m - 8))`, `8 * n <= m`), and the first `m - 8 * n`
 /// bytes followed by the `n` extra chunks (each `min(m, remaining)` bytes) form the blob. All first chunks are read
-/// in one coalesced `read_spans` call, and all extra chunks (when any blob is chunked) in a second coalesced call.
+/// in one coalesced `read_spans_from` call, and all extra chunks (when any blob is chunked) in a second coalesced call.
 pub(crate) fn read_blobs<B: ByteSource + ?Sized>(
     source: &B,
     blobs: &[(u64, u64)],
@@ -1021,7 +1010,7 @@ pub(crate) fn read_blobs<B: ByteSource + ?Sized>(
         first_spans.push((offset, max_key_size));
         heads.push(Some(head as usize));
     }
-    let firsts = read_spans(source, &first_spans, what)?;
+    let firsts = read_spans_from(source, &first_spans, READ_GAP, what)?;
     if heads.iter().all(Option::is_none) {
         return Ok(firsts.into_iter().map(BlobBytes::Shared).collect());
     }
@@ -1036,7 +1025,7 @@ pub(crate) fn read_blobs<B: ByteSource + ?Sized>(
             more_spans.push((offset, len));
         }
     }
-    let mut more = read_spans(source, &more_spans, what)?.into_iter();
+    let mut more = read_spans_from(source, &more_spans, READ_GAP, what)?.into_iter();
     let whole = |((first, head), &(_, size)): ((SpanBytes, Option<usize>), &(u64, u64))| {
         let Some(head) = head else {
             return BlobBytes::Shared(first);

@@ -25,17 +25,16 @@ use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{BufWriter, Seek, Write};
-use std::ops::{Deref, Range};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use std::sync::Arc;
 
 use crate::bulk::Values;
 use crate::columns::{basic, plain_leaf_kind, vector_element, Kind};
 use crate::cursor::{Cursor, BYTE_COUNT_MASK, CLASS_MASK, MAP_OFFSET, NEW_CLASS_TAG};
 use crate::efficiency::Efficiency as ReadEfficiency;
 use crate::error::{Error, Result};
-use crate::file::{latest_cycles, parse_key, tree_record, Key, RootFile};
+use crate::file::{latest_cycles, parse_key, read_spans_from, tree_record, Key, RootFile};
 use crate::histogram::{AnyHistogram, Axis as ReadAxis};
 use crate::objects::{classify, ObjectKind};
 use crate::profile::ProfileBins;
@@ -1855,81 +1854,6 @@ fn verify_compressed_blocks(
     total == expected_obj_len
 }
 
-struct SpanSlice {
-    buf: Arc<Vec<u8>>,
-    range: Range<usize>,
-}
-
-impl Deref for SpanSlice {
-    type Target = [u8];
-
-    #[inline]
-    fn deref(&self) -> &[u8] {
-        &self.buf[self.range.clone()]
-    }
-}
-
-/// Read byte spans `(offset, length)` with zero gap joining so preflight basket-header probes
-/// never pull intervening basket payloads into memory or over the network.
-fn read_spans_zero_gap<S: ByteSource>(
-    file: &RootFile<S>,
-    spans: &[(u64, u64)],
-) -> Result<Vec<SpanSlice>> {
-    if spans.is_empty() {
-        return Ok(Vec::new());
-    }
-    let source = file.source();
-    let size = source.len();
-    let mut asked = Vec::with_capacity(spans.len());
-    for &(offset, len) in spans {
-        let len_usize = usize::try_from(len)
-            .ok()
-            .filter(|_| offset.checked_add(len).is_some_and(|end| end <= size))
-            .ok_or_else(|| {
-                Error::format(
-                    offset,
-                    format!("preflight read of {len} bytes at byte {offset} runs past the end of the file ({size} bytes)"),
-                )
-            })?;
-        asked.push((offset, len_usize));
-    }
-    let ranges = crate::source::joined(&asked, 0);
-    let raws: Vec<Arc<Vec<u8>>> = source
-        .read_ranges(&ranges)?
-        .into_iter()
-        .map(Arc::new)
-        .collect();
-    if raws.len() != ranges.len() {
-        return Err(Error::SourceChanged(format!(
-            "source returned {} ranges for {} requested",
-            raws.len(),
-            ranges.len()
-        )));
-    }
-    asked
-        .iter()
-        .map(|&(offset, len)| {
-            let at = ranges
-                .partition_point(|(first, _)| *first <= offset)
-                .checked_sub(1)
-                .ok_or_else(|| Error::format(offset, "span missing from joined ranges"))?;
-            let from = (offset - ranges[at].0) as usize;
-            if from + len > raws[at].len() {
-                return Err(Error::SourceChanged(format!(
-                    "source returned {} bytes for range of {} bytes at byte {}",
-                    raws[at].len(),
-                    ranges[at].1,
-                    ranges[at].0
-                )));
-            }
-            Ok(SpanSlice {
-                buf: Arc::clone(&raws[at]),
-                range: from..from + len,
-            })
-        })
-        .collect()
-}
-
 /// List the baskets a branch has in its file, for a tree whose entries start at `offset` in the merged tree. Returns
 /// the entry after the last of them, or `None` if the branch's basket arrays do not make sense.
 fn list_baskets<'a>(
@@ -1984,7 +1908,9 @@ fn plan_baskets<'a, I: InputSet + ?Sized>(
                     .iter()
                     .map(|b| (b.seek, b.nbytes.min(BASKET_HEADER_PROBE) as u64))
                     .collect();
-                for (basket, probe) in chunk.iter().zip(read_spans_zero_gap(file, &spans)?) {
+                // Not joined over a gap: the payloads between the headers are not to be read.
+                let probes = read_spans_from(file.source(), &spans, 0, "preflight read")?;
+                for (basket, probe) in chunk.iter().zip(probes) {
                     match plan_basket(file, basket, &probe, codec, title)? {
                         Some(planned) => plan.push(planned),
                         None => return Ok(false),
@@ -3876,6 +3802,216 @@ mod schema_agnostic_tree {
         Ok(Some(patcher.out.0))
     }
 
+    /// One input tree's branches in the order of the first input's, each with its place in its own tree.
+    type AlignedBranches<'a> = Vec<(usize, &'a Branch)>;
+
+    /// `None` if the trees do not have the same branches, or one that this merger does not take.
+    fn align_by_path(trees: &[ReadTree]) -> Option<Vec<AlignedBranches<'_>>> {
+        let base = flatten_branches(&trees[0])?;
+        let mut aligned: Vec<AlignedBranches> =
+            vec![base.iter().map(|&(_, branch)| branch).enumerate().collect()];
+        for tree in &trees[1..] {
+            let branches = flatten_branches(tree)?;
+            if branches.len() != base.len() {
+                return None;
+            }
+            let by_path: HashMap<&str, (usize, &Branch)> = branches
+                .iter()
+                .enumerate()
+                .map(|(at, (path, branch))| (path.as_str(), (at, *branch)))
+                .collect();
+            let row = base.iter().map(|(path, expected)| {
+                let found = by_path.get(path.as_str()).copied();
+                found.filter(|(_, branch)| branches_schema_compatible(expected, branch))
+            });
+            aligned.push(row.collect::<Option<_>>()?);
+        }
+        Some(aligned)
+    }
+
+    /// The input trees of one merged tree.
+    struct RawMerge<'a, I: ?Sized> {
+        inputs: &'a I,
+        full_path: &'a str,
+        key_name: &'a str,
+        sources: &'a [(usize, Key)],
+        trees: &'a [ReadTree],
+        aligned: Vec<AlignedBranches<'a>>,
+    }
+
+    impl<'a, I: InputSet + ?Sized> RawMerge<'a, I> {
+        /// Add `more` to a count of the merged tree.
+        fn add(&self, sum: &mut i64, more: i64, what: &str) -> Result<()> {
+            let path = self.full_path;
+            *sum = sum.checked_add(more).ok_or_else(|| {
+                Error::Unsupported(format!("tree {path:?}: {what} overflows i64"))
+            })?;
+            Ok(())
+        }
+
+        /// Sum up what the records of all inputs say, the first one's being the `template` read already.
+        fn sum_records(
+            &self,
+            (template, template_origin): (&[u8], u64),
+        ) -> Result<Option<(PatchedTreeStats, Vec<PatchedBranchData>)>> {
+            let mut patches: Vec<PatchedBranchData> = Vec::new();
+            patches.resize_with(self.aligned[0].len(), PatchedBranchData::default);
+            let mut stats = PatchedTreeStats {
+                entries: 0,
+                tot_bytes: 0,
+                zip_bytes: 0,
+                saved_bytes: 0,
+                flushed_bytes: 0,
+                cluster_range_end: Vec::new(),
+                cluster_size: Vec::new(),
+                multi_input: self.sources.len() > 1,
+                leaf_ranges_by_name: HashMap::new(),
+            };
+            let trees = self.sources.iter().zip(self.trees).zip(&self.aligned);
+            for (input, (((file_idx, key), tree), row)) in trees.enumerate() {
+                if tree.entries < 0 {
+                    let (path, entries) = (self.full_path, tree.entries);
+                    return Err(Error::format(
+                        key.seek_key,
+                        format!("tree {path:?} has negative entry count {entries}"),
+                    ));
+                }
+                self.add(&mut stats.entries, tree.entries, "merged entry count")?;
+
+                let extras_of = |object: &[u8], origin: u64| -> Result<TreeExtras> {
+                    let (record, origin) = tree_record(&key.class_name, object, origin)?;
+                    Ok(parse_tree_with_extras(record, origin)?.1)
+                };
+                let extras = if input == 0 {
+                    extras_of(template, template_origin)?
+                } else {
+                    let (object, origin) =
+                        self.inputs.with_file(*file_idx, |f| f.read_object(key))?;
+                    extras_of(&object, origin)?
+                };
+                if extras.has_external_file || extras.branches.len() != row.len() {
+                    return Ok(None);
+                }
+                stats.saved_bytes = stats.saved_bytes.saturating_add(extras.saved_bytes);
+                stats.flushed_bytes = stats.flushed_bytes.saturating_add(extras.flushed_bytes);
+                merge_leaf_ranges(&mut stats.leaf_ranges_by_name, extras.leaf_ranges_by_name);
+                for (patch, (at, branch)) in patches.iter_mut().zip(row) {
+                    let extra = &extras.branches[*at];
+                    patch.element_max = patch.element_max.max(extra.element_max);
+                    let ranges = extra.leaf_ranges.iter().map(|(&at, &range)| (at, range));
+                    let ranges = ranges.filter(|(at, _)| *at < branch.leaves.len());
+                    merge_leaf_ranges(&mut patch.leaf_ranges, ranges);
+                }
+            }
+            let Some((ends, sizes)) = combine_cluster_ranges(self.trees) else {
+                return Ok(None);
+            };
+            (stats.cluster_range_end, stats.cluster_size) = (ends, sizes);
+            Ok(Some((stats, patches)))
+        }
+
+        /// Plan to copy the baskets of all inputs, those in the files and those kept in the branch records, and add up
+        /// the entries of the branches in `patches`.
+        fn plan(
+            &self,
+            codec: Option<CodecFamily>,
+            compression: Compression,
+            patches: &mut [PatchedBranchData],
+        ) -> Result<Option<Vec<PlannedBasket<'a>>>> {
+            let mut has_baskets = vec![None; patches.len()];
+            let mut listed = Vec::new();
+            // `None` stands for the next of `listed`.
+            let mut plan: Vec<Option<PlannedBasket>> = Vec::new();
+            let mut offset = 0u64;
+            let trees = self.sources.iter().zip(self.trees).zip(&self.aligned);
+            for ((&(file_idx, _), tree), row) in trees {
+                let file_compress = match codec {
+                    Some(_) => self
+                        .inputs
+                        .with_file(file_idx, |f| Ok(f.header().compress))?,
+                    None => 0,
+                };
+                for (branch_idx, (&(_, branch), patch)) in row.iter().zip(&mut *patches).enumerate()
+                {
+                    if branch.write_basket < 0 || branch.entries < 0 || branch.entry_number < 0 {
+                        return Ok(None);
+                    }
+                    self.add(&mut patch.entries, branch.entries, "branch entry count")?;
+                    let entry_number = &mut patch.entry_number;
+                    self.add(entry_number, branch.entry_number, "branch entry number")?;
+
+                    let filled = branch.write_basket > 0 || !branch.embedded_baskets.is_empty();
+                    if tree.entries == 0 {
+                        if filled {
+                            return Ok(None);
+                        }
+                        continue;
+                    }
+                    // The parent of split branches may have no baskets of its own, but then in every input.
+                    if *has_baskets[branch_idx].get_or_insert(filled) != filled {
+                        return Ok(None);
+                    }
+                    if !filled {
+                        let has_bytes = branch.tot_bytes != 0 || branch.zip_bytes != 0;
+                        if branch.branches.is_empty() && has_bytes {
+                            return Ok(None);
+                        }
+                        continue;
+                    }
+                    if branch.entries != tree.entries
+                        || (branch.write_basket > 0
+                            && !branch_has_codec(codec, file_compress, branch))
+                    {
+                        return Ok(None);
+                    }
+                    let branch = (branch_idx, branch);
+                    let in_file = listed.len();
+                    let next = list_baskets(&mut listed, file_idx, branch, None, offset);
+                    plan.resize_with(plan.len() + listed.len() - in_file, || None);
+                    let end = next.and_then(|next| {
+                        self.plan_embedded(branch, (offset, next), compression, &mut plan)
+                    });
+                    if end != Some(tree.entries) {
+                        return Ok(None);
+                    }
+                }
+                offset += tree.entries as u64;
+            }
+            let Some(in_files) = plan_baskets(self.inputs, &listed, codec, None)? else {
+                return Ok(None);
+            };
+            let mut in_files = in_files.into_iter();
+            let plan = plan.into_iter();
+            Ok(Some(
+                plan.filter_map(|planned| planned.or_else(|| in_files.next()))
+                    .collect(),
+            ))
+        }
+
+        /// Plan the baskets kept in the record of a branch, which go on from entry `next` of a tree whose entries
+        /// start at `offset`; returns the entry after the last. `None` if one cannot be copied.
+        fn plan_embedded(
+            &self,
+            (branch_idx, branch): (usize, &'a Branch),
+            (offset, mut next): (u64, i64),
+            compression: Compression,
+            plan: &mut Vec<Option<PlannedBasket<'a>>>,
+        ) -> Option<i64> {
+            for basket in &branch.embedded_baskets {
+                if basket.first_entry != next || basket.nev_buf <= 0 {
+                    return None;
+                }
+                let first_entry = offset + next as u64;
+                let branch = (branch_idx, branch);
+                let planned =
+                    plan_embedded_basket(branch, basket, self.key_name, first_entry, compression)?;
+                plan.push(Some(planned));
+                next = next.saturating_add(i64::from(basket.nev_buf));
+            }
+            Some(next)
+        }
+    }
+
     /// Attempt to merge a `TTree`/`TNtuple`/`TNtupleD` via schema-agnostic raw basket copying and
     /// structural `TTree` record patching.
     ///
@@ -3904,194 +4040,30 @@ mod schema_agnostic_tree {
             return Ok(None);
         }
         let codec = required_codec(options)?;
-        let overflow =
-            |what: &str| Error::Unsupported(format!("tree {full_path:?}: {what} overflows i64"));
-
-        // 1. The branches of every input in the order of the first one's, each with its place in its own tree.
-        let Some(base) = flatten_branches(&trees[0]) else {
+        let Some(aligned) = align_by_path(trees) else {
             return Ok(None);
         };
-        let mut aligned: Vec<Vec<(usize, &Branch)>> =
-            vec![base.iter().map(|&(_, branch)| branch).enumerate().collect()];
-        for tree in &trees[1..] {
-            let Some(branches) = flatten_branches(tree) else {
-                return Ok(None);
-            };
-            if branches.len() != base.len() {
-                return Ok(None);
-            }
-            let by_path: HashMap<&str, (usize, &Branch)> = branches
-                .iter()
-                .enumerate()
-                .map(|(at, (path, branch))| (path.as_str(), (at, *branch)))
-                .collect();
-            let row: Option<Vec<(usize, &Branch)>> = base
-                .iter()
-                .map(|(path, expected)| {
-                    let found = by_path.get(path.as_str()).copied();
-                    found.filter(|(_, branch)| branches_schema_compatible(expected, branch))
-                })
-                .collect();
-            let Some(row) = row else {
-                return Ok(None);
-            };
-            aligned.push(row);
-        }
-
-        // 2. Sum up what the records of all inputs say; the first is the template of the merged one.
+        let merge = RawMerge {
+            inputs,
+            full_path,
+            key_name,
+            sources,
+            trees,
+            aligned,
+        };
+        // The first input's record is the template of the merged one.
         let (template, template_origin) =
             inputs.with_file(sources[0].0, |f| f.read_object(&sources[0].1))?;
-        let mut patches: Vec<PatchedBranchData> = Vec::new();
-        patches.resize_with(base.len(), PatchedBranchData::default);
-        let mut stats = PatchedTreeStats {
-            entries: 0,
-            tot_bytes: 0,
-            zip_bytes: 0,
-            saved_bytes: 0,
-            flushed_bytes: 0,
-            cluster_range_end: Vec::new(),
-            cluster_size: Vec::new(),
-            multi_input: sources.len() > 1,
-            leaf_ranges_by_name: HashMap::new(),
-        };
-        for (input, (((file_idx, key), tree), row)) in
-            sources.iter().zip(trees).zip(&aligned).enumerate()
-        {
-            if tree.entries < 0 {
-                return Err(Error::format(
-                    key.seek_key,
-                    format!(
-                        "tree {full_path:?} has negative entry count {}",
-                        tree.entries
-                    ),
-                ));
-            }
-            stats.entries = stats
-                .entries
-                .checked_add(tree.entries)
-                .ok_or_else(|| overflow("merged entry count"))?;
-
-            let extras_of = |object: &[u8], origin: u64| -> Result<TreeExtras> {
-                let (record, origin) = tree_record(class_name, object, origin)?;
-                Ok(parse_tree_with_extras(record, origin)?.1)
-            };
-            let extras = if input == 0 {
-                extras_of(&template, template_origin)?
-            } else {
-                let (object, origin) = inputs.with_file(*file_idx, |f| f.read_object(key))?;
-                extras_of(&object, origin)?
-            };
-            if extras.has_external_file || extras.branches.len() != row.len() {
-                return Ok(None);
-            }
-            stats.saved_bytes = stats.saved_bytes.saturating_add(extras.saved_bytes);
-            stats.flushed_bytes = stats.flushed_bytes.saturating_add(extras.flushed_bytes);
-            merge_leaf_ranges(&mut stats.leaf_ranges_by_name, extras.leaf_ranges_by_name);
-            for (patch, (at, branch)) in patches.iter_mut().zip(row) {
-                let extra = &extras.branches[*at];
-                patch.element_max = patch.element_max.max(extra.element_max);
-                let ranges = extra
-                    .leaf_ranges
-                    .iter()
-                    .map(|(&slot, &range)| (slot, range));
-                let ranges = ranges.filter(|(slot, _)| *slot < branch.leaves.len());
-                merge_leaf_ranges(&mut patch.leaf_ranges, ranges);
-            }
-        }
-        let Some((ends, sizes)) = combine_cluster_ranges(trees) else {
+        let Some((mut stats, mut patches)) = merge.sum_records((&template, template_origin))?
+        else {
             return Ok(None);
         };
-        (stats.cluster_range_end, stats.cluster_size) = (ends, sizes);
-
-        // 3. Plan the baskets of all inputs: those in the files, and those kept in the branch records.
-        let mut has_baskets = vec![None; base.len()];
-        let mut listed = Vec::new();
-        // `None` stands for the next of `listed`.
-        let mut plan: Vec<Option<PlannedBasket>> = Vec::new();
-        let mut offset = 0u64;
-        for ((&(file_idx, _), tree), row) in sources.iter().zip(trees).zip(&aligned) {
-            let file_compress = match codec {
-                Some(_) => inputs.with_file(file_idx, |f| Ok(f.header().compress))?,
-                None => 0,
-            };
-            for (branch_idx, &(_, branch)) in row.iter().enumerate() {
-                if branch.write_basket < 0 || branch.entries < 0 || branch.entry_number < 0 {
-                    return Ok(None);
-                }
-                let patch = &mut patches[branch_idx];
-                patch.entries = patch
-                    .entries
-                    .checked_add(branch.entries)
-                    .ok_or_else(|| overflow("branch entry count"))?;
-                patch.entry_number = patch
-                    .entry_number
-                    .checked_add(branch.entry_number)
-                    .ok_or_else(|| overflow("branch entry number"))?;
-
-                let filled = branch.write_basket > 0 || !branch.embedded_baskets.is_empty();
-                if tree.entries == 0 {
-                    if filled {
-                        return Ok(None);
-                    }
-                    continue;
-                }
-                // The parent of split branches may have no baskets of its own, but then in every input.
-                if *has_baskets[branch_idx].get_or_insert(filled) != filled {
-                    return Ok(None);
-                }
-                if !filled {
-                    let has_bytes = branch.tot_bytes != 0 || branch.zip_bytes != 0;
-                    if branch.branches.is_empty() && has_bytes {
-                        return Ok(None);
-                    }
-                    continue;
-                }
-                if branch.entries != tree.entries
-                    || (branch.write_basket > 0 && !branch_has_codec(codec, file_compress, branch))
-                {
-                    return Ok(None);
-                }
-                let in_file = listed.len();
-                let Some(mut next) =
-                    list_baskets(&mut listed, file_idx, (branch_idx, branch), None, offset)
-                else {
-                    return Ok(None);
-                };
-                plan.resize_with(plan.len() + listed.len() - in_file, || None);
-                for basket in &branch.embedded_baskets {
-                    if basket.first_entry != next || basket.nev_buf <= 0 {
-                        return Ok(None);
-                    }
-                    let planned = plan_embedded_basket(
-                        (branch_idx, branch),
-                        basket,
-                        key_name,
-                        offset + next as u64,
-                        eff_compression,
-                    );
-                    if planned.is_none() {
-                        return Ok(None);
-                    }
-                    plan.push(planned);
-                    next = next.saturating_add(i64::from(basket.nev_buf));
-                }
-                if next != tree.entries {
-                    return Ok(None);
-                }
-            }
-            offset += tree.entries as u64;
-        }
-        let Some(in_files) = plan_baskets(inputs, &listed, codec, None)? else {
+        let Some(plan) = merge.plan(codec, eff_compression, &mut patches)? else {
             return Ok(None);
         };
-        let mut in_files = in_files.into_iter();
-        let plan: Vec<PlannedBasket> = plan
-            .into_iter()
-            .filter_map(|planned| planned.or_else(|| in_files.next()))
-            .collect();
 
-        // 4. Try to patch the record BEFORE writing any baskets to `sink`, so any unsupported
-        //    trailing field (`fBranchRef`, complex `fUserInfo`, etc.) bails cleanly with zero side effects!
+        // Try to patch the record before any basket is written: nothing may be left in the output of a tree whose
+        // record holds something the patcher does not take.
         for basket in &plan {
             patches[basket.branch_idx].baskets.push(PlacedBasket {
                 seek: 100,
@@ -4117,7 +4089,7 @@ mod schema_agnostic_tree {
             return Ok(None);
         }
 
-        // 5. Copy the baskets, then write the record that lists them.
+        // Copy the baskets, then write the record that lists them.
         for patch in &mut patches {
             patch.baskets.clear();
         }
@@ -4139,19 +4111,14 @@ mod schema_agnostic_tree {
             patch.baskets.push(placed);
             Ok(())
         })?;
-        sink.add_raw_object(
-            dir_path,
-            class_name,
-            key_name,
-            &trees[0].title,
-            |dst_origin| {
-                patch(&stats, &patches, dst_origin)?.ok_or_else(|| {
-                    WriteError::Invalid(format!(
-                        "tree {full_path:?}: failed to patch template record"
-                    ))
-                })
-            },
-        )?;
+        let title = &trees[0].title;
+        sink.add_raw_object(dir_path, class_name, key_name, title, |dst_origin| {
+            patch(&stats, &patches, dst_origin)?.ok_or_else(|| {
+                WriteError::Invalid(format!(
+                    "tree {full_path:?}: failed to patch template record"
+                ))
+            })
+        })?;
         Ok(Some(()))
     }
 }
