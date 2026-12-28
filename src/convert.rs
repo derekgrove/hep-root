@@ -24,17 +24,22 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufWriter, Seek, Write};
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-use crate::bulk::{NestedValues, Values};
+use crate::bulk::{for_each_entry_in_range, NestedValues, Values};
 use crate::chain::TreeChain;
 use crate::columns::{self, Kind, Shape, MAX_VECTOR_DEPTH};
 use crate::error::{Error, Result};
 use crate::file::RootFile;
+#[cfg(feature = "remote")]
+use crate::remote::{RemoteFile, RemoteOptions};
 use crate::rntuple::{FieldData, FieldSpec, RNTupleSchema, RNTupleWriteOptions, DEFAULT_PAGE_SIZE};
-use crate::source::{ByteSource, LocalFile};
+#[cfg(feature = "remote")]
+use crate::source::is_remote_url;
+use crate::source::{strip_file_url, ByteSource, LocalFile};
 use crate::tree::{Branch, Tree};
-use crate::write::{Compression, FileWriter, Options, WriteError};
+use crate::write::{write_replacing, Compression, FileWriter, Options, RNTupleStream, WriteError};
 
 /// Policy when encountering a `TTree` leaf branch whose type or layout cannot be converted to RNTuple.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -178,73 +183,70 @@ pub struct ConvertReport {
 }
 
 // ---------------------------------------------------------------------------
-// Internal conversion plan
+// Which branches become which fields
 // ---------------------------------------------------------------------------
 
+/// How the entries of a branch are read.
 #[derive(Debug, Clone, PartialEq, Eq)]
-enum BranchPlanKind {
-    Scalar(Kind),
-    FixedArray { kind: Kind, size: usize },
-    JaggedOrVector(Kind),
-    JaggedFixed { kind: Kind, len: usize },
-    NestedVector { kind: Kind, depth: usize },
+enum Column {
+    /// Numbers: one per entry or, when `jagged`, a list of them; with `array`, that many wherever there would be one.
+    Numbers {
+        array: Option<usize>,
+        jagged: bool,
+    },
+    NestedVector,
     String,
     StringVector,
 }
 
-impl BranchPlanKind {
-    fn is_numeric_values(&self) -> bool {
-        matches!(
-            self,
-            BranchPlanKind::Scalar(_)
-                | BranchPlanKind::FixedArray { .. }
-                | BranchPlanKind::JaggedOrVector(_)
-                | BranchPlanKind::JaggedFixed { .. }
-        )
-    }
-}
-
+/// A field to write and the branch it is made from.
 #[derive(Debug, Clone)]
 struct PlannedField {
     source_path: String,
     field_name: String,
-    plan_kind: BranchPlanKind,
+    column: Column,
     spec: FieldSpec,
 }
 
-#[derive(Debug, Clone)]
-struct ConvertPlan {
-    schema: RNTupleSchema,
-    fields: Vec<PlannedField>,
-    skipped: Vec<(String, String)>,
+fn unsupported(message: impl Into<String>) -> Error {
+    Error::Unsupported(message.into())
 }
 
-fn map_write_error(err: WriteError) -> Error {
+fn write_error(err: WriteError) -> Error {
     match err {
         WriteError::Io(io) => Error::Io(io),
-        other => Error::Unsupported(other.to_string()),
+        other => unsupported(other.to_string()),
     }
 }
 
 fn validate_options(options: &ConvertOptions) -> Result<()> {
     const MAX_PAGE_SIZE: usize = 1 << 28;
     if options.batch_entries == 0 {
-        return Err(Error::Unsupported(
-            "ConvertOptions::batch_entries must be at least 1".into(),
+        return Err(unsupported(
+            "ConvertOptions::batch_entries must be at least 1",
         ));
     }
     if options.page_size == 0 || options.page_size > MAX_PAGE_SIZE {
-        return Err(Error::Unsupported(format!(
+        return Err(unsupported(format!(
             "ConvertOptions::page_size {} is out of range (1..={MAX_PAGE_SIZE})",
             options.page_size
         )));
     }
-    options.compression.setting().map_err(map_write_error)?;
-    crate::write::checked_threshold(&options.write_options).map_err(map_write_error)?;
+    options.compression.setting().map_err(write_error)?;
+    crate::write::checked_threshold(&options.write_options).map_err(write_error)?;
     Ok(())
 }
 
-fn kind_to_spec(kind: Kind) -> FieldSpec {
+/// The RNTuple field name for a branch path: ROOT forbids `.`, `/`, `\`, NUL and whitespace in it, so each becomes `_`.
+fn sanitize_field_name(path: &str) -> Result<String> {
+    if path.is_empty() {
+        return Err(unsupported("cannot convert branch with an empty name"));
+    }
+    let forbidden = |c: char| matches!(c, '.' | '/' | '\\' | '\0') || c.is_whitespace();
+    Ok(path.replace(forbidden, "_"))
+}
+
+fn number(kind: Kind) -> FieldSpec {
     match kind {
         Kind::Bool => FieldSpec::Bool,
         Kind::I8 => FieldSpec::I8,
@@ -260,857 +262,505 @@ fn kind_to_spec(kind: Kind) -> FieldSpec {
     }
 }
 
-fn wrap_jagged(container: JaggedContainer, item: FieldSpec) -> FieldSpec {
-    match container {
-        JaggedContainer::StdVector => FieldSpec::vector(item),
-        JaggedContainer::RVec => FieldSpec::rvec(item),
-    }
-}
-
-/// Sanitize a `TTree` branch path into a valid Format 1.0 `ROOT::RNTuple` field name.
-///
-/// ROOT forbids `.`, `/`, `\`, NUL, and whitespace characters in RNTuple field names; those characters
-/// are replaced with `_`. Duplicate collisions are caught separately by the planner.
-fn sanitize_field_name(raw: &str) -> Result<String> {
-    if raw.is_empty() {
-        return Err(Error::Unsupported(
-            "cannot convert branch with an empty name".into(),
-        ));
-    }
-    let sanitized: String = raw
-        .chars()
-        .map(|c| match c {
-            '.' | '/' | '\\' | '\0' => '_',
-            c if c.is_whitespace() => '_',
-            c => c,
-        })
-        .collect();
-    if sanitized.is_empty() {
-        return Err(Error::Unsupported(format!(
-            "branch {raw:?} produced an empty RNTuple field name"
-        )));
-    }
-    Ok(sanitized)
-}
-
-enum Classified {
-    Supported(BranchPlanKind, FieldSpec),
-    Unsupported(String),
-}
-
-fn classify_branch<S: ByteSource>(
+/// How `branch` is read and the type of the field made from it; `Error::Unsupported` when it cannot be converted.
+fn column<S: ByteSource>(
     file: &RootFile<S>,
     branch: &Branch,
     shape: &Shape,
-    options: &ConvertOptions,
-) -> Result<Classified> {
-    let check_float_pack = |branch: &Branch| -> Result<Option<String>> {
-        match columns::resolve_float_pack(file, branch) {
-            Ok(_) => Ok(None),
-            Err(Error::Unsupported(why)) => Ok(Some(why)),
-            Err(other) => Err(other),
+    container: JaggedContainer,
+) -> Result<(Column, FieldSpec)> {
+    let name = &branch.name;
+    let (array, jagged) = match shape {
+        Shape::Scalar => (None, false),
+        Shape::Fixed(0) => {
+            return Err(unsupported(format!(
+                "branch {name}: fixed-size array has length 0"
+            )))
         }
-    };
-
-    match shape {
-        Shape::Scalar => {
-            let kind = match Kind::of(branch) {
-                Ok(k) => k,
-                Err(Error::Unsupported(why)) => return Ok(Classified::Unsupported(why)),
-                Err(e) => return Err(e),
-            };
-            if let Some(why) = check_float_pack(branch)? {
-                return Ok(Classified::Unsupported(why));
-            }
-            Ok(Classified::Supported(
-                BranchPlanKind::Scalar(kind),
-                kind_to_spec(kind),
-            ))
+        Shape::Fixed(len) => (Some(*len), false),
+        Shape::Jagged { .. } | Shape::Vector(_) => (None, true),
+        Shape::JaggedFixed { len: 0, .. } => {
+            return Err(unsupported(format!(
+                "branch {name}: jagged fixed-size array has inner length 0"
+            )))
         }
-        Shape::Fixed(size) => {
-            if *size == 0 {
-                return Ok(Classified::Unsupported(format!(
-                    "branch {}: fixed-size array has length 0",
-                    branch.name
-                )));
-            }
-            let kind = match Kind::of(branch) {
-                Ok(k) => k,
-                Err(Error::Unsupported(why)) => return Ok(Classified::Unsupported(why)),
-                Err(e) => return Err(e),
-            };
-            if let Some(why) = check_float_pack(branch)? {
-                return Ok(Classified::Unsupported(why));
-            }
-            Ok(Classified::Supported(
-                BranchPlanKind::FixedArray { kind, size: *size },
-                FieldSpec::array(*size, kind_to_spec(kind)),
-            ))
-        }
-        Shape::Jagged { .. } | Shape::Vector(_) => {
-            let kind = match Kind::of(branch) {
-                Ok(k) => k,
-                Err(Error::Unsupported(why)) => return Ok(Classified::Unsupported(why)),
-                Err(e) => return Err(e),
-            };
-            if let Some(why) = check_float_pack(branch)? {
-                return Ok(Classified::Unsupported(why));
-            }
-            Ok(Classified::Supported(
-                BranchPlanKind::JaggedOrVector(kind),
-                wrap_jagged(options.jagged_container, kind_to_spec(kind)),
-            ))
-        }
-        Shape::JaggedFixed { len, .. } => {
-            if *len == 0 {
-                return Ok(Classified::Unsupported(format!(
-                    "branch {}: jagged fixed-size array has inner length 0",
-                    branch.name
-                )));
-            }
-            let kind = match Kind::of(branch) {
-                Ok(k) => k,
-                Err(Error::Unsupported(why)) => return Ok(Classified::Unsupported(why)),
-                Err(e) => return Err(e),
-            };
-            if let Some(why) = check_float_pack(branch)? {
-                return Ok(Classified::Unsupported(why));
-            }
-            Ok(Classified::Supported(
-                BranchPlanKind::JaggedFixed { kind, len: *len },
-                wrap_jagged(
-                    options.jagged_container,
-                    FieldSpec::array(*len, kind_to_spec(kind)),
-                ),
-            ))
-        }
+        Shape::JaggedFixed { len, .. } => (Some(*len), true),
         Shape::NestedVector { kind, depth } => {
             if !(2..=MAX_VECTOR_DEPTH).contains(depth) {
-                return Ok(Classified::Unsupported(format!(
-                    "branch {}: nested vector depth {depth} outside 2..={MAX_VECTOR_DEPTH}",
-                    branch.name
+                return Err(unsupported(format!(
+                    "branch {name}: nested vector depth {depth} outside 2..={MAX_VECTOR_DEPTH}"
                 )));
             }
-            let mut spec = kind_to_spec(*kind);
-            for _ in 0..*depth {
-                spec = FieldSpec::vector(spec);
-            }
-            Ok(Classified::Supported(
-                BranchPlanKind::NestedVector {
-                    kind: *kind,
-                    depth: *depth,
-                },
-                spec,
-            ))
+            let spec = (0..*depth).fold(number(*kind), |item, _| FieldSpec::vector(item));
+            return Ok((Column::NestedVector, spec));
         }
-        Shape::String => Ok(Classified::Supported(
-            BranchPlanKind::String,
-            FieldSpec::String,
-        )),
-        Shape::VectorString => Ok(Classified::Supported(
-            BranchPlanKind::StringVector,
-            FieldSpec::vector(FieldSpec::String),
-        )),
-        Shape::Object { class } => Ok(Classified::Unsupported(format!(
-            "unsplit object branch of class {class} is not supported"
-        ))),
-        Shape::VectorObject { class } => Ok(Classified::Unsupported(format!(
-            "unsplit std::vector<{class}> object branch is not supported"
-        ))),
-        Shape::Unreadable { reason } => Ok(Classified::Unsupported(reason.clone())),
+        Shape::String => return Ok((Column::String, FieldSpec::String)),
+        Shape::VectorString => {
+            return Ok((Column::StringVector, FieldSpec::vector(FieldSpec::String)))
+        }
+        Shape::Object { class } => {
+            return Err(unsupported(format!(
+                "unsplit object branch of class {class} is not supported"
+            )))
+        }
+        Shape::VectorObject { class } => {
+            return Err(unsupported(format!(
+                "unsplit std::vector<{class}> object branch is not supported"
+            )))
+        }
+        Shape::Unreadable { reason } => return Err(unsupported(reason)),
+    };
+    let mut spec = number(Kind::of(branch)?);
+    columns::resolve_float_pack(file, branch)?;
+    if let Some(len) = array {
+        spec = FieldSpec::array(len, spec);
     }
+    if jagged {
+        spec = match container {
+            JaggedContainer::StdVector => FieldSpec::vector(spec),
+            JaggedContainer::RVec => FieldSpec::rvec(spec),
+        };
+    }
+    Ok((Column::Numbers { array, jagged }, spec))
 }
 
-/// Whether a parent branch (`!branch.branches.is_empty()`) carries its own readable column data
-/// (e.g., the `Int_t` element count of a split `TClonesArray` or STL collection) as opposed to
-/// existing purely as a structural container for its child branches.
+/// Whether a branch with sub-branches has entries of its own (the `Int_t` element count of a split `TClonesArray` or
+/// STL collection), rather than only holding its sub-branches.
 fn parent_has_own_data(tree: &Tree, branch: &Branch) -> bool {
-    if tree.entries <= 0 {
-        return true;
-    }
-    branch.entries >= tree.entries
-        && (branch.write_basket > 0 || !branch.embedded_baskets.is_empty())
+    tree.entries <= 0
+        || branch.entries >= tree.entries
+            && (branch.write_basket > 0 || !branch.embedded_baskets.is_empty())
 }
 
-fn build_plan<S: ByteSource>(
-    file: &RootFile<S>,
-    tree: &Tree,
-    options: &ConvertOptions,
-) -> Result<ConvertPlan> {
-    if tree.entries < 0 {
-        return Err(Error::format(
-            0,
-            format!("tree {}: negative entry count {}", tree.name, tree.entries),
-        ));
+/// The fields made from a tree, and its branches that are not converted, each with the reason.
+#[derive(Default)]
+struct Plan {
+    fields: Vec<PlannedField>,
+    skipped: Vec<(String, String)>,
+}
+
+impl Plan {
+    /// The branches `options` names or else those the tree goes by (`Tree::aliases`) or else all of them.
+    fn new<S: ByteSource>(
+        file: &RootFile<S>,
+        tree: &Tree,
+        options: &ConvertOptions,
+    ) -> Result<Plan> {
+        if tree.entries < 0 {
+            return Err(Error::format(
+                0,
+                format!("tree {}: negative entry count {}", tree.name, tree.entries),
+            ));
+        }
+        let walk = tree.walk();
+        let inventory = columns::inventory(tree);
+        let mut plan = Plan::default();
+        let mut paths = HashMap::new();
+        let mut add = |path: &str, i: usize, by_name: bool| {
+            let (branch, shape) = (walk[i].1, &inventory[i].shape);
+            let holds = branch.branches.len();
+            let reason = match column(file, branch, shape, options.jagged_container) {
+                Ok(_) if holds > 0 && !parent_has_own_data(tree, branch) => format!(
+                    "container branch has {holds} sub-branches and no readable data of its own; select its leaf sub-branches"
+                ),
+                Ok((column, spec)) => return plan.add(&mut paths, path, column, spec),
+                Err(Error::Unsupported(reason)) if holds > 0 => format!(
+                    "split container branch ({reason}) has {holds} sub-branches; select its leaf sub-branches"
+                ),
+                Err(Error::Unsupported(reason)) => reason,
+                Err(e) => return Err(e),
+            };
+            // A branch that only holds others is converted as those.
+            if holds > 0 && !by_name {
+                return Ok(());
+            }
+            match options.unsupported_policy {
+                UnsupportedBranchPolicy::Error => {
+                    Err(unsupported(format!("branch {path}: {reason}")))
+                }
+                UnsupportedBranchPolicy::Skip => {
+                    plan.skipped.push((path.to_owned(), reason));
+                    Ok(())
+                }
+            }
+        };
+        let place = |name: &String| {
+            let branch = tree.branch(name);
+            branch
+                .and_then(|branch| walk.iter().position(|(_, b)| std::ptr::eq(*b, branch)))
+                .ok_or_else(|| Error::BranchNotFound(name.clone()))
+        };
+        if let Some(names) = &options.branches {
+            for name in names {
+                add(name, place(name)?, true)?;
+            }
+        } else if let Some(aliases) = &tree.aliases {
+            for alias in aliases.keys() {
+                add(alias, place(alias)?, false)?;
+            }
+        } else {
+            for (i, info) in inventory.iter().enumerate() {
+                add(&info.path, i, false)?;
+            }
+        }
+        Ok(plan)
     }
 
-    let walk = tree.walk();
-    let inv = columns::inventory(tree);
-    debug_assert_eq!(walk.len(), inv.len());
-
-    let description = options
-        .description
-        .clone()
-        .unwrap_or_else(|| tree.title.clone());
-    let mut schema = RNTupleSchema::new().with_description(description);
-    let mut fields = Vec::new();
-    let mut skipped = Vec::new();
-    let mut seen_names: HashMap<String, String> = HashMap::new();
-
-    let mut record_supported = |source_path: String,
-                                plan_kind: BranchPlanKind,
-                                spec: FieldSpec|
-     -> Result<()> {
-        let field_name = sanitize_field_name(&source_path)?;
-        if let Some(prev_path) = seen_names.get(&field_name) {
-            return Err(Error::Unsupported(format!(
-                "RNTuple field name collision: branches {prev_path:?} and {source_path:?} both map to field name {field_name:?}"
+    /// Adds the field made from the branch at `path`; `paths` are those of the fields before it, by field name.
+    fn add(
+        &mut self,
+        paths: &mut HashMap<String, String>,
+        path: &str,
+        column: Column,
+        spec: FieldSpec,
+    ) -> Result<()> {
+        let field_name = sanitize_field_name(path)?;
+        if let Some(other) = paths.insert(field_name.clone(), path.to_owned()) {
+            return Err(unsupported(format!(
+                "RNTuple field name collision: branches {other:?} and {path:?} both map to field name {field_name:?}"
             )));
         }
-        seen_names.insert(field_name.clone(), source_path.clone());
-        schema.add_field(field_name.clone(), spec.clone());
-        fields.push(PlannedField {
-            source_path,
+        self.fields.push(PlannedField {
+            source_path: path.to_owned(),
             field_name,
-            plan_kind,
+            column,
             spec,
         });
         Ok(())
-    };
-
-    let mut handle_unsupported = |source_path: String, reason: String| -> Result<()> {
-        match options.unsupported_policy {
-            UnsupportedBranchPolicy::Error => Err(Error::Unsupported(format!(
-                "branch {source_path}: {reason}"
-            ))),
-            UnsupportedBranchPolicy::Skip => {
-                skipped.push((source_path, reason));
-                Ok(())
-            }
-        }
-    };
-
-    if let Some(requested) = &options.branches {
-        for req in requested {
-            let Some(branch) = tree.branch(req) else {
-                return Err(Error::BranchNotFound(req.clone()));
-            };
-            let idx = walk
-                .iter()
-                .position(|(_, b)| std::ptr::eq(*b, branch))
-                .ok_or_else(|| Error::BranchNotFound(req.clone()))?;
-            let shape = &inv[idx].shape;
-            match classify_branch(file, branch, shape, options)? {
-                Classified::Supported(plan_kind, spec) => {
-                    if !branch.branches.is_empty() && !parent_has_own_data(tree, branch) {
-                        handle_unsupported(
-                            req.clone(),
-                            format!(
-                                "container branch has {} sub-branches and no readable data of its own; select its leaf sub-branches",
-                                branch.branches.len()
-                            ),
-                        )?;
-                    } else {
-                        record_supported(req.clone(), plan_kind, spec)?;
-                    }
-                }
-                Classified::Unsupported(reason) => {
-                    let msg = if !branch.branches.is_empty() {
-                        format!(
-                            "split container branch ({reason}) has {} sub-branches; select its leaf sub-branches",
-                            branch.branches.len()
-                        )
-                    } else {
-                        reason
-                    };
-                    handle_unsupported(req.clone(), msg)?;
-                }
-            }
-        }
-    } else if let Some(aliases) = &tree.aliases {
-        for alias in aliases.keys() {
-            let Some(branch) = tree.branch(alias) else {
-                return Err(Error::BranchNotFound(alias.clone()));
-            };
-            let idx = walk
-                .iter()
-                .position(|(_, b)| std::ptr::eq(*b, branch))
-                .ok_or_else(|| Error::BranchNotFound(alias.clone()))?;
-            let shape = &inv[idx].shape;
-            match classify_branch(file, branch, shape, options)? {
-                Classified::Supported(plan_kind, spec) => {
-                    if !branch.branches.is_empty() && !parent_has_own_data(tree, branch) {
-                        continue;
-                    }
-                    record_supported(alias.clone(), plan_kind, spec)?;
-                }
-                Classified::Unsupported(reason) => {
-                    if !branch.branches.is_empty() {
-                        continue;
-                    }
-                    handle_unsupported(alias.clone(), reason)?;
-                }
-            }
-        }
-    } else {
-        for ((_, branch), info) in walk.iter().zip(&inv) {
-            match classify_branch(file, branch, &info.shape, options)? {
-                Classified::Supported(plan_kind, spec) => {
-                    if !branch.branches.is_empty() && !parent_has_own_data(tree, branch) {
-                        // Structural container branch with no own baskets: traverse children.
-                        continue;
-                    }
-                    record_supported(info.path.clone(), plan_kind, spec)?;
-                }
-                Classified::Unsupported(reason) => {
-                    if !branch.branches.is_empty() {
-                        // Container/parent branch holding sub-branches: traverse to its leaves without failing.
-                        continue;
-                    }
-                    handle_unsupported(info.path.clone(), reason)?;
-                }
-            }
-        }
     }
 
-    Ok(ConvertPlan {
-        schema,
-        fields,
-        skipped,
-    })
+    fn schema(&self, tree: &Tree, options: &ConvertOptions) -> RNTupleSchema {
+        let description = options.description.as_ref().unwrap_or(&tree.title);
+        let mut schema = RNTupleSchema::new().with_description(description);
+        for field in &self.fields {
+            schema.add_field(field.field_name.clone(), field.spec.clone());
+        }
+        schema
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Direct columnar batch reading into FieldData (zero per-row EntryValue boxing)
+// Reading batches and writing them
 // ---------------------------------------------------------------------------
 
-fn values_to_field_data(
+/// Numbers read from a branch as the writer takes them (`Column::Numbers`).
+fn numbers(
     values: Values,
-    source_path: &str,
-    plan_kind: &BranchPlanKind,
-    expected_entries: usize,
-) -> Result<FieldData> {
-    match plan_kind {
-        BranchPlanKind::Scalar(kind) => {
-            if values.kind != *kind {
-                return Err(Error::Unsupported(format!(
-                    "branch {source_path}: expected {:?}, found {:?}",
-                    kind, values.kind
-                )));
-            }
-            if let Some(counts) = values.counts {
-                if counts.len() != expected_entries || counts.iter().any(|&c| c != 1) {
-                    return Err(Error::format(
-                        0,
-                        format!(
-                            "branch {source_path}: scalar branch returned non-unit entry counts"
-                        ),
-                    ));
-                }
-            }
-            let expected_bytes = expected_entries.checked_mul(kind.size()).ok_or_else(|| {
-                Error::format(0, format!("branch {source_path}: batch byte size overflow"))
-            })?;
-            if values.bytes.len() != expected_bytes {
-                return Err(Error::format(
-                    0,
-                    format!(
-                        "branch {source_path}: expected {expected_bytes} bytes for {expected_entries} scalar entries, got {}",
-                        values.bytes.len()
-                    ),
-                ));
-            }
-            Ok(FieldData::Values(Values {
-                kind: values.kind,
-                bytes: values.bytes,
-                counts: None,
-            }))
-        }
-        BranchPlanKind::FixedArray { kind, size } => {
-            if values.kind != *kind {
-                return Err(Error::Unsupported(format!(
-                    "branch {source_path}: expected {:?}, found {:?}",
-                    kind, values.kind
-                )));
-            }
-            if let Some(counts) = values.counts {
-                if counts.len() != expected_entries || counts.iter().any(|&c| c != *size) {
-                    return Err(Error::format(
-                        0,
-                        format!("branch {source_path}: fixed-array branch returned entry count != {size}"),
-                    ));
-                }
-            } else {
-                return Err(Error::format(
-                    0,
-                    format!("branch {source_path}: fixed-array branch missing per-entry counts"),
-                ));
-            }
-            let expected_bytes = expected_entries
-                .checked_mul(*size)
-                .and_then(|n| n.checked_mul(kind.size()))
-                .ok_or_else(|| {
-                    Error::format(
-                        0,
-                        format!("branch {source_path}: fixed-array byte size overflow"),
-                    )
-                })?;
-            if values.bytes.len() != expected_bytes {
-                return Err(Error::format(
-                    0,
-                    format!(
-                        "branch {source_path}: expected {expected_bytes} bytes for {expected_entries} x {size} array entries, got {}",
-                        values.bytes.len()
-                    ),
-                ));
-            }
-            Ok(FieldData::Array {
-                size: *size,
-                items: Box::new(FieldData::Values(Values {
-                    kind: values.kind,
-                    bytes: values.bytes,
-                    counts: None,
-                })),
-            })
-        }
-        BranchPlanKind::JaggedOrVector(kind) => {
-            if values.kind != *kind {
-                return Err(Error::Unsupported(format!(
-                    "branch {source_path}: expected {:?}, found {:?}",
-                    kind, values.kind
-                )));
-            }
-            let Some(counts) = values.counts else {
-                return Err(Error::format(
-                    0,
-                    format!("branch {source_path}: jagged/vector branch missing per-entry counts"),
-                ));
-            };
-            if counts.len() != expected_entries {
-                return Err(Error::format(
-                    0,
-                    format!(
-                        "branch {source_path}: expected {expected_entries} entry counts, got {}",
-                        counts.len()
-                    ),
-                ));
-            }
-            let mut offsets = Vec::with_capacity(expected_entries.saturating_add(1));
-            let mut acc = 0u64;
-            offsets.push(0);
-            for c in counts {
-                let c_u64 = u64::try_from(c).map_err(|_| {
-                    Error::format(0, format!("branch {source_path}: count overflows u64"))
-                })?;
-                acc = acc.checked_add(c_u64).ok_or_else(|| {
-                    Error::format(0, format!("branch {source_path}: jagged offset overflow"))
-                })?;
-                offsets.push(acc);
-            }
-            let expected_bytes = acc.checked_mul(kind.size() as u64).ok_or_else(|| {
-                Error::format(
-                    0,
-                    format!("branch {source_path}: jagged byte length overflow"),
-                )
-            })?;
-            if values.bytes.len() as u64 != expected_bytes {
-                return Err(Error::format(
-                    0,
-                    format!(
-                        "branch {source_path}: counts sum to {acc} items ({expected_bytes} bytes), buffer holds {} bytes",
-                        values.bytes.len()
-                    ),
-                ));
-            }
-            Ok(FieldData::Collection {
-                offsets,
-                items: Box::new(FieldData::Values(Values {
-                    kind: values.kind,
-                    bytes: values.bytes,
-                    counts: None,
-                })),
-            })
-        }
-        BranchPlanKind::JaggedFixed { kind, len } => {
-            if values.kind != *kind {
-                return Err(Error::Unsupported(format!(
-                    "branch {source_path}: expected {:?}, found {:?}",
-                    kind, values.kind
-                )));
-            }
-            let Some(counts) = values.counts else {
-                return Err(Error::format(
-                    0,
-                    format!(
-                        "branch {source_path}: jagged fixed-array branch missing per-entry counts"
-                    ),
-                ));
-            };
-            if counts.len() != expected_entries {
-                return Err(Error::format(
-                    0,
-                    format!(
-                        "branch {source_path}: expected {expected_entries} entry counts, got {}",
-                        counts.len()
-                    ),
-                ));
-            }
-            let mut offsets = Vec::with_capacity(expected_entries.saturating_add(1));
-            let mut acc_items = 0u64;
-            offsets.push(0);
-            for c in counts {
-                if !c.is_multiple_of(*len) {
-                    return Err(Error::format(
-                        0,
-                        format!(
-                            "branch {source_path}: jagged fixed-array entry has {c} scalars, not divisible by {len}"
-                        ),
-                    ));
-                }
-                let items = u64::try_from(c / *len).map_err(|_| {
-                    Error::format(0, format!("branch {source_path}: item count overflows u64"))
-                })?;
-                acc_items = acc_items.checked_add(items).ok_or_else(|| {
-                    Error::format(
-                        0,
-                        format!("branch {source_path}: jagged fixed-array offset overflow"),
-                    )
-                })?;
-                offsets.push(acc_items);
-            }
-            let expected_bytes = acc_items
-                .checked_mul(*len as u64)
-                .and_then(|n| n.checked_mul(kind.size() as u64))
-                .ok_or_else(|| {
-                    Error::format(
-                        0,
-                        format!("branch {source_path}: jagged fixed-array byte size overflow"),
-                    )
-                })?;
-            if values.bytes.len() as u64 != expected_bytes {
-                return Err(Error::format(
-                    0,
-                    format!(
-                        "branch {source_path}: jagged fixed-array expects {expected_bytes} bytes, buffer holds {} bytes",
-                        values.bytes.len()
-                    ),
-                ));
-            }
-            Ok(FieldData::Collection {
-                offsets,
-                items: Box::new(FieldData::Array {
-                    size: *len,
-                    items: Box::new(FieldData::Values(Values {
-                        kind: values.kind,
-                        bytes: values.bytes,
-                        counts: None,
-                    })),
-                }),
-            })
-        }
-        _ => unreachable!("values_to_field_data called on non-numeric branch kind"),
-    }
-}
-
-fn read_other_branch_batch<S: ByteSource>(
-    file: &RootFile<S>,
-    branch: &Branch,
-    source_path: &str,
-    plan_kind: &BranchPlanKind,
-    first: i64,
-    last: i64,
-) -> Result<FieldData> {
-    let expected_entries = usize::try_from(last - first).map_err(|_| {
-        Error::format(
-            0,
-            format!("branch {source_path}: invalid batch range {first}..{last}"),
-        )
-    })?;
-    match plan_kind {
-        BranchPlanKind::NestedVector { kind, depth } => {
-            let nv = file.read_nested_range(branch, first, last)?;
-            if nv.kind != *kind {
-                return Err(Error::Unsupported(format!(
-                    "branch {source_path}: expected nested {:?}, found {:?}",
-                    kind, nv.kind
-                )));
-            }
-            nested_values_to_field_data(nv, *depth, expected_entries, source_path)
-        }
-        BranchPlanKind::String => {
-            let mut offsets = Vec::with_capacity(expected_entries.min(65_536).saturating_add(1));
-            let mut bytes = Vec::new();
-            offsets.push(0u64);
-            crate::bulk::for_each_entry_in_range(file, branch, first, last, |raw, _| {
-                let s = crate::strings::value(branch, raw)?;
-                bytes.extend_from_slice(s.as_bytes());
-                let next = u64::try_from(bytes.len()).map_err(|_| {
-                    Error::format(
-                        0,
-                        format!("branch {source_path}: string byte offset overflow"),
-                    )
-                })?;
-                offsets.push(next);
-                Ok(())
-            })?;
-            Ok(FieldData::Strings { offsets, bytes })
-        }
-        BranchPlanKind::StringVector => {
-            let mut vec_offsets =
-                Vec::with_capacity(expected_entries.min(65_536).saturating_add(1));
-            let mut str_offsets = Vec::new();
-            let mut bytes = Vec::new();
-            vec_offsets.push(0u64);
-            str_offsets.push(0u64);
-            let mut total_strings = 0u64;
-            crate::bulk::for_each_entry_in_range(file, branch, first, last, |raw, _| {
-                let strs = crate::strings::vector_values(branch, raw)?;
-                let count = u64::try_from(strs.len()).map_err(|_| {
-                    Error::format(
-                        0,
-                        format!("branch {source_path}: string vector length overflow"),
-                    )
-                })?;
-                total_strings = total_strings.checked_add(count).ok_or_else(|| {
-                    Error::format(
-                        0,
-                        format!("branch {source_path}: string vector offset overflow"),
-                    )
-                })?;
-                vec_offsets.push(total_strings);
-                for s in strs {
-                    bytes.extend_from_slice(s.as_bytes());
-                    let next = u64::try_from(bytes.len()).map_err(|_| {
-                        Error::format(
-                            0,
-                            format!("branch {source_path}: string byte offset overflow"),
-                        )
-                    })?;
-                    str_offsets.push(next);
-                }
-                Ok(())
-            })?;
-            Ok(FieldData::Collection {
-                offsets: vec_offsets,
-                items: Box::new(FieldData::Strings {
-                    offsets: str_offsets,
-                    bytes,
-                }),
-            })
-        }
-        _ => unreachable!("read_other_branch_batch called on numeric branch kind"),
-    }
-}
-
-fn nested_values_to_field_data(
-    nv: NestedValues,
-    expected_depth: usize,
-    expected_entries: usize,
+    array: Option<usize>,
+    jagged: bool,
     source_path: &str,
 ) -> Result<FieldData> {
-    if nv.offsets.len() != expected_depth {
-        return Err(Error::format(
-            0,
-            format!(
-                "branch {source_path}: expected nested vector depth {expected_depth}, got {}",
-                nv.offsets.len()
-            ),
-        ));
-    }
-    if nv.entries() != expected_entries {
-        return Err(Error::format(
-            0,
-            format!(
-                "branch {source_path}: expected {expected_entries} nested vector entries, got {}",
-                nv.entries()
-            ),
-        ));
-    }
-    let width = nv.kind.size();
-    if !nv.bytes.len().is_multiple_of(width) {
-        return Err(Error::format(
-            0,
-            format!(
-                "branch {source_path}: nested vector byte length {} is not a multiple of {width}",
-                nv.bytes.len()
-            ),
-        ));
-    }
-    let leaf_count = nv.bytes.len() / width;
+    let refuse = |why: String| Err(Error::format(0, format!("branch {source_path}: {why}")));
+    let counts = values.counts.unwrap_or_default();
     let mut data = FieldData::Values(Values {
-        kind: nv.kind,
-        bytes: nv.bytes,
         counts: None,
+        ..values
     });
-    for level in (0..expected_depth).rev() {
-        let raw_offsets = &nv.offsets[level];
-        if raw_offsets.is_empty() {
-            return Err(Error::format(
-                0,
-                format!("branch {source_path}: nested vector level {level} has empty offsets"),
-            ));
-        }
-        let mut offsets = Vec::with_capacity(raw_offsets.len());
-        let mut prev = 0u64;
-        for (i, &o) in raw_offsets.iter().enumerate() {
-            let o_u64 = u64::try_from(o).map_err(|_| {
-                Error::format(
-                    0,
-                    format!("branch {source_path}: nested vector offset overflow"),
-                )
-            })?;
-            if i == 0 && o_u64 != 0 {
-                return Err(Error::format(
-                    0,
-                    format!("branch {source_path}: nested vector level {level} offsets start at {o_u64}, expected 0"),
-                ));
-            }
-            if o_u64 < prev {
-                return Err(Error::format(
-                    0,
-                    format!("branch {source_path}: nested vector level {level} offsets decrease ({prev} -> {o_u64})"),
-                ));
-            }
-            prev = o_u64;
-            offsets.push(o_u64);
-        }
-        let expected_end = if level + 1 == expected_depth {
-            leaf_count as u64
-        } else {
-            data.len() as u64
-        };
-        if prev != expected_end {
-            return Err(Error::format(
-                0,
-                format!(
-                    "branch {source_path}: nested vector level {level} final offset {prev} disagrees with child count {expected_end}"
-                ),
-            ));
-        }
-        data = FieldData::Collection {
-            offsets,
+    let len = array.unwrap_or(1);
+    if array.is_some() {
+        data = FieldData::Array {
+            size: len,
             items: Box::new(data),
         };
     }
-    Ok(data)
+    if !jagged {
+        return match counts.iter().find(|&&count| count != len) {
+            Some(count) => refuse(format!("an entry holds {count} values instead of {len}")),
+            None => Ok(data),
+        };
+    }
+    let mut offsets = Vec::with_capacity(counts.len() + 1);
+    let mut end = 0;
+    offsets.push(end);
+    for count in counts {
+        if !count.is_multiple_of(len) {
+            return refuse(format!(
+                "jagged fixed-array entry has {count} scalars, not divisible by {len}"
+            ));
+        }
+        end += (count / len) as u64;
+        offsets.push(end);
+    }
+    Ok(FieldData::Collection {
+        offsets,
+        items: Box::new(data),
+    })
 }
 
-fn make_rntuple_options(options: &ConvertOptions) -> RNTupleWriteOptions {
-    RNTupleWriteOptions::default()
-        .with_compression(options.compression)
-        .with_page_size(options.page_size)
-        .with_cluster_entries(options.cluster_entries)
-        .with_checksums(options.checksums)
+fn nested_vectors(values: NestedValues) -> FieldData {
+    let numbers = FieldData::Values(Values {
+        kind: values.kind,
+        bytes: values.bytes,
+        counts: None,
+    });
+    let levels = values.offsets.into_iter().rev();
+    levels.fold(numbers, |items, offsets| FieldData::Collection {
+        offsets: offsets.into_iter().map(|offset| offset as u64).collect(),
+        items: Box::new(items),
+    })
 }
 
-fn resolve_ntuple_name<'a>(
-    tree: &'a Tree,
-    tree_path: &'a str,
-    ntuple_name: Option<&'a str>,
-) -> &'a str {
-    if let Some(name) = ntuple_name {
-        return name;
-    }
-    if !tree.name.is_empty() && !tree.name.contains('/') {
-        return &tree.name;
-    }
-    tree_path.rsplit('/').next().unwrap_or(tree_path)
+/// Strings one after the other.
+struct Strings {
+    offsets: Vec<u64>,
+    bytes: Vec<u8>,
 }
 
-fn clusters_written(total_entries: u64, cluster_entries: u64) -> Result<usize> {
-    if total_entries == 0 {
-        return Ok(0);
+impl Strings {
+    fn new() -> Self {
+        Strings {
+            offsets: vec![0],
+            bytes: Vec::new(),
+        }
     }
-    if cluster_entries == 0 {
-        return Ok(1);
+
+    fn push(&mut self, s: &str) {
+        self.bytes.extend_from_slice(s.as_bytes());
+        self.offsets.push(self.bytes.len() as u64);
     }
-    usize::try_from(total_entries.div_ceil(cluster_entries))
-        .map_err(|_| Error::Unsupported("RNTuple cluster count overflows usize".into()))
+
+    fn into_data(self) -> FieldData {
+        FieldData::Strings {
+            offsets: self.offsets,
+            bytes: self.bytes,
+        }
+    }
 }
 
-fn stream_tree_into<S: ByteSource, W: Write + Seek>(
+/// Entries `range` of a branch of strings (`Column::String`).
+fn strings<S: ByteSource>(
     file: &RootFile<S>,
-    tree: &Tree,
-    fields: &[PlannedField],
-    batch_entries: usize,
-    stream: &mut crate::write::RNTupleStream<'_, W>,
-) -> Result<()> {
-    let total = tree.entries;
-    if total <= 0 {
-        return Ok(());
-    }
-    let resolved: Vec<(&Branch, &PlannedField)> = fields
-        .iter()
-        .map(|pf| {
-            let b = tree
-                .branch(&pf.source_path)
-                .ok_or_else(|| Error::BranchNotFound(pf.source_path.clone()))?;
-            Ok((b, pf))
-        })
-        .collect::<Result<Vec<_>>>()?;
+    branch: &Branch,
+    range: &Range<i64>,
+) -> Result<FieldData> {
+    let mut read = Strings::new();
+    for_each_entry_in_range(file, branch, range.start, range.end, |entry, _| {
+        read.push(&crate::strings::value(branch, entry)?);
+        Ok(())
+    })?;
+    Ok(read.into_data())
+}
 
-    if resolved.is_empty() {
-        let total_u64 = u64::try_from(total).map_err(|_| {
-            Error::format(
-                0,
-                format!("tree {}: negative entry count {total}", tree.name),
-            )
-        })?;
-        stream.fill_empty(total_u64).map_err(map_write_error)?;
-        return Ok(());
-    }
-
-    let mut numeric_indices: Vec<usize> = Vec::new();
-    let mut numeric_branches: Vec<&Branch> = Vec::new();
-    let mut other_indices: Vec<usize> = Vec::new();
-    for (idx, &(branch, pf)) in resolved.iter().enumerate() {
-        if pf.plan_kind.is_numeric_values() {
-            numeric_indices.push(idx);
-            numeric_branches.push(branch);
-        } else {
-            other_indices.push(idx);
+/// Entries `range` of a branch of vectors of strings (`Column::StringVector`).
+fn string_vectors<S: ByteSource>(
+    file: &RootFile<S>,
+    branch: &Branch,
+    range: &Range<i64>,
+) -> Result<FieldData> {
+    let mut read = Strings::new();
+    let mut offsets = vec![0];
+    for_each_entry_in_range(file, branch, range.start, range.end, |entry, _| {
+        for s in crate::strings::vector_values(branch, entry)? {
+            read.push(&s);
         }
-    }
+        offsets.push(read.offsets.len() as u64 - 1);
+        Ok(())
+    })?;
+    Ok(FieldData::Collection {
+        offsets,
+        items: Box::new(read.into_data()),
+    })
+}
 
-    let min_entries = i64::try_from(batch_entries).unwrap_or(i64::MAX).max(1);
-    let mut batches = file.iter_branches(tree, &numeric_branches, min_entries)?;
-    while let Some(res) = batches.next_with_range() {
-        let (range, numeric_vals) = res?;
-        let (first, last) = (range.start, range.end);
-        let expected_entries = usize::try_from(last - first).map_err(|_| {
-            Error::format(
-                0,
-                format!("tree {}: invalid batch range {first}..{last}", tree.name),
-            )
-        })?;
-        let mut col_slots: Vec<Option<FieldData>> = vec![None; resolved.len()];
-        for (&idx, values) in numeric_indices.iter().zip(numeric_vals) {
-            let (_, pf) = resolved[idx];
-            col_slots[idx] = Some(values_to_field_data(
-                values,
-                &pf.source_path,
-                &pf.plan_kind,
-                expected_entries,
-            )?);
+/// A tree to convert and the fields made from it.
+struct Input<'a, S: ByteSource> {
+    file: &'a RootFile<S>,
+    tree: &'a Tree,
+    fields: Vec<PlannedField>,
+}
+
+impl<S: ByteSource> Input<'_, S> {
+    /// Writes the tree's entries in batches of about `batch_entries`.
+    fn stream<W: Write + Seek>(
+        &self,
+        batch_entries: usize,
+        out: &mut RNTupleStream<'_, W>,
+    ) -> Result<()> {
+        let (file, tree) = (self.file, self.tree);
+        let mut columns = Vec::with_capacity(self.fields.len());
+        let mut numeric = Vec::new();
+        for field in &self.fields {
+            let path = &field.source_path;
+            let branch = tree.branch(path);
+            let branch = branch.ok_or_else(|| Error::BranchNotFound(path.clone()))?;
+            columns.push((branch, field));
+            if matches!(field.column, Column::Numbers { .. }) {
+                numeric.push(branch);
+            }
         }
-        for &idx in &other_indices {
-            let (branch, pf) = resolved[idx];
-            col_slots[idx] = Some(read_other_branch_batch(
+        if tree.entries == 0 {
+            return Ok(());
+        }
+        if columns.is_empty() {
+            return out.fill_empty(tree.entries as u64).map_err(write_error);
+        }
+        let batch_entries = i64::try_from(batch_entries).unwrap_or(i64::MAX);
+        let mut batches = file.iter_branches(tree, &numeric, batch_entries)?;
+        while let Some(batch) = batches.next_with_range() {
+            let (range, values) = batch?;
+            let mut values = values.into_iter();
+            let mut data = Vec::with_capacity(columns.len());
+            for (branch, field) in &columns {
+                data.push(match field.column {
+                    Column::Numbers { array, jagged } => {
+                        let values = values.next().expect("values of every numeric branch");
+                        numbers(values, array, jagged, &field.source_path)?
+                    }
+                    Column::NestedVector => {
+                        nested_vectors(file.read_nested_range(branch, range.start, range.end)?)
+                    }
+                    Column::String => strings(file, branch, &range)?,
+                    Column::StringVector => string_vectors(file, branch, &range)?,
+                });
+            }
+            out.fill_batch(&data).map_err(write_error)?;
+        }
+        Ok(())
+    }
+}
+
+/// An RNTuple to write: the entries of `inputs`, one after the other.
+struct Conversion<'a, S: ByteSource> {
+    inputs: Vec<Input<'a, S>>,
+    schema: RNTupleSchema,
+    name: &'a str,
+    skipped: Vec<(String, String)>,
+    options: &'a ConvertOptions,
+}
+
+impl<'a, S: ByteSource> Conversion<'a, S> {
+    /// Of the tree at `tree_path`, to an RNTuple `name` or else of the tree's name.
+    fn new(
+        file: &'a RootFile<S>,
+        tree: &'a Tree,
+        tree_path: &'a str,
+        name: Option<&'a str>,
+        options: &'a ConvertOptions,
+    ) -> Result<Self> {
+        let plan = Plan::new(file, tree, options)?;
+        let own_name = Some(tree.name.as_str()).filter(|n| !n.is_empty() && !n.contains('/'));
+        let last_name = || tree_path.rsplit('/').next().unwrap_or(tree_path);
+        Ok(Conversion {
+            schema: plan.schema(tree, options),
+            name: name.or(own_name).unwrap_or_else(last_name),
+            skipped: plan.skipped,
+            inputs: vec![Input {
                 file,
-                branch,
-                &pf.source_path,
-                &pf.plan_kind,
-                first,
-                last,
-            )?);
-        }
-        let batch_cols: Vec<FieldData> = col_slots
-            .into_iter()
-            .map(|c| c.expect("every field populated"))
-            .collect();
-        stream.fill_batch(&batch_cols).map_err(map_write_error)?;
+                tree,
+                fields: plan.fields,
+            }],
+            options,
+        })
     }
-    Ok(())
+
+    /// Of every tree of `chain`, each of which must give the fields of the first.
+    fn of_chain(
+        chain: &'a TreeChain<S>,
+        name: Option<&'a str>,
+        options: &'a ConvertOptions,
+    ) -> Result<Self> {
+        let [first, others @ ..] = chain.files() else {
+            return Err(unsupported(
+                "cannot convert an empty TreeChain with no input files",
+            ));
+        };
+        let mut all = Conversion::new(first, chain.tree(0)?, chain.tree_path(), name, options)?;
+        let mut skipped: HashSet<String> =
+            all.skipped.iter().map(|(path, _)| path.clone()).collect();
+        for (i, file) in others.iter().enumerate() {
+            let tree = chain.tree(i + 1)?;
+            let plan = Plan::new(file, tree, options)?;
+            let source = file.source().describe();
+            let differs =
+                |why: String| unsupported(format!("TreeChain file {} ({source}){why}", i + 1));
+            let expected = &all.inputs[0].fields;
+            if plan.fields.len() != expected.len() {
+                return Err(differs(format!(
+                    " has {} convertible fields, expected {} (matching file 0)",
+                    plan.fields.len(),
+                    expected.len()
+                )));
+            }
+            let fields = plan.fields.into_iter();
+            let mut found: HashMap<String, PlannedField> = fields
+                .map(|field| (field.field_name.clone(), field))
+                .collect();
+            let fields = expected.iter().map(|expected| {
+                let name = &expected.field_name;
+                let field = found.remove(name).ok_or_else(|| {
+                    let path = &expected.source_path;
+                    differs(format!(": missing field {name:?} (source branch {path:?})"))
+                })?;
+                if field.spec != expected.spec {
+                    return Err(differs(format!(
+                        ": field {name:?} schema mismatch ({:?} vs {:?})",
+                        field.spec, expected.spec
+                    )));
+                }
+                Ok(field)
+            });
+            let fields = fields.collect::<Result<_>>()?;
+            all.inputs.push(Input { file, tree, fields });
+            let new = plan
+                .skipped
+                .into_iter()
+                .filter(|(path, _)| skipped.insert(path.clone()));
+            all.skipped.extend(new);
+        }
+        Ok(all)
+    }
+
+    /// Writes the RNTuple into directory `dir` of `writer`.
+    fn write<W: Write + Seek>(
+        self,
+        writer: &mut FileWriter<W>,
+        dir: &str,
+    ) -> Result<ConvertReport> {
+        let options = self.options;
+        let rntuple_options = RNTupleWriteOptions::default()
+            .with_compression(options.compression)
+            .with_page_size(options.page_size)
+            .with_cluster_entries(options.cluster_entries)
+            .with_checksums(options.checksums);
+        let fields = &self.inputs[0].fields;
+        let fields_converted = fields.iter().map(|f| f.field_name.clone()).collect();
+        let mut out = writer
+            .create_rntuple(dir, self.name, self.schema, rntuple_options)
+            .map_err(write_error)?;
+        for input in &self.inputs {
+            input.stream(options.batch_entries, &mut out)?;
+        }
+        let entries = out.entries();
+        out.finish().map_err(write_error)?;
+        let clusters = match options.cluster_entries {
+            0 => entries.min(1),
+            size => entries.div_ceil(size),
+        };
+        Ok(ConvertReport {
+            entries,
+            fields_converted,
+            branches_skipped: self.skipped,
+            clusters: usize::try_from(clusters).unwrap_or(usize::MAX),
+        })
+    }
+
+    /// Writes a file with only the RNTuple at `output`, in place of any file there but one of `local_inputs`.
+    fn write_file(self, output: &Path, local_inputs: &[PathBuf]) -> Result<ConvertReport> {
+        let local_inputs: Vec<&Path> = local_inputs.iter().map(PathBuf::as_path).collect();
+        let same =
+            |p: &Path| unsupported(format!("output path {} matches an input file", p.display()));
+        write_replacing(output, &local_inputs, same, |file| {
+            let name = output.file_name().unwrap_or_default().to_string_lossy();
+            let options = &self.options.write_options;
+            let mut writer =
+                FileWriter::new(BufWriter::new(file), &name, options).map_err(write_error)?;
+            let report = self.write(&mut writer, "")?;
+            let mut file = writer.finish().map_err(write_error)?;
+            file.flush()
+                .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", output.display())))?;
+            Ok(report)
+        })
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1130,9 +780,10 @@ pub fn infer_rntuple_schema<S: ByteSource>(
     options: &ConvertOptions,
 ) -> Result<(RNTupleSchema, Vec<String>, Vec<(String, String)>)> {
     validate_options(options)?;
-    let plan = build_plan(file, tree, options)?;
+    let plan = Plan::new(file, tree, options)?;
+    let schema = plan.schema(tree, options);
     let fields_converted = plan.fields.into_iter().map(|f| f.field_name).collect();
-    Ok((plan.schema, fields_converted, plan.skipped))
+    Ok((schema, fields_converted, plan.skipped))
 }
 
 /// Convert the `TTree` at `tree_path` inside `file` into a Format 1.0 `ROOT::RNTuple` written into
@@ -1149,107 +800,25 @@ pub fn tree_to_rntuple<S: ByteSource, W: Write + Seek>(
 ) -> Result<ConvertReport> {
     validate_options(options)?;
     let tree = file.tree_at(tree_path)?;
-    let plan = build_plan(file, &tree, options)?;
-    let name = resolve_ntuple_name(&tree, tree_path, ntuple_name);
-    let rntuple_opts = make_rntuple_options(options);
-
-    let mut stream = writer
-        .create_rntuple(dir, name, plan.schema, rntuple_opts)
-        .map_err(map_write_error)?;
-    stream_tree_into(
-        file,
-        &tree,
-        &plan.fields,
-        options.batch_entries,
-        &mut stream,
-    )?;
-    let entries = stream.entries();
-    stream.finish().map_err(map_write_error)?;
-
-    let clusters = clusters_written(entries, options.cluster_entries)?;
-    let fields_converted = plan.fields.into_iter().map(|f| f.field_name).collect();
-    Ok(ConvertReport {
-        entries,
-        fields_converted,
-        branches_skipped: plan.skipped,
-        clusters,
-    })
+    Conversion::new(file, &tree, tree_path, ntuple_name, options)?.write(writer, dir)
 }
 
-fn normalize_local_path(p: &Path) -> PathBuf {
-    if let Some(stripped) = p.to_str().and_then(crate::source::strip_file_url) {
-        PathBuf::from(stripped)
-    } else {
-        p.to_path_buf()
-    }
+/// The path a local input names, itself or as a `file://` URL.
+fn local_path(input: &Path) -> PathBuf {
+    let from_url = input.to_str().and_then(strip_file_url);
+    from_url.map_or_else(|| input.to_path_buf(), PathBuf::from)
 }
 
-#[cfg(feature = "remote")]
-fn local_input_path(loc: &str) -> Option<PathBuf> {
-    if crate::source::is_remote_url(loc) {
-        return None;
-    }
-    Some(match crate::source::strip_file_url(loc) {
-        Some(p) => PathBuf::from(p),
-        None => PathBuf::from(loc),
-    })
-}
-
-fn tree_to_rntuple_source<S: ByteSource>(
-    file: RootFile<S>,
-    local_inputs: &[&Path],
+fn tree_to_file<S: ByteSource>(
+    file: &RootFile<S>,
+    local_inputs: &[PathBuf],
     tree_path: &str,
-    output: impl AsRef<Path>,
+    output: &Path,
     ntuple_name: Option<&str>,
     options: &ConvertOptions,
 ) -> Result<ConvertReport> {
-    let out_path = output.as_ref();
-    let file_name = out_path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    // Validate tree and schema before creating any temporary output file.
     let tree = file.tree_at(tree_path)?;
-    let plan = build_plan(&file, &tree, options)?;
-    let name = resolve_ntuple_name(&tree, tree_path, ntuple_name).to_string();
-    let rntuple_opts = make_rntuple_options(options);
-
-    crate::write::write_replacing(
-        out_path,
-        local_inputs,
-        |p| Error::Unsupported(format!("output path {} matches an input file", p.display())),
-        move |f| {
-            let mut writer = FileWriter::new(BufWriter::new(f), &file_name, &options.write_options)
-                .map_err(map_write_error)?;
-            let mut stream = writer
-                .create_rntuple("", &name, plan.schema, rntuple_opts)
-                .map_err(map_write_error)?;
-            stream_tree_into(
-                &file,
-                &tree,
-                &plan.fields,
-                options.batch_entries,
-                &mut stream,
-            )?;
-            let entries = stream.entries();
-            stream.finish().map_err(map_write_error)?;
-            let mut bw = writer.finish().map_err(map_write_error)?;
-            bw.flush().map_err(|e| {
-                std::io::Error::new(e.kind(), format!("{}: {e}", out_path.display()))
-            })?;
-            drop(bw);
-            drop(file);
-
-            let clusters = clusters_written(entries, options.cluster_entries)?;
-            let fields_converted = plan.fields.into_iter().map(|f| f.field_name).collect();
-            Ok(ConvertReport {
-                entries,
-                fields_converted,
-                branches_skipped: plan.skipped,
-                clusters,
-            })
-        },
-    )
+    Conversion::new(file, &tree, tree_path, ntuple_name, options)?.write_file(output, local_inputs)
 }
 
 /// Open `input`, convert the `TTree` at `tree_path` into a Format 1.0 `ROOT::RNTuple`, and write
@@ -1266,33 +835,23 @@ pub fn tree_to_rntuple_file(
     options: &ConvertOptions,
 ) -> Result<ConvertReport> {
     validate_options(options)?;
-    let input_path = input.as_ref();
+    let input = input.as_ref();
+    let output = output.as_ref();
     #[cfg(feature = "remote")]
-    {
-        if let Some(s) = input_path
-            .to_str()
-            .filter(|s| crate::source::is_remote_url(s))
-        {
-            return tree_to_rntuple_file_with_remote(
-                s,
-                tree_path,
-                output,
-                ntuple_name,
-                options,
-                &crate::remote::RemoteOptions::default(),
-            );
-        }
+    if let Some(url) = input.to_str().filter(|s| is_remote_url(s)) {
+        let remote = RemoteOptions::default();
+        return tree_to_rntuple_file_with_remote(
+            url,
+            tree_path,
+            output,
+            ntuple_name,
+            options,
+            &remote,
+        );
     }
-    let local_path = normalize_local_path(input_path);
-    let file = RootFile::open(LocalFile::open(&local_path)?)?;
-    tree_to_rntuple_source(
-        file,
-        &[local_path.as_path()],
-        tree_path,
-        output,
-        ntuple_name,
-        options,
-    )
+    let input = local_path(input);
+    let file = RootFile::open(LocalFile::open(&input)?)?;
+    tree_to_file(&file, &[input], tree_path, output, ntuple_name, options)
 }
 
 /// Open local path or remote URL `input` with `remote`, convert the `TTree` at `tree_path` into a
@@ -1305,85 +864,16 @@ pub fn tree_to_rntuple_file_with_remote(
     output: impl AsRef<Path>,
     ntuple_name: Option<&str>,
     options: &ConvertOptions,
-    remote: &crate::remote::RemoteOptions,
+    remote: &RemoteOptions,
 ) -> Result<ConvertReport> {
     validate_options(options)?;
-    let local = local_input_path(input);
-    let local_refs: Vec<&Path> = local.iter().map(PathBuf::as_path).collect();
-    let source = if crate::source::is_remote_url(input) {
-        crate::remote::AnySource::Remote(crate::remote::RemoteFile::open_with(
-            input,
-            remote.clone(),
-        )?)
-    } else {
-        crate::remote::AnySource::open(input)?
-    };
-    let file = RootFile::open(source)?;
-    tree_to_rntuple_source(file, &local_refs, tree_path, output, ntuple_name, options)
-}
-
-/// Validate that every file in `chain` has a compatible schema with file 0 and return per-file aligned field plans.
-fn build_chain_plans<S: ByteSource>(
-    chain: &TreeChain<S>,
-    options: &ConvertOptions,
-) -> Result<(ConvertPlan, Vec<Vec<PlannedField>>)> {
-    let files = chain.files();
-    if files.is_empty() {
-        return Err(Error::Unsupported(
-            "cannot convert an empty TreeChain with no input files".into(),
-        ));
+    let (output, local) = (output.as_ref(), local_path(Path::new(input)));
+    if is_remote_url(input) {
+        let file = RootFile::open(RemoteFile::open_with(input, remote.clone())?)?;
+        return tree_to_file(&file, &[], tree_path, output, ntuple_name, options);
     }
-    let tree0 = chain.tree(0)?;
-    let mut plan = build_plan(&files[0], tree0, options)?;
-    let mut per_file_fields = Vec::with_capacity(files.len());
-    per_file_fields.push(plan.fields.clone());
-    let mut seen_skipped: HashSet<String> = plan.skipped.iter().map(|(p, _)| p.clone()).collect();
-
-    for (idx, file) in files.iter().enumerate().skip(1) {
-        let tree_k = chain.tree(idx)?;
-        let plan_k = build_plan(file, tree_k, options)?;
-        if plan_k.fields.len() != plan.fields.len() {
-            return Err(Error::Unsupported(format!(
-                "TreeChain file {idx} ({}) has {} convertible fields, expected {} (matching file 0)",
-                file.source().describe(),
-                plan_k.fields.len(),
-                plan.fields.len()
-            )));
-        }
-        let mut by_name: HashMap<&str, &PlannedField> = HashMap::with_capacity(plan_k.fields.len());
-        for pf in &plan_k.fields {
-            by_name.insert(pf.field_name.as_str(), pf);
-        }
-        let mut aligned = Vec::with_capacity(plan.fields.len());
-        for expected in &plan.fields {
-            let Some(&actual) = by_name.get(expected.field_name.as_str()) else {
-                return Err(Error::Unsupported(format!(
-                    "TreeChain file {idx} ({}): missing field {:?} (source branch {:?})",
-                    file.source().describe(),
-                    expected.field_name,
-                    expected.source_path
-                )));
-            };
-            if actual.plan_kind != expected.plan_kind || actual.spec != expected.spec {
-                return Err(Error::Unsupported(format!(
-                    "TreeChain file {idx} ({}): field {:?} schema mismatch ({:?} vs {:?})",
-                    file.source().describe(),
-                    expected.field_name,
-                    actual.spec,
-                    expected.spec
-                )));
-            }
-            aligned.push(actual.clone());
-        }
-        per_file_fields.push(aligned);
-        for (p, r) in plan_k.skipped {
-            if seen_skipped.insert(p.clone()) {
-                plan.skipped.push((p, r));
-            }
-        }
-    }
-
-    Ok((plan, per_file_fields))
+    let file = RootFile::open(LocalFile::open(&local)?)?;
+    tree_to_file(&file, &[local], tree_path, output, ntuple_name, options)
 }
 
 /// Convert a multi-file [`TreeChain`] into a single Format 1.0 `ROOT::RNTuple` written into
@@ -1399,95 +889,7 @@ pub fn chain_to_rntuple<S: ByteSource, W: Write + Seek>(
     options: &ConvertOptions,
 ) -> Result<ConvertReport> {
     validate_options(options)?;
-    let (plan, per_file_fields) = build_chain_plans(chain, options)?;
-    let tree0 = chain.tree(0)?;
-    let name = resolve_ntuple_name(tree0, chain.tree_path(), ntuple_name);
-    let rntuple_opts = make_rntuple_options(options);
-
-    let mut stream = writer
-        .create_rntuple(dir, name, plan.schema, rntuple_opts)
-        .map_err(map_write_error)?;
-    for (idx, file) in chain.files().iter().enumerate() {
-        let tree = chain.tree(idx)?;
-        stream_tree_into(
-            file,
-            tree,
-            &per_file_fields[idx],
-            options.batch_entries,
-            &mut stream,
-        )?;
-    }
-    let entries = stream.entries();
-    stream.finish().map_err(map_write_error)?;
-
-    let clusters = clusters_written(entries, options.cluster_entries)?;
-    let fields_converted = plan.fields.into_iter().map(|f| f.field_name).collect();
-    Ok(ConvertReport {
-        entries,
-        fields_converted,
-        branches_skipped: plan.skipped,
-        clusters,
-    })
-}
-
-fn chain_to_rntuple_source<S: ByteSource>(
-    chain: TreeChain<S>,
-    local_inputs: &[&Path],
-    tree_path: &str,
-    output: impl AsRef<Path>,
-    ntuple_name: Option<&str>,
-    options: &ConvertOptions,
-) -> Result<ConvertReport> {
-    let out_path = output.as_ref();
-    let file_name = out_path
-        .file_name()
-        .map(|n| n.to_string_lossy().into_owned())
-        .unwrap_or_default();
-    // Validate schemas across all files before creating any temporary output file.
-    let (plan, per_file_fields) = build_chain_plans(&chain, options)?;
-    let tree0 = chain.tree(0)?;
-    let name = resolve_ntuple_name(tree0, tree_path, ntuple_name).to_string();
-    let rntuple_opts = make_rntuple_options(options);
-
-    crate::write::write_replacing(
-        out_path,
-        local_inputs,
-        |p| Error::Unsupported(format!("output path {} matches an input file", p.display())),
-        move |f| {
-            let mut writer = FileWriter::new(BufWriter::new(f), &file_name, &options.write_options)
-                .map_err(map_write_error)?;
-            let mut stream = writer
-                .create_rntuple("", &name, plan.schema, rntuple_opts)
-                .map_err(map_write_error)?;
-            for (idx, file) in chain.files().iter().enumerate() {
-                let tree = chain.tree(idx)?;
-                stream_tree_into(
-                    file,
-                    tree,
-                    &per_file_fields[idx],
-                    options.batch_entries,
-                    &mut stream,
-                )?;
-            }
-            let entries = stream.entries();
-            stream.finish().map_err(map_write_error)?;
-            let mut bw = writer.finish().map_err(map_write_error)?;
-            bw.flush().map_err(|e| {
-                std::io::Error::new(e.kind(), format!("{}: {e}", out_path.display()))
-            })?;
-            drop(bw);
-            drop(chain);
-
-            let clusters = clusters_written(entries, options.cluster_entries)?;
-            let fields_converted = plan.fields.into_iter().map(|f| f.field_name).collect();
-            Ok(ConvertReport {
-                entries,
-                fields_converted,
-                branches_skipped: plan.skipped,
-                clusters,
-            })
-        },
-    )
+    Conversion::of_chain(chain, ntuple_name, options)?.write(writer, dir)
 }
 
 /// Open all `inputs` as a [`TreeChain`] at `tree_path`, convert them into a single Format 1.0
@@ -1504,43 +906,32 @@ pub fn chain_to_rntuple_file<P: AsRef<Path>>(
     options: &ConvertOptions,
 ) -> Result<ConvertReport> {
     validate_options(options)?;
-    if inputs.is_empty() {
-        return Err(Error::Unsupported(
-            "cannot convert an empty list of input files".into(),
-        ));
-    }
+    let output = output.as_ref();
     #[cfg(feature = "remote")]
-    {
-        if inputs.iter().any(|p| {
-            p.as_ref()
-                .to_str()
-                .is_some_and(crate::source::is_remote_url)
-        }) {
-            let locs: Vec<String> = inputs
-                .iter()
-                .map(|p| p.as_ref().to_string_lossy().into_owned())
-                .collect();
-            return chain_to_rntuple_file_with_remote(
-                &locs,
-                tree_path,
-                output,
-                ntuple_name,
-                options,
-                &crate::remote::RemoteOptions::default(),
-            );
-        }
-    }
-    let local_paths: Vec<PathBuf> = inputs
+    if inputs
         .iter()
-        .map(|p| normalize_local_path(p.as_ref()))
-        .collect();
-    let local_refs: Vec<&Path> = local_paths.iter().map(PathBuf::as_path).collect();
-    let mut sources = Vec::with_capacity(local_paths.len());
-    for p in &local_paths {
-        sources.push(LocalFile::open(p)?);
+        .any(|input| input.as_ref().to_str().is_some_and(is_remote_url))
+    {
+        let inputs = inputs.iter().map(|input| input.as_ref().to_string_lossy());
+        return chain_to_rntuple_file_with_remote(
+            &inputs.collect::<Vec<_>>(),
+            tree_path,
+            output,
+            ntuple_name,
+            options,
+            &RemoteOptions::default(),
+        );
     }
-    let chain = TreeChain::open(sources, tree_path)?;
-    chain_to_rntuple_source(chain, &local_refs, tree_path, output, ntuple_name, options)
+    let inputs: Vec<PathBuf> = inputs
+        .iter()
+        .map(|input| local_path(input.as_ref()))
+        .collect();
+    let files = inputs
+        .iter()
+        .map(LocalFile::open)
+        .collect::<Result<Vec<_>>>()?;
+    let chain = TreeChain::open(files, tree_path)?;
+    Conversion::of_chain(&chain, ntuple_name, options)?.write_file(output, &inputs)
 }
 
 /// Open local paths and/or remote URLs `inputs` as a [`TreeChain`] at `tree_path` using `remote`,
@@ -1553,19 +944,14 @@ pub fn chain_to_rntuple_file_with_remote<S: AsRef<str>>(
     output: impl AsRef<Path>,
     ntuple_name: Option<&str>,
     options: &ConvertOptions,
-    remote: &crate::remote::RemoteOptions,
+    remote: &RemoteOptions,
 ) -> Result<ConvertReport> {
     validate_options(options)?;
-    if inputs.is_empty() {
-        return Err(Error::Unsupported(
-            "cannot convert an empty list of input files".into(),
-        ));
-    }
-    let local_paths: Vec<PathBuf> = inputs
+    let local = inputs
         .iter()
-        .filter_map(|s| local_input_path(s.as_ref()))
-        .collect();
-    let local_refs: Vec<&Path> = local_paths.iter().map(PathBuf::as_path).collect();
+        .map(AsRef::as_ref)
+        .filter(|input| !is_remote_url(input));
+    let local: Vec<PathBuf> = local.map(|input| local_path(Path::new(input))).collect();
     let chain = TreeChain::open_any(inputs, tree_path, remote)?;
-    chain_to_rntuple_source(chain, &local_refs, tree_path, output, ntuple_name, options)
+    Conversion::of_chain(&chain, ntuple_name, options)?.write_file(output.as_ref(), &local)
 }
