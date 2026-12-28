@@ -24,8 +24,9 @@
 
 use std::any::Any;
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, OnceLock};
+use std::iter::Enumerate;
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::sync::{Arc, Condvar, Mutex, MutexGuard, OnceLock, PoisonError};
 
 /// Minimum total input bytes required before spawning scoped worker threads.
 ///
@@ -53,6 +54,109 @@ pub(crate) fn effective_threads(setting: usize) -> usize {
     }
 }
 
+/// Items that several threads work on: each takes the next one until none is left or one has failed.
+struct Batch<T, U, E, F> {
+    state: Mutex<BatchState<T, U, E>>,
+    /// Signalled when no thread is working on an item.
+    idle: Condvar,
+    work: F,
+}
+
+struct BatchState<T, U, E> {
+    items: Enumerate<std::vec::IntoIter<T>>,
+    /// How many items are being worked on.
+    in_flight: usize,
+    done: Vec<Option<U>>,
+    /// The error of the first item that failed, and its index.
+    error: Option<(usize, E)>,
+    panic: Option<Box<dyn Any + Send>>,
+}
+
+impl<T, U, E, F: Fn(usize, T) -> Result<U, E>> Batch<T, U, E, F> {
+    fn new(items: Vec<T>, work: F) -> Self {
+        Batch {
+            state: Mutex::new(BatchState {
+                done: items.iter().map(|_| None).collect(),
+                items: items.into_iter().enumerate(),
+                in_flight: 0,
+                error: None,
+                panic: None,
+            }),
+            idle: Condvar::new(),
+            work,
+        }
+    }
+
+    /// Work on items until there are no more to take. They are taken in order: when one has failed, all before it have
+    /// been taken and are worked on to their end, so that the first error is the same however many threads there are.
+    fn run(&self) {
+        let mut state = lock(&self.state);
+        while state.error.is_none() && state.panic.is_none() {
+            let Some((at, item)) = state.items.next() else {
+                break;
+            };
+            state.in_flight += 1;
+            drop(state);
+            let outcome = catch_unwind(AssertUnwindSafe(|| (self.work)(at, item)));
+            state = lock(&self.state);
+            state.in_flight -= 1;
+            match outcome {
+                Ok(Ok(value)) => state.done[at] = Some(value),
+                Ok(Err(error)) => {
+                    if state.error.as_ref().is_none_or(|(first, _)| at < *first) {
+                        state.error = Some((at, error));
+                    }
+                }
+                Err(panic) => state.panic = Some(panic),
+            }
+            if state.in_flight == 0 {
+                self.idle.notify_all();
+            }
+        }
+    }
+
+    /// Wait for the items being worked on after `run`, and take the results; a panic of the work goes on here.
+    fn finish(&self) -> Result<Vec<U>, E> {
+        let mut state = lock(&self.state);
+        while state.in_flight > 0 {
+            state = self
+                .idle
+                .wait(state)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        // A helper that only starts now finds nothing to do.
+        state.items = Vec::new().into_iter().enumerate();
+        if let Some(panic) = state.panic.take() {
+            drop(state);
+            resume_unwind(panic);
+        }
+        if let Some((_, error)) = state.error.take() {
+            return Err(error);
+        }
+        let done = std::mem::take(&mut state.done).into_iter();
+        Ok(done
+            .map(|value| value.expect("every item was worked on"))
+            .collect())
+    }
+}
+
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// How many threads are to work on `items` of `total_bytes`; fewer than 2 for the calling thread alone.
+fn threads_for(setting: usize, total_bytes: usize, items: usize) -> usize {
+    if total_bytes < PARALLEL_MIN_BYTES {
+        return 1;
+    }
+    effective_threads(setting).min(items)
+}
+
+fn map_inline<T, U, E>(items: Vec<T>, f: impl Fn(usize, T) -> Result<U, E>) -> Result<Vec<U>, E> {
+    let items = items.into_iter().enumerate();
+    items.map(|(at, item)| f(at, item)).collect()
+}
+
 /// Apply `f(index, item)` across `items`, dynamically load-balancing across scoped worker threads
 /// when `effective_threads(setting) > 1 && items.len() >= 2 && total_bytes >= PARALLEL_MIN_BYTES`.
 ///
@@ -63,109 +167,28 @@ pub(crate) fn try_map_indexed<T, U, E, F>(
     total_bytes: usize,
     items: Vec<T>,
     f: F,
-) -> std::result::Result<Vec<U>, E>
+) -> Result<Vec<U>, E>
 where
     T: Send,
     U: Send,
     E: Send,
-    F: Fn(usize, T) -> std::result::Result<U, E> + Sync,
+    F: Fn(usize, T) -> Result<U, E> + Sync,
 {
-    let n = items.len();
-    let threads = effective_threads(setting);
-    if threads <= 1 || n < 2 || total_bytes < PARALLEL_MIN_BYTES {
-        let mut out = Vec::with_capacity(n);
-        for (idx, item) in items.into_iter().enumerate() {
-            out.push(f(idx, item)?);
-        }
-        return Ok(out);
+    let threads = threads_for(setting, total_bytes, items.len());
+    if threads < 2 {
+        return map_inline(items, f);
     }
-
-    let n_workers = threads.min(n).min(MAX_DECOMP_THREADS);
-    let failed = AtomicBool::new(false);
-    let queue = Mutex::new(items.into_iter().enumerate());
-
-    struct WorkerOutput<U, E> {
-        done: Vec<(usize, U)>,
-        err: Option<(usize, E)>,
-    }
-
-    // Pulls `(idx, item)` in strictly increasing index order. Whenever a worker fails at `k` and
-    // sets `failed = true`, every index `< k` has already been pulled by some worker and will be
-    // evaluated to completion before join, guaranteeing the minimum-index error is deterministic
-    // while preventing unpulled indices `> k` from being started.
-    let run_worker = || -> WorkerOutput<U, E> {
-        let mut done = Vec::new();
-        let mut err = None;
-        loop {
-            if failed.load(Ordering::Acquire) {
-                break;
-            }
-            let next = {
-                let mut guard = queue.lock().unwrap_or_else(|e| e.into_inner());
-                if failed.load(Ordering::Acquire) {
-                    None
-                } else {
-                    guard.next()
-                }
-            };
-            let Some((idx, item)) = next else {
-                break;
-            };
-            match f(idx, item) {
-                Ok(value) => done.push((idx, value)),
-                Err(e) => {
-                    failed.store(true, Ordering::Release);
-                    err = Some((idx, e));
-                    break;
-                }
-            }
+    let batch = Batch::new(items, f);
+    std::thread::scope(|scope| {
+        for _ in 1..threads {
+            scope.spawn(|| batch.run());
         }
-        WorkerOutput { done, err }
-    };
-
-    let mut worker_results: Vec<WorkerOutput<U, E>> = std::thread::scope(|scope| {
-        let mut handles = Vec::with_capacity(n_workers - 1);
-        for _ in 1..n_workers {
-            handles.push(scope.spawn(run_worker));
-        }
-        let main_result = run_worker();
-        let mut collected = Vec::with_capacity(n_workers);
-        collected.push(main_result);
-        for handle in handles {
-            match handle.join() {
-                Ok(res) => collected.push(res),
-                Err(payload) => std::panic::resume_unwind(payload),
-            }
-        }
-        collected
+        batch.run();
     });
-
-    let mut earliest_err: Option<(usize, E)> = None;
-    for out in &mut worker_results {
-        if let Some((idx, e)) = out.err.take() {
-            if earliest_err.as_ref().is_none_or(|(best, _)| idx < *best) {
-                earliest_err = Some((idx, e));
-            }
-        }
-    }
-    if let Some((_, err)) = earliest_err {
-        return Err(err);
-    }
-
-    let mut ordered: Vec<Option<U>> = (0..n).map(|_| None).collect();
-    for out in worker_results {
-        for (idx, value) in out.done {
-            ordered[idx] = Some(value);
-        }
-    }
-    Ok(ordered
-        .into_iter()
-        .map(|slot| slot.expect("every input item processed"))
-        .collect())
+    batch.finish()
 }
 
 type PoolTask = Box<dyn FnOnce() + Send + 'static>;
-type PanicPayload = Box<dyn Any + Send>;
 
 struct PoolQueue {
     tasks: VecDeque<PoolTask>,
@@ -191,20 +214,20 @@ impl OwnedPool {
     fn worker_loop(&'static self) {
         loop {
             let task = {
-                let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+                let mut q = lock(&self.queue);
                 while q.tasks.is_empty() {
-                    q = self.cv.wait(q).unwrap_or_else(|e| e.into_inner());
+                    q = self.cv.wait(q).unwrap_or_else(PoisonError::into_inner);
                 }
                 q.tasks.pop_front()
             };
             if let Some(task) = task {
-                let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(task));
+                let _ = catch_unwind(AssertUnwindSafe(task));
             }
         }
     }
 
     fn submit(&'static self, n_helpers: usize, mut make_task: impl FnMut() -> PoolTask) {
-        let mut q = self.queue.lock().unwrap_or_else(|e| e.into_inner());
+        let mut q = lock(&self.queue);
         let target = n_helpers.min(MAX_DECOMP_THREADS - 1);
         while q.spawned < target {
             let builder =
@@ -231,81 +254,6 @@ fn global_owned_pool() -> &'static OwnedPool {
     POOL.get_or_init(OwnedPool::new)
 }
 
-struct BatchInner<T, U, E> {
-    iter: std::iter::Enumerate<std::vec::IntoIter<T>>,
-    exhausted: bool,
-    done: Vec<(usize, U)>,
-    earliest_err: Option<(usize, E)>,
-    panicked: Option<PanicPayload>,
-    in_flight: usize,
-}
-
-struct OwnedBatch<T, U, E, F> {
-    failed: AtomicBool,
-    inner: Mutex<BatchInner<T, U, E>>,
-    done_cv: Condvar,
-    f: F,
-}
-
-impl<T, U, E, F> OwnedBatch<T, U, E, F>
-where
-    T: Send + 'static,
-    U: Send + 'static,
-    E: Send + 'static,
-    F: Fn(usize, T) -> std::result::Result<U, E> + Send + Sync + 'static,
-{
-    fn run_worker(&self) {
-        loop {
-            if self.failed.load(Ordering::Acquire) {
-                break;
-            }
-            let next = {
-                let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-                if g.exhausted || self.failed.load(Ordering::Acquire) {
-                    None
-                } else if let Some(pair) = g.iter.next() {
-                    g.in_flight += 1;
-                    Some(pair)
-                } else {
-                    g.exhausted = true;
-                    None
-                }
-            };
-            let Some((idx, item)) = next else {
-                break;
-            };
-            let outcome =
-                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| (self.f)(idx, item)));
-            let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-            g.in_flight -= 1;
-            let mut stop = false;
-            match outcome {
-                Ok(Ok(val)) => g.done.push((idx, val)),
-                Ok(Err(e)) => {
-                    self.failed.store(true, Ordering::Release);
-                    if g.earliest_err.as_ref().is_none_or(|(best, _)| idx < *best) {
-                        g.earliest_err = Some((idx, e));
-                    }
-                    stop = true;
-                }
-                Err(payload) => {
-                    self.failed.store(true, Ordering::Release);
-                    if g.panicked.is_none() {
-                        g.panicked = Some(payload);
-                    }
-                    stop = true;
-                }
-            }
-            if g.in_flight == 0 {
-                self.done_cv.notify_all();
-            }
-            if stop {
-                break;
-            }
-        }
-    }
-}
-
 /// Apply `f(index, item)` across owned `'static` `items`, dynamically load-balancing across a
 /// lazily initialized reusable global worker pool when
 /// `effective_threads(setting) > 1 && items.len() >= 2 && total_bytes >= PARALLEL_MIN_BYTES`.
@@ -318,82 +266,32 @@ pub(crate) fn try_map_indexed_owned<T, U, E, F>(
     total_bytes: usize,
     items: Vec<T>,
     f: F,
-) -> std::result::Result<Vec<U>, E>
+) -> Result<Vec<U>, E>
 where
     T: Send + 'static,
     U: Send + 'static,
     E: Send + 'static,
-    F: Fn(usize, T) -> std::result::Result<U, E> + Send + Sync + 'static,
+    F: Fn(usize, T) -> Result<U, E> + Send + Sync + 'static,
 {
-    let n = items.len();
-    let threads = effective_threads(setting);
-    if threads <= 1 || n < 2 || total_bytes < PARALLEL_MIN_BYTES {
-        let mut out = Vec::with_capacity(n);
-        for (idx, item) in items.into_iter().enumerate() {
-            out.push(f(idx, item)?);
-        }
-        return Ok(out);
+    let threads = threads_for(setting, total_bytes, items.len());
+    if threads < 2 {
+        return map_inline(items, f);
     }
-
-    let n_workers = threads.min(n).min(MAX_DECOMP_THREADS);
-    let batch = Arc::new(OwnedBatch {
-        failed: AtomicBool::new(false),
-        inner: Mutex::new(BatchInner {
-            iter: items.into_iter().enumerate(),
-            exhausted: false,
-            done: Vec::with_capacity(n),
-            earliest_err: None,
-            panicked: None,
-            in_flight: 0,
-        }),
-        done_cv: Condvar::new(),
-        f,
+    let batch = Arc::new(Batch::new(items, f));
+    global_owned_pool().submit(threads - 1, || {
+        let batch = Arc::clone(&batch);
+        Box::new(move || batch.run())
     });
-
-    global_owned_pool().submit(n_workers - 1, || {
-        let b = Arc::clone(&batch);
-        Box::new(move || b.run_worker())
-    });
-
-    // Calling thread participates directly so even if all pool workers are busy, progress is guaranteed.
-    batch.run_worker();
-
-    let (panicked, earliest_err, done) = {
-        let mut g = batch.inner.lock().unwrap_or_else(|e| e.into_inner());
-        while g.in_flight > 0 {
-            g = batch.done_cv.wait(g).unwrap_or_else(|e| e.into_inner());
-        }
-        g.exhausted = true;
-        g.iter = Vec::new().into_iter().enumerate();
-        (
-            g.panicked.take(),
-            g.earliest_err.take(),
-            std::mem::take(&mut g.done),
-        )
-    };
-
-    if let Some(payload) = panicked {
-        std::panic::resume_unwind(payload);
-    }
-    if let Some((_, err)) = earliest_err {
-        return Err(err);
-    }
-
-    let mut ordered: Vec<Option<U>> = (0..n).map(|_| None).collect();
-    for (idx, value) in done {
-        ordered[idx] = Some(value);
-    }
-    Ok(ordered
-        .into_iter()
-        .map(|slot| slot.expect("every input item processed"))
-        .collect())
+    // This thread works too: it gets everything done even if all threads of the pool are busy.
+    batch.run();
+    batch.finish()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::collections::HashSet;
-    use std::sync::atomic::AtomicUsize;
+    use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
     fn effective_threads_caps_correctly() {
@@ -656,5 +554,20 @@ mod tests {
         .unwrap();
         let expected: Vec<usize> = (0..32).map(|v| v * 3).collect();
         assert_eq!(ok, expected);
+    }
+
+    #[test]
+    fn scoped_parallel_propagates_the_panic_of_the_work() {
+        for threads in [1, 4] {
+            let panicked = std::panic::catch_unwind(|| {
+                try_map_indexed(threads, PARALLEL_MIN_BYTES, (0..16).collect(), |at, v| {
+                    assert_ne!(at, 3, "deliberate panic");
+                    Ok::<usize, ()>(v)
+                })
+            });
+            let message = panicked.expect_err("the panic goes on");
+            let message = message.downcast_ref::<String>().unwrap();
+            assert!(message.contains("deliberate panic"), "{message}");
+        }
     }
 }
