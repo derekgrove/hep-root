@@ -3663,3 +3663,612 @@ fn f6_bounded_block_cache_coalescing_lru_eviction_and_invalidation() {
     assert_eq!(v_r.counts, v_l.counts);
     assert!(rf_root.source().inner().block_cache_hits() > 0);
 }
+
+/// A plain HTTP server on loopback that sends whatever bytes `answer` gives for a request (its method,
+/// path, and `Range` value) and then closes the connection.
+struct ScriptedServer {
+    addr: SocketAddr,
+    stop: Arc<AtomicBool>,
+    requests: Arc<AtomicUsize>,
+}
+
+impl ScriptedServer {
+    fn start(answer: impl Fn(&str, &str, &str) -> Vec<u8> + Send + Sync + 'static) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let server = Self {
+            addr: listener.local_addr().unwrap(),
+            stop: Arc::new(AtomicBool::new(false)),
+            requests: Arc::new(AtomicUsize::new(0)),
+        };
+        let (stop, requests) = (Arc::clone(&server.stop), Arc::clone(&server.requests));
+        let answer = Arc::new(answer);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+                let (answer, requests) = (Arc::clone(&answer), Arc::clone(&requests));
+                std::thread::spawn(move || {
+                    let mut lines = BufReader::new(&stream).lines().map_while(Result::ok);
+                    let Some(request) = lines.next() else {
+                        return;
+                    };
+                    let mut range = String::new();
+                    for header in lines.take_while(|line| !line.is_empty()) {
+                        if let Some(value) = header.strip_prefix("Range: ") {
+                            range = value.to_owned();
+                        }
+                    }
+                    let mut words = request.split(' ');
+                    let (method, path) = (words.next().unwrap(), words.next().unwrap());
+                    requests.fetch_add(1, Ordering::SeqCst);
+                    let _ = (&stream).write_all(&answer(method, path, &range));
+                });
+            }
+        });
+        server
+    }
+
+    fn url(&self) -> String {
+        format!("http://{}/f.root", self.addr)
+    }
+
+    fn requests(&self) -> usize {
+        self.requests.load(Ordering::SeqCst)
+    }
+}
+
+impl Drop for ScriptedServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect(self.addr);
+    }
+}
+
+fn raw_answer(status: &str, headers: &str, body: &[u8]) -> Vec<u8> {
+    let head = format!("HTTP/1.1 {status}\r\nConnection: close\r\n{headers}\r\n");
+    [head.as_bytes(), body].concat()
+}
+
+/// An `HTTP 206` with `body`, declaring its true length.
+fn partial_answer(content_range: &str, body: &[u8]) -> Vec<u8> {
+    let headers = format!(
+        "Content-Range: {content_range}\r\nContent-Length: {}\r\n",
+        body.len()
+    );
+    raw_answer("206 Partial Content", &headers, body)
+}
+
+fn hostile_test_client(retries: usize) -> RemoteClient {
+    let options = RemoteOptions::new()
+        .without_proxy()
+        .with_max_concurrency(1)
+        .with_retry_delays(vec![Duration::ZERO; retries]);
+    RemoteClient::new(options).unwrap()
+}
+
+/// The error of `result` if it is of the expected kind (`changed` for [`Error::SourceChanged`]).
+fn expect_failure<T>(name: &str, result: Result<T, Error>, changed: bool, message: &str) {
+    let err = result.err().unwrap_or_else(|| panic!("{name}: succeeded"));
+    let is_expected_kind = match err {
+        Error::SourceChanged(_) => changed,
+        Error::Remote(_) => !changed,
+        _ => false,
+    };
+    assert!(is_expected_kind, "{name}: {err:?}");
+    assert!(err.to_string().contains(message), "{name}: {err}");
+}
+
+#[test]
+fn hostile_answers_to_a_single_range_are_never_taken_for_file_bytes() {
+    let file: Vec<u8> = (0..100).collect();
+    let part = &file[10..20];
+    // Each answers `Range: bytes=10-19` of a file of 100 bytes.
+    let cases: [(&str, Vec<u8>, bool, &str); 19] = [
+        (
+            "short range",
+            partial_answer("bytes 10-18/100", &file[10..19]),
+            false,
+            "mismatch",
+        ),
+        (
+            "long range",
+            partial_answer("bytes 10-20/100", &file[10..21]),
+            false,
+            "mismatch",
+        ),
+        (
+            "shifted range",
+            partial_answer("bytes 11-20/100", &file[11..21]),
+            false,
+            "mismatch",
+        ),
+        (
+            "start of file",
+            partial_answer("bytes 0-9/100", &file[..10]),
+            false,
+            "mismatch",
+        ),
+        (
+            "a range of 2^64 bytes",
+            partial_answer("bytes 0-18446744073709551615/*", part),
+            false,
+            "invalid Content-Range",
+        ),
+        (
+            "a range of nearly 2^64 bytes",
+            partial_answer("bytes 10-18446744073709551614/*", part),
+            false,
+            "mismatch",
+        ),
+        (
+            "backward range",
+            partial_answer("bytes 19-10/100", part),
+            false,
+            "invalid Content-Range",
+        ),
+        (
+            "range past its total",
+            partial_answer("bytes 10-19/19", part),
+            false,
+            "invalid Content-Range",
+        ),
+        (
+            "grown file",
+            partial_answer("bytes 10-19/101", part),
+            true,
+            "length changed",
+        ),
+        (
+            "shrunk file",
+            partial_answer("bytes 0-9/10", &file[..10]),
+            true,
+            "shrank",
+        ),
+        (
+            "unsatisfied",
+            partial_answer("bytes */100", part),
+            false,
+            "unsatisfied",
+        ),
+        (
+            "unsatisfied, new length",
+            partial_answer("bytes */7", part),
+            true,
+            "length changed",
+        ),
+        (
+            "other unit",
+            partial_answer("lines 10-19/100", part),
+            false,
+            "invalid Content-Range",
+        ),
+        (
+            "no Content-Range",
+            raw_answer("206 Partial Content", "Content-Length: 10\r\n", part),
+            false,
+            "missing Content-Range",
+        ),
+        (
+            "cut body",
+            raw_answer(
+                "206 Partial Content",
+                "Content-Range: bytes 10-19/100\r\nContent-Length: 10\r\n",
+                &part[..9],
+            ),
+            false,
+            "failed reading range",
+        ),
+        (
+            "body shorter than its range",
+            partial_answer("bytes 10-19/100", &part[..9]),
+            false,
+            "failed reading range",
+        ),
+        (
+            "cut chunk",
+            raw_answer(
+                "206 Partial Content",
+                "Content-Range: bytes 10-19/100\r\nTransfer-Encoding: chunked\r\n",
+                b"a\r\n12345",
+            ),
+            false,
+            "failed reading range",
+        ),
+        (
+            "whole file",
+            raw_answer("200 OK", "Content-Length: 100\r\n", &file),
+            false,
+            "server ignored Range header",
+        ),
+        (
+            "part as HTTP 200",
+            raw_answer("200 OK", "Content-Length: 10\r\n", part),
+            false,
+            "server ignored Range header",
+        ),
+    ];
+    let client = hostile_test_client(0);
+    for (name, answer, changed, message) in cases {
+        let server = ScriptedServer::start(move |_, _, _| answer.clone());
+        let source = client.open_with_len(&server.url(), 100).unwrap();
+        let read = source.read_at(10, &mut [0; 10]);
+        expect_failure(name, read, changed, message);
+        assert_eq!(server.requests(), 1, "{name}");
+        assert!(source.last_failure().is_some(), "{name}");
+    }
+
+    // What follows the bytes asked for is ignored, and an unknown total is accepted.
+    for range in ["bytes 10-19/100", "bytes 10-19/*", "BYTES  10 - 19 / 100"] {
+        let answer = partial_answer(range, &file[10..60]);
+        let server = ScriptedServer::start(move |_, _, _| answer.clone());
+        let source = client.open_with_len(&server.url(), 100).unwrap();
+        let mut read = [0; 10];
+        source.read_at(10, &mut read).unwrap();
+        assert_eq!(read, part, "{range}");
+    }
+}
+
+#[test]
+fn whole_file_http_200_must_have_the_length_of_the_opened_file() {
+    let file: Vec<u8> = (0..100).collect();
+    let longer = [&file[..], b"x"].concat();
+    let length = |len: &str| format!("Content-Length: {len}\r\n");
+    let cases: [(&str, Vec<u8>, bool, &str); 6] = [
+        (
+            "shorter",
+            raw_answer("200 OK", &length("99"), &file[..99]),
+            true,
+            "length changed",
+        ),
+        (
+            "longer",
+            raw_answer("200 OK", &length("101"), &longer),
+            true,
+            "length changed",
+        ),
+        (
+            "cut",
+            raw_answer("200 OK", &length("100"), &file[..99]),
+            false,
+            "failed reading range",
+        ),
+        (
+            "shorter, undeclared",
+            raw_answer("200 OK", "", &file[..99]),
+            false,
+            "failed reading range",
+        ),
+        (
+            "longer, undeclared",
+            raw_answer("200 OK", "", &longer),
+            true,
+            "grew beyond",
+        ),
+        (
+            "empty",
+            raw_answer("200 OK", &length("0"), b""),
+            true,
+            "length changed",
+        ),
+    ];
+    let client = hostile_test_client(0);
+    for (name, answer, changed, message) in cases {
+        let server = ScriptedServer::start(move |_, _, _| answer.clone());
+        let source = client.open_with_len(&server.url(), 100).unwrap();
+        expect_failure(name, source.read_at(0, &mut [0; 100]), changed, message);
+    }
+    for headers in [length("100"), String::new()] {
+        let answer = raw_answer("200 OK", &headers, &file);
+        let server = ScriptedServer::start(move |_, _, _| answer.clone());
+        let source = client.open_with_len(&server.url(), 100).unwrap();
+        let mut read = [0; 100];
+        source.read_at(0, &mut read).unwrap();
+        assert_eq!(read[..], file);
+    }
+}
+
+#[test]
+fn hostile_multipart_answers_fall_back_or_fail_but_never_return_wrong_bytes() {
+    /// The number of requests of a correct read, or the arguments for [`expect_failure`].
+    type Expected = Result<usize, (bool, &'static str)>;
+    const BOUNDARY: &str = "Content-Type: multipart/byteranges; boundary=B\r\n";
+    let file: Vec<u8> = (0..100).collect();
+    let part = |range: &str, bytes: &[u8]| {
+        let head = format!("\r\n--B\r\nContent-Range: bytes {range}\r\n\r\n");
+        [head.as_bytes(), bytes].concat()
+    };
+    let (first, second) = (
+        part("10-19/100", &file[10..20]),
+        part("50-54/100", &file[50..55]),
+    );
+    let end = b"\r\n--B--\r\n".to_vec();
+    let body =
+        |pieces: &[&Vec<u8>]| -> Vec<u8> { pieces.iter().copied().flatten().copied().collect() };
+    let multipart = |body: Vec<u8>| raw_answer("206 Partial Content", BOUNDARY, &body);
+
+    // Each answers `Range: bytes=10-19,50-54` of a file of 100 bytes. With `Ok`, the ranges are read
+    // correctly with that many requests, one by one after the hostile answer if there is more than one.
+    let cases: Vec<(&str, Vec<u8>, Expected)> = vec![
+        ("as asked", multipart(body(&[&first, &second, &end])), Ok(1)),
+        (
+            "other order",
+            multipart(body(&[&second, &first, &end])),
+            Ok(1),
+        ),
+        (
+            "a part twice",
+            multipart(body(&[&first, &first, &second, &end])),
+            Ok(1),
+        ),
+        (
+            "one part around both",
+            multipart(body(&[&part("5-60/100", &file[5..61]), &end])),
+            Ok(1),
+        ),
+        (
+            "unknown totals",
+            multipart(body(&[
+                &part("10-19/*", &file[10..20]),
+                &part("50-54/*", &file[50..55]),
+                &end,
+            ])),
+            Ok(1),
+        ),
+        ("a part missing", multipart(body(&[&first, &end])), Ok(3)),
+        ("no parts", multipart(end.clone()), Ok(3)),
+        (
+            "a part cut in two",
+            multipart(body(&[
+                &part("10-14/100", &file[10..15]),
+                &part("15-19/100", &file[15..20]),
+                &second,
+                &end,
+            ])),
+            Ok(3),
+        ),
+        (
+            "a part one byte short",
+            multipart(body(&[&part("10-19/100", &file[10..19]), &second, &end])),
+            Ok(3),
+        ),
+        (
+            "a part two bytes short",
+            multipart(body(&[&part("10-19/100", &file[10..18]), &second, &end])),
+            Ok(3),
+        ),
+        (
+            "a part one byte long",
+            multipart(body(&[&part("10-19/100", &file[10..21]), &second, &end])),
+            Ok(3),
+        ),
+        (
+            "the last part short",
+            multipart(body(&[&first, &part("50-54/100", &file[50..54]), &end])),
+            Ok(3),
+        ),
+        (
+            "shifted parts",
+            multipart(body(&[&part("11-20/100", &file[11..21]), &second, &end])),
+            Ok(3),
+        ),
+        (
+            "invalid part range",
+            multipart(body(&[&part("19-10/100", &file[10..20]), &second, &end])),
+            Ok(3),
+        ),
+        (
+            "a part of 2^63 bytes",
+            multipart(body(&[&part("0-9223372036854775807/*", b"x"), &end])),
+            Ok(3),
+        ),
+        (
+            "other boundary",
+            multipart(b"\r\n--C\r\n\r\n".to_vec()),
+            Ok(3),
+        ),
+        ("not multipart at all", multipart(file.clone()), Ok(3)),
+        (
+            "no final boundary",
+            multipart(body(&[&first, &second])),
+            Err((false, "truncated")),
+        ),
+        (
+            "cut in a part",
+            multipart(body(&[&first, &part("50-54/100", &file[50..52])])),
+            Err((false, "truncated")),
+        ),
+        (
+            "empty body",
+            multipart(Vec::new()),
+            Err((false, "truncated")),
+        ),
+        (
+            "grown file",
+            multipart(body(&[&part("10-19/101", &file[10..20]), &second, &end])),
+            Err((true, "length changed")),
+        ),
+        (
+            "one range around both",
+            partial_answer("bytes 10-54/100", &file[10..55]),
+            Ok(1),
+        ),
+        (
+            "one range with the first only",
+            partial_answer("bytes 10-19/100", &file[10..20]),
+            Ok(3),
+        ),
+        (
+            "one range, cut",
+            partial_answer("bytes 10-54/100", &file[10..54]),
+            Err((false, "truncated")),
+        ),
+        (
+            "one range of a grown file",
+            partial_answer("bytes 10-54/101", &file[10..55]),
+            Err((true, "length changed")),
+        ),
+        (
+            "one huge range",
+            partial_answer("bytes 0-99999999/*", b"x"),
+            Ok(3),
+        ),
+        (
+            "one invalid range",
+            partial_answer("bytes 54-10/100", &file[10..55]),
+            Err((false, "invalid Content-Range")),
+        ),
+        (
+            "HTTP 200",
+            raw_answer("200 OK", "Content-Length: 100\r\n", &file),
+            Ok(3),
+        ),
+        (
+            "HTTP 200 of a grown file",
+            raw_answer("200 OK", "Content-Length: 101\r\n", &file),
+            Err((true, "length changed")),
+        ),
+        (
+            "HTTP 416 with the length",
+            raw_answer("416 No", "Content-Range: bytes */100\r\n", b""),
+            Ok(3),
+        ),
+        (
+            "HTTP 416 with another length",
+            raw_answer("416 No", "Content-Range: bytes */9\r\n", b""),
+            Err((true, "length changed")),
+        ),
+    ];
+    let client = {
+        let options = RemoteOptions::new()
+            .without_proxy()
+            .with_max_concurrency(1)
+            .with_join_gap(0)
+            .with_retry_delays(Vec::new());
+        RemoteClient::new(options).unwrap()
+    };
+    for (name, answer, expected) in cases {
+        let served = file.clone();
+        let server = ScriptedServer::start(move |_, _, range| match range {
+            "bytes=10-19,50-54" => answer.clone(),
+            "bytes=10-19" => partial_answer("bytes 10-19/100", &served[10..20]),
+            "bytes=50-54" => partial_answer("bytes 50-54/100", &served[50..55]),
+            other => panic!("unexpected {other}"),
+        });
+        let source = client.open_with_len(&server.url(), 100).unwrap();
+        let read = source.read_ranges(&[(10, 10), (50, 5)]);
+        match expected {
+            Ok(requests) => {
+                let read = read.unwrap_or_else(|err| panic!("{name}: {err}"));
+                assert_eq!(read, [&file[10..20], &file[50..55]], "{name}");
+                assert_eq!(server.requests(), requests, "{name}");
+                assert_eq!(
+                    source.multipart_fallbacks(),
+                    u64::from(requests > 1),
+                    "{name}"
+                );
+            }
+            Err((changed, message)) => {
+                expect_failure(name, read, changed, message);
+                assert_eq!(server.requests(), 1, "{name}");
+            }
+        }
+    }
+}
+
+#[test]
+fn redirect_loops_end_after_four_hops_and_a_cut_body_is_retried() {
+    // A door that redirects to itself, one that leads ever further, and two that point at each other.
+    let to_itself = ScriptedServer::start(|_, path, _| {
+        raw_answer("302 Found", &format!("Location: {path}\r\n"), b"")
+    });
+    let ever_further = ScriptedServer::start(|_, path, _| {
+        raw_answer(
+            "307 Temporary Redirect",
+            &format!("Location: {path}/x\r\n"),
+            b"",
+        )
+    });
+    let other = Arc::new(Mutex::new(String::new()));
+    let location = Arc::clone(&other);
+    let ping = ScriptedServer::start(move |_, _, _| {
+        let url = location.lock().unwrap().clone();
+        raw_answer(
+            "301 Moved Permanently",
+            &format!("Location: {url}\r\n"),
+            b"",
+        )
+    });
+    let back = ping.url();
+    let pong = ScriptedServer::start(move |_, _, _| {
+        raw_answer(
+            "308 Permanent Redirect",
+            &format!("Location: {back}\r\n"),
+            b"",
+        )
+    });
+    *other.lock().unwrap() = pong.url();
+
+    let message = "storage redirected more than 4 times";
+    for retries in [0, 1] {
+        let client = hostile_test_client(retries);
+        let expected = 5 * (retries + 1);
+        for (name, server) in [("to itself", &to_itself), ("ever further", &ever_further)] {
+            let before = server.requests();
+            expect_failure(name, client.open(&server.url()), false, message);
+            assert_eq!(server.requests() - before, expected, "{name}");
+        }
+        let before = ping.requests() + pong.requests();
+        expect_failure("ping-pong", client.head(&ping.url()), false, message);
+        assert_eq!(ping.requests() + pong.requests() - before, expected);
+    }
+
+    // A connection that breaks within the body is tried again as often as the client allows.
+    let tries = AtomicUsize::new(0);
+    let flaky = ScriptedServer::start(move |_, _, _| {
+        let body: &[u8] = if tries.fetch_add(1, Ordering::SeqCst) % 3 < 2 {
+            b"ab"
+        } else {
+            b"abcd"
+        };
+        let headers = "Content-Range: bytes 4-7/9\r\nContent-Length: 4\r\n";
+        raw_answer("206 Partial Content", headers, body)
+    });
+    let mut read = [0; 4];
+    let source = hostile_test_client(2)
+        .open_with_len(&flaky.url(), 9)
+        .unwrap();
+    source.read_at(4, &mut read).unwrap();
+    assert_eq!((&read, flaky.requests()), (b"abcd", 3));
+    let source = hostile_test_client(1)
+        .open_with_len(&flaky.url(), 9)
+        .unwrap();
+    expect_failure(
+        "cut twice",
+        source.read_at(4, &mut read),
+        false,
+        "failed reading range",
+    );
+}
+
+#[test]
+fn hostile_retry_after_dates_and_unbounded_operation_timeouts_do_not_panic() {
+    let tries = AtomicUsize::new(0);
+    let server = ScriptedServer::start(move |_, _, _| {
+        let year = ["9223372036854775807", "-9223372036854775808"];
+        match year.get(tries.fetch_add(1, Ordering::SeqCst)) {
+            Some(year) => {
+                let retry_after = format!("Retry-After: Thu, 01 Jan {year} 00:00:00 GMT\r\n");
+                raw_answer("503 Service Unavailable", &retry_after, b"")
+            }
+            None => raw_answer("200 OK", "Content-Length: 9\r\n", b""),
+        }
+    });
+    let options = RemoteOptions::new()
+        .without_proxy()
+        .with_retry_delays(vec![Duration::ZERO; 2])
+        .with_operation_timeout(Duration::MAX);
+    let client = RemoteClient::new(options).unwrap();
+    assert_eq!(client.open(&server.url()).unwrap().len(), 9);
+    assert_eq!(server.requests(), 3);
+}

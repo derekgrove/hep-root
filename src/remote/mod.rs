@@ -16,20 +16,22 @@
 //!   and falls back to 64 KiB gap-joined concurrent single-range reads when a server does not
 //!   support multipart responses.
 
+// `ureq::Error` carries the whole response; a failed request costs far more than moving it.
+#![allow(clippy::result_large_err)]
+
 pub mod multipart;
 
 use std::collections::{HashMap, VecDeque};
+use std::fmt::Display;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime};
 
 use crate::error::{Error, Result};
 use crate::source::{is_remote_url, joined, strip_file_url, ByteSource, LocalFile};
-use multipart::{
-    parse_boundary, parse_content_range, parse_parts, ContentRange, NotedReader, Part,
-};
+use multipart::{parse_boundary, parse_content_range, parse_parts, ContentRange, NotedReader};
 
 /// Default maximum ranges requested in one `multipart/byteranges` GET (below Apache's 200 cap).
 const DEFAULT_MAX_RANGES: usize = 64;
@@ -170,82 +172,57 @@ fn has_disallowed_url_chars(s: &str) -> bool {
     s.bytes().any(|b| b <= 0x20 || b == 0x7F || b == b'\\')
 }
 
-/// Returns `true` if the raw authority segment (before the first `/`, `?`, or `#`) contains `@`.
-/// Catches even empty userinfo like `https://@host/` which WHATWG silently strips.
-fn raw_authority_has_at(after_scheme_slashes: &str) -> bool {
-    let end = after_scheme_slashes
-        .find(['/', '?', '#'])
-        .unwrap_or(after_scheme_slashes.len());
-    after_scheme_slashes[..end].contains('@')
+/// The authority of a URL as it was written: `rest` (all after `://`) up to the first `/`, `?`, or
+/// `#`. WHATWG parsing silently drops an empty `@` and a default port, so both are looked up here.
+fn raw_authority(rest: &str) -> &str {
+    rest.split(['/', '?', '#']).next().unwrap_or(rest)
 }
 
-/// Returns `true` if the raw authority segment explicitly specifies `:<default_port>`.
-fn raw_authority_has_explicit_port(after_scheme_slashes: &str, default_port: u16) -> bool {
-    let end = after_scheme_slashes
-        .find(['/', '?', '#'])
-        .unwrap_or(after_scheme_slashes.len());
-    let auth = &after_scheme_slashes[..end];
-    let host_port = auth.rsplit_once('@').map_or(auth, |(_, hp)| hp);
-    let suffix = format!(":{default_port}");
-    host_port.ends_with(&suffix)
+/// `:port` if `parsed` has one that is not the scheme's default, or if `rest` spells the default out.
+fn written_port(parsed: &url::Url, rest: &str) -> String {
+    let port = |p: u16| format!(":{p}");
+    parsed.port().map(port).unwrap_or_else(|| {
+        let default = parsed.port_or_known_default().map(port);
+        default
+            .filter(|default| raw_authority(rest).ends_with(default))
+            .unwrap_or_default()
+    })
 }
 
 /// Escape literal `#` characters in the path portion of a `root://` URL (after `/` and before `?`)
 /// as `%23` so `url::Url::parse` does not truncate filenames containing `#`.
 /// Rejects `#` inside the authority segment (before `/`).
 fn escape_root_path_hash(rest: &str) -> Result<String> {
-    let first_delim = rest.find(['/', '?', '#']);
-    if first_delim.is_some_and(|i| rest.as_bytes()[i] == b'#') {
+    let (authority, path_and_query) = rest.split_at(raw_authority(rest).len());
+    if path_and_query.starts_with('#') {
         return Err(Error::Remote(
             "root:// URL authority must not contain '#'".into(),
         ));
     }
-    let Some(slash_idx) = rest.find('/') else {
-        return Ok(rest.to_owned());
-    };
-    if first_delim.is_some_and(|i| i < slash_idx) {
-        return Ok(rest.to_owned());
-    }
-    let (auth, path_and_query) = rest.split_at(slash_idx);
-    let (path_part, query_opt) = match path_and_query.split_once('?') {
-        Some((p, q)) => (p, Some(q)),
-        None => (path_and_query, None),
-    };
-    if !path_part.contains('#') {
-        return Ok(rest.to_owned());
-    }
-    let escaped_path = path_part.replace('#', "%23");
-    match query_opt {
-        Some(q) => Ok(format!("{auth}{escaped_path}?{q}")),
-        None => Ok(format!("{auth}{escaped_path}")),
-    }
+    let path_len = path_and_query.find('?').unwrap_or(path_and_query.len());
+    let (path, query) = path_and_query.split_at(path_len);
+    Ok(format!("{authority}{}{query}", path.replace('#', "%23")))
 }
 
-/// Format an HTTP(S) `url::Url` preserving an explicit default port (`:443` / `:80`) when requested.
-fn format_http_url(parsed: &url::Url, keep_default_port: bool) -> String {
-    let Some(host) = parsed.host_str() else {
-        return parsed.as_str().to_owned();
-    };
-    let port_part = match parsed.port() {
-        Some(p) => format!(":{p}"),
-        None if keep_default_port => parsed
-            .port_or_known_default()
-            .map_or_else(String::new, |p| format!(":{p}")),
-        None => String::new(),
-    };
-    let mut out = format!("{}://{host}{port_part}{}", parsed.scheme(), parsed.path());
-    if let Some(q) = parsed.query() {
-        out.push('?');
-        out.push_str(q);
+fn has_userinfo(parsed: &url::Url) -> bool {
+    !parsed.username().is_empty() || parsed.password().is_some()
+}
+
+/// Refuse a URL (`subject`, displayed as `shown`) that was found to embed credentials.
+fn refuse_userinfo(found: bool, subject: &str, shown: &str) -> Result<()> {
+    if found {
+        return Err(Error::Remote(format!(
+            "{subject} '{shown}' must not embed userinfo credentials before '@'"
+        )));
     }
-    out
+    Ok(())
 }
 
 /// Single-parsed, validated HTTP(S) target URL passed directly to `ureq::Agent::request_url`.
 ///
 /// Guarantees:
 /// - `scheme` is strictly `"http"` or `"https"`,
-/// - `host_str()` is `Some(non_empty)`,
+/// - `host_str()` is `Some(non_empty)` (`url` refuses an empty host for these schemes),
 /// - `port()` is never `Some(0)`,
 /// - no embedded `username` or `password`,
 /// - no `#fragment`.
@@ -256,43 +233,29 @@ impl Hop {
     /// Parse and validate an absolute `http://` or `https://` URL into a [`Hop`].
     fn parse_http(raw: &str) -> Result<Self> {
         let trimmed = raw.trim();
+        let shown = sanitize_url(trimmed);
+        let refuse = |why: &str| Err(Error::Remote(format!("URL '{shown}' {why}")));
         if trimmed.is_empty() || has_disallowed_url_chars(trimmed) {
-            return Err(Error::Remote(format!(
-                "URL '{}' contains disallowed characters",
-                sanitize_url(trimmed)
-            )));
+            return refuse("contains disallowed characters");
         }
-        let Some((raw_scheme, rest)) = trimmed.split_once("://") else {
-            return Err(Error::Remote(format!(
-                "URL '{}' is missing an http:// or https:// scheme",
-                sanitize_url(trimmed)
-            )));
+        let Some((scheme, rest)) = trimmed.split_once("://") else {
+            return refuse("is missing an http:// or https:// scheme");
         };
-        if !raw_scheme.eq_ignore_ascii_case("http") && !raw_scheme.eq_ignore_ascii_case("https") {
-            return Err(Error::Remote(format!(
-                "URL '{}' uses disallowed scheme '{raw_scheme}'",
-                sanitize_url(trimmed)
-            )));
+        if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+            return refuse(&format!("uses disallowed scheme '{scheme}'"));
         }
-        if raw_authority_has_at(rest) {
-            return Err(Error::Remote(format!(
-                "URL '{}' must not embed userinfo credentials before '@'",
-                sanitize_url(trimmed)
-            )));
-        }
-        let mut parsed = url::Url::parse(trimmed)
-            .map_err(|_| Error::Remote(format!("malformed URL '{}'", sanitize_url(trimmed))))?;
-        if !parsed.username().is_empty() || parsed.password().is_some() {
-            return Err(Error::Remote(format!(
-                "URL '{}' must not embed userinfo credentials before '@'",
-                sanitize_url(trimmed)
-            )));
-        }
+        refuse_userinfo(raw_authority(rest).contains('@'), "URL", &shown)?;
+        Self::parse_endpoint(trimmed, "URL", ["URL", "URL"], &shown)
+    }
+
+    /// Parse the `http(s)` URL `text`, called `subject` or a `noun` (when it cannot be parsed, and
+    /// when its port is `0`) and displayed as `shown` in errors.
+    fn parse_endpoint(text: &str, subject: &str, noun: [&str; 2], shown: &str) -> Result<Self> {
+        let mut parsed = url::Url::parse(text)
+            .map_err(|_| Error::Remote(format!("malformed {} '{shown}'", noun[0])))?;
+        refuse_userinfo(has_userinfo(&parsed), subject, shown)?;
         if parsed.port() == Some(0) {
-            return Err(Error::Remote("invalid port '0' in URL".into()));
-        }
-        if parsed.host_str().is_none_or(str::is_empty) {
-            return Err(Error::Remote("remote URL is missing a hostname".into()));
+            return Err(Error::Remote(format!("invalid port '0' in {}", noun[1])));
         }
         parsed.set_fragment(None);
         Ok(Self(parsed))
@@ -301,79 +264,36 @@ impl Hop {
     /// Resolve a redirect `Location` header relative to `self` using a single `url::Url::join`
     /// parse, rejecting `\`, ASCII control characters, space, userinfo, port `0`, and non-HTTP(S)
     /// schemes.
-    #[allow(clippy::result_large_err)]
-    fn resolve_location(&self, raw_location: &str) -> std::result::Result<Self, ureq::Error> {
-        if raw_location.is_empty() {
-            return Err(std::io::Error::other(InvalidRedirectLocation(
-                "redirect Location header is empty".into(),
-            ))
-            .into());
+    fn resolve_location(&self, location: &str) -> std::result::Result<Self, ureq::Error> {
+        let refuse = |why: &'static str| Err(InvalidRedirectLocation(why).into());
+        if location.is_empty() {
+            return refuse("redirect Location header is empty");
         }
-        if has_disallowed_url_chars(raw_location) {
-            return Err(std::io::Error::other(InvalidRedirectLocation(
-                "redirect Location contains disallowed characters".into(),
-            ))
-            .into());
+        if has_disallowed_url_chars(location) {
+            return refuse("redirect Location contains disallowed characters");
         }
-        // Reject raw `@` in authority of protocol-relative (`//...`) or schemed (`scheme://...`)
-        // locations (catches even empty `https://@host/` which WHATWG silently strips).
-        if let Some(after_slashes) = raw_location.strip_prefix("//") {
-            if raw_authority_has_at(after_slashes) {
-                return Err(std::io::Error::other(InvalidRedirectLocation(
-                    "redirect Location must not embed userinfo".into(),
-                ))
-                .into());
-            }
-        } else if let Some(idx) = raw_location.find("://") {
-            let prefix = &raw_location[..idx];
-            if !prefix.is_empty()
-                && !prefix.contains(['/', '?', '#'])
-                && raw_authority_has_at(&raw_location[idx + 3..])
-            {
-                return Err(std::io::Error::other(InvalidRedirectLocation(
-                    "redirect Location must not embed userinfo".into(),
-                ))
-                .into());
-            }
+        // What follows the slashes of a protocol-relative (`//...`) or schemed (`scheme://...`) location.
+        let rest = location.strip_prefix("//").or_else(|| {
+            let (scheme, rest) = location.split_once("://")?;
+            (!scheme.is_empty() && !scheme.contains(['/', '?', '#'])).then_some(rest)
+        });
+        if rest.is_some_and(|rest| raw_authority(rest).contains('@')) {
+            return refuse("redirect Location must not embed userinfo");
         }
-
-        let mut parsed = self.0.join(raw_location).map_err(|_| {
-            ureq::Error::from(std::io::Error::other(InvalidRedirectLocation(
-                "malformed redirect Location URL".into(),
-            )))
-        })?;
-        match parsed.scheme() {
-            "http" | "https" => {}
-            other => {
-                return Err(
-                    std::io::Error::other(DisallowedRedirectScheme(other.to_owned())).into(),
-                );
-            }
+        let Ok(mut parsed) = self.0.join(location) else {
+            return refuse("malformed redirect Location URL");
+        };
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(DisallowedRedirectScheme(parsed.scheme().to_owned()).into());
         }
-        if !parsed.username().is_empty() || parsed.password().is_some() {
-            return Err(std::io::Error::other(InvalidRedirectLocation(
-                "redirect Location must not embed userinfo".into(),
-            ))
-            .into());
+        if has_userinfo(&parsed) {
+            return refuse("redirect Location must not embed userinfo");
         }
         if parsed.port() == Some(0) {
-            return Err(std::io::Error::other(InvalidRedirectLocation(
-                "redirect Location specifies invalid port 0".into(),
-            ))
-            .into());
-        }
-        if parsed.host_str().is_none_or(str::is_empty) {
-            return Err(std::io::Error::other(InvalidRedirectLocation(
-                "redirect Location is missing a hostname".into(),
-            ))
-            .into());
+            return refuse("redirect Location specifies invalid port 0");
         }
         parsed.set_fragment(None);
         Ok(Self(parsed))
-    }
-
-    fn scheme(&self) -> &str {
-        self.0.scheme()
     }
 
     fn is_https(&self) -> bool {
@@ -396,10 +316,7 @@ impl Hop {
 
     /// Return `scheme://host[:port]` without path, query, fragment, or userinfo.
     fn origin_string(&self) -> String {
-        match self.0.port() {
-            Some(p) => format!("{}://{}:{p}", self.scheme(), self.host()),
-            None => format!("{}://{}", self.scheme(), self.host()),
-        }
+        self.0.origin().ascii_serialization()
     }
 
     /// Return `scheme://host[:port]/path` without query, fragment, or userinfo.
@@ -408,40 +325,32 @@ impl Hop {
     }
 
     /// Upgrade an `http://` hop to `https://` while preserving host, explicit port, path, and query.
-    fn upgrade_to_https(&self) -> Option<Self> {
-        let mut cloned = self.0.clone();
-        cloned.set_scheme("https").ok()?;
-        Some(Self(cloned))
+    fn upgrade_to_https(mut self) -> Self {
+        self.0
+            .set_scheme("https")
+            .expect("http and https are interchangeable");
+        self
     }
 }
 
 /// Exact HTTP(S) origin `(scheme, lowercase host, port)` used for custom-header allowlisting.
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct Origin {
-    scheme: String,
-    host: String,
-    port: u16,
-}
+struct Origin(url::Origin);
 
 impl Origin {
     fn parse(raw: &str) -> Result<Self> {
-        let trimmed = raw.trim().trim_end_matches('/');
-        let hop = Hop::parse_http(trimmed)?;
-        if hop.0.path() != "/" || hop.0.query().is_some() || hop.0.fragment().is_some() {
+        let Hop(parsed) = Hop::parse_http(raw.trim().trim_end_matches('/'))?;
+        if parsed.path() != "/" || parsed.query().is_some() {
             return Err(Error::Remote(format!(
                 "header origin '{}' must contain only scheme://host[:port] without path or query",
                 sanitize_url(raw)
             )));
         }
-        Ok(Self {
-            scheme: hop.scheme().to_owned(),
-            host: hop.host().to_owned(),
-            port: hop.port(),
-        })
+        Ok(Self(parsed.origin()))
     }
 
     fn matches(&self, hop: &Hop) -> bool {
-        self.scheme == hop.scheme() && self.host == hop.host() && self.port == hop.port()
+        self.0 == hop.0.origin()
     }
 }
 
@@ -449,111 +358,62 @@ impl Origin {
 /// never appear in [`ByteSource::describe`] or error diagnostics.
 pub fn sanitize_url(url: &str) -> String {
     let trimmed = url.trim();
-    let Some((raw_scheme, rest)) = trimmed.split_once("://") else {
+    let Some((scheme, rest)) = trimmed.split_once("://") else {
         return trimmed.to_owned();
     };
-    let (special_scheme, default_port, is_root) = if raw_scheme.eq_ignore_ascii_case("http") {
-        (Some("http"), 80u16, false)
-    } else if raw_scheme.eq_ignore_ascii_case("https") || raw_scheme.eq_ignore_ascii_case("davs") {
-        (Some("https"), 443u16, false)
-    } else if raw_scheme.eq_ignore_ascii_case("root") {
-        (Some("https"), 443u16, true)
+    let is_root = scheme.eq_ignore_ascii_case("root");
+    // `url` knows the ports and hosts of `http(s)` only, which `davs://` and `root://` stand for.
+    let parsed = if is_root {
+        let escaped = escape_root_path_hash(rest);
+        url::Url::parse(&format!("https://{}", escaped.as_deref().unwrap_or(rest))).ok()
+    } else if scheme.eq_ignore_ascii_case("davs") || scheme.eq_ignore_ascii_case("https") {
+        url::Url::parse(&format!("https://{rest}")).ok()
+    } else if scheme.eq_ignore_ascii_case("http") {
+        url::Url::parse(&format!("http://{rest}")).ok()
     } else {
-        (None, 0u16, false)
+        None
     };
-
-    if let Some(special) = special_scheme {
-        let explicit_default = raw_authority_has_explicit_port(rest, default_port);
-        let parse_rest = if is_root {
-            escape_root_path_hash(rest).unwrap_or_else(|_| rest.to_owned())
-        } else {
-            rest.to_owned()
-        };
-        if let Ok(parsed) = url::Url::parse(&format!("{special}://{parse_rest}")) {
-            if let Some(host) = parsed.host_str().filter(|h| !h.is_empty()) {
-                let port_part = match parsed.port() {
-                    Some(p) => format!(":{p}"),
-                    None if explicit_default => format!(":{default_port}"),
-                    None => String::new(),
-                };
-                return format!("{raw_scheme}://{host}{port_part}{}", parsed.path());
-            }
-        }
+    if let Some((parsed, host)) = parsed.as_ref().and_then(|p| Some((p, p.host_str()?))) {
+        let port = written_port(parsed, rest);
+        return format!("{scheme}://{host}{port}{}", parsed.path());
     }
 
     // Defensive fallback for unknown or syntactically malformed URLs so credentials/queries never leak.
-    let rest_no_frag = if is_root {
-        rest
-    } else {
-        rest.split('#').next().unwrap_or(rest)
-    };
-    let rest_no_query = rest_no_frag.split('?').next().unwrap_or(rest_no_frag);
-    let (authority, path) = match rest_no_query.find('/') {
-        Some(idx) => (&rest_no_query[..idx], &rest_no_query[idx..]),
-        None => (rest_no_query, ""),
-    };
+    let tail: &[char] = if is_root { &['?'] } else { &['?', '#'] };
+    let shown = rest.split(tail).next().unwrap_or(rest);
+    let (authority, path) = shown.split_at(shown.find('/').unwrap_or(shown.len()));
     let host_port = authority.rsplit_once('@').map_or(authority, |(_, hp)| hp);
-    format!("{raw_scheme}://{host_port}{path}")
+    format!("{scheme}://{host_port}{path}")
 }
 
 /// Parse and validate a `door_override` origin (`https://host[:port]` or `davs://host[:port]`,
 /// case-insensitive scheme, no userinfo, no port `0`, no path/query/fragment).
-fn parse_door_override(ov: &str) -> Result<(String, u16)> {
-    let ov_trimmed = ov.trim().trim_end_matches('/');
-    if ov_trimmed.is_empty() || has_disallowed_url_chars(ov_trimmed) {
-        return Err(Error::Remote(format!(
-            "door_override '{}' contains disallowed characters",
-            sanitize_url(ov)
-        )));
+fn parse_door_override(door: &str) -> Result<(String, u16)> {
+    let shown = sanitize_url(door);
+    let refuse = |why: &str| Err(Error::Remote(format!("door_override '{shown}' {why}")));
+    let trimmed = door.trim().trim_end_matches('/');
+    if trimmed.is_empty() || has_disallowed_url_chars(trimmed) {
+        return refuse("contains disallowed characters");
     }
-    let Some((ov_scheme, ov_rest)) = ov_trimmed.split_once("://") else {
-        return Err(Error::Remote(format!(
-            "door_override '{}' must start with https:// or davs://",
-            sanitize_url(ov)
-        )));
+    let rest = match trimmed.split_once("://") {
+        Some((scheme, rest))
+            if scheme.eq_ignore_ascii_case("https") || scheme.eq_ignore_ascii_case("davs") =>
+        {
+            rest
+        }
+        _ => return refuse("must start with https:// or davs://"),
     };
-    if !ov_scheme.eq_ignore_ascii_case("https") && !ov_scheme.eq_ignore_ascii_case("davs") {
-        return Err(Error::Remote(format!(
-            "door_override '{}' must start with https:// or davs://",
-            sanitize_url(ov)
-        )));
+    refuse_userinfo(raw_authority(rest).contains('@'), "door_override", &shown)?;
+    let hop = Hop::parse_endpoint(
+        &format!("https://{rest}"),
+        "door_override",
+        ["door_override URL"; 2],
+        &shown,
+    )?;
+    if hop.0.path() != "/" || hop.0.query().is_some() || rest.contains('#') {
+        return refuse("must contain only scheme://host[:port] without path or query");
     }
-    if raw_authority_has_at(ov_rest) {
-        return Err(Error::Remote(format!(
-            "door_override '{}' must not embed userinfo credentials before '@'",
-            sanitize_url(ov)
-        )));
-    }
-    let parsed = url::Url::parse(&format!("https://{ov_rest}")).map_err(|_| {
-        Error::Remote(format!(
-            "malformed door_override URL '{}'",
-            sanitize_url(ov)
-        ))
-    })?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(Error::Remote(format!(
-            "door_override '{}' must not embed userinfo credentials before '@'",
-            sanitize_url(ov)
-        )));
-    }
-    if parsed.port() == Some(0) {
-        return Err(Error::Remote(
-            "invalid port '0' in door_override URL".into(),
-        ));
-    }
-    if parsed.path() != "/" || parsed.query().is_some() || parsed.fragment().is_some() {
-        return Err(Error::Remote(format!(
-            "door_override '{}' must contain only scheme://host[:port] without path or query",
-            sanitize_url(ov)
-        )));
-    }
-    let host = parsed
-        .host_str()
-        .filter(|h| !h.is_empty())
-        .ok_or_else(|| Error::Remote("door_override URL is missing a hostname".into()))?
-        .to_owned();
-    let port = parsed.port_or_known_default().unwrap_or(443);
-    Ok((host, port))
+    Ok((hop.host().to_owned(), hop.port()))
 }
 
 /// Parse and resolve a `root://`, `davs://`, `https://`, or `http://` URL into a concrete HTTP(S)
@@ -563,10 +423,10 @@ fn parse_door_override(ov: &str) -> Result<(String, u16)> {
 /// precedence over the compiled-in [`wlcg_doors::snapshot`] registry.
 pub fn resolve_url(url: &str, door_override: Option<&str>) -> Result<ResolvedUrl> {
     let trimmed = url.trim();
+    let original = sanitize_url(trimmed);
     if has_disallowed_url_chars(trimmed) {
         return Err(Error::Remote(format!(
-            "URL '{}' contains disallowed whitespace, control characters, or backslash",
-            sanitize_url(trimmed)
+            "URL '{original}' contains disallowed whitespace, control characters, or backslash"
         )));
     }
     let Some((raw_scheme, rest)) = trimmed.split_once("://") else {
@@ -574,183 +434,82 @@ pub fn resolve_url(url: &str, door_override: Option<&str>) -> Result<ResolvedUrl
             "'{trimmed}' is not a remote URL (expected root://, davs://, https://, or http://)"
         )));
     };
-    let scheme = if raw_scheme.eq_ignore_ascii_case("root") {
-        RemoteScheme::Root
-    } else if raw_scheme.eq_ignore_ascii_case("davs") {
-        RemoteScheme::Davs
-    } else if raw_scheme.eq_ignore_ascii_case("https") {
-        RemoteScheme::Https
-    } else if raw_scheme.eq_ignore_ascii_case("http") {
-        RemoteScheme::Http
-    } else {
-        return Err(Error::Unsupported(format!(
-            "unsupported remote URL scheme '{raw_scheme}://' (supported: root://, davs://, https://, http://)"
-        )));
+    let scheme = match raw_scheme.to_ascii_lowercase().as_str() {
+        "root" => RemoteScheme::Root,
+        "davs" => RemoteScheme::Davs,
+        "https" => RemoteScheme::Https,
+        "http" => RemoteScheme::Http,
+        _ => {
+            return Err(Error::Unsupported(format!(
+                "unsupported remote URL scheme '{raw_scheme}://' (supported: root://, davs://, https://, http://)"
+            )));
+        }
     };
+    refuse_userinfo(raw_authority(rest).contains('@'), "URL", &original)?;
 
-    if raw_authority_has_at(rest) {
-        return Err(Error::Remote(format!(
-            "URL '{}' must not embed userinfo credentials before '@'",
-            sanitize_url(trimmed)
-        )));
-    }
-
-    let default_port = if scheme == RemoteScheme::Http {
-        80u16
-    } else {
-        443u16
-    };
-    let explicit_default_port = raw_authority_has_explicit_port(rest, default_port);
-
-    // `url::Url::set_scheme("https")` fails on non-special schemes (`root://`, `davs://`), so
-    // translate non-special schemes to `"https://" + rest` before invoking `url::Url::parse`.
-    let parse_input = match scheme {
+    // `url` parses hosts and ports of special schemes such as `https` only, not of `root` and `davs`.
+    let text = match scheme {
         RemoteScheme::Root => format!("https://{}", escape_root_path_hash(rest)?),
         RemoteScheme::Davs => format!("https://{rest}"),
         RemoteScheme::Https | RemoteScheme::Http => trimmed.to_owned(),
     };
-    let mut parsed = url::Url::parse(&parse_input)
-        .map_err(|_| Error::Remote(format!("malformed remote URL '{}'", sanitize_url(trimmed))))?;
-    if !parsed.username().is_empty() || parsed.password().is_some() {
-        return Err(Error::Remote(format!(
-            "URL '{}' must not embed userinfo credentials before '@'",
-            sanitize_url(trimmed)
-        )));
-    }
-    if parsed.port() == Some(0) {
-        return Err(Error::Remote("invalid port '0' in URL".into()));
-    }
-    let host = parsed
-        .host_str()
-        .filter(|h| !h.is_empty())
-        .ok_or_else(|| Error::Remote("remote URL is missing a hostname".into()))?
-        .to_owned();
-    let port = parsed.port_or_known_default().unwrap_or(default_port);
-    parsed.set_fragment(None);
+    let hop = Hop::parse_endpoint(&text, "URL", ["remote URL", "URL"], &original)?;
+    let query = hop.0.query().map_or_else(String::new, |q| format!("?{q}"));
 
-    let original = sanitize_url(trimmed);
-    let snap = wlcg_doors::snapshot();
-
-    match scheme {
-        RemoteScheme::Root => {
-            let norm_path = format!("/{}", parsed.path().trim_start_matches('/'));
-            let (target_host, target_port, target_site, is_wlcg) = if let Some(ov) = door_override {
-                let (oh, op) = parse_door_override(ov)?;
-                let site = wlcg_doors::site_for(&snap.doors, &oh, op);
-                let is_wlcg = wlcg_doors::is_known_site(&snap.doors, &oh);
-                (oh, op, site, is_wlcg)
-            } else {
-                let Some(door) = wlcg_doors::preferred(&snap.doors, &host) else {
+    let registry = wlcg_doors::snapshot();
+    let (host, port, url) = if scheme == RemoteScheme::Root {
+        let (host, port) = match door_override {
+            Some(door) => parse_door_override(door)?,
+            None => {
+                let host = hop.host();
+                let Some(door) = wlcg_doors::preferred(&registry.doors, host) else {
                     return Err(Error::Unsupported(format!(
                         "host '{host}' has no HTTPS/WebDAV door in the WLCG CRIC registry ({}); \
                          pass an explicit https:// or davs:// door URL, set door_override, \
                          resolve the LFN via rucio-client/cms-dbs, or use fsspec-xrootd for \
                          binary-only XRootD redirectors",
-                        snap.taken
+                        registry.taken
                     )));
                 };
-                (door.host.clone(), door.port, Some(door.site.clone()), true)
-            };
-            let mut target_url = url::Url::parse(&format!("https://{target_host}:{target_port}"))
-                .map_err(|_| {
-                Error::Remote(format!(
-                    "failed constructing target URL for '{target_host}:{target_port}'"
-                ))
-            })?;
-            target_url.set_path(&norm_path);
-            target_url.set_query(parsed.query());
-            let full = format_http_url(&target_url, true);
-            Ok(ResolvedUrl {
-                original,
-                url: full,
-                scheme,
-                host: target_host,
-                port: target_port,
-                site: target_site,
-                is_wlcg_door: is_wlcg,
-            })
-        }
-        RemoteScheme::Davs => {
-            let full = format_http_url(&parsed, explicit_default_port);
-            let is_wlcg = wlcg_doors::is_known_site(&snap.doors, &host);
-            let site = wlcg_doors::site_for(&snap.doors, &host, port);
-            Ok(ResolvedUrl {
-                original,
-                url: full,
-                scheme,
-                host,
-                port,
-                site,
-                is_wlcg_door: is_wlcg,
-            })
-        }
-        RemoteScheme::Https => {
-            let full = format_http_url(&parsed, explicit_default_port);
-            let is_wlcg = wlcg_doors::is_known_site(&snap.doors, &host);
-            let site = wlcg_doors::site_for(&snap.doors, &host, port);
-            Ok(ResolvedUrl {
-                original,
-                url: full,
-                scheme,
-                host,
-                port,
-                site,
-                is_wlcg_door: is_wlcg,
-            })
-        }
-        RemoteScheme::Http => {
-            let full = format_http_url(&parsed, explicit_default_port);
-            Ok(ResolvedUrl {
-                original,
-                url: full,
-                scheme,
-                host,
-                port,
-                site: None,
-                is_wlcg_door: false,
-            })
-        }
-    }
+                (door.host.clone(), door.port)
+            }
+        };
+        let path = hop.0.path().trim_start_matches('/');
+        let url = format!("https://{host}:{port}/{path}{query}");
+        (host, port, url)
+    } else {
+        let host = hop.host().to_owned();
+        let written = written_port(&hop.0, rest);
+        let url = format!(
+            "{}://{host}{written}{}{query}",
+            hop.0.scheme(),
+            hop.0.path()
+        );
+        (host, hop.port(), url)
+    };
+    let over_tls = scheme != RemoteScheme::Http;
+    Ok(ResolvedUrl {
+        original,
+        url,
+        scheme,
+        site: over_tls
+            .then(|| wlcg_doors::site_for(&registry.doors, &host, port))
+            .flatten(),
+        is_wlcg_door: over_tls && wlcg_doors::is_known_site(&registry.doors, &host),
+        host,
+        port,
+    })
 }
 
 /// RFC 9110 §5.6.2 HTTP token byte (`tchar`).
 fn is_http_tchar(b: u8) -> bool {
-    matches!(
-        b,
-        b'!' | b'#'
-            | b'$'
-            | b'%'
-            | b'&'
-            | b'\''
-            | b'*'
-            | b'+'
-            | b'-'
-            | b'.'
-            | b'^'
-            | b'_'
-            | b'`'
-            | b'|'
-            | b'~'
-            | b'0'..=b'9'
-            | b'A'..=b'Z'
-            | b'a'..=b'z'
-    )
+    b.is_ascii_alphanumeric() || b"!#$%&'*+-.^_`|~".contains(&b)
 }
 
-/// RFC 9110 §5.5 / `ureq` header field-value byte (no CR, LF, NUL, DEL, control, or non-ASCII bytes).
-fn is_http_field_value_byte(b: u8) -> bool {
-    matches!(b, b' ' | b'\t' | 0x21..=0x7E)
-}
-
+/// Returns `true` if `value` holds only RFC 9110 §5.5 / `ureq` header field-value bytes (no CR, LF,
+/// NUL, DEL, control, or non-ASCII bytes).
 fn is_valid_header_value(value: &str) -> bool {
-    value.bytes().all(is_http_field_value_byte)
-}
-
-fn safe_header_name_for_error(name: &str) -> String {
-    name.chars()
-        .take(64)
-        .map(|c| if c.is_ascii_graphic() { c } else { '?' })
-        .collect()
+    value.bytes().all(|b| matches!(b, b'\t' | b' '..=b'~'))
 }
 
 /// Validate a custom HTTP header name and value without ever echoing the header value in errors.
@@ -761,9 +520,10 @@ fn validate_header(name: &str, value: &str) -> Result<()> {
         ));
     }
     if !name.bytes().all(is_http_tchar) {
+        let printable = |c: char| if c.is_ascii_graphic() { c } else { '?' };
+        let shown: String = name.chars().take(64).map(printable).collect();
         return Err(Error::Remote(format!(
-            "invalid custom HTTP header name '{}'",
-            safe_header_name_for_error(name)
+            "invalid custom HTTP header name '{shown}'"
         )));
     }
     if !is_valid_header_value(value) {
@@ -774,33 +534,53 @@ fn validate_header(name: &str, value: &str) -> Result<()> {
     Ok(())
 }
 
-fn validate_headers(headers: &[(String, String)]) -> Result<()> {
-    for (name, value) in headers {
-        validate_header(name, value)?;
-    }
-    Ok(())
-}
-
-fn validate_http_method(method: &str) -> Result<()> {
-    if method.is_empty() || !method.bytes().all(is_http_tchar) {
-        return Err(Error::Remote("invalid HTTP request method".into()));
-    }
-    Ok(())
-}
-
-/// Parse a response `ETag` or `Last-Modified` header value, rejecting empty or malformed values.
-fn parse_validator_header(raw: &str) -> Option<String> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || !is_valid_header_value(trimmed) {
-        return None;
-    }
-    Some(trimmed.to_owned())
-}
-
 /// Returns `true` if `etag` is a strong RFC 9110 entity-tag (`"..."`, never weak `W/"..."`).
 fn is_strong_etag(etag: &str) -> bool {
-    let trimmed = etag.trim();
-    trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"')
+    etag.len() >= 2 && etag.starts_with('"') && etag.ends_with('"')
+}
+
+/// What a storage door reports to identify the content it serves.
+#[derive(Clone, Default)]
+struct Validators {
+    adler32: Option<String>,
+    etag: Option<String>,
+    last_modified: Option<String>,
+}
+
+impl Validators {
+    /// Read the validators of `resp`, skipping empty or malformed values.
+    fn of(resp: &ureq::Response) -> Self {
+        Self {
+            adler32: resp
+                .all("Digest")
+                .into_iter()
+                .find_map(parse_adler32_digest),
+            etag: validator_header(resp, "ETag"),
+            last_modified: validator_header(resp, "Last-Modified"),
+        }
+    }
+
+    /// Fill in what is missing from `other`.
+    fn or(self, other: Self) -> Self {
+        Self {
+            adler32: self.adler32.or(other.adler32),
+            etag: self.etag.or(other.etag),
+            last_modified: self.last_modified.or(other.last_modified),
+        }
+    }
+}
+
+fn validator_header(resp: &ureq::Response, name: &str) -> Option<String> {
+    let value = resp.header(name)?.trim();
+    (!value.is_empty() && is_valid_header_value(value)).then(|| value.to_owned())
+}
+
+fn content_length(resp: &ureq::Response) -> Option<u64> {
+    resp.header("Content-Length")?.trim().parse().ok()
+}
+
+fn content_range(resp: &ureq::Response) -> Option<ContentRange> {
+    parse_content_range(resp.header("Content-Range")?)
 }
 
 /// Wrapper around a sensitive credential string (such as a WLCG Bearer / SciToken) whose
@@ -868,158 +648,114 @@ pub enum Credential {
 }
 
 /// Return the effective numeric user ID of the current process on Unix without `unsafe` code,
-/// delegating to [`voms_proxy::Places::here`].
-#[cfg(unix)]
+/// delegating to [`voms_proxy::Places::here`] (which names no per-user proxy elsewhere).
 fn current_uid() -> Option<u32> {
-    voms_proxy::Places::here()
-        .usual_proxy
-        .as_deref()
-        .and_then(|p| p.strip_prefix("/tmp/x509up_u"))
-        .and_then(|s| s.parse::<u32>().ok())
-}
-
-#[cfg(not(unix))]
-fn current_uid() -> Option<u32> {
-    None
+    let usual = voms_proxy::Places::here().usual_proxy?;
+    usual.strip_prefix("/tmp/x509up_u")?.parse().ok()
 }
 
 /// Trim leading/trailing ASCII whitespace (`' '`, `'\t'`, `'\n'`, `'\r'`) from a raw bearer token.
 fn trim_bearer_whitespace(raw: &str) -> &str {
-    raw.trim_matches(|c| matches!(c, ' ' | '\t' | '\n' | '\r'))
+    raw.trim_matches([' ', '\t', '\n', '\r'])
 }
 
 /// Trim and validate a bearer token without ever echoing the token value in errors.
 fn normalize_and_validate_bearer_token(raw: &str, source: &str) -> Result<SecretString> {
     let trimmed = trim_bearer_whitespace(raw);
-    if trimmed.is_empty() {
-        return Err(Error::Remote(format!(
-            "invalid bearer token from {source}: token must not be empty"
-        )));
-    }
-    if trimmed.len() > MAX_BEARER_TOKEN_BYTES {
-        return Err(Error::Remote(format!(
-            "invalid bearer token from {source}: token exceeds {MAX_BEARER_TOKEN_BYTES} byte limit"
-        )));
-    }
-    if !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
-        return Err(Error::Remote(format!(
-            "invalid bearer token from {source} (contains whitespace, control, or non-ASCII characters)"
-        )));
-    }
-    Ok(SecretString::new(trimmed))
+    let flaw = if trimmed.is_empty() {
+        ": token must not be empty".to_owned()
+    } else if trimmed.len() > MAX_BEARER_TOKEN_BYTES {
+        format!(": token exceeds {MAX_BEARER_TOKEN_BYTES} byte limit")
+    } else if !trimmed.bytes().all(|b| b.is_ascii_graphic()) {
+        " (contains whitespace, control, or non-ASCII characters)".to_owned()
+    } else {
+        return Ok(SecretString::new(trimmed));
+    };
+    Err(Error::Remote(format!(
+        "invalid bearer token from {source}{flaw}"
+    )))
 }
 
+/// Read the bearer token file `path`, called `source` in errors. At a default location, where others
+/// may write too, it has to be the user's own ordinary file and may be absent or blank.
 fn read_bearer_token_file(
     path: &Path,
     default_location: bool,
-    source_label: &str,
+    source: &str,
 ) -> Result<Option<SecretString>> {
+    let refuse = |why: &str| {
+        Err(Error::Remote(format!(
+            "refusing bearer token from {source}: {why}"
+        )))
+    };
     #[cfg(unix)]
-    let lstat = if default_location {
+    use std::os::unix::fs::MetadataExt;
+    #[cfg(unix)]
+    let is_foreign = |meta: &std::fs::Metadata| current_uid().is_some_and(|me| meta.uid() != me);
+    #[cfg(unix)]
+    let listed = if default_location {
         match std::fs::symlink_metadata(path) {
-            Ok(meta) => Some(meta),
             Err(_) => return Ok(None),
+            Ok(meta) if !meta.is_file() => return refuse("not an ordinary regular file"),
+            Ok(meta) if is_foreign(&meta) => {
+                return refuse("file is not owned by the current user");
+            }
+            Ok(meta) => Some(meta),
         }
     } else {
         None
     };
 
-    #[cfg(not(unix))]
-    if default_location {
-        if std::fs::symlink_metadata(path).is_err() {
-            return Ok(None);
-        }
-    }
-
-    #[cfg(unix)]
-    if let Some(ref ls) = lstat {
-        use std::os::unix::fs::MetadataExt;
-        if ls.file_type().is_symlink() || !ls.is_file() {
-            return Err(Error::Remote(format!(
-                "refusing bearer token from {source_label}: not an ordinary regular file"
-            )));
-        }
-        if current_uid().is_some_and(|me| ls.uid() != me) {
-            return Err(Error::Remote(format!(
-                "refusing bearer token from {source_label}: file is not owned by the current user"
-            )));
-        }
-    }
-
     let file = match std::fs::File::open(path) {
-        Ok(f) => f,
-        Err(_) if default_location => {
-            return Ok(None);
-        }
+        Ok(file) => file,
+        Err(_) if default_location => return Ok(None),
         Err(err) => {
             return Err(Error::Remote(format!(
-                "failed to open bearer token from {source_label} '{}': {}",
+                "failed to open bearer token from {source} '{}': {}",
                 path.display(),
                 err.kind()
             )));
         }
     };
-
-    let fstat = file.metadata().map_err(|err| {
+    let opened = file.metadata().map_err(|err| {
+        let kind = err.kind();
         Error::Remote(format!(
-            "failed to inspect bearer token from {source_label}: {}",
-            err.kind()
+            "failed to inspect bearer token from {source}: {kind}"
         ))
     })?;
-    if !fstat.is_file() {
-        return Err(Error::Remote(format!(
-            "refusing bearer token from {source_label}: not an ordinary regular file"
-        )));
+    if !opened.is_file() {
+        return refuse("not an ordinary regular file");
     }
-
     #[cfg(unix)]
-    if let Some(ref ls) = lstat {
-        use std::os::unix::fs::MetadataExt;
-        if fstat.dev() != ls.dev()
-            || fstat.ino() != ls.ino()
-            || current_uid().is_some_and(|me| fstat.uid() != me)
-        {
-            return Err(Error::Remote(format!(
-                "refusing bearer token from {source_label}: file identity or ownership changed"
-            )));
-        }
+    if listed.is_some_and(|listed| {
+        (opened.dev(), opened.ino()) != (listed.dev(), listed.ino()) || is_foreign(&opened)
+    }) {
+        return refuse("file identity or ownership changed");
     }
 
     let mut raw = Vec::new();
-    let read_res = file
-        .take((MAX_BEARER_TOKEN_BYTES + 1) as u64)
+    let read = file
+        .take(MAX_BEARER_TOKEN_BYTES as u64 + 1)
         .read_to_end(&mut raw);
-    if let Err(err) = read_res {
-        voms_proxy::wipe(&mut raw);
-        return Err(Error::Remote(format!(
-            "failed to read bearer token from {source_label}: {}",
+    let invalid = |why: String| {
+        Err(Error::Remote(format!(
+            "invalid bearer token from {source}: file {why}"
+        )))
+    };
+    let token = match (read, std::str::from_utf8(&raw)) {
+        (Err(err), _) => Err(Error::Remote(format!(
+            "failed to read bearer token from {source}: {}",
             err.kind()
-        )));
-    }
-    if raw.len() > MAX_BEARER_TOKEN_BYTES {
-        voms_proxy::wipe(&mut raw);
-        return Err(Error::Remote(format!(
-            "invalid bearer token from {source_label}: file exceeds {MAX_BEARER_TOKEN_BYTES} byte limit"
-        )));
-    }
-    let text = match String::from_utf8(raw) {
-        Ok(s) => s,
-        Err(err) => {
-            let mut bad = err.into_bytes();
-            voms_proxy::wipe(&mut bad);
-            return Err(Error::Remote(format!(
-                "invalid bearer token from {source_label}: file is not valid UTF-8"
-            )));
+        ))),
+        _ if raw.len() > MAX_BEARER_TOKEN_BYTES => {
+            invalid(format!("exceeds {MAX_BEARER_TOKEN_BYTES} byte limit"))
         }
+        (_, Err(_)) => invalid("is not valid UTF-8".into()),
+        (_, Ok(text)) if default_location && trim_bearer_whitespace(text).is_empty() => Ok(None),
+        (_, Ok(text)) => normalize_and_validate_bearer_token(text, source).map(Some),
     };
-    let res = if default_location && trim_bearer_whitespace(&text).is_empty() {
-        Ok(None)
-    } else {
-        normalize_and_validate_bearer_token(&text, source_label).map(Some)
-    };
-    let mut text_bytes = text.into_bytes();
-    voms_proxy::wipe(&mut text_bytes);
-    res
+    voms_proxy::wipe(&mut raw);
+    token
 }
 
 /// Discover a WLCG Bearer / SciToken using explicit environment values, search directories, and
@@ -1037,51 +773,29 @@ pub fn discover_bearer_token_with(
     tmp_dir: Option<&Path>,
     uid: Option<u32>,
 ) -> Result<Option<SecretString>> {
-    // 1. $BEARER_TOKEN
-    if let Some(raw) = bearer_token {
-        if !trim_bearer_whitespace(raw).is_empty() {
-            return normalize_and_validate_bearer_token(raw, "$BEARER_TOKEN").map(Some);
+    let is_blank = |text: &str| trim_bearer_whitespace(text).is_empty();
+    let is_set = |path: &&Path| !path.to_str().is_some_and(is_blank);
+
+    if let Some(raw) = bearer_token.filter(|raw| !is_blank(raw)) {
+        return normalize_and_validate_bearer_token(raw, "$BEARER_TOKEN").map(Some);
+    }
+    if let Some(path) = bearer_token_file.filter(is_set) {
+        return read_bearer_token_file(path, false, "$BEARER_TOKEN_FILE");
+    }
+    let Some(uid) = uid else {
+        return Ok(None);
+    };
+    let name = format!("bt_u{uid}");
+    if let Some(dir) = xdg_runtime_dir.filter(is_set) {
+        let source = "$XDG_RUNTIME_DIR/bt_u<uid>";
+        if let Some(token) = read_bearer_token_file(&dir.join(&name), true, source)? {
+            return Ok(Some(token));
         }
     }
-
-    // 2. $BEARER_TOKEN_FILE
-    if let Some(path) = bearer_token_file {
-        let is_blank = path.as_os_str().is_empty()
-            || path
-                .to_str()
-                .is_some_and(|s| trim_bearer_whitespace(s).is_empty());
-        if !is_blank {
-            return read_bearer_token_file(path, false, "$BEARER_TOKEN_FILE");
-        }
+    match tmp_dir.filter(|dir| !dir.as_os_str().is_empty()) {
+        Some(dir) => read_bearer_token_file(&dir.join(&name), true, "/tmp/bt_u<uid>"),
+        None => Ok(None),
     }
-
-    // 3. $XDG_RUNTIME_DIR/bt_u<uid>
-    if let (Some(xdg), Some(u)) = (xdg_runtime_dir, uid) {
-        let is_blank = xdg.as_os_str().is_empty()
-            || xdg
-                .to_str()
-                .is_some_and(|s| trim_bearer_whitespace(s).is_empty());
-        if !is_blank {
-            let candidate = xdg.join(format!("bt_u{u}"));
-            if let Some(tok) =
-                read_bearer_token_file(&candidate, true, "$XDG_RUNTIME_DIR/bt_u<uid>")?
-            {
-                return Ok(Some(tok));
-            }
-        }
-    }
-
-    // 4. /tmp/bt_u<uid>
-    if let (Some(tmp), Some(u)) = (tmp_dir, uid) {
-        if !tmp.as_os_str().is_empty() {
-            let candidate = tmp.join(format!("bt_u{u}"));
-            if let Some(tok) = read_bearer_token_file(&candidate, true, "/tmp/bt_u<uid>")? {
-                return Ok(Some(tok));
-            }
-        }
-    }
-
-    Ok(None)
 }
 
 /// Discover a WLCG Bearer / SciToken following the WLCG Bearer Token Discovery specification:
@@ -1091,24 +805,13 @@ pub fn discover_bearer_token_with(
 /// 3. `$XDG_RUNTIME_DIR/bt_u<uid>` (on Unix);
 /// 4. `/tmp/bt_u<uid>` (on Unix).
 pub fn discover_bearer_token() -> Result<Option<SecretString>> {
-    let env_token = std::env::var("BEARER_TOKEN").ok();
-    let env_file = std::env::var_os("BEARER_TOKEN_FILE")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
-    let xdg_dir = std::env::var_os("XDG_RUNTIME_DIR")
-        .filter(|s| !s.is_empty())
-        .map(PathBuf::from);
-    #[cfg(unix)]
-    let (tmp_dir, uid) = (Some(Path::new("/tmp")), current_uid());
-    #[cfg(not(unix))]
-    let (tmp_dir, uid): (Option<&Path>, Option<u32>) = (None, None);
-
+    let path_from = |name: &str| std::env::var_os(name).map(PathBuf::from);
     discover_bearer_token_with(
-        env_token.as_deref(),
-        env_file.as_deref(),
-        xdg_dir.as_deref(),
-        tmp_dir,
-        uid,
+        std::env::var("BEARER_TOKEN").ok().as_deref(),
+        path_from("BEARER_TOKEN_FILE").as_deref(),
+        path_from("XDG_RUNTIME_DIR").as_deref(),
+        cfg!(unix).then_some(Path::new("/tmp")),
+        current_uid(),
     )
 }
 
@@ -1239,27 +942,18 @@ impl RemoteOptions {
 
     /// Select an explicit [`Credential`] (`None`, `Proxy(PathBuf)`, or `Bearer(SecretString)`).
     pub fn with_credential(mut self, credential: Credential) -> Self {
+        self.proxy = None;
+        self.use_proxy = false;
+        self.bearer_token = None;
+        self.bearer_discovery = false;
         match credential {
-            Credential::None => {
-                self.proxy = None;
-                self.use_proxy = false;
-                self.bearer_token = None;
-                self.bearer_discovery = false;
-            }
-            Credential::Proxy(path) => {
-                self.proxy = Some(path.to_string_lossy().into_owned());
-                self.use_proxy = true;
-                self.bearer_token = None;
-                self.bearer_discovery = false;
-            }
+            Credential::None => self,
+            Credential::Proxy(path) => self.with_proxy(path.to_string_lossy()),
             Credential::Bearer(secret) => {
-                self.proxy = None;
-                self.use_proxy = false;
                 self.bearer_token = Some(secret);
-                self.bearer_discovery = false;
+                self
             }
         }
-        self
     }
 
     /// Use an explicit RFC 3820 proxy file path instead of auto-discovery.
@@ -1387,27 +1081,28 @@ impl RemoteOptions {
 }
 
 fn build_agent(
-    roots: rustls::RootCertStore,
+    roots: &rustls::RootCertStore,
     proxy: Option<grid_trust::Loaded>,
-    connect_timeout: Duration,
-    read_timeout: Duration,
-    max_concurrency: usize,
+    options: &RemoteOptions,
 ) -> Result<ureq::Agent> {
-    let config = Arc::new(grid_trust::client_config(roots, proxy).map_err(Error::Remote)?);
-    let per_host = max_concurrency.max(4);
-    let max_idle = per_host.saturating_mul(8).max(100);
+    let config = grid_trust::client_config(roots.clone(), proxy).map_err(Error::Remote)?;
+    let per_host = options.max_concurrency.max(4);
     Ok(ureq::AgentBuilder::new()
-        .tls_connector(grid_trust::tls_connector(config, read_timeout))
-        .max_idle_connections(max_idle)
+        .tls_connector(grid_trust::tls_connector(
+            Arc::new(config),
+            options.read_timeout,
+        ))
+        .max_idle_connections(per_host.saturating_mul(8).max(100))
         .max_idle_connections_per_host(per_host)
         .redirects(0)
-        .timeout_connect(connect_timeout)
-        .timeout_read(read_timeout)
-        .timeout_write(read_timeout)
+        .timeout_connect(options.connect_timeout)
+        .timeout_read(options.read_timeout)
+        .timeout_write(options.read_timeout)
         .build())
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+/// Identifies one version of the proxy file, to notice when it is renewed.
+#[derive(PartialEq, Eq)]
 struct ProxyStamp {
     path: String,
     modified: Option<SystemTime>,
@@ -1418,17 +1113,12 @@ struct ProxyStamp {
 
 fn proxy_stamp(path: &str) -> Option<ProxyStamp> {
     let meta = std::fs::metadata(path).ok()?;
-    #[cfg(unix)]
-    let ino = {
-        use std::os::unix::fs::MetadataExt;
-        meta.ino()
-    };
     Some(ProxyStamp {
         path: path.to_owned(),
         modified: meta.modified().ok(),
         len: meta.len(),
         #[cfg(unix)]
-        ino,
+        ino: std::os::unix::fs::MetadataExt::ino(&meta),
     })
 }
 
@@ -1438,24 +1128,77 @@ struct ProxyState {
     stamp: Option<ProxyStamp>,
 }
 
+impl ProxyState {
+    /// Load the proxy `creds` names, if usable, returning also why no agent could be built with it.
+    fn load(
+        creds: &voms_proxy::Credentials,
+        roots: &rustls::RootCertStore,
+        options: &RemoteOptions,
+    ) -> (Self, Option<Error>) {
+        // Taken before reading, so that a renewal in the meantime is noticed the next time.
+        let stamp = creds.proxy.as_deref().and_then(proxy_stamp);
+        let (status, loaded) = voms_proxy::examine(creds, voms_proxy::now());
+        let built = loaded.map(|cert| build_agent(roots, Some(cert), options));
+        let (agent, problem) = match built.transpose() {
+            Ok(agent) => (agent, None),
+            Err(err) => (None, Some(err)),
+        };
+        let state = Self {
+            agent,
+            status,
+            stamp,
+        };
+        (state, problem)
+    }
+}
+
 struct RemoteClientInner {
     roots: rustls::RootCertStore,
     plain_agent: ureq::Agent,
     proxy_state: Mutex<ProxyState>,
     initial_proxy_status: voms_proxy::Status,
-    explicit_proxy: bool,
     bearer_token: Option<SecretString>,
     header_origins: Vec<Origin>,
     options: RemoteOptions,
 }
 
+/// A URL resolved for a client: where to ask first, and how far to trust its redirects.
+#[derive(Clone)]
+struct Door {
+    /// Sanitized original URL, naming the file in errors.
+    shown: String,
+    /// Sanitized URL of the door itself.
+    url: String,
+    start: Target,
+    scope: TrustScope,
+}
+
 struct ProbeInfo {
-    hop: Hop,
-    trust: HopTrust,
+    target: Target,
     len: u64,
-    adler32: Option<String>,
-    etag: Option<String>,
-    last_modified: Option<String>,
+    validators: Validators,
+}
+
+/// One request, as sent to each hop of a redirect chain.
+#[derive(Default)]
+struct Ask<'a> {
+    method: &'a str,
+    /// The method after a `303 See Other`, which also drops the body.
+    method_after_303: &'a str,
+    /// Protocol headers, sent to every hop.
+    headers: &'a [(&'a str, &'a str)],
+    /// Headers of the caller, scoped by [`should_send_request_header`].
+    caller_headers: &'a [(&'a str, &'a str)],
+    body: Option<&'a str>,
+    range_count: usize,
+    requested_bytes: u64,
+}
+
+type HopResult = std::result::Result<(Target, ureq::Response), HopFailure>;
+
+/// Lock `mutex`; a panic while it was held is a bug worth stopping for.
+fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().expect("mutex poisoned by an earlier panic")
 }
 
 /// Reusable HTTPS/WebDAV client with shared connection pool, TLS trust anchors, and optional
@@ -1468,78 +1211,54 @@ pub struct RemoteClient {
 impl RemoteClient {
     /// Construct a client with the given [`RemoteOptions`].
     pub fn new(options: RemoteOptions) -> Result<Self> {
-        validate_headers(&options.headers)?;
+        for (name, value) in &options.headers {
+            validate_header(name, value)?;
+        }
         let header_origins = options
             .header_origins
             .iter()
             .map(|raw| Origin::parse(raw))
             .collect::<Result<Vec<_>>>()?;
-
-        let bearer_token = if let Some(ref secret) = options.bearer_token {
-            Some(normalize_and_validate_bearer_token(
+        let bearer_token = match &options.bearer_token {
+            Some(secret) => Some(normalize_and_validate_bearer_token(
                 secret.expose(),
                 "RemoteOptions::bearer_token",
-            )?)
-        } else if options.bearer_discovery {
-            discover_bearer_token()?
-        } else {
-            None
-        };
-
-        let explicit_proxy = options.proxy.is_some();
-        let creds = voms_proxy::Credentials::chosen(options.proxy.clone(), options.ca_dir.clone());
-        let (roots, _) = grid_trust::roots(creds.authorities.as_deref());
-
-        let (proxy_status, loaded, stamp) = if options.use_proxy {
-            let stamp = creds.proxy.as_deref().and_then(proxy_stamp);
-            let (st, loaded) = voms_proxy::examine(&creds, voms_proxy::now());
-            (st, loaded, stamp)
-        } else {
-            let st = voms_proxy::Status {
-                state: "none",
-                message: "Grid proxy authentication disabled".into(),
-                ..Default::default()
-            };
-            (st, None, None)
-        };
-
-        if explicit_proxy && loaded.is_none() {
-            return Err(Error::Remote(format!(
-                "explicit grid proxy is not usable: {}",
-                proxy_status.message
-            )));
-        }
-
-        let proxied_agent = match loaded {
-            Some(cert) => Some(build_agent(
-                roots.clone(),
-                Some(cert),
-                options.connect_timeout,
-                options.read_timeout,
-                options.max_concurrency,
             )?),
+            None if options.bearer_discovery => discover_bearer_token()?,
             None => None,
         };
-        let plain_agent = build_agent(
-            roots.clone(),
-            None,
-            options.connect_timeout,
-            options.read_timeout,
-            options.max_concurrency,
-        )?;
-        let initial_proxy_status = proxy_status.clone();
 
+        let creds = voms_proxy::Credentials::chosen(options.proxy.clone(), options.ca_dir.clone());
+        let (roots, _) = grid_trust::roots(creds.authorities.as_deref());
+        let (proxy_state, problem) = if options.use_proxy {
+            ProxyState::load(&creds, &roots, &options)
+        } else {
+            let disabled = ProxyState {
+                agent: None,
+                status: voms_proxy::Status {
+                    state: "none",
+                    message: "Grid proxy authentication disabled".into(),
+                    ..Default::default()
+                },
+                stamp: None,
+            };
+            (disabled, None)
+        };
+        if let Some(err) = problem {
+            return Err(err);
+        }
+        if options.proxy.is_some() && proxy_state.agent.is_none() {
+            return Err(Error::Remote(format!(
+                "explicit grid proxy is not usable: {}",
+                proxy_state.status.message
+            )));
+        }
         Ok(Self {
             inner: Arc::new(RemoteClientInner {
+                plain_agent: build_agent(&roots, None, &options)?,
                 roots,
-                plain_agent,
-                proxy_state: Mutex::new(ProxyState {
-                    agent: proxied_agent,
-                    status: proxy_status,
-                    stamp,
-                }),
-                initial_proxy_status,
-                explicit_proxy,
+                initial_proxy_status: proxy_state.status.clone(),
+                proxy_state: Mutex::new(proxy_state),
                 bearer_token,
                 header_origins,
                 options,
@@ -1561,12 +1280,7 @@ impl RemoteClient {
     /// Latest diagnostic status of the VOMS proxy, reloading if the proxy file changed on disk.
     pub fn current_proxy_status(&self) -> voms_proxy::Status {
         let _ = self.current_proxy_agent();
-        self.inner
-            .proxy_state
-            .lock()
-            .expect("proxy_state mutex")
-            .status
-            .clone()
+        lock(&self.inner.proxy_state).status.clone()
     }
 
     /// Returns `true` if a valid RFC 3820 grid proxy is loaded and ready for WLCG doors.
@@ -1580,77 +1294,57 @@ impl RemoteClient {
     }
 
     fn current_proxy_agent(&self) -> Option<ureq::Agent> {
-        if !self.inner.options.use_proxy {
+        let options = &self.inner.options;
+        if !options.use_proxy {
             return None;
         }
-        let mut guard = self.inner.proxy_state.lock().expect("proxy_state mutex");
-        let candidate_path = if let Some(ref p) = self.inner.options.proxy {
-            Some(p.clone())
-        } else if let Some(ref stamp) = guard.stamp {
-            Some(stamp.path.clone())
-        } else {
-            voms_proxy::Credentials::chosen(None, self.inner.options.ca_dir.clone()).proxy
+        let chosen =
+            || voms_proxy::Credentials::chosen(options.proxy.clone(), options.ca_dir.clone());
+        let mut state = lock(&self.inner.proxy_state);
+        let stamp = match (&options.proxy, &state.stamp) {
+            (Some(path), _) => proxy_stamp(path),
+            (None, Some(stamp)) => proxy_stamp(&stamp.path),
+            (None, None) => chosen().proxy.as_deref().and_then(proxy_stamp),
         };
-        let new_stamp = candidate_path.as_deref().and_then(proxy_stamp);
-        if new_stamp == guard.stamp {
-            return guard.agent.clone();
+        if stamp != state.stamp {
+            (*state, _) = ProxyState::load(&chosen(), &self.inner.roots, options);
         }
-        let creds = voms_proxy::Credentials::chosen(
-            self.inner.options.proxy.clone(),
-            self.inner.options.ca_dir.clone(),
-        );
-        let (status, loaded) = voms_proxy::examine(&creds, voms_proxy::now());
-        let rebuilt = loaded.and_then(|cert| {
-            build_agent(
-                self.inner.roots.clone(),
-                Some(cert),
-                self.inner.options.connect_timeout,
-                self.inner.options.read_timeout,
-                self.inner.options.max_concurrency,
-            )
-            .ok()
-        });
-        guard.status = status;
-        guard.agent = rebuilt;
-        guard.stamp = creds.proxy.as_deref().and_then(proxy_stamp);
-        guard.agent.clone()
+        state.agent.clone()
     }
 
     fn operation_deadline(&self) -> Option<Instant> {
-        self.inner
-            .options
-            .operation_timeout
-            .map(|budget| Instant::now() + budget)
+        // A timeout too long for the clock is no deadline.
+        Instant::now().checked_add(self.inner.options.operation_timeout?)
     }
 
-    fn open_single_replica(
-        &self,
-        url: &str,
-        deadline: Option<Instant>,
-    ) -> Result<(ResolvedUrl, Hop, TrustScope, ProbeInfo)> {
+    fn resolve_door(&self, url: &str) -> Result<Door> {
         let resolved = resolve_url(url, self.inner.options.door_override.as_deref())?;
-        let door_hop = Hop::parse_http(&resolved.url)?;
-        let use_proxy = self.should_use_proxy(&resolved);
+        let hop = Hop::parse_http(&resolved.url)?;
+        let use_proxy = resolved.scheme != RemoteScheme::Http
+            && self.has_proxy()
+            && (resolved.is_wlcg_door || self.inner.options.proxy.is_some());
         let scope =
             TrustScope::from_resolved(&resolved, use_proxy, self.inner.header_origins.clone());
-        let probe = self.probe_length(&resolved, &door_hop, &scope, deadline)?;
-        Ok((resolved, door_hop, scope, probe))
+        let trust = scope.initial_trust();
+        Ok(Door {
+            url: sanitize_url(&resolved.url),
+            shown: resolved.original,
+            start: Target { hop, trust },
+            scope,
+        })
+    }
+
+    fn open_door(&self, url: &str, deadline: Option<Instant>) -> Result<(Door, ProbeInfo)> {
+        let door = self.resolve_door(url)?;
+        let probe = self.probe_length(&door, deadline)?;
+        Ok((door, probe))
     }
 
     /// Open a remote ROOT file at `url`, probing its byte length via `HEAD` (with `Range: bytes=0-0`
     /// fallback if the server omits `Content-Length` or rejects `HEAD` with `400`/`403`/`405`/`501`).
     pub fn open(&self, url: &str) -> Result<RemoteFile> {
-        let deadline = self.operation_deadline();
-        let (resolved, door_hop, scope, probe) = self.open_single_replica(url, deadline)?;
-        Ok(RemoteFile::from_parts(
-            self.clone(),
-            vec![url.to_owned()],
-            0,
-            resolved,
-            door_hop,
-            probe,
-            scope,
-        ))
+        let (door, probe) = self.open_door(url, self.operation_deadline())?;
+        Ok(RemoteFile::new(self, &[url], 0, door, probe))
     }
 
     /// Open a remote ROOT file from an ordered slice of replica URLs for the same file.
@@ -1661,66 +1355,33 @@ impl RemoteClient {
     /// over to the next replica after verifying that its length and (when both replicas report
     /// one) Adler-32 checksum match.
     pub fn open_replicas(&self, urls: &[&str]) -> Result<RemoteFile> {
-        if urls.is_empty() {
-            return Err(Error::Remote(
-                "open_replicas requires at least one replica URL".into(),
-            ));
-        }
         let deadline = self.operation_deadline();
-        let replica_urls: Vec<String> = urls.iter().map(|&u| u.to_owned()).collect();
-        let mut last_err: Option<Error> = None;
-        for (idx, &url) in urls.iter().enumerate() {
+        let mut last_err = None;
+        for (index, url) in urls.iter().enumerate() {
             if deadline.is_some_and(|dl| Instant::now() >= dl) {
-                return Err(
-                    last_err.unwrap_or_else(|| Error::Remote("open_replicas timed out".into()))
-                );
+                let timed_out = || Error::Remote("open_replicas timed out".into());
+                return Err(last_err.unwrap_or_else(timed_out));
             }
-            match self.open_single_replica(url, deadline) {
-                Ok((resolved, door_hop, scope, probe)) => {
-                    return Ok(RemoteFile::from_parts(
-                        self.clone(),
-                        replica_urls,
-                        idx,
-                        resolved,
-                        door_hop,
-                        probe,
-                        scope,
-                    ));
-                }
-                Err(err) => {
-                    last_err = Some(err);
-                }
+            match self.open_door(url, deadline) {
+                Ok((door, probe)) => return Ok(RemoteFile::new(self, urls, index, door, probe)),
+                Err(err) => last_err = Some(err),
             }
         }
-        Err(last_err.expect("urls is non-empty"))
+        Err(last_err.unwrap_or_else(|| {
+            Error::Remote("open_replicas requires at least one replica URL".into())
+        }))
     }
 
     /// Open a remote ROOT file whose exact `len` in bytes is already known, avoiding an initial
     /// `HEAD` round-trip.
     pub fn open_with_len(&self, url: &str, len: u64) -> Result<RemoteFile> {
-        let resolved = resolve_url(url, self.inner.options.door_override.as_deref())?;
-        let door_hop = Hop::parse_http(&resolved.url)?;
-        let use_proxy = self.should_use_proxy(&resolved);
-        let scope =
-            TrustScope::from_resolved(&resolved, use_proxy, self.inner.header_origins.clone());
-        let door_trust = scope.initial_trust();
+        let door = self.resolve_door(url)?;
         let probe = ProbeInfo {
-            hop: door_hop.clone(),
-            trust: door_trust,
+            target: door.start.clone(),
             len,
-            adler32: None,
-            etag: None,
-            last_modified: None,
+            validators: Validators::default(),
         };
-        Ok(RemoteFile::from_parts(
-            self.clone(),
-            vec![url.to_owned()],
-            0,
-            resolved,
-            door_hop,
-            probe,
-            scope,
-        ))
+        Ok(RemoteFile::new(self, &[url], 0, door, probe))
     }
 
     /// Issue a standalone `HEAD` metadata probe with `Want-Digest: adler32`, respecting
@@ -1730,14 +1391,17 @@ impl RemoteClient {
     /// so metadata checks pay strictly one `HEAD` round trip.
     pub fn head(&self, url: &str) -> Result<HeadInfo> {
         let deadline = self.operation_deadline();
-        let resolved = resolve_url(url, self.inner.options.door_override.as_deref())?;
-        let door_hop = Hop::parse_http(&resolved.url)?;
-        let use_proxy = self.should_use_proxy(&resolved);
-        let scope =
-            TrustScope::from_resolved(&resolved, use_proxy, self.inner.header_origins.clone());
-        self.head_inner(&resolved, &door_hop, &scope, false, deadline)
-            .map(|(info, _, _)| info)
-            .map_err(|fail| self.format_ureq_error(&resolved.original, &fail.err, fail.used_proxy))
+        let door = self.resolve_door(url)?;
+        let (target, len, validators) = self
+            .head_door(&door, false, deadline)
+            .map_err(|fail| self.describe_failure(&door.shown, &fail))?;
+        Ok(HeadInfo {
+            final_url: target.hop.as_str().to_owned(),
+            len,
+            adler32: validators.adler32,
+            etag: validators.etag,
+            last_modified: validators.last_modified,
+        })
     }
 
     /// Execute an HTTP or WebDAV text request (such as `PROPFIND`) using this client's TLS roots,
@@ -1754,613 +1418,369 @@ impl RemoteClient {
         headers: &[(&str, &str)],
         body: Option<&str>,
     ) -> Result<(String, u16, String)> {
-        validate_http_method(method)?;
-        for &(k, v) in headers {
-            validate_header(k, v)?;
+        if method.is_empty() || !method.bytes().all(is_http_tchar) {
+            return Err(Error::Remote("invalid HTTP request method".into()));
+        }
+        for &(name, value) in headers {
+            validate_header(name, value)?;
         }
         let deadline = self.operation_deadline();
-        let resolved = resolve_url(url, self.inner.options.door_override.as_deref())?;
-        let door_hop = Hop::parse_http(&resolved.url)?;
-        let use_proxy = self.should_use_proxy(&resolved);
-        let scope =
-            TrustScope::from_resolved(&resolved, use_proxy, self.inner.header_origins.clone());
-        let start_trust = scope.initial_trust();
-        let method_label = static_http_method(method);
-        let delays = if is_idempotent_method(method) {
-            self.inner.options.retry_delays.as_slice()
-        } else {
-            &[]
+        let door = self.resolve_door(url)?;
+        let ask = Ask {
+            method,
+            method_after_303: "GET",
+            caller_headers: headers,
+            body,
+            ..Ask::default()
         };
-        let res = retry_remote(
-            delays,
-            deadline,
-            |fail: &HopFailure| retry_after_from_ureq(&fail.err),
-            |fail: &HopFailure| is_retryable_ureq(&fail.err, fail.used_proxy),
-            || {
-                let attempt = follow_redirects(
-                    &door_hop,
-                    start_trust,
-                    &scope,
-                    |hop, hop_trust, switched_to_get| {
-                        let (agent, used_proxy) = self.agent_for_hop(hop_trust);
-                        let active_method = if switched_to_get { "GET" } else { method };
-                        let active_label = if switched_to_get { "GET" } else { method_label };
-                        let active_body = if switched_to_get { None } else { body };
-                        let mut req = self.apply_headers(
-                            agent.request_url(active_method, &hop.0),
-                            hop_trust,
-                            switched_to_get,
-                        );
-                        for &(k, v) in headers {
-                            if should_send_request_header(k, hop_trust.headers, switched_to_get) {
-                                req = req.set(k, v);
-                            }
-                        }
-                        let call_res =
-                            self.call_hop(hop, active_label, 0, 0, || match active_body {
-                                Some(payload) => req.send_string(payload),
-                                None => req.call(),
-                            });
-                        (used_proxy, call_res)
-                    },
-                );
-                match attempt {
-                    Ok(ok) => Ok(ok),
-                    Err(fail) => {
-                        self.emit_ureq_failure(
-                            &fail.hop,
-                            &resolved.original,
-                            &fail.err,
-                            fail.used_proxy,
-                        );
-                        Err(fail)
-                    }
-                }
-            },
-        );
-        let (final_hop, _, resp) = match res {
-            Ok(triple) => triple,
-            Err(fail) => {
-                return Err(self.format_ureq_error(&resolved.original, &fail.err, fail.used_proxy));
-            }
+        let retryable = |fail: &HopFailure| {
+            is_idempotent_method(method) && is_retryable_ureq(&fail.err, fail.used_proxy)
         };
+        let (target, resp) = self
+            .ask_door(&door, &ask, deadline, retryable, |_| true)
+            .map_err(|fail| self.describe_failure(&door.shown, &fail))?;
         let status = resp.status();
-        let mut buf = Vec::new();
-        let read_res = resp
+        let mut text = Vec::new();
+        let read = resp
             .into_reader()
             .take(MAX_TEXT_RESPONSE_BYTES + 1)
-            .read_to_end(&mut buf);
-        if let Err(io_err) = read_res {
-            let kind = classify_io_error(&io_err);
-            let msg = format!(
-                "{}: failed reading {method} response body ({io_err})",
-                resolved.original
-            );
-            self.emit(RemoteEvent::Failure {
-                url: final_hop.sanitized(),
-                kind,
-                retryable: false,
-                message: msg.clone(),
-            });
-            return Err(Error::Remote(msg));
+            .read_to_end(&mut text);
+        let failure = match read {
+            Err(err) => Some((
+                classify_io_error(&err),
+                format!("failed reading {method} response body ({err})"),
+            )),
+            Ok(_) if text.len() as u64 > MAX_TEXT_RESPONSE_BYTES => Some((
+                RemoteFailure::Transport,
+                format!(
+                    "{method} response body exceeded {} MiB limit",
+                    MAX_TEXT_RESPONSE_BYTES / (1024 * 1024)
+                ),
+            )),
+            Ok(_) => None,
+        };
+        if let Some((kind, what)) = failure {
+            let message = format!("{}: {what}", door.shown);
+            self.emit_failure(&target.hop, kind, false, message.clone());
+            return Err(Error::Remote(message));
         }
-        if buf.len() as u64 > MAX_TEXT_RESPONSE_BYTES {
-            let msg = format!(
-                "{}: {method} response body exceeded {} MiB limit",
-                resolved.original,
-                MAX_TEXT_RESPONSE_BYTES / (1024 * 1024)
-            );
-            self.emit(RemoteEvent::Failure {
-                url: final_hop.sanitized(),
-                kind: RemoteFailure::Transport,
-                retryable: false,
-                message: msg.clone(),
-            });
-            return Err(Error::Remote(msg));
-        }
-        let text = String::from_utf8(buf)
+        let text = String::from_utf8(text)
             .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned());
-        Ok((final_hop.as_str().to_owned(), status, text))
+        Ok((target.hop.as_str().to_owned(), status, text))
     }
 
     fn emit(&self, event: RemoteEvent) {
-        if let Some(ref obs) = self.inner.options.observer {
-            obs(&event);
+        if let Some(observer) = &self.inner.options.observer {
+            observer(&event);
         }
     }
 
-    #[allow(clippy::result_large_err)]
-    fn call_hop(
-        &self,
-        hop: &Hop,
-        method: &'static str,
-        range_count: usize,
-        requested_bytes: u64,
-        call: impl FnOnce() -> std::result::Result<ureq::Response, ureq::Error>,
-    ) -> std::result::Result<ureq::Response, ureq::Error> {
-        let t0 = Instant::now();
-        let res = call();
-        let elapsed = t0.elapsed();
-        match &res {
-            Ok(resp) => {
-                self.emit(RemoteEvent::Response {
-                    url: hop.sanitized(),
-                    method,
-                    range_count,
-                    requested_bytes,
-                    status: resp.status(),
-                    elapsed,
-                });
-            }
-            Err(ureq::Error::Status(code, _)) => {
-                self.emit(RemoteEvent::Response {
-                    url: hop.sanitized(),
-                    method,
-                    range_count,
-                    requested_bytes,
-                    status: *code,
-                    elapsed,
-                });
-            }
-            Err(ureq::Error::Transport(_)) => {}
-        }
-        res
-    }
-
-    fn emit_ureq_failure(
-        &self,
-        failed_hop: &Hop,
-        shown: &str,
-        err: &ureq::Error,
-        used_proxy: bool,
-    ) -> (RemoteFailure, bool, Error) {
-        let kind = classify_ureq_error(err, used_proxy);
-        let retryable = is_retryable_ureq(err, used_proxy);
-        let mapped = self.format_ureq_error(shown, err, used_proxy);
+    fn emit_failure(&self, hop: &Hop, kind: RemoteFailure, retryable: bool, message: String) {
         self.emit(RemoteEvent::Failure {
-            url: failed_hop.sanitized(),
-            kind: kind.clone(),
+            url: hop.sanitized(),
+            kind,
             retryable,
-            message: mapped.to_string(),
+            message,
         });
-        (kind, retryable, mapped)
     }
 
-    fn should_use_proxy(&self, resolved: &ResolvedUrl) -> bool {
-        if resolved.scheme == RemoteScheme::Http || !self.has_proxy() {
-            return false;
+    /// Report a failed request for the file `shown`; `retryable` overrides whether it may be repeated.
+    fn emit_hop_failure(
+        &self,
+        shown: &str,
+        fail: &HopFailure,
+        retryable: bool,
+    ) -> (RemoteFailure, Error) {
+        let kind = classify_ureq_error(&fail.err, fail.used_proxy);
+        let err = self.describe_failure(shown, fail);
+        self.emit_failure(&fail.hop, kind.clone(), retryable, err.to_string());
+        (kind, err)
+    }
+
+    fn agent_for_hop(&self, trust: HopTrust) -> (ureq::Agent, bool) {
+        let proxied = trust.proxy.then(|| self.current_proxy_agent()).flatten();
+        match proxied {
+            Some(agent) => (agent, true),
+            None => (self.inner.plain_agent.clone(), false),
         }
-        resolved.is_wlcg_door || self.inner.explicit_proxy
     }
 
-    fn agent_for_hop(&self, hop_trust: HopTrust) -> (ureq::Agent, bool) {
-        if hop_trust.proxy {
-            if let Some(proxied) = self.current_proxy_agent() {
-                return (proxied, true);
-            }
-        }
-        (self.inner.plain_agent.clone(), false)
-    }
-
+    /// Set the client's own headers as far as `trust` allows.
     fn apply_headers(
         &self,
         mut req: ureq::Request,
-        hop_trust: HopTrust,
+        trust: HopTrust,
         switched_to_get: bool,
     ) -> ureq::Request {
-        if hop_trust.bearer {
-            if let Some(ref tok) = self.inner.bearer_token {
-                let mut auth = String::with_capacity(7 + tok.len());
-                auth.push_str("Bearer ");
-                auth.push_str(tok.expose());
-                req = req.set("Authorization", &auth);
-                let mut auth_bytes = auth.into_bytes();
-                voms_proxy::wipe(&mut auth_bytes);
-            }
+        if let Some(token) = self.inner.bearer_token.as_ref().filter(|_| trust.bearer) {
+            // `concat` allocates once, so that wiping leaves no partial copy behind.
+            let auth = ["Bearer ", token.expose()].concat();
+            req = req.set("Authorization", &auth);
+            voms_proxy::wipe(&mut auth.into_bytes());
         }
-        if hop_trust.headers {
-            for (k, v) in &self.inner.options.headers {
-                if !(switched_to_get && is_body_header(k)) {
-                    req = req.set(k, v);
+        if trust.headers {
+            for (name, value) in &self.inner.options.headers {
+                if !(switched_to_get && is_body_header(name)) {
+                    req = req.set(name, value);
                 }
             }
         }
         req
     }
 
-    #[allow(clippy::result_large_err)]
-    fn head_inner(
+    /// Send `ask` to `start`, following redirects within `scope`.
+    fn send(&self, start: &Target, scope: &TrustScope, ask: &Ask) -> HopResult {
+        follow_redirects(start, scope, |hop, trust, switched_to_get| {
+            let (agent, used_proxy) = self.agent_for_hop(trust);
+            let (method, body) = if switched_to_get {
+                (ask.method_after_303, None)
+            } else {
+                (ask.method, ask.body)
+            };
+            let req = agent.request_url(method, &hop.0);
+            let mut req = self.apply_headers(req, trust, switched_to_get);
+            for (name, value) in ask.headers {
+                req = req.set(name, value);
+            }
+            for (name, value) in ask.caller_headers {
+                if should_send_request_header(name, trust.headers, switched_to_get) {
+                    req = req.set(name, value);
+                }
+            }
+            let sent = Instant::now();
+            let answer = match body {
+                Some(text) => req.send_string(text),
+                None => req.call(),
+            };
+            let status = match &answer {
+                Ok(resp) => Some(resp.status()),
+                Err(ureq::Error::Status(code, _)) => Some(*code),
+                Err(ureq::Error::Transport(_)) => None,
+            };
+            if let Some(status) = status {
+                self.emit(RemoteEvent::Response {
+                    url: hop.sanitized(),
+                    method: static_http_method(method),
+                    range_count: ask.range_count,
+                    requested_bytes: ask.requested_bytes,
+                    status,
+                    elapsed: sent.elapsed(),
+                });
+            }
+            (used_proxy, answer)
+        })
+    }
+
+    /// Send `ask` to `door` until it succeeds or fails for good, reporting the failures that are to
+    /// be `reported` to the observer.
+    fn ask_door(
         &self,
-        resolved: &ResolvedUrl,
-        door_hop: &Hop,
-        scope: &TrustScope,
-        suppress_fallback_failures: bool,
+        door: &Door,
+        ask: &Ask,
         deadline: Option<Instant>,
-    ) -> std::result::Result<(HeadInfo, Hop, HopTrust), HopFailure> {
-        let start_trust = scope.initial_trust();
-        let (final_hop, final_trust, resp) = retry_remote(
+        retryable: impl Fn(&HopFailure) -> bool,
+        reported: impl Fn(&HopFailure) -> bool,
+    ) -> HopResult {
+        retry_remote(
             &self.inner.options.retry_delays,
             deadline,
             |fail: &HopFailure| retry_after_from_ureq(&fail.err),
-            |fail: &HopFailure| is_retryable_ureq(&fail.err, fail.used_proxy),
+            retryable,
             || {
-                let attempt = follow_redirects(
-                    door_hop,
-                    start_trust,
-                    scope,
-                    |hop, hop_trust, switched_to_get| {
-                        let (agent, used_proxy) = self.agent_for_hop(hop_trust);
-                        let req = self.apply_headers(
-                            agent.request_url("HEAD", &hop.0),
-                            hop_trust,
-                            switched_to_get,
-                        );
-                        let call_res = self.call_hop(hop, "HEAD", 0, 0, || {
-                            req.set("Want-Digest", "adler32").call()
-                        });
-                        (used_proxy, call_res)
-                    },
-                );
-                match attempt {
-                    Ok(ok) => Ok(ok),
-                    Err(fail) => {
-                        if !(suppress_fallback_failures
-                            && matches!(fail.err, ureq::Error::Status(400 | 403 | 405 | 501, _)))
-                        {
-                            self.emit_ureq_failure(
-                                &fail.hop,
-                                &resolved.original,
-                                &fail.err,
-                                fail.used_proxy,
-                            );
-                        }
-                        Err(fail)
+                let answer = self.send(&door.start, &door.scope, ask);
+                answer.inspect_err(|fail| {
+                    if reported(fail) {
+                        let retryable = is_retryable_ureq(&fail.err, fail.used_proxy);
+                        self.emit_hop_failure(&door.shown, fail, retryable);
                     }
-                }
+                })
             },
-        )?;
-        let len = if (200..300).contains(&resp.status()) {
-            resp.header("Content-Length")
-                .and_then(|s| s.trim().parse::<u64>().ok())
-        } else {
-            None
-        };
-        let adler32 = resp
-            .all("Digest")
-            .into_iter()
-            .find_map(parse_adler32_digest);
-        let etag = resp.header("ETag").and_then(parse_validator_header);
-        let last_modified = resp
-            .header("Last-Modified")
-            .and_then(parse_validator_header);
-        drain_keepalive(&mut resp.into_reader());
-        let info = HeadInfo {
-            final_url: final_hop.as_str().to_owned(),
-            len,
-            adler32,
-            etag,
-            last_modified,
-        };
-        Ok((info, final_hop, final_trust))
+        )
     }
 
-    fn probe_length(
+    /// Ask for the length and validators of a file with `HEAD`. With a fallback to a range request,
+    /// the answers that lead to it are not reported as failures.
+    fn head_door(
         &self,
-        resolved: &ResolvedUrl,
-        door_hop: &Hop,
-        scope: &TrustScope,
+        door: &Door,
+        has_fallback: bool,
         deadline: Option<Instant>,
-    ) -> Result<ProbeInfo> {
-        match self.head_inner(resolved, door_hop, scope, true, deadline) {
-            Ok((
-                HeadInfo {
-                    len: Some(len),
-                    adler32,
-                    etag,
-                    last_modified,
-                    ..
-                },
-                final_hop,
-                final_trust,
-            )) => Ok(ProbeInfo {
-                hop: final_hop,
-                trust: final_trust,
+    ) -> std::result::Result<(Target, Option<u64>, Validators), HopFailure> {
+        let ask = Ask {
+            method: "HEAD",
+            method_after_303: "HEAD",
+            headers: &[("Want-Digest", "adler32")],
+            ..Ask::default()
+        };
+        let (target, resp) = self.ask_door(
+            door,
+            &ask,
+            deadline,
+            |fail| is_retryable_ureq(&fail.err, fail.used_proxy),
+            |fail| !(has_fallback && refuses_head(&fail.err)),
+        )?;
+        let len = content_length(&resp).filter(|_| (200..300).contains(&resp.status()));
+        let validators = Validators::of(&resp);
+        drain_keepalive(&mut resp.into_reader());
+        Ok((target, len, validators))
+    }
+
+    fn probe_length(&self, door: &Door, deadline: Option<Instant>) -> Result<ProbeInfo> {
+        match self.head_door(door, true, deadline) {
+            Ok((target, Some(len), validators)) => Ok(ProbeInfo {
+                target,
                 len,
-                adler32,
-                etag,
-                last_modified,
+                validators,
             }),
-            Ok((
-                HeadInfo {
-                    adler32,
-                    etag,
-                    last_modified,
-                    ..
-                },
-                _,
-                _,
-            )) => {
-                // HEAD succeeded without Content-Length; probe via GET Range: bytes=0-0.
-                let mut probe =
-                    self.probe_length_via_range(resolved, door_hop, scope, true, deadline)?;
-                if probe.adler32.is_none() {
-                    probe.adler32 = adler32;
-                }
-                if probe.etag.is_none() {
-                    probe.etag = etag;
-                }
-                if probe.last_modified.is_none() {
-                    probe.last_modified = last_modified;
-                }
-                Ok(probe)
+            Ok((_, None, validators)) => {
+                let probe = self.probe_length_via_range(door, true, deadline)?;
+                Ok(ProbeInfo {
+                    validators: probe.validators.or(validators),
+                    ..probe
+                })
             }
-            Err(fail) if matches!(fail.err, ureq::Error::Status(400 | 403 | 405 | 501, _)) => {
-                let already_retried_403 =
-                    matches!(fail.err, ureq::Error::Status(403, _)) && fail.used_proxy;
-                self.probe_length_via_range(
-                    resolved,
-                    door_hop,
-                    scope,
-                    !already_retried_403,
-                    deadline,
-                )
+            Err(fail) if refuses_head(&fail.err) => {
+                let retried_403 =
+                    fail.used_proxy && matches!(fail.err, ureq::Error::Status(403, _));
+                self.probe_length_via_range(door, !retried_403, deadline)
             }
-            Err(fail) => {
-                Err(self.format_ureq_error(&resolved.original, &fail.err, fail.used_proxy))
-            }
+            Err(fail) => Err(self.describe_failure(&door.shown, &fail)),
         }
     }
 
     fn probe_length_via_range(
         &self,
-        resolved: &ResolvedUrl,
-        door_hop: &Hop,
-        scope: &TrustScope,
-        allow_403_retry: bool,
+        door: &Door,
+        retry_403: bool,
         deadline: Option<Instant>,
     ) -> Result<ProbeInfo> {
-        let start_trust = scope.initial_trust();
-        let res = retry_remote(
-            &self.inner.options.retry_delays,
+        let ask = Ask {
+            method: "GET",
+            method_after_303: "GET",
+            headers: &[("Range", "bytes=0-0"), ("Want-Digest", "adler32")],
+            range_count: 1,
+            requested_bytes: 1,
+            ..Ask::default()
+        };
+        let answer = self.ask_door(
+            door,
+            &ask,
             deadline,
-            |fail: &HopFailure| retry_after_from_ureq(&fail.err),
-            |fail: &HopFailure| is_retryable_ureq(&fail.err, fail.used_proxy && allow_403_retry),
-            || {
-                let attempt = follow_redirects(
-                    door_hop,
-                    start_trust,
-                    scope,
-                    |hop, hop_trust, switched_to_get| {
-                        let (agent, used_proxy) = self.agent_for_hop(hop_trust);
-                        let req = self.apply_headers(
-                            agent.request_url("GET", &hop.0),
-                            hop_trust,
-                            switched_to_get,
-                        );
-                        let call_res = self.call_hop(hop, "GET", 1, 1, || {
-                            req.set("Range", "bytes=0-0")
-                                .set("Want-Digest", "adler32")
-                                .call()
-                        });
-                        (used_proxy, call_res)
-                    },
-                );
-                match attempt {
-                    Ok(ok) => Ok(ok),
-                    Err(fail) => {
-                        let empty_file_416 = matches!(
-                            &fail.err,
-                            ureq::Error::Status(416, resp)
-                                if matches!(
-                                    resp.header("Content-Range").and_then(parse_content_range),
-                                    Some(ContentRange::Unsatisfied { total: Some(0) })
-                                )
-                        );
-                        if !empty_file_416 {
-                            self.emit_ureq_failure(
-                                &fail.hop,
-                                &resolved.original,
-                                &fail.err,
-                                fail.used_proxy,
-                            );
-                        }
-                        Err(fail)
-                    }
-                }
-            },
+            |fail| is_retryable_ureq(&fail.err, fail.used_proxy && retry_403),
+            |fail| length_from_416(&fail.err) != Some(0),
         );
-        match res {
-            Ok((final_hop, final_trust, resp)) => {
-                let status = resp.status();
-                let adler32 = resp
-                    .all("Digest")
-                    .into_iter()
-                    .find_map(parse_adler32_digest);
-                let etag = resp.header("ETag").and_then(parse_validator_header);
-                let last_modified = resp
-                    .header("Last-Modified")
-                    .and_then(parse_validator_header);
-                if status == 206 {
-                    if let Some(ContentRange::Span {
-                        total: Some(total), ..
-                    }) = resp.header("Content-Range").and_then(parse_content_range)
-                    {
-                        drain_keepalive(&mut resp.into_reader());
-                        return Ok(ProbeInfo {
-                            hop: final_hop,
-                            trust: final_trust,
-                            len: total,
-                            adler32,
-                            etag,
-                            last_modified,
-                        });
-                    }
-                }
-                if status == 200 {
-                    if let Some(len) = resp
-                        .header("Content-Length")
-                        .and_then(|s| s.trim().parse::<u64>().ok())
-                    {
-                        return Ok(ProbeInfo {
-                            hop: final_hop,
-                            trust: final_trust,
-                            len,
-                            adler32,
-                            etag,
-                            last_modified,
-                        });
-                    }
-                }
-                let msg = format!(
-                    "{}: server did not report file size in Content-Length or Content-Range (HTTP {status})",
-                    resolved.original
-                );
-                self.emit(RemoteEvent::Failure {
-                    url: final_hop.sanitized(),
-                    kind: RemoteFailure::UnexpectedStatus(status),
-                    retryable: false,
-                    message: msg.clone(),
+        let (target, resp) = match answer {
+            Ok(answer) => answer,
+            // An empty file has no byte 0 to ask for.
+            Err(fail) if length_from_416(&fail.err) == Some(0) => {
+                let resp = fail.err.into_response();
+                return Ok(ProbeInfo {
+                    target: door.start.clone(),
+                    len: 0,
+                    validators: resp.as_ref().map(Validators::of).unwrap_or_default(),
                 });
-                Err(Error::Remote(msg))
             }
-            Err(HopFailure {
-                err: ureq::Error::Status(416, resp),
-                used_proxy,
-                ..
-            }) => {
-                if let Some(ContentRange::Unsatisfied { total: Some(0) }) =
-                    resp.header("Content-Range").and_then(parse_content_range)
-                {
-                    let adler32 = resp
-                        .all("Digest")
-                        .into_iter()
-                        .find_map(parse_adler32_digest);
-                    let etag = resp.header("ETag").and_then(parse_validator_header);
-                    let last_modified = resp
-                        .header("Last-Modified")
-                        .and_then(parse_validator_header);
-                    return Ok(ProbeInfo {
-                        hop: door_hop.clone(),
-                        trust: start_trust,
-                        len: 0,
-                        adler32,
-                        etag,
-                        last_modified,
-                    });
-                }
-                Err(self.format_ureq_error(
-                    &resolved.original,
-                    &ureq::Error::Status(416, resp),
-                    used_proxy,
-                ))
+            Err(fail) => return Err(self.describe_failure(&door.shown, &fail)),
+        };
+        let status = resp.status();
+        let len = match (status, content_range(&resp)) {
+            (206, Some(ContentRange::Span { total, .. })) => total,
+            (200, _) => content_length(&resp),
+            _ => None,
+        };
+        let Some(len) = len else {
+            let message = format!(
+                "{}: server did not report file size in Content-Length or Content-Range (HTTP {status})",
+                door.shown
+            );
+            let kind = RemoteFailure::UnexpectedStatus(status);
+            self.emit_failure(&target.hop, kind, false, message.clone());
+            return Err(Error::Remote(message));
+        };
+        let validators = Validators::of(&resp);
+        if status == 206 {
+            drain_keepalive(&mut resp.into_reader());
+        }
+        Ok(ProbeInfo {
+            target,
+            len,
+            validators,
+        })
+    }
+
+    /// What is wrong with the local grid proxy, unless only its status message tells.
+    fn proxy_problem(&self) -> Option<&'static str> {
+        match lock(&self.inner.proxy_state).status.state {
+            "none" => {
+                Some("no local grid proxy found (set $X509_USER_PROXY or run `voms-proxy-init`)")
             }
-            Err(fail) => {
-                Err(self.format_ureq_error(&resolved.original, &fail.err, fail.used_proxy))
-            }
+            "expired" => Some("local grid proxy is expired (renew with `voms-proxy-init`)"),
+            _ => None,
         }
     }
 
-    fn format_ureq_error(&self, shown: &str, err: &ureq::Error, used_proxy: bool) -> Error {
-        if let ureq::Error::Transport(t) = err {
-            if let Some(plain) = downcast_plain_http(t) {
-                return Error::Remote(format!("{shown}: {plain}"));
-            }
-            if let Some(bad_scheme) = downcast_disallowed_scheme(t) {
-                return Error::Remote(format!("{shown}: {bad_scheme}"));
-            }
-            if let Some(bad_loc) = downcast_invalid_redirect_location(t) {
-                return Error::Remote(format!("{shown}: {bad_loc}"));
-            }
-        }
-        match err {
+    /// The error for a failed request for the file `shown`.
+    fn describe_failure(&self, shown: &str, fail: &HopFailure) -> Error {
+        let what = match &fail.err {
             ureq::Error::Status(404 | 410, _) => {
-                Error::SourceChanged(format!("{shown}: remote file not found (HTTP 404/410)"))
+                return Error::SourceChanged(format!("{shown}: remote file not found (HTTP 404/410)"));
             }
-            ureq::Error::Status(412, _) => Error::SourceChanged(format!(
-                "{shown}: remote file changed during reading (HTTP 412 Precondition Failed)"
-            )),
+            ureq::Error::Status(412, _) => {
+                return Error::SourceChanged(format!(
+                    "{shown}: remote file changed during reading (HTTP 412 Precondition Failed)"
+                ));
+            }
+            ureq::Error::Status(401, _) if fail.used_proxy => {
+                "storage rejected the grid proxy (HTTP 401); check or renew your proxy with `voms-proxy-init`".into()
+            }
+            ureq::Error::Status(403, _) if fail.used_proxy => {
+                "access refused (HTTP 403) — proxy lacks authorization or storage is busy".into()
+            }
             ureq::Error::Status(code @ (401 | 403), _) => {
-                if !used_proxy {
-                    if self.inner.bearer_token.is_some() {
-                        return Error::Remote(format!(
-                            "{shown}: access refused (HTTP {code}); bearer token was rejected or lacks authorization"
-                        ));
-                    }
-                    let st = self
-                        .inner
-                        .proxy_state
-                        .lock()
-                        .expect("proxy_state mutex")
-                        .status
-                        .clone();
-                    let hint = match st.state {
-                        "none" => "no local grid proxy found (set $X509_USER_PROXY or run `voms-proxy-init`)",
-                        "expired" => "local grid proxy is expired (renew with `voms-proxy-init`)",
-                        _ => &st.message,
-                    };
-                    Error::Remote(format!("{shown}: access refused (HTTP {code}); {hint}"))
-                } else if *code == 401 {
-                    Error::Remote(format!(
-                        "{shown}: storage rejected the grid proxy (HTTP 401); check or renew your proxy with `voms-proxy-init`"
-                    ))
+                let hint = if self.inner.bearer_token.is_some() {
+                    "bearer token was rejected or lacks authorization".to_owned()
                 } else {
-                    Error::Remote(format!(
-                        "{shown}: access refused (HTTP 403) — proxy lacks authorization or storage is busy"
-                    ))
-                }
+                    self.proxy_problem().map_or_else(
+                        || lock(&self.inner.proxy_state).status.message.clone(),
+                        str::to_owned,
+                    )
+                };
+                format!("access refused (HTTP {code}); {hint}")
             }
-            ureq::Error::Status(code @ (301 | 302 | 303 | 307 | 308), resp) => {
+            ureq::Error::Status(code, resp) if is_followed_redirect(*code) => {
                 if resp.header("Location").is_some() {
-                    Error::Remote(format!(
-                        "{shown}: storage redirected more than {MAX_REDIRECTS} times (HTTP {code})"
-                    ))
+                    format!("storage redirected more than {MAX_REDIRECTS} times (HTTP {code})")
                 } else {
-                    Error::Remote(format!(
-                        "{shown}: storage answered HTTP {code} {} without a Location header",
-                        resp.status_text()
-                    ))
+                    let text = resp.status_text();
+                    format!("storage answered HTTP {code} {text} without a Location header")
                 }
             }
-            ureq::Error::Status(code, resp) => Error::Remote(format!(
-                "{shown}: storage answered HTTP {code} {}",
-                resp.status_text()
-            )),
+            ureq::Error::Status(code, resp) => {
+                format!("storage answered HTTP {code} {}", resp.status_text())
+            }
             ureq::Error::Transport(failure) => {
-                if let Some(tls) = grid_trust::tls_error(failure) {
-                    if let rustls::Error::AlertReceived(alert) = tls {
-                        if grid_trust::refuses_certificate(*alert) {
-                            let hint = if !used_proxy {
-                                let st = self
-                                    .inner
-                                    .proxy_state
-                                    .lock()
-                                    .expect("proxy_state mutex")
-                                    .status
-                                    .clone();
-                                match st.state {
-                                    "none" => "; no local grid proxy found (set $X509_USER_PROXY or run `voms-proxy-init`)",
-                                    "expired" => "; local grid proxy is expired (renew with `voms-proxy-init`)",
-                                    _ => "; check your grid proxy with `hep-root proxy`",
-                                }
-                            } else {
-                                "; storage rejected the client grid proxy (renew with `voms-proxy-init`)"
-                            };
-                            return Error::Remote(format!(
-                                "{shown}: TLS client certificate rejected ({tls}){hint}"
-                            ));
-                        }
+                if let Some(redirect) = refused_redirect(failure) {
+                    redirect.to_string()
+                } else if let Some(tls) = grid_trust::tls_error(failure) {
+                    if !refuses_client_certificate(tls) {
+                        format!("TLS error: {tls}")
+                    } else {
+                        let hint = if fail.used_proxy {
+                            "storage rejected the client grid proxy (renew with `voms-proxy-init`)"
+                        } else {
+                            self.proxy_problem()
+                                .unwrap_or("check your grid proxy with `hep-root proxy`")
+                        };
+                        format!("TLS client certificate rejected ({tls}); {hint}")
                     }
-                    return Error::Remote(format!("{shown}: TLS error: {tls}"));
+                } else if grid_trust::timed_out(failure) {
+                    "connection or read timed out".into()
+                } else {
+                    format!("transport error ({})", describe_transport(failure))
                 }
-                if grid_trust::timed_out(failure) {
-                    return Error::Remote(format!("{shown}: connection or read timed out"));
-                }
-                Error::Remote(format!(
-                    "{shown}: transport error ({})",
-                    describe_transport(failure)
-                ))
             }
-        }
+        };
+        Error::Remote(format!("{shown}: {what}"))
     }
 }
 
@@ -2374,10 +1794,16 @@ struct HopTrust {
     require_https: bool,
 }
 
+/// Where to send a request, and what may be sent along.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Target {
+    hop: Hop,
+    trust: HopTrust,
+}
+
 /// Redirect trust boundary controlling when proxy certificates and custom headers may be sent.
 #[derive(Debug, Clone)]
 struct TrustScope {
-    require_https: bool,
     allow_proxy: bool,
     initial_is_https: bool,
     initial_is_wlcg: bool,
@@ -2392,11 +1818,9 @@ impl TrustScope {
         allow_proxy: bool,
         extra_header_origins: Vec<Origin>,
     ) -> Self {
-        let initial_is_https = resolved.scheme != RemoteScheme::Http;
         Self {
-            require_https: initial_is_https,
             allow_proxy,
-            initial_is_https,
+            initial_is_https: resolved.scheme != RemoteScheme::Http,
             initial_is_wlcg: resolved.is_wlcg_door,
             initial_host: resolved.host.clone(),
             initial_port: resolved.port,
@@ -2409,8 +1833,12 @@ impl TrustScope {
             proxy: self.allow_proxy,
             headers: true,
             bearer: self.initial_is_https,
-            require_https: self.require_https,
+            require_https: self.initial_is_https,
         }
+    }
+
+    fn is_initial(&self, hop: &Hop) -> bool {
+        hop.host() == self.initial_host && hop.port() == self.initial_port
     }
 
     /// Returns `true` if `hop` may receive the client's RFC 3820 grid proxy certificate.
@@ -2425,17 +1853,13 @@ impl TrustScope {
         if !self.allow_proxy || !hop.is_https() {
             return false;
         }
-        let host = hop.host();
-        let port = hop.port();
-        if host == self.initial_host && port == self.initial_port {
-            return true;
-        }
-        if !self.initial_is_wlcg {
-            return false;
-        }
+        let (host, port) = (hop.host(), hop.port());
         let doors = &wlcg_doors::snapshot().doors;
-        wlcg_doors::contains(doors, host, port)
-            || wlcg_doors::same_site(doors, &self.initial_host, self.initial_port, host, port)
+        let is_grid_storage = || {
+            wlcg_doors::contains(doors, host, port)
+                || wlcg_doors::same_site(doors, &self.initial_host, self.initial_port, host, port)
+        };
+        self.is_initial(hop) || self.initial_is_wlcg && is_grid_storage()
     }
 
     /// Returns `true` if `hop` may receive custom user headers.
@@ -2443,61 +1867,56 @@ impl TrustScope {
     /// Scoped by default to the exact initial HTTPS origin `(scheme, host, port)` only; additional
     /// origins may be opted into via [`RemoteOptions::with_header_origins`].
     fn allows_headers(&self, hop: &Hop) -> bool {
-        if hop.is_https()
-            && self.initial_is_https
-            && hop.host() == self.initial_host
-            && hop.port() == self.initial_port
-        {
-            return true;
+        (self.initial_is_https && hop.is_https() && self.is_initial(hop))
+            || self.extra_header_origins.iter().any(|o| o.matches(hop))
+    }
+}
+
+/// Why a redirect was refused; reported inside the `ureq::Error` of the request that met it.
+#[derive(Debug)]
+enum RefusedRedirect {
+    /// An HTTPS/DAVS/ROOT door redirected to this `http://` origin, which answered plain HTTP rather
+    /// than TLS.
+    PlainHttpRedirect(String),
+    /// A door redirected to a non-HTTP(S) scheme (such as `file://` or `ftp://`).
+    DisallowedRedirectScheme(String),
+    /// A door returned a syntactically invalid or unsafe `Location` header.
+    InvalidRedirectLocation(&'static str),
+}
+use RefusedRedirect::{DisallowedRedirectScheme, InvalidRedirectLocation, PlainHttpRedirect};
+
+impl std::fmt::Display for RefusedRedirect {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            PlainHttpRedirect(origin) => write!(
+                f,
+                "storage door redirected to {origin} which answered plain HTTP instead of HTTPS"
+            ),
+            DisallowedRedirectScheme(scheme) => write!(
+                f,
+                "storage door redirected to disallowed URI scheme '{scheme}'"
+            ),
+            InvalidRedirectLocation(why) => {
+                write!(f, "storage door returned invalid redirect: {why}")
+            }
         }
-        self.extra_header_origins.iter().any(|o| o.matches(hop))
     }
 }
 
-/// Error raised when an HTTPS/DAVS/ROOT door redirects to `http://` and the target answers plain
-/// HTTP rather than TLS.
-#[derive(Debug)]
-struct PlainHttpRedirect(String);
+impl std::error::Error for RefusedRedirect {}
 
-impl std::fmt::Display for PlainHttpRedirect {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "storage door redirected to {} which answered plain HTTP instead of HTTPS",
-            self.0
-        )
+impl From<RefusedRedirect> for ureq::Error {
+    fn from(refused: RefusedRedirect) -> Self {
+        std::io::Error::other(refused).into()
     }
 }
 
-impl std::error::Error for PlainHttpRedirect {}
-
-/// Error raised when a storage door redirects to a non-HTTP(S) scheme (such as `file://` or `ftp://`).
-#[derive(Debug)]
-struct DisallowedRedirectScheme(String);
-
-impl std::fmt::Display for DisallowedRedirectScheme {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(
-            f,
-            "storage door redirected to disallowed URI scheme '{}'",
-            self.0
-        )
-    }
+fn refused_redirect(failure: &ureq::Transport) -> Option<&RefusedRedirect> {
+    std::error::Error::source(failure)?
+        .downcast_ref::<std::io::Error>()?
+        .get_ref()?
+        .downcast_ref()
 }
-
-impl std::error::Error for DisallowedRedirectScheme {}
-
-/// Error raised when a storage door returns a syntactically invalid or unsafe `Location` header.
-#[derive(Debug)]
-struct InvalidRedirectLocation(String);
-
-impl std::fmt::Display for InvalidRedirectLocation {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "storage door returned invalid redirect: {}", self.0)
-    }
-}
-
-impl std::error::Error for InvalidRedirectLocation {}
 
 struct HopFailure {
     hop: Hop,
@@ -2505,39 +1924,14 @@ struct HopFailure {
     err: ureq::Error,
 }
 
-fn spoke_plain_http(failure: &ureq::Transport) -> bool {
-    matches!(
-        grid_trust::tls_error(failure),
-        Some(rustls::Error::InvalidMessage(
-            rustls::InvalidMessage::InvalidContentType
-        ))
-    )
+fn spoke_plain_http(err: &ureq::Error) -> bool {
+    let not_tls = rustls::Error::InvalidMessage(rustls::InvalidMessage::InvalidContentType);
+    matches!(err, ureq::Error::Transport(t) if grid_trust::tls_error(t) == Some(&not_tls))
 }
 
-fn downcast_plain_http(failure: &ureq::Transport) -> Option<&PlainHttpRedirect> {
-    let source = std::error::Error::source(failure)?;
-    source
-        .downcast_ref::<std::io::Error>()
-        .and_then(|io| io.get_ref())
-        .and_then(|inner| inner.downcast_ref::<PlainHttpRedirect>())
-}
-
-fn downcast_disallowed_scheme(failure: &ureq::Transport) -> Option<&DisallowedRedirectScheme> {
-    let source = std::error::Error::source(failure)?;
-    source
-        .downcast_ref::<std::io::Error>()
-        .and_then(|io| io.get_ref())
-        .and_then(|inner| inner.downcast_ref::<DisallowedRedirectScheme>())
-}
-
-fn downcast_invalid_redirect_location(
-    failure: &ureq::Transport,
-) -> Option<&InvalidRedirectLocation> {
-    let source = std::error::Error::source(failure)?;
-    source
-        .downcast_ref::<std::io::Error>()
-        .and_then(|io| io.get_ref())
-        .and_then(|inner| inner.downcast_ref::<InvalidRedirectLocation>())
+/// Whether the server turned down the client certificate, rather than failing TLS some other way.
+fn refuses_client_certificate(tls: &rustls::Error) -> bool {
+    matches!(tls, rustls::Error::AlertReceived(alert) if grid_trust::refuses_certificate(*alert))
 }
 
 fn drain_keepalive(reader: &mut impl Read) {
@@ -2547,76 +1941,48 @@ fn drain_keepalive(reader: &mut impl Read) {
     );
 }
 
+fn is_one_of(name: &str, known: &[&str]) -> bool {
+    known.iter().any(|k| name.eq_ignore_ascii_case(k))
+}
+
 fn static_http_method(method: &str) -> &'static str {
-    if method.eq_ignore_ascii_case("GET") {
-        "GET"
-    } else if method.eq_ignore_ascii_case("HEAD") {
-        "HEAD"
-    } else if method.eq_ignore_ascii_case("PROPFIND") {
-        "PROPFIND"
-    } else if method.eq_ignore_ascii_case("OPTIONS") {
-        "OPTIONS"
-    } else if method.eq_ignore_ascii_case("POST") {
-        "POST"
-    } else if method.eq_ignore_ascii_case("PUT") {
-        "PUT"
-    } else if method.eq_ignore_ascii_case("DELETE") {
-        "DELETE"
-    } else if method.eq_ignore_ascii_case("MKCOL") {
-        "MKCOL"
-    } else if method.eq_ignore_ascii_case("MOVE") {
-        "MOVE"
-    } else if method.eq_ignore_ascii_case("COPY") {
-        "COPY"
-    } else {
-        "OTHER"
-    }
+    [
+        "GET", "HEAD", "PROPFIND", "OPTIONS", "POST", "PUT", "DELETE", "MKCOL", "MOVE", "COPY",
+    ]
+    .into_iter()
+    .find(|known| method.eq_ignore_ascii_case(known))
+    .unwrap_or("OTHER")
 }
 
 fn is_idempotent_method(method: &str) -> bool {
-    method.eq_ignore_ascii_case("GET")
-        || method.eq_ignore_ascii_case("HEAD")
-        || method.eq_ignore_ascii_case("OPTIONS")
-        || method.eq_ignore_ascii_case("PROPFIND")
+    is_one_of(method, &["GET", "HEAD", "OPTIONS", "PROPFIND"])
 }
 
 /// Request-body framing headers that must be stripped when a `303 See Other` switches to `GET`.
 fn is_body_header(name: &str) -> bool {
-    name.eq_ignore_ascii_case("content-type")
-        || name.eq_ignore_ascii_case("content-length")
-        || name.eq_ignore_ascii_case("content-encoding")
+    is_one_of(
+        name,
+        &["content-type", "content-length", "content-encoding"],
+    )
 }
 
-/// Strict allowlist of non-sensitive protocol framing headers forwarded by `request_text` across
-/// untrusted redirects (e.g. WebDAV `PROPFIND` `Depth` and body `Content-Type` on `307`).
-/// Every other header (including `Authorization`, `Cookie`, `X-Auth-Token`, `X-API-Key`,
-/// `TransferHeaderAuthorization`, etc.) is treated as sensitive and stripped on untrusted hops.
-fn is_untrusted_safe_protocol_header(name: &str, switched_to_get: bool) -> bool {
-    if name.eq_ignore_ascii_case("depth")
-        || name.eq_ignore_ascii_case("accept")
-        || name.eq_ignore_ascii_case("accept-language")
-        || name.eq_ignore_ascii_case("want-digest")
-    {
-        return true;
-    }
-    !switched_to_get && is_body_header(name)
-}
-
+/// Whether a caller's header goes to a hop. Body framing headers are dropped after a `303`. Without
+/// `trusted_headers`, only a strict allowlist of non-sensitive protocol framing headers is sent (e.g.
+/// WebDAV `PROPFIND` `Depth` and body `Content-Type` on `307`). Every other header (including
+/// `Authorization`, `Cookie`, `X-Auth-Token`, `X-API-Key`, `TransferHeaderAuthorization`, etc.) is
+/// treated as sensitive and stripped on untrusted hops.
 fn should_send_request_header(name: &str, trusted_headers: bool, switched_to_get: bool) -> bool {
-    if switched_to_get && is_body_header(name) {
-        return false;
+    if is_body_header(name) {
+        return !switched_to_get;
     }
-    trusted_headers || is_untrusted_safe_protocol_header(name, switched_to_get)
+    trusted_headers || is_one_of(name, &["depth", "accept", "accept-language", "want-digest"])
 }
 
 fn classify_io_error(err: &std::io::Error) -> RemoteFailure {
-    if matches!(
-        err.kind(),
-        std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-    ) {
-        RemoteFailure::Timeout
-    } else {
-        RemoteFailure::Transport
+    use std::io::ErrorKind::{TimedOut, WouldBlock};
+    match err.kind() {
+        TimedOut | WouldBlock => RemoteFailure::Timeout,
+        _ => RemoteFailure::Transport,
     }
 }
 
@@ -2624,46 +1990,56 @@ fn is_retryable_http_status(code: u16) -> bool {
     matches!(code, 408 | 429 | 500 | 502..=504 | 506..=599)
 }
 
+fn is_followed_redirect(code: u16) -> bool {
+    matches!(code, 301 | 302 | 303 | 307 | 308)
+}
+
+/// Whether a door answered `HEAD` as one that serves only `GET` may.
+fn refuses_head(err: &ureq::Error) -> bool {
+    matches!(err, ureq::Error::Status(400 | 403 | 405 | 501, _))
+}
+
+/// The file length given by `HTTP 416` with `Content-Range: bytes */<length>`.
+fn length_from_416(err: &ureq::Error) -> Option<u64> {
+    match err {
+        ureq::Error::Status(416, resp) => match content_range(resp)? {
+            ContentRange::Unsatisfied { total } => total,
+            ContentRange::Span { .. } => None,
+        },
+        _ => None,
+    }
+}
+
 fn classify_ureq_error(err: &ureq::Error, used_proxy: bool) -> RemoteFailure {
     match err {
         ureq::Error::Status(404 | 410, _) => RemoteFailure::NotFound,
         ureq::Error::Status(401, _) => RemoteFailure::Unauthorized,
         ureq::Error::Status(403, _) => RemoteFailure::Forbidden { used_proxy },
-        ureq::Error::Status(code, _) if is_retryable_http_status(*code) => {
-            RemoteFailure::RetryableStatus(*code)
-        }
-        ureq::Error::Status(code @ (301 | 302 | 303 | 307 | 308), resp)
-            if resp.header("Location").is_some() =>
-        {
+        ureq::Error::Status(code, _) if is_retryable_ureq(err, used_proxy) => {
             RemoteFailure::RetryableStatus(*code)
         }
         ureq::Error::Status(code, _) => RemoteFailure::UnexpectedStatus(*code),
         ureq::Error::Transport(t) => {
-            if let Some(plain) = downcast_plain_http(t) {
-                return RemoteFailure::PlainHttpRedirect {
-                    origin: plain.0.clone(),
-                };
-            }
-            if downcast_disallowed_scheme(t).is_some()
-                || downcast_invalid_redirect_location(t).is_some()
-            {
-                return RemoteFailure::Transport;
-            }
-            if let Some(tls) = grid_trust::tls_error(t) {
-                if let rustls::Error::AlertReceived(alert) = tls {
-                    if grid_trust::refuses_certificate(*alert) {
-                        return RemoteFailure::TlsCertificateRejected;
-                    }
+            if let Some(refused) = refused_redirect(t) {
+                match refused {
+                    PlainHttpRedirect(origin) => RemoteFailure::PlainHttpRedirect {
+                        origin: origin.clone(),
+                    },
+                    _ => RemoteFailure::Transport,
                 }
-                return RemoteFailure::TlsError;
+            } else if let Some(tls) = grid_trust::tls_error(t) {
+                if refuses_client_certificate(tls) {
+                    RemoteFailure::TlsCertificateRejected
+                } else {
+                    RemoteFailure::TlsError
+                }
+            } else if grid_trust::timed_out(t) {
+                RemoteFailure::Timeout
+            } else if t.kind() == ureq::ErrorKind::Dns {
+                RemoteFailure::Dns
+            } else {
+                RemoteFailure::Transport
             }
-            if grid_trust::timed_out(t) {
-                return RemoteFailure::Timeout;
-            }
-            if t.kind() == ureq::ErrorKind::Dns {
-                return RemoteFailure::Dns;
-            }
-            RemoteFailure::Transport
         }
     }
 }
@@ -2671,82 +2047,68 @@ fn classify_ureq_error(err: &ureq::Error, used_proxy: bool) -> RemoteFailure {
 /// Remove embedded URLs/query strings (including case-insensitive `: http...`) from transport
 /// diagnostic strings so signed query parameters and credentials never leak.
 fn sanitize_transport_text(raw: &str) -> String {
-    let lower = raw.to_ascii_lowercase();
-    let trimmed = if let Some(idx) = lower.find(": http") {
-        raw[..idx].trim()
-    } else {
-        raw.trim()
+    let has_url = |text: &str| {
+        let lower = text.to_ascii_lowercase();
+        lower.contains("http://") || lower.contains("https://")
     };
-    let lower_trimmed = trimmed.to_ascii_lowercase();
-    if !lower_trimmed.contains("http://") && !lower_trimmed.contains("https://") {
+    let end = raw.to_ascii_lowercase().find(": http");
+    let trimmed = raw[..end.unwrap_or(raw.len())].trim();
+    if !has_url(trimmed) {
         return trimmed.to_owned();
     }
-    trimmed
-        .split_whitespace()
-        .map(|tok| {
-            let tl = tok.to_ascii_lowercase();
-            if tl.contains("http://") || tl.contains("https://") {
-                let cleaned = tok.trim_matches(|c: char| matches!(c, '\'' | '"' | '(' | ')' | ','));
-                sanitize_url(cleaned)
-            } else {
-                tok.to_owned()
-            }
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
+    let words = trimmed.split_whitespace().map(|word| {
+        if has_url(word) {
+            sanitize_url(word.trim_matches(['\'', '"', '(', ')', ',']))
+        } else {
+            word.to_owned()
+        }
+    });
+    words.collect::<Vec<_>>().join(" ")
 }
 
 fn describe_transport(failure: &ureq::Transport) -> String {
+    let kind = failure.kind().to_string();
     // Never echo raw `BadHeader` / `InvalidUrl` / `InvalidProxyUrl` messages, as `ureq` includes
     // the full failing header line (e.g. `Authorization: Bearer ...`) or unredacted URL.
     if matches!(
         failure.kind(),
         ureq::ErrorKind::BadHeader | ureq::ErrorKind::InvalidUrl | ureq::ErrorKind::InvalidProxyUrl
     ) {
-        return failure.kind().to_string();
+        return kind;
     }
-    let mut parts = Vec::new();
-    parts.push(failure.kind().to_string());
-    if let Some(msg) = failure.message() {
-        let clean = sanitize_transport_text(msg);
-        if !clean.is_empty() && !parts.iter().any(|p| p == &clean) {
-            parts.push(clean);
-        }
-    }
-    if let Some(src) = std::error::Error::source(failure) {
-        let mut cur = src;
-        while let Some(next) = cur.source() {
-            cur = next;
-        }
-        let s = cur.to_string();
-        let clean = sanitize_transport_text(&s);
-        if !clean.is_empty() && !parts.iter().any(|p| p == &clean) {
+    let root_cause =
+        std::iter::successors(std::error::Error::source(failure), |err| err.source()).last();
+    let details = [
+        failure.message().map(str::to_owned),
+        root_cause.map(ToString::to_string),
+    ];
+    let mut parts = vec![kind];
+    for detail in details.into_iter().flatten() {
+        let clean = sanitize_transport_text(&detail);
+        if !clean.is_empty() && !parts.contains(&clean) {
             parts.push(clean);
         }
     }
     parts.join(": ")
 }
 
-#[allow(clippy::result_large_err)]
+/// Request `start`, then up to [`MAX_REDIRECTS`] redirects of it. `send` gets each hop, what may be
+/// sent to it, and whether a `303` has switched to `GET`; it returns whether it presented the proxy.
 fn follow_redirects(
-    start: &Hop,
-    start_trust: HopTrust,
+    start: &Target,
     scope: &TrustScope,
     mut send: impl FnMut(
         &Hop,
         HopTrust,
         bool,
     ) -> (bool, std::result::Result<ureq::Response, ureq::Error>),
-) -> std::result::Result<(Hop, HopTrust, ureq::Response), HopFailure> {
-    let mut hop = start.clone();
-    let mut trust = start_trust;
+) -> HopResult {
+    let Target { mut hop, mut trust } = start.clone();
     let mut upgraded_from: Option<String> = None;
     let mut switched_to_get = false;
 
-    for step in 0..=MAX_REDIRECTS {
-        if hop.is_https() {
-            trust.require_https = true;
-        }
+    for redirects_left in (0..=MAX_REDIRECTS).rev() {
+        trust.require_https |= hop.is_https();
         // Monotonic trust latch: once any hop is untrusted (or downgraded), later hops can never
         // re-acquire proxy certificates, bearer tokens, or custom headers, even if redirected back
         // to initial_host.
@@ -2754,187 +2116,114 @@ fn follow_redirects(
         trust.headers = trust.headers && scope.allows_headers(&hop);
         trust.bearer = trust.bearer && hop.is_https() && scope.allows_headers(&hop);
 
-        let (used_proxy, raw_res) = send(&hop, trust, switched_to_get);
-        let checked = match (raw_res, upgraded_from.as_deref()) {
-            (Err(ureq::Error::Transport(t)), Some(origin)) if spoke_plain_http(&t) => {
-                Err(std::io::Error::other(PlainHttpRedirect(origin.to_owned())).into())
-            }
-            (other, _) => other,
-        };
-        let answer = match checked {
-            Ok(resp) => resp,
-            Err(err) => {
-                return Err(HopFailure {
-                    hop,
-                    used_proxy,
-                    err,
-                });
-            }
-        };
-
-        if step == MAX_REDIRECTS {
-            return match ensure_not_redirect(answer) {
-                Ok(resp) => Ok((hop, trust, resp)),
-                Err(err) => Err(HopFailure {
-                    hop,
-                    used_proxy,
-                    err,
-                }),
-            };
-        }
-
-        if matches!(answer.status(), 301 | 302 | 303 | 307 | 308) {
-            if let Some(loc) = answer.header("Location") {
-                let mut next = match hop.resolve_location(loc) {
-                    Ok(n) => n,
-                    Err(err) => {
-                        return Err(HopFailure {
-                            hop,
-                            used_proxy,
-                            err,
-                        });
-                    }
-                };
-                if answer.status() == 303 {
-                    switched_to_get = true;
-                }
-                drain_keepalive(&mut answer.into_reader());
-                upgraded_from = None;
-                if trust.require_https && !next.is_https() {
-                    // Downgrade attempt: permanently latch trust lost and probe over HTTPS.
-                    trust.proxy = false;
-                    trust.headers = false;
-                    trust.bearer = false;
-                    upgraded_from = Some(next.origin_string());
-                    next = match next.upgrade_to_https() {
-                        Some(upgraded) => upgraded,
-                        None => {
-                            return Err(HopFailure {
-                                hop,
-                                used_proxy,
-                                err: std::io::Error::other(InvalidRedirectLocation(
-                                    "unable to upgrade http redirect to https".into(),
-                                ))
-                                .into(),
-                            });
-                        }
-                    };
-                } else if next.is_https() {
-                    trust.require_https = true;
-                }
-                hop = next;
-                continue;
-            }
-        }
-
-        return match ensure_not_redirect(answer) {
-            Ok(resp) => Ok((hop, trust, resp)),
-            Err(err) => Err(HopFailure {
+        let (used_proxy, answer) = send(&hop, trust, switched_to_get);
+        let fail = |hop, err| {
+            Err(HopFailure {
                 hop,
                 used_proxy,
                 err,
-            }),
+            })
+        };
+        let resp = match (answer, upgraded_from.take()) {
+            (Ok(resp), _) => resp,
+            (Err(err), Some(origin)) if spoke_plain_http(&err) => {
+                return fail(hop, PlainHttpRedirect(origin).into());
+            }
+            (Err(err), _) => return fail(hop, err),
+        };
+        let status = resp.status();
+        if !(300..400).contains(&status) {
+            return Ok((Target { hop, trust }, resp));
+        }
+        let location = resp
+            .header("Location")
+            .filter(|_| is_followed_redirect(status) && redirects_left > 0);
+        let next = match location.map(|location| hop.resolve_location(location)) {
+            Some(Ok(next)) => next,
+            Some(Err(err)) => return fail(hop, err),
+            None => return fail(hop, ureq::Error::Status(status, resp)),
+        };
+        switched_to_get |= status == 303;
+        drain_keepalive(&mut resp.into_reader());
+        hop = if trust.require_https && !next.is_https() {
+            // Downgrade attempt: permanently latch trust lost and probe over HTTPS.
+            trust.proxy = false;
+            trust.headers = false;
+            trust.bearer = false;
+            upgraded_from = Some(next.origin_string());
+            next.upgrade_to_https()
+        } else {
+            next
         };
     }
-
-    unreachable!("redirect loop always returns at step == MAX_REDIRECTS")
-}
-
-#[allow(clippy::result_large_err)]
-fn ensure_not_redirect(resp: ureq::Response) -> std::result::Result<ureq::Response, ureq::Error> {
-    let code = resp.status();
-    if (300..400).contains(&code) {
-        Err(ureq::Error::Status(code, resp))
-    } else {
-        Ok(resp)
-    }
+    unreachable!("the last hop is never redirected")
 }
 
 fn is_retryable_ureq(err: &ureq::Error, used_proxy: bool) -> bool {
+    use ureq::ErrorKind::{BadStatus, ConnectionFailed, Dns, Io};
     match err {
-        ureq::Error::Transport(t) if downcast_plain_http(t).is_some() => false,
-        ureq::Error::Transport(t) if downcast_disallowed_scheme(t).is_some() => false,
-        ureq::Error::Transport(t) if downcast_invalid_redirect_location(t).is_some() => false,
-        ureq::Error::Transport(t) if grid_trust::tls_error(t).is_some() => false,
-        ureq::Error::Transport(t) => matches!(
-            t.kind(),
-            ureq::ErrorKind::ConnectionFailed
-                | ureq::ErrorKind::Dns
-                | ureq::ErrorKind::BadStatus
-                | ureq::ErrorKind::Io
-        ),
+        ureq::Error::Transport(t) => {
+            refused_redirect(t).is_none()
+                && grid_trust::tls_error(t).is_none()
+                && matches!(t.kind(), ConnectionFailed | Dns | BadStatus | Io)
+        }
         ureq::Error::Status(403, _) => used_proxy, // EOS frequently answers 403 transiently under load.
-        ureq::Error::Status(code, _) if is_retryable_http_status(*code) => true,
-        ureq::Error::Status(301 | 302 | 303 | 307 | 308, resp) => resp.header("Location").is_some(),
-        _ => false,
+        ureq::Error::Status(code, resp) => {
+            is_retryable_http_status(*code)
+                || is_followed_redirect(*code) && resp.header("Location").is_some()
+        }
     }
 }
 
 /// Convert civil date `(year, month 1..=12, day 1..=31)` to days since UNIX epoch (1970-01-01).
 fn civil_to_epoch_days(year: i64, month: u32, day: u32) -> Option<i64> {
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+    // Four-digit years only, as in HTTP dates; a hostile year must not overflow what follows.
+    if !(0..=9999).contains(&year) || !(1..=12).contains(&month) || !(1..=31).contains(&day) {
         return None;
     }
     let y = year - i64::from(month <= 2);
     let era = y.div_euclid(400);
-    let yoe = y.rem_euclid(400) as u64;
-    let m = month as u64;
-    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + (day as u64) - 1;
+    let yoe = y.rem_euclid(400);
+    let doy = i64::from((153 * ((month + 9) % 12) + 2) / 5 + day - 1);
     let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
-    Some(era * 146_097 + (doe as i64) - 719_468)
+    Some(era * 146_097 + doe - 719_468)
 }
 
 /// Parse RFC 9110 `Retry-After` (delta-seconds or IMF-fixdate) capped at [`MAX_RETRY_AFTER`].
 fn parse_retry_after(header: &str, now_unix: i64) -> Option<Duration> {
-    let trimmed = header.trim();
-    if let Ok(secs) = trimmed.parse::<u64>() {
+    const MONTHS: [&str; 12] = [
+        "jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec",
+    ];
+    if let Ok(secs) = header.trim().parse::<u64>() {
         return Some(Duration::from_secs(secs).min(MAX_RETRY_AFTER));
     }
     // IMF-fixdate: "Wed, 21 Oct 2015 07:28:00 GMT"
-    let parts: Vec<&str> = trimmed.split_whitespace().collect();
-    if parts.len() != 6 || !parts[5].eq_ignore_ascii_case("GMT") {
+    let parts: Vec<&str> = header.split_whitespace().collect();
+    let &[_, day, month, year, time, zone] = parts.as_slice() else {
         return None;
-    }
-    let day = parts[1].parse::<u32>().ok()?;
-    let month = match parts[2].to_ascii_lowercase().as_str() {
-        "jan" => 1,
-        "feb" => 2,
-        "mar" => 3,
-        "apr" => 4,
-        "may" => 5,
-        "jun" => 6,
-        "jul" => 7,
-        "aug" => 8,
-        "sep" => 9,
-        "oct" => 10,
-        "nov" => 11,
-        "dec" => 12,
-        _ => return None,
     };
-    let year = parts[3].parse::<i64>().ok()?;
-    let hms: Vec<&str> = parts[4].split(':').collect();
-    if hms.len() != 3 {
+    let month = MONTHS.iter().position(|m| month.eq_ignore_ascii_case(m))? as u32 + 1;
+    let days = civil_to_epoch_days(year.parse().ok()?, month, day.parse().ok()?)?;
+    let time: Vec<i64> = time
+        .split(':')
+        .map(|n| n.parse().ok())
+        .collect::<Option<_>>()?;
+    let &[hh @ 0..=23, mm @ 0..=59, ss @ 0..=60] = time.as_slice() else {
+        return None;
+    };
+    if !zone.eq_ignore_ascii_case("GMT") {
         return None;
     }
-    let hh = hms[0].parse::<i64>().ok()?;
-    let mm = hms[1].parse::<i64>().ok()?;
-    let ss = hms[2].parse::<i64>().ok()?;
-    if !(0..=23).contains(&hh) || !(0..=59).contains(&mm) || !(0..=60).contains(&ss) {
-        return None;
-    }
-    let days = civil_to_epoch_days(year, month, day)?;
-    let target = days
-        .checked_mul(86_400)?
-        .checked_add(hh * 3600 + mm * 60 + ss)?;
-    let delta = target.saturating_sub(now_unix).max(0) as u64;
+    let until = days * 86_400 + hh * 3600 + mm * 60 + ss;
+    let delta = until.saturating_sub(now_unix).max(0) as u64;
     Some(Duration::from_secs(delta).min(MAX_RETRY_AFTER))
 }
 
 fn retry_after_from_ureq(err: &ureq::Error) -> Option<Duration> {
     match err {
-        ureq::Error::Status(429 | 503, resp) => resp
-            .header("Retry-After")
-            .and_then(|v| parse_retry_after(v, voms_proxy::now())),
+        ureq::Error::Status(429 | 503, resp) => {
+            parse_retry_after(resp.header("Retry-After")?, voms_proxy::now())
+        }
         _ => None,
     }
 }
@@ -2964,49 +2253,33 @@ fn retry_remote<T, E>(
     should_retry: impl Fn(&E) -> bool,
     mut op: impl FnMut() -> std::result::Result<T, E>,
 ) -> std::result::Result<T, E> {
-    let mut attempt = 0usize;
+    let mut delays = delays.iter();
     loop {
-        match op() {
+        let err = match op() {
             Ok(val) => return Ok(val),
-            Err(err) => {
-                if attempt < delays.len() && should_retry(&err) {
-                    let wait = match retry_after(&err) {
-                        Some(ra) => ra.min(MAX_RETRY_AFTER),
-                        None => jitter_duration(delays[attempt]),
-                    };
-                    if let Some(dl) = deadline {
-                        let Some(remaining) = dl.checked_duration_since(Instant::now()) else {
-                            return Err(err);
-                        };
-                        if wait >= remaining {
-                            return Err(err);
-                        }
-                    }
-                    if !wait.is_zero() {
-                        std::thread::sleep(wait);
-                    }
-                    attempt += 1;
-                    continue;
-                }
-                return Err(err);
-            }
+            Err(err) => err,
+        };
+        let Some(&delay) = delays.next().filter(|_| should_retry(&err)) else {
+            return Err(err);
+        };
+        let wait = retry_after(&err).unwrap_or_else(|| jitter_duration(delay));
+        if deadline.is_some_and(|dl| wait >= dl.saturating_duration_since(Instant::now())) {
+            return Err(err);
         }
+        std::thread::sleep(wait);
     }
 }
 
 fn parse_adler32_digest(header: &str) -> Option<String> {
     header.split(',').find_map(|piece| {
-        let trimmed = piece.trim();
-        let (k, v) = trimmed.split_once('=')?;
-        if !k.trim().eq_ignore_ascii_case("adler32") {
+        let (algorithm, hex) = piece.split_once('=')?;
+        let hex = hex.trim();
+        // `from_str_radix` alone would accept a sign.
+        if !algorithm.trim().eq_ignore_ascii_case("adler32") || hex.starts_with('+') {
             return None;
         }
-        let hex = v.trim();
-        if hex.is_empty() || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return None;
-        }
-        let val = u32::from_str_radix(hex, 16).ok()?;
-        Some(format!("{val:08x}"))
+        let sum = u32::from_str_radix(hex, 16).ok()?;
+        Some(format!("{sum:08x}"))
     })
 }
 
@@ -3016,29 +2289,31 @@ fn run_concurrent<T: Sync, R: Send>(
     max_workers: usize,
     work: impl Fn(&T) -> R + Sync,
 ) -> Vec<R> {
-    let workers = max_workers.max(1).min(items.len());
+    let workers = max_workers.min(items.len());
     if workers <= 1 {
         return items.iter().map(work).collect();
     }
     let next = AtomicUsize::new(0);
-    let results: Mutex<Vec<(usize, R)>> = Mutex::new(Vec::with_capacity(items.len()));
+    let results = Mutex::new(Vec::with_capacity(items.len()));
     std::thread::scope(|scope| {
         for _ in 0..workers {
-            scope.spawn(|| loop {
-                let idx = next.fetch_add(1, Ordering::Relaxed);
-                let Some(item) = items.get(idx) else {
-                    return;
-                };
-                let value = work(item);
-                results.lock().expect("results mutex").push((idx, value));
+            scope.spawn(|| {
+                while let Some((idx, item)) = {
+                    let idx = next.fetch_add(1, Ordering::Relaxed);
+                    items.get(idx).map(|item| (idx, item))
+                } {
+                    let value = work(item);
+                    lock(&results).push((idx, value));
+                }
             });
         }
     });
-    let mut out = results.into_inner().expect("results mutex");
+    let mut out = results.into_inner().expect("every worker finished");
     out.sort_by_key(|(idx, _)| *idx);
-    out.into_iter().map(|(_, val)| val).collect()
+    out.into_iter().map(|(_, value)| value).collect()
 }
 
+/// Whether a failure is one that another replica may not have.
 fn is_failover_eligible_failure(kind: &RemoteFailure) -> bool {
     matches!(
         kind,
@@ -3057,124 +2332,93 @@ struct StepError {
     failover_eligible: bool,
 }
 
-impl StepError {
-    fn new(
-        err: Error,
-        retryable: bool,
-        retry_after: Option<Duration>,
-        kind: &RemoteFailure,
-    ) -> Self {
-        let failover_eligible =
-            !matches!(err, Error::SourceChanged(_)) && is_failover_eligible_failure(kind);
-        Self {
-            err,
-            retryable,
-            retry_after,
-            failover_eligible,
-        }
-    }
+type Step<T> = std::result::Result<T, StepError>;
 
-    fn is_retryable(&self) -> bool {
-        self.retryable
-    }
-
-    fn retry_after(&self) -> Option<Duration> {
-        self.retry_after
-    }
-}
-
-/// If `err` is `HTTP 416` carrying `Content-Range: bytes */<t>` where `t != expected_len`,
-/// return `Some(t)` so callers immediately surface [`Error::SourceChanged`].
-fn status_416_changed_len(err: &ureq::Error, expected_len: u64) -> Option<u64> {
-    if let ureq::Error::Status(416, resp) = err {
-        if let Some(ContentRange::Unsatisfied { total: Some(t) }) =
-            resp.header("Content-Range").and_then(parse_content_range)
-        {
-            if t != expected_len {
-                return Some(t);
-            }
-        }
-    }
-    None
-}
-
-enum MultiOutcome {
-    Done(Vec<Vec<u8>>),
+/// Why a multi-range request cannot be answered as asked.
+enum Refusal {
     TooMany,
     TooWide,
     Unsupported,
 }
 
-/// Split `ranges` into contiguous batches respecting both `max_count` and `max_bytes`
-/// (always placing at least one range per batch so a single range > `max_bytes` still runs).
-fn chunk_ranges(ranges: &[(u64, usize)], max_count: usize, max_bytes: u64) -> Vec<&[(u64, usize)]> {
-    if ranges.is_empty() {
-        return Vec::new();
-    }
-    let max_count = max_count.max(1);
-    let max_bytes = max_bytes.max(1);
+type Fetched<T> = Step<std::result::Result<T, Refusal>>;
+
+/// Split `items` into contiguous batches of at most `max_count` items and `max_bytes` bytes (always
+/// placing at least one item per batch so a single range > `max_bytes` still runs).
+fn chunk_by_bytes<T>(
+    items: &[T],
+    max_count: usize,
+    max_bytes: u64,
+    len_of: impl Fn(&T) -> usize,
+) -> Vec<&[T]> {
     let mut batches = Vec::new();
-    let mut start = 0usize;
-    let mut bytes = 0u64;
-    for (i, &(_, len)) in ranges.iter().enumerate() {
-        let len = len as u64;
+    let (mut start, mut bytes) = (0usize, 0u64);
+    for (i, item) in items.iter().enumerate() {
+        let len = len_of(item) as u64;
         if i > start && (i - start >= max_count || bytes.saturating_add(len) > max_bytes) {
-            batches.push(&ranges[start..i]);
-            start = i;
-            bytes = 0;
+            batches.push(&items[start..i]);
+            (start, bytes) = (i, 0);
         }
         bytes = bytes.saturating_add(len);
     }
-    batches.push(&ranges[start..]);
+    if start < items.len() {
+        batches.push(&items[start..]);
+    }
     batches
 }
 
-/// Split range indices into contiguous chunks respecting both `max_count` and `max_bytes`.
-fn chunk_indices<'a>(
-    indices: &'a [usize],
+/// Bytes of the file from an offset on.
+type Span = (u64, Vec<u8>);
+
+/// Cut `ranges` out of `spans`, given `find` for the index of the span that covers a range. A span
+/// that is exactly one range is moved, not copied. Returns `None` if `find` does for any range.
+fn carve(
+    mut spans: Vec<Span>,
     ranges: &[(u64, usize)],
-    max_count: usize,
-    max_bytes: u64,
-) -> Vec<&'a [usize]> {
-    if indices.is_empty() {
-        return Vec::new();
-    }
-    let max_count = max_count.max(1);
-    let max_bytes = max_bytes.max(1);
-    let mut chunks = Vec::new();
-    let mut start = 0usize;
-    let mut bytes = 0u64;
-    for (i, &idx) in indices.iter().enumerate() {
-        let len = ranges[idx].1 as u64;
-        if i > start && (i - start >= max_count || bytes.saturating_add(len) > max_bytes) {
-            chunks.push(&indices[start..i]);
-            start = i;
-            bytes = 0;
+    find: impl Fn(&[Span], u64, usize) -> Option<usize>,
+) -> Option<Vec<Vec<u8>>> {
+    let mut uses = vec![0usize; spans.len()];
+    let mut cuts = Vec::with_capacity(ranges.len());
+    for &(at, len) in ranges {
+        if len == 0 {
+            cuts.push(None);
+            continue;
         }
-        bytes = bytes.saturating_add(len);
+        let idx = find(&spans, at, len)?;
+        let from = (at - spans[idx].0) as usize;
+        uses[idx] += 1;
+        cuts.push(Some((idx, from, from + len)));
     }
-    chunks.push(&indices[start..]);
-    chunks
+    let mut out = Vec::with_capacity(ranges.len());
+    for cut in cuts {
+        out.push(match cut {
+            None => Vec::new(),
+            Some((idx, 0, end)) if uses[idx] == 1 && end == spans[idx].1.len() => {
+                std::mem::take(&mut spans[idx].1)
+            }
+            Some((idx, from, end)) => spans[idx].1[from..end].to_vec(),
+        });
+    }
+    Some(out)
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct CachedTarget {
-    hop: Hop,
-    trust: HopTrust,
-}
-
-#[derive(Clone)]
-struct ActiveReplica {
-    generation: u64,
-    index: usize,
-    shown: String,
-    door_hop: Hop,
-    door_trust: HopTrust,
-    cached_target: CachedTarget,
-    scope: TrustScope,
-    etag: Option<String>,
-    last_modified: Option<String>,
-    adler32: Option<String>,
+/// Complete `slots`, one per range, with `read` for those of `ranges` that have no bytes yet.
+fn fill_missing(
+    ranges: &[(u64, usize)],
+    mut slots: Vec<Option<Vec<u8>>>,
+    read: impl FnOnce(&[(u64, usize)]) -> Result<Vec<Vec<u8>>>,
+) -> Result<Vec<Vec<u8>>> {
+    let missing: Vec<usize> = (0..slots.len()).filter(|&i| slots[i].is_none()).collect();
+    if !missing.is_empty() {
+        let asked: Vec<_> = missing.iter().map(|&i| ranges[i]).collect();
+        for (i, bytes) in missing.into_iter().zip(read(&asked)?) {
+            slots[i] = Some(bytes);
+        }
+    }
+    let filled = slots
+        .into_iter()
+        .map(|slot| slot.expect("every range was read"));
+    Ok(filled.collect())
 }
 
 /// Bounded in-memory LRU cache of aligned fixed-size blocks (`Arc<[u8]>`).
@@ -3185,14 +2429,14 @@ struct BlockCache {
     epoch: u64,
     tick: u64,
     entries: HashMap<u64, (Arc<[u8]>, u64)>,
+    /// `(block, tick)` of every access, oldest first; only the latest of a block still counts.
     order: VecDeque<(u64, u64)>,
 }
 
 impl BlockCache {
     fn new(max_bytes: usize, read_ahead_bytes: usize) -> Self {
-        let block_size = read_ahead_bytes.max(1).min(max_bytes.max(1));
         Self {
-            block_size,
+            block_size: read_ahead_bytes.max(1).min(max_bytes.max(1)),
             max_bytes,
             total_bytes: 0,
             epoch: 0,
@@ -3202,62 +2446,44 @@ impl BlockCache {
         }
     }
 
-    fn get(&mut self, block_idx: u64) -> Option<Arc<[u8]>> {
-        let entry = self.entries.get_mut(&block_idx)?;
-        self.tick = self.tick.wrapping_add(1);
+    fn get(&mut self, block: u64) -> Option<Arc<[u8]>> {
+        let entry = self.entries.get_mut(&block)?;
+        self.tick += 1;
         entry.1 = self.tick;
         let data = Arc::clone(&entry.0);
-        self.order.push_back((block_idx, self.tick));
+        self.order.push_back((block, self.tick));
         self.maybe_compact_order();
         Some(data)
     }
 
-    fn get_all_present(&mut self, first_block: u64, last_block: u64) -> Option<Vec<Arc<[u8]>>> {
-        for b in first_block..=last_block {
-            if !self.entries.contains_key(&b) {
-                return None;
-            }
+    fn get_all_present(&mut self, first: u64, last: u64) -> Option<Vec<Arc<[u8]>>> {
+        if !(first..=last).all(|block| self.entries.contains_key(&block)) {
+            return None;
         }
-        let count = usize::try_from(last_block.checked_sub(first_block)?.checked_add(1)?).ok()?;
-        let mut out = Vec::with_capacity(count);
-        for b in first_block..=last_block {
-            out.push(self.get(b)?);
-        }
-        Some(out)
+        (first..=last).map(|block| self.get(block)).collect()
     }
 
-    fn insert_if_epoch(&mut self, epoch: u64, block_idx: u64, data: Arc<[u8]>) {
+    fn insert_if_epoch(&mut self, epoch: u64, block: u64, data: Arc<[u8]>) {
         if epoch != self.epoch || data.is_empty() || data.len() > self.max_bytes {
             return;
         }
-        if let Some((old, _)) = self.entries.remove(&block_idx) {
-            self.total_bytes = self.total_bytes.saturating_sub(old.len());
+        if let Some((old, _)) = self.entries.remove(&block) {
+            self.total_bytes -= old.len();
         }
-        while self.total_bytes.saturating_add(data.len()) > self.max_bytes {
-            let mut evicted = false;
-            while let Some((old_key, old_tick)) = self.order.pop_front() {
-                if self.entries.get(&old_key).is_some_and(|e| e.1 == old_tick) {
-                    if let Some((old_data, _)) = self.entries.remove(&old_key) {
-                        self.total_bytes = self.total_bytes.saturating_sub(old_data.len());
-                        evicted = true;
-                        break;
-                    }
-                }
-            }
-            if !evicted {
-                if let Some((&min_key, _)) = self.entries.iter().min_by_key(|(_, (_, t))| *t) {
-                    if let Some((old_data, _)) = self.entries.remove(&min_key) {
-                        self.total_bytes = self.total_bytes.saturating_sub(old_data.len());
-                    }
-                } else {
-                    break;
+        while self.total_bytes + data.len() > self.max_bytes {
+            let Some((oldest, tick)) = self.order.pop_front() else {
+                break;
+            };
+            if self.entries.get(&oldest).is_some_and(|e| e.1 == tick) {
+                if let Some((evicted, _)) = self.entries.remove(&oldest) {
+                    self.total_bytes -= evicted.len();
                 }
             }
         }
-        self.tick = self.tick.wrapping_add(1);
-        self.total_bytes = self.total_bytes.saturating_add(data.len());
-        self.entries.insert(block_idx, (data, self.tick));
-        self.order.push_back((block_idx, self.tick));
+        self.total_bytes += data.len();
+        self.tick += 1;
+        self.entries.insert(block, (data, self.tick));
+        self.order.push_back((block, self.tick));
         self.maybe_compact_order();
     }
 
@@ -3269,12 +2495,68 @@ impl BlockCache {
     }
 
     fn maybe_compact_order(&mut self) {
-        let cap = self.entries.len().saturating_mul(4).max(64);
-        if self.order.len() > cap {
+        if self.order.len() > self.entries.len().saturating_mul(4).max(64) {
+            let entries = &self.entries;
             self.order
-                .retain(|&(k, t)| self.entries.get(&k).is_some_and(|e| e.1 == t));
+                .retain(|(block, tick)| entries.get(block).is_some_and(|e| e.1 == *tick));
         }
     }
+}
+
+/// The [`BlockCache`] of a [`RemoteFile`], with what is needed of it without locking.
+struct FileCache {
+    blocks: Mutex<BlockCache>,
+    block_size: u64,
+    max_bytes: usize,
+    hits: AtomicU64,
+    misses: AtomicU64,
+}
+
+impl FileCache {
+    fn new(options: &RemoteOptions) -> Self {
+        let blocks = BlockCache::new(options.block_cache_bytes, options.read_ahead_bytes);
+        Self {
+            block_size: blocks.block_size as u64,
+            max_bytes: blocks.max_bytes,
+            blocks: Mutex::new(blocks),
+            hits: AtomicU64::new(0),
+            misses: AtomicU64::new(0),
+        }
+    }
+
+    /// The first and last block holding the `len > 0` bytes at `offset`.
+    fn blocks_of(&self, offset: u64, len: usize) -> (u64, u64) {
+        let last = offset + len as u64 - 1;
+        (offset / self.block_size, last / self.block_size)
+    }
+
+    /// Fill `out` from consecutive `blocks`, of which the first holds `offset`.
+    fn copy_out<'a>(
+        &self,
+        blocks: impl IntoIterator<Item = &'a Arc<[u8]>>,
+        offset: u64,
+        mut out: &mut [u8],
+    ) {
+        let mut skip = (offset % self.block_size) as usize;
+        for block in blocks {
+            let len = out.len().min(block.len() - skip);
+            let (filled, rest) = out.split_at_mut(len);
+            filled.copy_from_slice(&block[skip..skip + len]);
+            (skip, out) = (0, rest);
+        }
+        debug_assert!(out.is_empty());
+    }
+}
+
+/// The replica that is being read.
+#[derive(Clone)]
+struct ActiveReplica {
+    generation: u64,
+    index: usize,
+    door: Door,
+    /// Where the door last redirected to.
+    cached_target: Target,
+    validators: Validators,
 }
 
 struct RemoteFileInner {
@@ -3284,19 +2566,12 @@ struct RemoteFileInner {
     active: Mutex<ActiveReplica>,
     resolved_sanitized: String,
     len: u64,
-    adler32: Option<String>,
-    initial_etag: Option<String>,
-    initial_last_modified: Option<String>,
+    opened: Validators,
     spans: AtomicUsize,
     wire_bytes: AtomicU64,
     requests: AtomicU64,
     multipart_fallbacks: AtomicU64,
-    cache_epoch: AtomicU64,
-    block_cache: Option<Mutex<BlockCache>>,
-    cache_block_size: usize,
-    cache_max_bytes: usize,
-    cache_hits: AtomicU64,
-    cache_misses: AtomicU64,
+    cache: Option<FileCache>,
     last_failure: Mutex<Option<RemoteFailure>>,
 }
 
@@ -3305,6 +2580,116 @@ struct RemoteFileInner {
 /// replica failover, and an optional bounded LRU block cache).
 pub struct RemoteFile {
     inner: Box<RemoteFileInner>,
+}
+
+/// The hop that answered a range request, for reporting what is wrong with its answer.
+struct Responder<'a> {
+    file: &'a RemoteFile,
+    active: &'a ActiveReplica,
+    hop: &'a Hop,
+}
+
+impl Responder<'_> {
+    fn failed(&self, kind: RemoteFailure, retryable: bool, what: impl Display) -> StepError {
+        let err = Error::Remote(format!("{}: {what}", self.active.door.shown));
+        self.file.record_failure(self.hop, kind, retryable, err)
+    }
+
+    /// The bytes received are not those of the file that was opened.
+    fn changed(&self, what: impl Display) -> StepError {
+        let err = Error::SourceChanged(format!("{}: {what}", self.active.door.shown));
+        self.file
+            .record_failure(self.hop, RemoteFailure::Transport, false, err)
+    }
+
+    fn interrupted(&self, what: &str, cause: &std::io::Error) -> StepError {
+        self.failed(
+            classify_io_error(cause),
+            true,
+            format_args!("{what} ({cause})"),
+        )
+    }
+
+    /// Check a file length that `source` gives, if it gives one.
+    fn check_len(&self, source: &str, reported: Option<u64>) -> Step<()> {
+        let len = self.file.inner.len;
+        match reported {
+            Some(got) if got != len => Err(self.changed(format_args!(
+                "remote file length changed ({source} {got}, expected {len})"
+            ))),
+            _ => Ok(()),
+        }
+    }
+
+    /// Check the validators of `resp` against those the replica was opened with.
+    fn check_validators(&self, resp: &ureq::Response) -> Step<()> {
+        let opened = &self.active.validators;
+        let (name, expected) = match (&opened.etag, &opened.last_modified) {
+            (Some(etag), _) => ("ETag", etag),
+            (None, Some(modified)) => ("Last-Modified", modified),
+            (None, None) => return Ok(()),
+        };
+        match validator_header(resp, name) {
+            Some(got) if got != *expected => {
+                Err(self.changed(format_args!("remote file {name} changed during reading")))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// Check that an `HTTP 206` holds exactly the `len` bytes at `offset`, asked for as `range`.
+    fn check_single_range(
+        &self,
+        resp: &ureq::Response,
+        offset: u64,
+        len: u64,
+        range: &str,
+    ) -> Step<()> {
+        let transport = RemoteFailure::Transport;
+        let Some(raw) = resp.header("Content-Range") else {
+            let what = format_args!("missing Content-Range header on HTTP 206 for {range}");
+            return Err(self.failed(transport, false, what));
+        };
+        match parse_content_range(raw) {
+            Some(ContentRange::Span {
+                total: Some(total), ..
+            }) if total < offset + len => Err(self.changed(format_args!(
+                "remote file shrank (Content-Range reports total {total}, requested {range})"
+            ))),
+            Some(ContentRange::Span {
+                offset: got,
+                length,
+                total,
+            }) => {
+                if (got, length) != (offset, len) {
+                    let end = got.saturating_add(length);
+                    let what = format_args!(
+                        "Content-Range mismatch for {range}: server returned bytes {got}..{end}"
+                    );
+                    return Err(self.failed(transport, true, what));
+                }
+                self.check_len("Content-Range reports total", total)
+            }
+            Some(ContentRange::Unsatisfied { total: Some(total) })
+                if total != self.file.inner.len =>
+            {
+                Err(self.changed(format_args!(
+                    "remote file length changed (Content-Range reports total {total}, requested {range})"
+                )))
+            }
+            Some(ContentRange::Unsatisfied { .. }) => {
+                let what = format_args!(
+                    "server returned unsatisfied Content-Range '{raw}' on HTTP 206 for {range}"
+                );
+                Err(self.failed(transport, true, what))
+            }
+            None => {
+                let what =
+                    format_args!("invalid Content-Range header '{raw}' on HTTP 206 for {range}");
+                Err(self.failed(transport, true, what))
+            }
+        }
+    }
 }
 
 impl RemoteFile {
@@ -3329,82 +2714,57 @@ impl RemoteFile {
         RemoteClient::new(options)?.open_replicas(urls)
     }
 
-    fn from_parts(
-        client: RemoteClient,
-        replica_urls: Vec<String>,
-        replica_index: usize,
-        resolved: ResolvedUrl,
-        door_hop: Hop,
+    fn new(
+        client: &RemoteClient,
+        replica_urls: &[&str],
+        index: usize,
+        door: Door,
         probe: ProbeInfo,
-        scope: TrustScope,
     ) -> Self {
-        let initial_spans = client.inner.options.max_ranges_per_request.max(1);
-        let resolved_sanitized = sanitize_url(&resolved.url);
-        let door_trust = scope.initial_trust();
-        let cache_max_bytes = client.inner.options.block_cache_bytes;
-        let (block_cache, cache_block_size) = if cache_max_bytes > 0 {
-            let cache = BlockCache::new(cache_max_bytes, client.inner.options.read_ahead_bytes);
-            let bs = cache.block_size;
-            (Some(Mutex::new(cache)), bs)
-        } else {
-            (None, 0)
-        };
-        let active = ActiveReplica {
-            generation: 0,
-            index: replica_index,
-            shown: resolved.original,
-            door_hop,
-            door_trust,
-            cached_target: CachedTarget {
-                hop: probe.hop,
-                trust: probe.trust,
-            },
-            scope,
-            etag: probe.etag.clone(),
-            last_modified: probe.last_modified.clone(),
-            adler32: probe.adler32.clone(),
-        };
+        let options = &client.inner.options;
         Self {
             inner: Box::new(RemoteFileInner {
-                client,
-                replica_urls,
+                client: client.clone(),
+                replica_urls: replica_urls.iter().map(|&url| url.to_owned()).collect(),
                 failover_lock: Mutex::new(()),
-                active: Mutex::new(active),
-                resolved_sanitized,
+                resolved_sanitized: door.url.clone(),
                 len: probe.len,
-                adler32: probe.adler32,
-                initial_etag: probe.etag,
-                initial_last_modified: probe.last_modified,
-                spans: AtomicUsize::new(initial_spans),
+                opened: probe.validators.clone(),
+                spans: AtomicUsize::new(options.max_ranges_per_request.max(1)),
                 wire_bytes: AtomicU64::new(0),
                 requests: AtomicU64::new(0),
                 multipart_fallbacks: AtomicU64::new(0),
-                cache_epoch: AtomicU64::new(0),
-                block_cache,
-                cache_block_size,
-                cache_max_bytes,
-                cache_hits: AtomicU64::new(0),
-                cache_misses: AtomicU64::new(0),
+                cache: (options.block_cache_bytes > 0).then(|| FileCache::new(options)),
                 last_failure: Mutex::new(None),
+                active: Mutex::new(ActiveReplica {
+                    generation: 0,
+                    index,
+                    door,
+                    cached_target: probe.target,
+                    validators: probe.validators,
+                }),
             }),
         }
     }
 
-    fn snapshot_active(&self) -> ActiveReplica {
-        self.inner.active.lock().expect("active mutex").clone()
+    fn active(&self) -> MutexGuard<'_, ActiveReplica> {
+        lock(&self.inner.active)
     }
 
-    fn active_generation(&self) -> u64 {
-        self.inner.active.lock().expect("active mutex").generation
+    fn options(&self) -> &RemoteOptions {
+        &self.inner.client.inner.options
+    }
+
+    fn cache_epoch(&self) -> u64 {
+        let cache = self.inner.cache.as_ref();
+        cache.map_or(0, |cache| lock(&cache.blocks).epoch)
     }
 
     fn invalidate_cache(&self) {
-        let new_epoch = self.inner.cache_epoch.fetch_add(1, Ordering::AcqRel) + 1;
-        if let Some(ref cache_mutex) = self.inner.block_cache {
-            cache_mutex
-                .lock()
-                .expect("block_cache mutex")
-                .invalidate(new_epoch);
+        if let Some(cache) = &self.inner.cache {
+            let mut blocks = lock(&cache.blocks);
+            let next = blocks.epoch + 1;
+            blocks.invalidate(next);
         }
     }
 
@@ -3415,23 +2775,17 @@ impl RemoteFile {
 
     /// Zero-based index of the currently active replica URL (always `0` for single-URL files).
     pub fn active_replica_index(&self) -> usize {
-        self.inner.active.lock().expect("active mutex").index
+        self.active().index
     }
 
     /// Returns `true` if this file is configured to present a loaded VOMS proxy certificate.
     pub fn uses_proxy(&self) -> bool {
-        self.inner
-            .active
-            .lock()
-            .expect("active mutex")
-            .scope
-            .allow_proxy
-            && self.inner.client.has_proxy()
+        self.active().door.scope.allow_proxy && self.inner.client.has_proxy()
     }
 
     /// Optional Adler-32 checksum reported by the storage door in `Digest: adler32=...` on `HEAD`.
     pub fn adler32(&self) -> Option<&str> {
-        self.inner.adler32.as_deref()
+        self.inner.opened.adler32.as_deref()
     }
 
     /// Optional Adler-32 checksum reported by the storage door at open (alias for [`Self::adler32`]).
@@ -3441,12 +2795,12 @@ impl RemoteFile {
 
     /// Optional `ETag` validator captured when the remote file was opened.
     pub fn etag(&self) -> Option<&str> {
-        self.inner.initial_etag.as_deref()
+        self.inner.opened.etag.as_deref()
     }
 
     /// Optional `Last-Modified` validator captured when the remote file was opened.
     pub fn last_modified(&self) -> Option<&str> {
-        self.inner.initial_last_modified.as_deref()
+        self.inner.opened.last_modified.as_deref()
     }
 
     /// Total HTTP response body bytes pulled off the wire so far.
@@ -3466,49 +2820,34 @@ impl RemoteFile {
 
     /// Total block-cache hits served from memory when [`RemoteOptions::block_cache_bytes`] is enabled.
     pub fn block_cache_hits(&self) -> u64 {
-        self.inner.cache_hits.load(Ordering::Relaxed)
+        let cache = self.inner.cache.as_ref();
+        cache.map_or(0, |cache| cache.hits.load(Ordering::Relaxed))
     }
 
     /// Total block-cache misses fetched from storage when [`RemoteOptions::block_cache_bytes`] is enabled.
     pub fn block_cache_misses(&self) -> u64 {
-        self.inner.cache_misses.load(Ordering::Relaxed)
+        let cache = self.inner.cache.as_ref();
+        cache.map_or(0, |cache| cache.misses.load(Ordering::Relaxed))
     }
 
     /// Structured classification of the most recent remote read failure on this file, cleared
     /// automatically on a successful read.
     pub fn last_failure(&self) -> Option<RemoteFailure> {
-        self.inner
-            .last_failure
-            .lock()
-            .expect("last_failure mutex")
-            .clone()
-    }
-
-    fn set_last_failure(&self, kind: RemoteFailure) {
-        *self.inner.last_failure.lock().expect("last_failure mutex") = Some(kind);
-    }
-
-    fn clear_last_failure(&self) {
-        *self.inner.last_failure.lock().expect("last_failure mutex") = None;
+        lock(&self.inner.last_failure).clone()
     }
 
     fn check_deadline(&self, deadline: Option<Instant>) -> Result<()> {
-        if deadline.is_some_and(|dl| Instant::now() >= dl) {
-            let (url, shown) = {
-                let guard = self.inner.active.lock().expect("active mutex");
-                (guard.cached_target.hop.sanitized(), guard.shown.clone())
-            };
-            let err = Error::Remote(format!("{shown}: operation timed out"));
-            self.inner.client.emit(RemoteEvent::Failure {
-                url,
-                kind: RemoteFailure::Timeout,
-                retryable: false,
-                message: err.to_string(),
-            });
-            self.set_last_failure(RemoteFailure::Timeout);
-            return Err(err);
+        if deadline.is_none_or(|dl| Instant::now() < dl) {
+            return Ok(());
         }
-        Ok(())
+        let (hop, shown) = {
+            let active = self.active();
+            (active.cached_target.hop.clone(), active.door.shown.clone())
+        };
+        let err = Error::Remote(format!("{shown}: operation timed out"));
+        Err(self
+            .record_failure(&hop, RemoteFailure::Timeout, false, err)
+            .err)
     }
 
     /// Attempt to fail over to the next replica URL after a transport or server error on
@@ -3517,247 +2856,175 @@ impl RemoteFile {
     /// `Err(Error::SourceChanged)` if a reachable replica serves a different file length or
     /// Adler-32 checksum.
     fn try_failover(&self, failed_generation: u64, deadline: Option<Instant>) -> Result<bool> {
-        if self.inner.replica_urls.len() <= 1 {
-            return Ok(false);
-        }
-        let _failover_guard = self
-            .inner
-            .failover_lock
-            .lock()
-            .expect("failover_lock mutex");
-        let (start_idx, expected_adler32) = {
-            let active = self.inner.active.lock().expect("active mutex");
+        let _one_at_a_time = lock(&self.inner.failover_lock);
+        let (failed_index, expected_adler32) = {
+            let active = self.active();
             if active.generation != failed_generation {
                 return Ok(true);
             }
-            (active.index + 1, active.adler32.clone())
+            (active.index, active.validators.adler32.clone())
         };
-        if start_idx >= self.inner.replica_urls.len() {
-            return Ok(false);
-        }
-
-        for next_idx in start_idx..self.inner.replica_urls.len() {
+        let replicas = self.inner.replica_urls.iter().enumerate();
+        for (index, url) in replicas.skip(failed_index + 1) {
             self.check_deadline(deadline)?;
-            let url = &self.inner.replica_urls[next_idx];
-            match self.inner.client.open_single_replica(url, deadline) {
-                Ok((resolved, door_hop, scope, probe)) => {
-                    if probe.len != self.inner.len {
-                        self.invalidate_cache();
-                        return Err(Error::SourceChanged(format!(
-                            "{}: failover replica {} length mismatch (got {} bytes, expected {} bytes)",
-                            resolved.original, next_idx, probe.len, self.inner.len
-                        )));
-                    }
-                    if let (Some(expected), Some(got)) =
-                        (expected_adler32.as_deref(), probe.adler32.as_deref())
-                    {
-                        if got != expected {
-                            self.invalidate_cache();
-                            return Err(Error::SourceChanged(format!(
-                                "{}: failover replica {} Adler-32 checksum mismatch (got {got}, expected {expected})",
-                                resolved.original, next_idx
-                            )));
-                        }
-                    }
-                    let door_trust = scope.initial_trust();
-                    let merged_adler32 = expected_adler32.or(probe.adler32);
-                    {
-                        let mut active = self.inner.active.lock().expect("active mutex");
-                        active.generation = active.generation.wrapping_add(1);
-                        active.index = next_idx;
-                        active.shown = resolved.original;
-                        active.door_hop = door_hop;
-                        active.door_trust = door_trust;
-                        active.cached_target = CachedTarget {
-                            hop: probe.hop,
-                            trust: probe.trust,
-                        };
-                        active.scope = scope;
-                        active.etag = probe.etag;
-                        active.last_modified = probe.last_modified;
-                        active.adler32 = merged_adler32;
-                    }
-                    self.inner.spans.store(
-                        self.inner
-                            .client
-                            .inner
-                            .options
-                            .max_ranges_per_request
-                            .max(1),
-                        Ordering::Relaxed,
-                    );
-                    self.invalidate_cache();
-                    return Ok(true);
-                }
-                Err(_) => {
-                    // Replica unreachable or missing; try the next replica in the list.
-                    continue;
-                }
+            // An unreachable or missing replica leaves the next one in the list to try.
+            let Ok((door, mut probe)) = self.inner.client.open_door(url, deadline) else {
+                continue;
+            };
+            let expected_len = self.inner.len;
+            let mismatch = match (&expected_adler32, &probe.validators.adler32) {
+                _ if probe.len != expected_len => Some(format!(
+                    "length mismatch (got {} bytes, expected {expected_len} bytes)",
+                    probe.len
+                )),
+                (Some(expected), Some(got)) if got != expected => Some(format!(
+                    "Adler-32 checksum mismatch (got {got}, expected {expected})"
+                )),
+                _ => None,
+            };
+            if let Some(what) = mismatch {
+                self.invalidate_cache();
+                let shown = door.shown;
+                return Err(Error::SourceChanged(format!(
+                    "{shown}: failover replica {index} {what}"
+                )));
             }
+            probe.validators.adler32 = expected_adler32.or(probe.validators.adler32);
+            *self.active() = ActiveReplica {
+                generation: failed_generation.wrapping_add(1),
+                index,
+                door,
+                cached_target: probe.target,
+                validators: probe.validators,
+            };
+            let spans = self.options().max_ranges_per_request.max(1);
+            self.inner.spans.store(spans, Ordering::Relaxed);
+            self.invalidate_cache();
+            return Ok(true);
         }
         Ok(false)
     }
 
-    fn check_response_validators(
+    /// Run `attempt` until it succeeds, retrying transient failures and then failing over to the next
+    /// replica.
+    fn with_failover<T>(
         &self,
-        active: &ActiveReplica,
-        hop: &Hop,
-        resp: &ureq::Response,
-    ) -> std::result::Result<(), StepError> {
-        if let Some(ref expected_etag) = active.etag {
-            if let Some(got_etag) = resp.header("ETag").and_then(parse_validator_header) {
-                if got_etag != *expected_etag {
-                    return Err(self.record_failure(
-                        hop,
-                        RemoteFailure::Transport,
-                        false,
-                        Error::SourceChanged(format!(
-                            "{}: remote file ETag changed during reading",
-                            active.shown
-                        )),
-                    ));
-                }
+        deadline: Option<Instant>,
+        mut attempt: impl FnMut() -> Step<T>,
+    ) -> Result<T> {
+        loop {
+            self.check_deadline(deadline)?;
+            let generation = self.active().generation;
+            let step = retry_remote(
+                &self.options().retry_delays,
+                deadline,
+                |step: &StepError| step.retry_after,
+                |step| step.retryable,
+                &mut attempt,
+            );
+            let failed = match step {
+                Ok(done) => return Ok(done),
+                Err(failed) => failed,
+            };
+            if matches!(failed.err, Error::SourceChanged(_)) {
+                self.invalidate_cache();
+                return Err(failed.err);
             }
-        } else if let Some(ref expected_lm) = active.last_modified {
-            if let Some(got_lm) = resp
-                .header("Last-Modified")
-                .and_then(parse_validator_header)
-            {
-                if got_lm != *expected_lm {
-                    return Err(self.record_failure(
-                        hop,
-                        RemoteFailure::Transport,
-                        false,
-                        Error::SourceChanged(format!(
-                            "{}: remote file Last-Modified changed during reading",
-                            active.shown
-                        )),
-                    ));
-                }
+            if !failed.failover_eligible || !self.try_failover(generation, deadline)? {
+                return Err(failed.err);
             }
         }
-        Ok(())
     }
 
     /// Issue a `Range` GET against the cached disk-server target (preserving its monotonic
     /// [`HopTrust`]), falling back to the door URL if the cached redirect token expired or failed
     /// (without doubling `200`, `412`, changed-length `416`, or multi-range `400`/`416` answers).
-    #[allow(clippy::result_large_err)]
     fn get_range_once(
         &self,
         active: &ActiveReplica,
-        range_header: &str,
+        range: &str,
         range_count: usize,
         requested_bytes: u64,
-    ) -> std::result::Result<(Hop, HopTrust, ureq::Response), HopFailure> {
-        let strong_etag = active.etag.as_deref().filter(|t| is_strong_etag(t));
-        let unmodified_since = if active.etag.is_none() {
-            active.last_modified.as_deref()
-        } else {
-            None
+    ) -> HopResult {
+        let mut headers = vec![("Range", range)];
+        match (&active.validators.etag, &active.validators.last_modified) {
+            (Some(etag), _) if is_strong_etag(etag) => headers.push(("If-Match", etag)),
+            (None, Some(modified)) => headers.push(("If-Unmodified-Since", modified)),
+            _ => {}
+        }
+        let ask = Ask {
+            method: "GET",
+            method_after_303: "GET",
+            headers: &headers,
+            range_count,
+            requested_bytes,
+            ..Ask::default()
         };
-        let ask = |target: &CachedTarget| {
+        let client = &self.inner.client;
+        let send = |target: &Target| {
             self.inner.requests.fetch_add(1, Ordering::Relaxed);
-            follow_redirects(
-                &target.hop,
-                target.trust,
-                &active.scope,
-                |hop, hop_trust, switched_to_get| {
-                    let (agent, used_proxy) = self.inner.client.agent_for_hop(hop_trust);
-                    let mut req = self.inner.client.apply_headers(
-                        agent.request_url("GET", &hop.0),
-                        hop_trust,
-                        switched_to_get,
-                    );
-                    req = req.set("Range", range_header);
-                    if let Some(tag) = strong_etag {
-                        req = req.set("If-Match", tag);
-                    } else if let Some(lm) = unmodified_since {
-                        req = req.set("If-Unmodified-Since", lm);
-                    }
-                    let call_res = self.inner.client.call_hop(
-                        hop,
-                        "GET",
-                        range_count,
-                        requested_bytes,
-                        || req.call(),
-                    );
-                    (used_proxy, call_res)
-                },
-            )
+            client.send(target, &active.door.scope, &ask)
         };
 
-        let start = active.cached_target.clone();
-        let res = ask(&start);
-        let is_412 = matches!(
-            &res,
-            Err(HopFailure {
-                err: ureq::Error::Status(412, _),
-                ..
-            })
-        );
-        let is_416_changed = matches!(
-            &res,
-            Err(HopFailure { err, .. }) if status_416_changed_len(err, self.inner.len).is_some()
-        );
-        let is_multi_range_400_or_416 = range_count > 1
-            && matches!(
-                &res,
-                Err(HopFailure {
-                    err: ureq::Error::Status(400 | 416, _),
-                    ..
-                })
+        let (cached, door) = (&active.cached_target, &active.door.start);
+        let answer = send(cached);
+        let is_final = match &answer {
+            Ok((_, resp)) => matches!(resp.status(), 200 | 206),
+            Err(fail) => match fail.err {
+                ureq::Error::Status(412, _) => true,
+                ureq::Error::Status(400 | 416, _) if range_count > 1 => true,
+                _ => self.changed_len_from_416(&fail.err).is_some(),
+            },
+        };
+        if is_final || cached.hop == door.hop {
+            return answer;
+        }
+        if let Err(fail) = &answer {
+            client.emit_hop_failure(&active.door.shown, fail, true);
+        }
+        let answer = send(door);
+        if !matches!(&answer, Ok((_, resp)) if resp.status() == 206) {
+            let mut current = self.active();
+            if current.generation == active.generation && current.cached_target == *cached {
+                current.cached_target = door.clone();
+            }
+        }
+        answer
+    }
+
+    /// Remember where `active` redirected to, unless there was a failover since.
+    fn cache_target(&self, active: &ActiveReplica, target: &Target) {
+        let mut current = self.active();
+        if current.generation == active.generation {
+            current.cached_target = target.clone();
+        }
+    }
+
+    /// The file length `HTTP 416` reports, if it is not the one the file was opened with.
+    fn changed_len_from_416(&self, err: &ureq::Error) -> Option<u64> {
+        length_from_416(err).filter(|&len| len != self.inner.len)
+    }
+
+    fn map_hop_failure(&self, active: &ActiveReplica, fail: &HopFailure) -> StepError {
+        if let Some(got) = self.changed_len_from_416(&fail.err) {
+            let err = Error::SourceChanged(format!(
+                "{}: remote file length changed (HTTP 416 reports total {got}, expected {})",
+                active.door.shown, self.inner.len
+            ));
+            return self.record_failure(
+                &fail.hop,
+                RemoteFailure::UnexpectedStatus(416),
+                false,
+                err,
             );
-        let should_fallback_to_door = start.hop != active.door_hop
-            && !matches!(&res, Ok((_, _, r)) if matches!(r.status(), 206 | 200))
-            && !is_412
-            && !is_416_changed
-            && !is_multi_range_400_or_416;
-        if should_fallback_to_door {
-            if let Err(ref fail) = res {
-                let kind = classify_ureq_error(&fail.err, fail.used_proxy);
-                let mapped =
-                    self.inner
-                        .client
-                        .format_ureq_error(&active.shown, &fail.err, fail.used_proxy);
-                self.inner.client.emit(RemoteEvent::Failure {
-                    url: fail.hop.sanitized(),
-                    kind,
-                    retryable: true,
-                    message: mapped.to_string(),
-                });
-            }
-            let door_target = CachedTarget {
-                hop: active.door_hop.clone(),
-                trust: active.door_trust,
-            };
-            let fallback = ask(&door_target);
-            if !matches!(&fallback, Ok((_, _, r)) if r.status() == 206) {
-                let mut guard = self.inner.active.lock().expect("active mutex");
-                if guard.generation == active.generation && guard.cached_target == start {
-                    guard.cached_target = door_target;
-                }
-            }
-            return fallback;
         }
-        res
-    }
-
-    fn cache_target(&self, expected_generation: u64, hop: Hop, trust: HopTrust) {
-        let mut guard = self.inner.active.lock().expect("active mutex");
-        if guard.generation == expected_generation {
-            guard.cached_target = CachedTarget { hop, trust };
+        let retryable = is_retryable_ureq(&fail.err, fail.used_proxy);
+        let shown = &active.door.shown;
+        let (kind, err) = self.inner.client.emit_hop_failure(shown, fail, retryable);
+        StepError {
+            retry_after: retry_after_from_ureq(&fail.err),
+            ..self.fail_step(kind, retryable, err)
         }
-    }
-
-    fn map_hop_failure(&self, shown: &str, fail: HopFailure) -> StepError {
-        let retry_after = retry_after_from_ureq(&fail.err);
-        let (kind, retryable, mapped) =
-            self.inner
-                .client
-                .emit_ureq_failure(&fail.hop, shown, &fail.err, fail.used_proxy);
-        self.set_last_failure(kind.clone());
-        StepError::new(mapped, retryable, retry_after, &kind)
     }
 
     fn record_failure(
@@ -3767,221 +3034,89 @@ impl RemoteFile {
         retryable: bool,
         err: Error,
     ) -> StepError {
-        self.inner.client.emit(RemoteEvent::Failure {
-            url: hop.sanitized(),
-            kind: kind.clone(),
-            retryable,
-            message: err.to_string(),
-        });
-        self.set_last_failure(kind.clone());
-        StepError::new(err, retryable, None, &kind)
+        let message = err.to_string();
+        self.inner
+            .client
+            .emit_failure(hop, kind.clone(), retryable, message);
+        self.fail_step(kind, retryable, err)
     }
 
-    fn read_at_once(&self, offset: u64, buf: &mut [u8]) -> std::result::Result<u64, StepError> {
-        let epoch = self.inner.cache_epoch.load(Ordering::Acquire);
-        let active = self.snapshot_active();
-        let last = offset + buf.len() as u64 - 1;
-        let range = format!("bytes={offset}-{last}");
-        let (to, to_trust, resp) = match self.get_range_once(&active, &range, 1, buf.len() as u64) {
-            Ok(ok) => ok,
-            Err(fail) => {
-                if let Some(t) = status_416_changed_len(&fail.err, self.inner.len) {
-                    return Err(self.record_failure(
-                        &fail.hop,
-                        RemoteFailure::UnexpectedStatus(416),
-                        false,
-                        Error::SourceChanged(format!(
-                            "{}: remote file length changed (HTTP 416 reports total {t}, expected {})",
-                            active.shown, self.inner.len
-                        )),
-                    ));
-                }
-                return Err(self.map_hop_failure(&active.shown, fail));
-            }
+    /// Fail a step with `err`, which was reported to the observer.
+    fn fail_step(&self, kind: RemoteFailure, retryable: bool, err: Error) -> StepError {
+        let failover_eligible =
+            !matches!(err, Error::SourceChanged(_)) && is_failover_eligible_failure(&kind);
+        *lock(&self.inner.last_failure) = Some(kind);
+        StepError {
+            err,
+            retryable,
+            retry_after: None,
+            failover_eligible,
+        }
+    }
+
+    fn count_wire_bytes(&self, body: &NotedReader<impl Read>) {
+        self.inner
+            .wire_bytes
+            .fetch_add(body.bytes_read, Ordering::Relaxed);
+    }
+
+    /// Fill `buf` from `offset` with one request. Returns the cache epoch the bytes belong to.
+    fn read_at_once(&self, offset: u64, buf: &mut [u8]) -> Step<u64> {
+        let epoch = self.cache_epoch();
+        let active = self.active().clone();
+        let len = buf.len() as u64;
+        let range = format!("bytes={offset}-{}", offset + len - 1);
+        let (target, resp) = self
+            .get_range_once(&active, &range, 1, len)
+            .map_err(|fail| self.map_hop_failure(&active, &fail))?;
+        let responder = Responder {
+            file: self,
+            active: &active,
+            hop: &target.hop,
         };
         let status = resp.status();
-        let full_file_ok = status == 200 && offset == 0 && buf.len() as u64 == self.inner.len;
-        if status == 206 || full_file_ok {
-            self.check_response_validators(&active, &to, &resp)?;
-            let mut expect_exact_eof_check = false;
-            if status == 206 {
-                let Some(cr_raw) = resp.header("Content-Range") else {
-                    return Err(self.record_failure(
-                        &to,
-                        RemoteFailure::Transport,
-                        false,
-                        Error::Remote(format!(
-                            "{}: missing Content-Range header on HTTP 206 for {range}",
-                            active.shown
-                        )),
-                    ));
-                };
-                let req_end = offset.saturating_add(buf.len() as u64);
-                match parse_content_range(cr_raw) {
-                    Some(ContentRange::Span {
-                        offset: got_off,
-                        length: got_len,
-                        total,
-                    }) => {
-                        if let Some(t) = total {
-                            if t < req_end {
-                                return Err(self.record_failure(
-                                    &to,
-                                    RemoteFailure::Transport,
-                                    false,
-                                    Error::SourceChanged(format!(
-                                        "{}: remote file shrank (Content-Range reports total {t}, requested {range})",
-                                        active.shown
-                                    )),
-                                ));
-                            }
-                        }
-                        if got_off != offset || got_len != buf.len() as u64 {
-                            return Err(self.record_failure(
-                                &to,
-                                RemoteFailure::Transport,
-                                true,
-                                Error::Remote(format!(
-                                    "{}: Content-Range mismatch for {range}: server returned bytes {got_off}..{}",
-                                    active.shown,
-                                    got_off.saturating_add(got_len)
-                                )),
-                            ));
-                        }
-                        if let Some(t) = total {
-                            if t != self.inner.len {
-                                return Err(self.record_failure(
-                                    &to,
-                                    RemoteFailure::Transport,
-                                    false,
-                                    Error::SourceChanged(format!(
-                                        "{}: remote file length changed (Content-Range reports total {t}, expected {})",
-                                        active.shown, self.inner.len
-                                    )),
-                                ));
-                            }
-                        }
-                    }
-                    Some(ContentRange::Unsatisfied { total }) => {
-                        if let Some(t) = total {
-                            if t != self.inner.len {
-                                return Err(self.record_failure(
-                                    &to,
-                                    RemoteFailure::Transport,
-                                    false,
-                                    Error::SourceChanged(format!(
-                                        "{}: remote file length changed (Content-Range reports total {t}, requested {range})",
-                                        active.shown
-                                    )),
-                                ));
-                            }
-                        }
-                        return Err(self.record_failure(
-                            &to,
-                            RemoteFailure::Transport,
-                            true,
-                            Error::Remote(format!(
-                                "{}: server returned unsatisfied Content-Range '{cr_raw}' on HTTP 206 for {range}",
-                                active.shown
-                            )),
-                        ));
-                    }
-                    None => {
-                        return Err(self.record_failure(
-                            &to,
-                            RemoteFailure::Transport,
-                            true,
-                            Error::Remote(format!(
-                                "{}: invalid Content-Range header '{cr_raw}' on HTTP 206 for {range}",
-                                active.shown
-                            )),
-                        ));
-                    }
-                }
-                self.cache_target(active.generation, to.clone(), to_trust);
-            } else {
-                // Full-file HTTP 200: enforce exact length match with opened file size.
-                if let Some(cl_raw) = resp.header("Content-Length") {
-                    match cl_raw.trim().parse::<u64>() {
-                        Ok(cl) if cl != self.inner.len => {
-                            return Err(self.record_failure(
-                                &to,
-                                RemoteFailure::Transport,
-                                false,
-                                Error::SourceChanged(format!(
-                                    "{}: remote file length changed (HTTP 200 Content-Length reports {cl}, expected {})",
-                                    active.shown, self.inner.len
-                                )),
-                            ));
-                        }
-                        Ok(_) => {}
-                        Err(_) => {
-                            return Err(self.record_failure(
-                                &to,
-                                RemoteFailure::Transport,
-                                false,
-                                Error::Remote(format!(
-                                    "{}: invalid Content-Length header on HTTP 200 for {range}",
-                                    active.shown
-                                )),
-                            ));
-                        }
-                    }
-                } else {
-                    expect_exact_eof_check = true;
-                }
-            }
-            let mut body = NotedReader::new(resp.into_reader());
-            let read_res = body.read_exact(buf);
-            if read_res.is_ok() {
-                if expect_exact_eof_check {
-                    let mut extra = [0u8; 1];
-                    if matches!(body.read(&mut extra), Ok(1)) {
-                        self.inner
-                            .wire_bytes
-                            .fetch_add(body.bytes_read, Ordering::Relaxed);
-                        return Err(self.record_failure(
-                            &to,
-                            RemoteFailure::Transport,
-                            false,
-                            Error::SourceChanged(format!(
-                                "{}: remote file grew beyond {} bytes on HTTP 200 response",
-                                active.shown, self.inner.len
-                            )),
-                        ));
-                    }
-                } else {
-                    drain_keepalive(&mut body);
-                }
-            }
-            self.inner
-                .wire_bytes
-                .fetch_add(body.bytes_read, Ordering::Relaxed);
-            read_res.map_err(|e| {
-                let cause = body.failed.as_ref().unwrap_or(&e);
-                let kind = classify_io_error(cause);
-                self.record_failure(
-                    &to,
-                    kind,
-                    true,
-                    Error::Remote(format!(
-                        "{}: failed reading range {range} ({})",
-                        active.shown, cause
-                    )),
-                )
-            })?;
-            Ok(epoch)
-        } else {
-            Err(self.record_failure(
-                &to,
+        if status != 206 && !(status == 200 && (offset, len) == (0, self.inner.len)) {
+            return Err(responder.failed(
                 RemoteFailure::UnexpectedStatus(status),
                 false,
-                Error::Remote(format!(
-                    "{}: requested {range}, got HTTP {status} (server ignored Range header)",
-                    active.shown
-                )),
-            ))
+                format_args!("requested {range}, got HTTP {status} (server ignored Range header)"),
+            ));
         }
+        responder.check_validators(&resp)?;
+        // Without its length, a full-file HTTP 200 must be seen to end where the opened file does.
+        let mut check_end = false;
+        if status == 206 {
+            responder.check_single_range(&resp, offset, len, &range)?;
+            self.cache_target(&active, &target);
+        } else if let Some(raw) = resp.header("Content-Length") {
+            let Ok(got) = raw.trim().parse() else {
+                let what = format_args!("invalid Content-Length header on HTTP 200 for {range}");
+                return Err(responder.failed(RemoteFailure::Transport, false, what));
+            };
+            responder.check_len("HTTP 200 Content-Length reports", Some(got))?;
+        } else {
+            check_end = true;
+        }
+
+        let mut body = NotedReader::new(resp.into_reader());
+        let read = body.read_exact(buf);
+        let mut grew = false;
+        if read.is_ok() && check_end {
+            grew = matches!(body.read(&mut [0u8]), Ok(1));
+        } else if read.is_ok() {
+            drain_keepalive(&mut body);
+        }
+        self.count_wire_bytes(&body);
+        if grew {
+            return Err(responder.changed(format_args!(
+                "remote file grew beyond {len} bytes on HTTP 200 response"
+            )));
+        }
+        read.map_err(|err| {
+            let cause = body.failed.as_ref().unwrap_or(&err);
+            responder.interrupted(&format!("failed reading range {range}"), cause)
+        })?;
+        Ok(epoch)
     }
 
     fn read_at_uncached(
@@ -3990,514 +3125,261 @@ impl RemoteFile {
         buf: &mut [u8],
         deadline: Option<Instant>,
     ) -> Result<u64> {
-        loop {
-            self.check_deadline(deadline)?;
-            let active_gen = self.active_generation();
-            let res = retry_remote(
-                &self.inner.client.inner.options.retry_delays,
-                deadline,
-                StepError::retry_after,
-                StepError::is_retryable,
-                || self.read_at_once(offset, buf),
-            );
-            match res {
-                Ok(epoch) => return Ok(epoch),
-                Err(step) => {
-                    if matches!(step.err, Error::SourceChanged(_)) {
-                        self.invalidate_cache();
-                        return Err(step.err);
-                    }
-                    if step.failover_eligible && self.try_failover(active_gen, deadline)? {
-                        continue;
-                    }
-                    return Err(step.err);
-                }
-            }
-        }
+        self.with_failover(deadline, || self.read_at_once(offset, buf))
     }
 
-    fn read_at_cached(&self, offset: u64, buf: &mut [u8], deadline: Option<Instant>) -> Result<()> {
-        let Some(ref cache_mutex) = self.inner.block_cache else {
-            return self.read_at_uncached(offset, buf, deadline).map(|_| ());
+    fn read_at_cached(
+        &self,
+        cache: &FileCache,
+        offset: u64,
+        buf: &mut [u8],
+        deadline: Option<Instant>,
+    ) -> Result<()> {
+        let (first, last) = cache.blocks_of(offset, buf.len());
+        let mut blocks: Vec<Option<Arc<[u8]>>> = {
+            let mut held = lock(&cache.blocks);
+            (first..=last).map(|block| held.get(block)).collect()
         };
-        let block_size = self.inner.cache_block_size;
-        let block_size_u64 = block_size as u64;
-        let first_block = offset / block_size_u64;
-        let last_block = (offset + buf.len() as u64 - 1) / block_size_u64;
-        let block_count = (last_block - first_block + 1) as usize;
-
-        let mut blocks: Vec<Option<Arc<[u8]>>> = Vec::with_capacity(block_count);
-        let mut hits = 0u64;
-        {
-            let mut cache = cache_mutex.lock().expect("block_cache mutex");
-            for blk_idx in first_block..=last_block {
-                let hit = cache.get(blk_idx);
-                if hit.is_some() {
-                    hits += 1;
-                }
-                blocks.push(hit);
-            }
-        }
-        if hits > 0 {
-            self.inner.cache_hits.fetch_add(hits, Ordering::Relaxed);
-        }
+        let missing: Vec<u64> = (first..=last)
+            .zip(&blocks)
+            .filter_map(|(block, held)| held.is_none().then_some(block))
+            .collect();
+        let hits = blocks.len() - missing.len();
+        cache.hits.fetch_add(hits as u64, Ordering::Relaxed);
 
         // Fetch contiguous runs of missing aligned blocks in a single HTTP request per run.
-        let mut i = 0usize;
-        while i < blocks.len() {
-            if blocks[i].is_some() {
-                i += 1;
-                continue;
-            }
-            let run_start = i;
-            while i < blocks.len() && blocks[i].is_none() {
-                i += 1;
-            }
-            let run_end = i - 1;
-            let first_missing = first_block + run_start as u64;
-            let last_missing = first_block + run_end as u64;
-            let run_off = first_missing * block_size_u64;
-            let run_end_byte = last_missing
-                .saturating_add(1)
-                .saturating_mul(block_size_u64)
-                .min(self.inner.len);
-            let run_len = (run_end_byte - run_off) as usize;
-            let mut run_buf = vec![0u8; run_len];
-            let fetched_epoch = self.read_at_uncached(run_off, &mut run_buf, deadline)?;
-            let missing_count = (run_end - run_start + 1) as u64;
-            self.inner
-                .cache_misses
-                .fetch_add(missing_count, Ordering::Relaxed);
-
-            let fetched_blocks: Vec<(u64, Arc<[u8]>)> = if run_start == run_end {
-                vec![(first_missing, Arc::<[u8]>::from(run_buf))]
-            } else {
-                let mut v = Vec::with_capacity(run_end - run_start + 1);
-                let mut pos = 0usize;
-                for offset_idx in 0..=(run_end - run_start) {
-                    let take = block_size.min(run_buf.len() - pos);
-                    let arc = Arc::<[u8]>::from(&run_buf[pos..pos + take]);
-                    v.push((first_missing + offset_idx as u64, arc));
-                    pos += take;
-                }
-                v
-            };
-
-            let current_epoch = self.inner.cache_epoch.load(Ordering::Acquire);
-            if fetched_epoch == current_epoch {
-                let mut cache = cache_mutex.lock().expect("block_cache mutex");
-                for (blk_idx, ref arc) in &fetched_blocks {
-                    cache.insert_if_epoch(fetched_epoch, *blk_idx, Arc::clone(arc));
-                }
-            }
-            for (offset_idx, (_, arc)) in fetched_blocks.into_iter().enumerate() {
-                blocks[run_start + offset_idx] = Some(arc);
+        for run in missing.chunk_by(|a, b| a + 1 == *b) {
+            let start = run[0] * cache.block_size;
+            let len = run.len() as u64 * cache.block_size;
+            let mut bytes = vec![0u8; len.min(self.inner.len - start) as usize];
+            let epoch = self.read_at_uncached(start, &mut bytes, deadline)?;
+            cache.misses.fetch_add(run.len() as u64, Ordering::Relaxed);
+            let fetched: Vec<Arc<[u8]>> = bytes
+                .chunks(cache.block_size as usize)
+                .map(Arc::from)
+                .collect();
+            let mut held = lock(&cache.blocks);
+            for (&block, data) in run.iter().zip(fetched) {
+                held.insert_if_epoch(epoch, block, Arc::clone(&data));
+                blocks[(block - first) as usize] = Some(data);
             }
         }
-
-        let mut written = 0usize;
-        for (idx, blk_opt) in blocks.into_iter().enumerate() {
-            let blk = blk_opt.expect("every requested block fetched or cached");
-            let blk_start = (first_block + idx as u64) * block_size_u64;
-            let cur_off = offset + written as u64;
-            let in_blk_start = (cur_off - blk_start) as usize;
-            let remain = buf.len() - written;
-            let take = remain.min(blk.len() - in_blk_start);
-            buf[written..written + take].copy_from_slice(&blk[in_blk_start..in_blk_start + take]);
-            written += take;
-        }
-        debug_assert_eq!(written, buf.len());
+        cache.copy_out(blocks.iter().flatten(), offset, buf);
         Ok(())
     }
 
+    /// The bytes of a range all of which is cached.
     fn try_read_range_from_cache(&self, offset: u64, len: usize) -> Option<Vec<u8>> {
+        let cache = self.inner.cache.as_ref()?;
         if len == 0 {
             return Some(Vec::new());
         }
-        let cache_mutex = self.inner.block_cache.as_ref()?;
-        if len > self.inner.cache_max_bytes {
+        if len > cache.max_bytes {
             return None;
         }
-        let block_size_u64 = self.inner.cache_block_size as u64;
-        let first_block = offset / block_size_u64;
-        let last_block = (offset + len as u64 - 1) / block_size_u64;
-        let blocks = {
-            let mut cache = cache_mutex.lock().expect("block_cache mutex");
-            cache.get_all_present(first_block, last_block)?
-        };
-        self.inner
-            .cache_hits
-            .fetch_add(blocks.len() as u64, Ordering::Relaxed);
+        let (first, last) = cache.blocks_of(offset, len);
+        let blocks = lock(&cache.blocks).get_all_present(first, last)?;
+        cache.hits.fetch_add(blocks.len() as u64, Ordering::Relaxed);
         let mut out = vec![0u8; len];
-        let mut written = 0usize;
-        for (idx, blk) in blocks.into_iter().enumerate() {
-            let blk_start = (first_block + idx as u64) * block_size_u64;
-            let cur_off = offset + written as u64;
-            let in_blk_start = (cur_off - blk_start) as usize;
-            let remain = len - written;
-            let take = remain.min(blk.len() - in_blk_start);
-            out[written..written + take].copy_from_slice(&blk[in_blk_start..in_blk_start + take]);
-            written += take;
-        }
+        cache.copy_out(&blocks, offset, &mut out);
         Some(out)
+    }
+
+    fn check_bounds(&self, offset: u64, len: usize) -> Result<()> {
+        let size = self.inner.len;
+        match offset.checked_add(len as u64) {
+            Some(end) if end <= size => Ok(()),
+            _ => Err(Error::format(
+                offset,
+                format_args!(
+                    "read of {len} bytes at byte {offset} runs past end of {} ({size} bytes)",
+                    self.describe()
+                ),
+            )),
+        }
     }
 
     fn read_at_inner(&self, offset: u64, buf: &mut [u8], deadline: Option<Instant>) -> Result<()> {
         if buf.is_empty() {
             return Ok(());
         }
-        let end = offset
-            .checked_add(buf.len() as u64)
-            .filter(|&e| e <= self.inner.len);
-        if end.is_none() {
-            let shown = self.describe();
-            return Err(Error::format(
-                offset,
-                format!(
-                    "read of {} bytes at byte {offset} runs past end of {shown} ({} bytes)",
-                    buf.len(),
-                    self.inner.len
-                ),
-            ));
-        }
+        self.check_bounds(offset, buf.len())?;
         self.check_deadline(deadline)?;
-        if self.inner.block_cache.is_some() && buf.len() <= self.inner.cache_max_bytes {
-            return self.read_at_cached(offset, buf, deadline);
+        match &self.inner.cache {
+            Some(cache) if buf.len() <= cache.max_bytes => {
+                self.read_at_cached(cache, offset, buf, deadline)
+            }
+            _ => self.read_at_uncached(offset, buf, deadline).map(drop),
         }
-        self.read_at_uncached(offset, buf, deadline).map(|_| ())
     }
 
-    fn fetch_many_once(
-        &self,
-        ranges: &[(u64, usize)],
-    ) -> std::result::Result<MultiOutcome, StepError> {
-        let non_empty: Vec<(u64, usize)> =
-            ranges.iter().copied().filter(|(_, len)| *len > 0).collect();
-        if non_empty.is_empty() {
-            return Ok(MultiOutcome::Done(vec![Vec::new(); ranges.len()]));
-        }
-        if non_empty.len() < ranges.len() {
-            let fetched = match self.fetch_many_once(&non_empty)? {
-                MultiOutcome::Done(v) => v,
-                other => return Ok(other),
-            };
-            let mut iter = fetched.into_iter();
-            return Ok(MultiOutcome::Done(
-                ranges
-                    .iter()
-                    .map(|&(_, len)| {
-                        if len == 0 {
-                            Vec::new()
-                        } else {
-                            iter.next().expect("every non-empty range fetched")
-                        }
-                    })
-                    .collect(),
-            ));
-        }
-        if let &[(offset, len)] = ranges {
-            let mut buf = vec![0u8; len];
-            self.read_at_once(offset, &mut buf)?;
-            return Ok(MultiOutcome::Done(vec![buf]));
-        }
-
-        let active = self.snapshot_active();
-        let asked_total: u64 = ranges.iter().map(|&(_, len)| len as u64).sum();
-        if asked_total > self.inner.client.inner.options.max_batch_bytes {
-            return Ok(MultiOutcome::TooWide);
-        }
-        let header = format!(
-            "bytes={}",
-            ranges
-                .iter()
-                .map(|&(at, len)| format!("{at}-{}", at + len as u64 - 1))
-                .collect::<Vec<_>>()
-                .join(",")
-        );
-        let (to, to_trust, resp) = match self.get_range_once(
-            &active,
-            &header,
-            ranges.len(),
-            asked_total,
-        ) {
-            Ok(ok) => ok,
-            Err(fail) => {
-                if let Some(t) = status_416_changed_len(&fail.err, self.inner.len) {
-                    return Err(self.record_failure(
-                            &fail.hop,
-                            RemoteFailure::UnexpectedStatus(416),
-                            false,
-                            Error::SourceChanged(format!(
-                                "{}: remote file length changed (HTTP 416 reports total {t}, expected {})",
-                                active.shown, self.inner.len
-                            )),
-                        ));
-                }
-                if matches!(fail.err, ureq::Error::Status(400 | 416, _)) {
-                    return Ok(MultiOutcome::TooMany);
-                }
-                return Err(self.map_hop_failure(&active.shown, fail));
+    /// Read `ranges` with one request.
+    fn fetch_many_once(&self, ranges: &[(u64, usize)]) -> Fetched<Vec<Vec<u8>>> {
+        let asked: Vec<_> = ranges.iter().copied().filter(|r| r.1 > 0).collect();
+        let spans = match asked[..] {
+            [] => Vec::new(),
+            [(offset, len)] => {
+                let mut bytes = vec![0u8; len];
+                self.read_at_once(offset, &mut bytes)?;
+                vec![(offset, bytes)]
             }
+            _ => match self.fetch_spans_once(&asked)? {
+                Ok(spans) => spans,
+                Err(refusal) => return Ok(Err(refusal)),
+            },
         };
+        let find = |spans: &[Span], at: u64, len: usize| {
+            spans.iter().position(|(start, bytes)| {
+                at.checked_sub(*start)
+                    .and_then(|from| from.checked_add(len as u64))
+                    .is_some_and(|end| end <= bytes.len() as u64)
+            })
+        };
+        Ok(carve(spans, ranges, find).ok_or(Refusal::Unsupported))
+    }
 
-        let status = resp.status();
-        if status == 206 || status == 200 {
-            self.check_response_validators(&active, &to, &resp)?;
+    /// Ask for two or more `ranges` at once and return the spans of the file that were sent.
+    fn fetch_spans_once(&self, ranges: &[(u64, usize)]) -> Fetched<Vec<Span>> {
+        let active = self.active().clone();
+        let asked_bytes: u64 = ranges.iter().map(|&(_, len)| len as u64).sum();
+        if asked_bytes > self.options().max_batch_bytes {
+            return Ok(Err(Refusal::TooWide));
         }
-
-        let boundary = resp
-            .header("Content-Type")
-            .and_then(parse_boundary)
-            .filter(|_| status == 206);
-
-        let parts: Vec<Part> = match boundary {
-            Some(boundary) => {
-                let mut body = NotedReader::new(resp.into_reader());
-                let parsed = parse_parts(&mut body, &boundary, asked_total);
-                self.inner
-                    .wire_bytes
-                    .fetch_add(body.bytes_read, Ordering::Relaxed);
-                match (parsed, body.failed) {
-                    (Ok(parts), _) => {
-                        for part in &parts {
-                            if let Some(t) = part.total {
-                                if t != self.inner.len {
-                                    return Err(self.record_failure(
-                                        &to,
-                                        RemoteFailure::Transport,
-                                        false,
-                                        Error::SourceChanged(format!(
-                                            "{}: remote file length changed (multipart Content-Range reports total {t}, expected {})",
-                                            active.shown, self.inner.len
-                                        )),
-                                    ));
-                                }
-                            }
-                        }
-                        self.cache_target(active.generation, to.clone(), to_trust);
-                        parts
-                    }
-                    (Err(_), Some(io_err)) => {
-                        let kind = classify_io_error(&io_err);
-                        return Err(self.record_failure(
-                            &to,
-                            kind,
-                            true,
-                            Error::Remote(format!(
-                                "{}: connection interrupted during multipart range read ({io_err})",
-                                active.shown
-                            )),
-                        ));
-                    }
-                    (Err(msg), None) if msg.contains("truncated") => {
-                        return Err(self.record_failure(
-                            &to,
-                            RemoteFailure::Transport,
-                            true,
-                            Error::Remote(format!("{}: {msg}", active.shown)),
-                        ));
-                    }
-                    (Err(_), None) => return Ok(MultiOutcome::Unsupported),
-                }
+        let specs: Vec<String> = ranges
+            .iter()
+            .map(|&(at, len)| format!("{at}-{}", at + len as u64 - 1))
+            .collect();
+        let header = format!("bytes={}", specs.join(","));
+        let (target, resp) = match self.get_range_once(&active, &header, ranges.len(), asked_bytes)
+        {
+            Ok(answer) => answer,
+            Err(fail)
+                if matches!(fail.err, ureq::Error::Status(400 | 416, _))
+                    && self.changed_len_from_416(&fail.err).is_none() =>
+            {
+                return Ok(Err(Refusal::TooMany));
             }
-            None if status == 206 => {
-                let Some(cr_raw) = resp.header("Content-Range") else {
-                    return Err(self.record_failure(
-                        &to,
-                        RemoteFailure::Transport,
-                        false,
-                        Error::Remote(format!(
-                            "{}: missing Content-Range header on HTTP 206 multi-range response",
-                            active.shown
-                        )),
-                    ));
-                };
-                let (offset, length, total) = match parse_content_range(cr_raw) {
-                    Some(ContentRange::Span {
-                        offset,
-                        length,
-                        total,
-                    }) => (offset, length, total),
-                    Some(ContentRange::Unsatisfied { total }) => {
-                        if let Some(t) = total {
-                            if t != self.inner.len {
-                                return Err(self.record_failure(
-                                    &to,
-                                    RemoteFailure::Transport,
-                                    false,
-                                    Error::SourceChanged(format!(
-                                        "{}: remote file length changed (Content-Range reports total {t}, expected {})",
-                                        active.shown, self.inner.len
-                                    )),
-                                ));
-                            }
-                        }
-                        return Ok(MultiOutcome::Unsupported);
-                    }
-                    None => {
-                        return Err(self.record_failure(
-                            &to,
-                            RemoteFailure::Transport,
-                            true,
-                            Error::Remote(format!(
-                                "{}: invalid Content-Range header '{cr_raw}' on HTTP 206 multi-range response",
-                                active.shown
-                            )),
-                        ));
-                    }
-                };
-                if length
-                    > asked_total
-                        .saturating_mul(2)
-                        .saturating_add(multipart::MAX_OVERHEAD_BYTES)
-                {
-                    return Ok(MultiOutcome::TooWide);
-                }
-                let Ok(len_usize) = usize::try_from(length) else {
-                    return Ok(MultiOutcome::TooWide);
-                };
-                if let Some(t) = total {
-                    if t != self.inner.len {
-                        return Err(self.record_failure(
-                            &to,
-                            RemoteFailure::Transport,
-                            false,
-                            Error::SourceChanged(format!(
-                                "{}: remote file length changed (Content-Range reports total {t}, expected {})",
-                                active.shown, self.inner.len
-                            )),
-                        ));
-                    }
-                }
-                let mut bytes = Vec::with_capacity(len_usize.min(1 << 20));
-                let mut body = NotedReader::new(resp.into_reader());
-                let read_res = body.by_ref().take(length).read_to_end(&mut bytes);
-                if read_res.is_ok() && bytes.len() == len_usize {
-                    drain_keepalive(&mut body);
-                }
-                self.inner
-                    .wire_bytes
-                    .fetch_add(body.bytes_read, Ordering::Relaxed);
-                read_res.map_err(|e| {
-                    let cause = body.failed.as_ref().unwrap_or(&e);
-                    let kind = classify_io_error(cause);
-                    self.record_failure(
-                        &to,
-                        kind,
-                        true,
-                        Error::Remote(format!(
-                            "{}: connection interrupted during coalesced range read ({cause})",
-                            active.shown
-                        )),
-                    )
-                })?;
-                if bytes.len() != len_usize {
-                    return Err(self.record_failure(
-                        &to,
-                        RemoteFailure::Transport,
-                        true,
-                        Error::Remote(format!(
-                            "{}: coalesced range body truncated (expected {len_usize} bytes, got {})",
-                            active.shown,
-                            bytes.len()
-                        )),
-                    ));
-                }
-                self.cache_target(active.generation, to.clone(), to_trust);
-                vec![Part {
-                    offset,
-                    total,
-                    bytes,
-                }]
+            Err(fail) => return Err(self.map_hop_failure(&active, &fail)),
+        };
+        let responder = Responder {
+            file: self,
+            active: &active,
+            hop: &target.hop,
+        };
+        match resp.status() {
+            206 => responder.check_validators(&resp)?,
+            200 => {
+                responder.check_validators(&resp)?;
+                responder.check_len("HTTP 200 Content-Length reports", content_length(&resp))?;
+                // Apache/nginx `MaxRanges` frequently answers `200 OK` when a Range header
+                // exceeds its span limit; step down (`64 -> 16`) before disabling multipart.
+                return Ok(Err(if ranges.len() > 16 {
+                    Refusal::TooMany
+                } else {
+                    Refusal::Unsupported
+                }));
+            }
+            _ => return Ok(Err(Refusal::Unsupported)),
+        }
+        let spans = match resp.header("Content-Type").and_then(parse_boundary) {
+            Some(boundary) => {
+                self.read_parts(&responder, resp.into_reader(), &boundary, asked_bytes)?
+            }
+            None => self.read_coalesced(&responder, resp, asked_bytes)?,
+        };
+        if spans.is_ok() {
+            self.cache_target(&active, &target);
+        }
+        Ok(spans)
+    }
+
+    /// Read the spans of a `multipart/byteranges` body.
+    fn read_parts(
+        &self,
+        responder: &Responder,
+        body: impl Read,
+        boundary: &str,
+        asked_bytes: u64,
+    ) -> Fetched<Vec<Span>> {
+        let mut body = NotedReader::new(body);
+        let parsed = parse_parts(&mut body, boundary, asked_bytes);
+        self.count_wire_bytes(&body);
+        let parts = match (parsed, &body.failed) {
+            (Ok(parts), _) => parts,
+            (Err(_), Some(cause)) => {
+                let what = "connection interrupted during multipart range read";
+                return Err(responder.interrupted(what, cause));
+            }
+            (Err(what), None) if what.contains("truncated") => {
+                return Err(responder.failed(RemoteFailure::Transport, true, what));
+            }
+            (Err(_), None) => return Ok(Err(Refusal::Unsupported)),
+        };
+        for part in &parts {
+            responder.check_len("multipart Content-Range reports total", part.total)?;
+        }
+        let spans = parts.into_iter().map(|part| (part.offset, part.bytes));
+        Ok(Ok(spans.collect()))
+    }
+
+    /// Read an `HTTP 206` that answers several ranges with the one span around them.
+    fn read_coalesced(
+        &self,
+        responder: &Responder,
+        resp: ureq::Response,
+        asked_bytes: u64,
+    ) -> Fetched<Vec<Span>> {
+        let source = "Content-Range reports total";
+        let transport = RemoteFailure::Transport;
+        let Some(raw) = resp.header("Content-Range") else {
+            let what = "missing Content-Range header on HTTP 206 multi-range response";
+            return Err(responder.failed(transport, false, what));
+        };
+        let (offset, length, total) = match parse_content_range(raw) {
+            Some(ContentRange::Span {
+                offset,
+                length,
+                total,
+            }) => (offset, length, total),
+            Some(ContentRange::Unsatisfied { total }) => {
+                responder.check_len(source, total)?;
+                return Ok(Err(Refusal::Unsupported));
             }
             None => {
-                if status == 200 {
-                    if let Some(cl) = resp
-                        .header("Content-Length")
-                        .and_then(|s| s.trim().parse::<u64>().ok())
-                    {
-                        if cl != self.inner.len {
-                            return Err(self.record_failure(
-                                &to,
-                                RemoteFailure::Transport,
-                                false,
-                                Error::SourceChanged(format!(
-                                    "{}: remote file length changed (HTTP 200 Content-Length reports {cl}, expected {})",
-                                    active.shown, self.inner.len
-                                )),
-                            ));
-                        }
-                    }
-                    // Apache/nginx `MaxRanges` frequently answers `200 OK` when a Range header
-                    // exceeds its span limit; step down (`64 -> 16`) before disabling multipart.
-                    if ranges.len() > 16 {
-                        return Ok(MultiOutcome::TooMany);
-                    }
-                }
-                return Ok(MultiOutcome::Unsupported);
+                let what = format_args!(
+                    "invalid Content-Range header '{raw}' on HTTP 206 multi-range response"
+                );
+                return Err(responder.failed(transport, true, what));
             }
         };
+        let most = asked_bytes
+            .saturating_mul(2)
+            .saturating_add(multipart::MAX_OVERHEAD_BYTES);
+        let Some(len) = usize::try_from(length).ok().filter(|_| length <= most) else {
+            return Ok(Err(Refusal::TooWide));
+        };
+        responder.check_len(source, total)?;
 
-        // Pass 1: locate the covering part for every requested range and count references per part.
-        let mut matches: Vec<(usize, usize, usize)> = Vec::with_capacity(ranges.len());
-        let mut part_uses = vec![0usize; parts.len()];
-        for &(at, len) in ranges {
-            let found = parts.iter().enumerate().find_map(|(pi, p)| {
-                let start = usize::try_from(at.checked_sub(p.offset)?).ok()?;
-                let end = start.checked_add(len)?;
-                (end <= p.bytes.len()).then_some((pi, start, end))
-            });
-            let Some((pi, start, end)) = found else {
-                return Ok(MultiOutcome::Unsupported);
-            };
-            part_uses[pi] += 1;
-            matches.push((pi, start, end));
+        let mut bytes = Vec::with_capacity(len.min(1 << 20));
+        let mut body = NotedReader::new(resp.into_reader());
+        let read = body.by_ref().take(length).read_to_end(&mut bytes);
+        if read.is_ok() && bytes.len() == len {
+            drain_keepalive(&mut body);
         }
-
-        // Pass 2: move `part.bytes` directly without cloning when a range uniquely matches a part.
-        let mut slots: Vec<Option<Vec<u8>>> = parts.into_iter().map(|p| Some(p.bytes)).collect();
-        let mut out = Vec::with_capacity(ranges.len());
-        for (pi, start, end) in matches {
-            let len_of_part = slots[pi].as_ref().expect("part still present").len();
-            if part_uses[pi] == 1 && start == 0 && end == len_of_part {
-                out.push(slots[pi].take().expect("uniquely matched part"));
-            } else {
-                let bytes = slots[pi].as_ref().expect("shared part still present");
-                out.push(bytes[start..end].to_vec());
-            }
-        }
-        Ok(MultiOutcome::Done(out))
-    }
-
-    fn fetch_many(
-        &self,
-        ranges: &[(u64, usize)],
-        deadline: Option<Instant>,
-    ) -> Result<MultiOutcome> {
-        loop {
-            self.check_deadline(deadline)?;
-            let active_gen = self.active_generation();
-            let res = retry_remote(
-                &self.inner.client.inner.options.retry_delays,
-                deadline,
-                StepError::retry_after,
-                StepError::is_retryable,
-                || self.fetch_many_once(ranges),
+        self.count_wire_bytes(&body);
+        read.map_err(|err| {
+            let cause = body.failed.as_ref().unwrap_or(&err);
+            let what = "connection interrupted during coalesced range read";
+            responder.interrupted(what, cause)
+        })?;
+        if bytes.len() != len {
+            let what = format_args!(
+                "coalesced range body truncated (expected {len} bytes, got {})",
+                bytes.len()
             );
-            match res {
-                Ok(outcome) => return Ok(outcome),
-                Err(step) => {
-                    if matches!(step.err, Error::SourceChanged(_)) {
-                        self.invalidate_cache();
-                        return Err(step.err);
-                    }
-                    if step.failover_eligible && self.try_failover(active_gen, deadline)? {
-                        continue;
-                    }
-                    return Err(step.err);
-                }
-            }
+            return Err(responder.failed(transport, true, what));
         }
+        Ok(Ok(vec![(offset, bytes)]))
     }
 
     fn one_at_a_time(
@@ -4505,53 +3387,16 @@ impl RemoteFile {
         ranges: &[(u64, usize)],
         deadline: Option<Instant>,
     ) -> Result<Vec<Vec<u8>>> {
-        let coalesced = joined(ranges, self.inner.client.inner.options.join_gap);
-        let chunks = run_concurrent(
-            &coalesced,
-            self.inner.client.inner.options.max_concurrency,
-            |&(at, len)| {
-                let mut buf = vec![0u8; len];
-                self.read_at_inner(at, &mut buf, deadline).map(|()| buf)
-            },
-        )
-        .into_iter()
-        .collect::<Result<Vec<Vec<u8>>>>()?;
-
-        // Pass 1: locate covering coalesced span for each requested range and count references.
-        let mut mapping: Vec<Option<(usize, usize, usize)>> = Vec::with_capacity(ranges.len());
-        let mut chunk_uses = vec![0usize; coalesced.len()];
-        for &(at, len) in ranges {
-            if len == 0 {
-                mapping.push(None);
-                continue;
-            }
-            let ci = coalesced
-                .partition_point(|&(s, _)| s <= at)
-                .checked_sub(1)
-                .expect("every requested range lies inside a coalesced span");
-            let from = (at - coalesced[ci].0) as usize;
-            chunk_uses[ci] += 1;
-            mapping.push(Some((ci, from, from + len)));
-        }
-
-        // Pass 2: move `chunk` directly without cloning when a range uniquely matches a span.
-        let mut slots: Vec<Option<Vec<u8>>> = chunks.into_iter().map(Some).collect();
-        let mut out = Vec::with_capacity(ranges.len());
-        for entry in mapping {
-            match entry {
-                None => out.push(Vec::new()),
-                Some((ci, from, end)) => {
-                    let span_len = slots[ci].as_ref().expect("chunk still present").len();
-                    if chunk_uses[ci] == 1 && from == 0 && end == span_len {
-                        out.push(slots[ci].take().expect("uniquely matched chunk"));
-                    } else {
-                        let bytes = slots[ci].as_ref().expect("shared chunk still present");
-                        out.push(bytes[from..end].to_vec());
-                    }
-                }
-            }
-        }
-        Ok(out)
+        let coalesced = joined(ranges, self.options().join_gap);
+        let read = run_concurrent(&coalesced, self.options().max_concurrency, |&(at, len)| {
+            let mut bytes = vec![0u8; len];
+            self.read_at_inner(at, &mut bytes, deadline)?;
+            Ok((at, bytes))
+        });
+        let spans = read.into_iter().collect::<Result<Vec<Span>>>()?;
+        // The spans are sorted, and each range lies in the last one that starts at or before it.
+        let find = |spans: &[Span], at: u64, _| spans.partition_point(|s| s.0 <= at).checked_sub(1);
+        Ok(carve(spans, ranges, find).expect("every requested range lies inside a coalesced span"))
     }
 
     fn fallback_one_at_a_time(
@@ -4562,19 +3407,11 @@ impl RemoteFile {
         self.inner
             .multipart_fallbacks
             .fetch_add(1, Ordering::Relaxed);
-        let requested_bytes: u64 = ranges.iter().map(|&(_, len)| len as u64).sum();
-        let url = self
-            .inner
-            .active
-            .lock()
-            .expect("active mutex")
-            .cached_target
-            .hop
-            .sanitized();
+        let url = self.active().cached_target.hop.sanitized();
         self.inner.client.emit(RemoteEvent::MultipartFallback {
             url,
             range_count: ranges.len(),
-            requested_bytes,
+            requested_bytes: ranges.iter().map(|&(_, len)| len as u64).sum(),
         });
         self.one_at_a_time(ranges, deadline)
     }
@@ -4584,157 +3421,125 @@ impl RemoteFile {
         ranges: &[(u64, usize)],
         deadline: Option<Instant>,
     ) -> Result<Vec<Vec<u8>>> {
-        if ranges.len() <= 1 {
+        let limit = self.inner.spans.load(Ordering::Relaxed);
+        if ranges.len() <= 1 || self.options().max_ranges_per_request <= 1 {
             return self.one_at_a_time(ranges, deadline);
         }
-        let limit = self.inner.spans.load(Ordering::Relaxed);
         if limit <= 1 {
-            return if self.inner.client.inner.options.max_ranges_per_request > 1 {
-                self.fallback_one_at_a_time(ranges, deadline)
-            } else {
-                self.one_at_a_time(ranges, deadline)
-            };
+            return self.fallback_one_at_a_time(ranges, deadline);
         }
 
-        let batches = chunk_ranges(
+        let mut batch = Batch {
+            file: self,
             ranges,
-            limit,
-            self.inner.client.inner.options.max_batch_bytes,
-        );
-        let answers = run_concurrent(
-            &batches,
-            self.inner.client.inner.options.max_concurrency,
-            |batch| self.fetch_many(batch, deadline),
-        );
-        let mut out: Vec<Option<Vec<u8>>> = Vec::with_capacity(ranges.len());
-        let mut too_many_missing: Vec<usize> = Vec::new();
-        let (mut max_too_many, mut saw_unsupported) = (0usize, false);
-        for (batch, answer) in batches.iter().zip(answers) {
-            let base = out.len();
-            match answer? {
-                MultiOutcome::Done(read) => out.extend(read.into_iter().map(Some)),
-                MultiOutcome::TooMany => {
-                    max_too_many = max_too_many.max(batch.len());
-                    too_many_missing.extend(base..base + batch.len());
-                    out.extend(batch.iter().map(|_| None));
-                }
-                MultiOutcome::TooWide => out.extend(batch.iter().map(|_| None)),
-                MultiOutcome::Unsupported => {
-                    saw_unsupported = true;
-                    out.extend(batch.iter().map(|_| None));
-                }
-            }
-        }
-        if saw_unsupported {
+            deadline,
+            read: vec![None; ranges.len()],
+        };
+        let all: Vec<usize> = (0..ranges.len()).collect();
+        let round = batch.fetch(&batch.chunks(&all, limit))?;
+        if round.unsupported {
             self.inner.spans.store(1, Ordering::Relaxed);
-        } else if !too_many_missing.is_empty() {
-            self.step_down_missing(ranges, max_too_many, &too_many_missing, &mut out, deadline)?;
+        } else if !round.too_many.is_empty() {
+            batch.step_down(round)?;
         }
-        let remaining: Vec<usize> = (0..ranges.len()).filter(|&i| out[i].is_none()).collect();
-        if !remaining.is_empty() {
-            let asked: Vec<(u64, usize)> = remaining.iter().map(|&i| ranges[i]).collect();
-            for (idx, bytes) in remaining
-                .into_iter()
-                .zip(self.fallback_one_at_a_time(&asked, deadline)?)
-            {
-                out[idx] = Some(bytes);
-            }
-        }
-        Ok(out
-            .into_iter()
-            .map(|slot| slot.expect("every requested range filled"))
-            .collect())
+        fill_missing(ranges, batch.read, |missing| {
+            self.fallback_one_at_a_time(missing, deadline)
+        })
+    }
+}
+
+/// A multi-range read in progress. Ranges are handled by their index in `ranges`.
+struct Batch<'a> {
+    file: &'a RemoteFile,
+    ranges: &'a [(u64, usize)],
+    deadline: Option<Instant>,
+    read: Vec<Option<Vec<u8>>>,
+}
+
+/// What a round of multi-range requests left unread.
+#[derive(Default)]
+struct Round {
+    /// Ranges of requests refused for having too many.
+    too_many: Vec<usize>,
+    /// The size of the largest such request.
+    largest_refused: usize,
+    too_wide: bool,
+    unsupported: bool,
+}
+
+impl Batch<'_> {
+    fn chunks<'i>(&self, indices: &'i [usize], max_count: usize) -> Vec<&'i [usize]> {
+        let max_bytes = self.file.options().max_batch_bytes;
+        chunk_by_bytes(indices, max_count, max_bytes, |&i| self.ranges[i].1)
     }
 
-    fn step_down_missing(
-        &self,
-        ranges: &[(u64, usize)],
-        max_failed: usize,
-        missing: &[usize],
-        out: &mut [Option<Vec<u8>>],
-        deadline: Option<Instant>,
-    ) -> Result<()> {
-        let max_batch_bytes = self.inner.client.inner.options.max_batch_bytes;
-        let mut pending: Vec<usize> = missing.to_vec();
-        let mut failed_cap = max_failed;
-        let mut saw_non_too_many = false;
-
-        for step in STEP_DOWNS {
-            if step >= failed_cap || pending.len() <= 1 {
-                continue;
-            }
-            self.check_deadline(deadline)?;
-            let probe_chunks = chunk_indices(&pending, ranges, step, max_batch_bytes);
-            let probe_idxs = probe_chunks[0];
-            if probe_idxs.len() >= failed_cap {
-                continue;
-            }
-            let probe: Vec<(u64, usize)> = probe_idxs.iter().map(|&i| ranges[i]).collect();
-            match self.fetch_many(&probe, deadline)? {
-                MultiOutcome::Done(read) => {
-                    self.inner.spans.fetch_min(step, Ordering::Relaxed);
-                    for (&idx, bytes) in probe_idxs.iter().zip(read) {
-                        out[idx] = Some(bytes);
+    /// Request each of `chunks`, concurrently.
+    fn fetch(&mut self, chunks: &[&[usize]]) -> Result<Round> {
+        let workers = self.file.options().max_concurrency;
+        let answers = run_concurrent(chunks, workers, |indices| {
+            let asked: Vec<_> = indices.iter().map(|&i| self.ranges[i]).collect();
+            self.file
+                .with_failover(self.deadline, || self.file.fetch_many_once(&asked))
+        });
+        let mut round = Round::default();
+        for (indices, answer) in chunks.iter().zip(answers) {
+            match answer? {
+                Ok(read) => {
+                    for (&i, bytes) in indices.iter().zip(read) {
+                        self.read[i] = Some(bytes);
                     }
-                    let rest = &pending[probe_idxs.len()..];
-                    if rest.is_empty() {
-                        return Ok(());
-                    }
-                    let chunks = chunk_indices(rest, ranges, step, max_batch_bytes);
-                    let sub_answers = run_concurrent(
-                        &chunks,
-                        self.inner.client.inner.options.max_concurrency,
-                        |idxs| {
-                            let sub: Vec<(u64, usize)> = idxs.iter().map(|&i| ranges[i]).collect();
-                            self.fetch_many(&sub, deadline)
-                        },
-                    );
-                    let mut saw_unsupported = false;
-                    let mut next_too_many = Vec::new();
-                    let mut next_max_too_many = 0usize;
-                    for (idxs, answer) in chunks.iter().zip(sub_answers) {
-                        match answer? {
-                            MultiOutcome::Done(bytes) => {
-                                for (&idx, b) in idxs.iter().zip(bytes) {
-                                    out[idx] = Some(b);
-                                }
-                            }
-                            MultiOutcome::Unsupported => saw_unsupported = true,
-                            MultiOutcome::TooMany => {
-                                next_max_too_many = next_max_too_many.max(idxs.len());
-                                next_too_many.extend_from_slice(idxs);
-                            }
-                            MultiOutcome::TooWide => {
-                                saw_non_too_many = true;
-                            }
-                        }
-                    }
-                    if saw_unsupported {
-                        self.inner.spans.store(1, Ordering::Relaxed);
-                        return Ok(());
-                    }
-                    if next_too_many.is_empty() {
-                        return Ok(());
-                    }
-                    pending = next_too_many;
-                    failed_cap = next_max_too_many;
                 }
-                MultiOutcome::TooMany => {
-                    failed_cap = failed_cap.min(probe_idxs.len());
-                    continue;
+                Err(Refusal::TooMany) => {
+                    round.too_many.extend_from_slice(indices);
+                    round.largest_refused = round.largest_refused.max(indices.len());
                 }
-                MultiOutcome::TooWide => {
-                    saw_non_too_many = true;
-                    break;
-                }
-                MultiOutcome::Unsupported => {
-                    self.inner.spans.store(1, Ordering::Relaxed);
-                    return Ok(());
-                }
+                Err(Refusal::TooWide) => round.too_wide = true,
+                Err(Refusal::Unsupported) => round.unsupported = true,
             }
         }
-        if pending.len() > 1 && !saw_non_too_many {
-            self.inner.spans.store(1, Ordering::Relaxed);
+        Ok(round)
+    }
+
+    /// Ask for the ranges of requests with `too_many` in smaller ones, trying one before the rest, and
+    /// remember the size that works. Multi-range requests are given up if none does.
+    fn step_down(&mut self, mut refused: Round) -> Result<()> {
+        let spans = &self.file.inner.spans;
+        let mut too_wide = false;
+        for step in STEP_DOWNS {
+            if step >= refused.largest_refused || refused.too_many.len() <= 1 {
+                continue;
+            }
+            self.file.check_deadline(self.deadline)?;
+            let chunks = self.chunks(&refused.too_many, step);
+            let probed = chunks[0].len();
+            if probed >= refused.largest_refused {
+                continue;
+            }
+            let probe = self.fetch(&chunks[..1])?;
+            if !probe.too_many.is_empty() {
+                refused.largest_refused = probed;
+                continue;
+            }
+            if probe.too_wide {
+                return Ok(());
+            }
+            let mut rest = Round::default();
+            if !probe.unsupported {
+                spans.fetch_min(step, Ordering::Relaxed);
+                rest = self.fetch(&chunks[1..])?;
+            }
+            if probe.unsupported || rest.unsupported {
+                spans.store(1, Ordering::Relaxed);
+                return Ok(());
+            }
+            if rest.too_many.is_empty() {
+                return Ok(());
+            }
+            too_wide |= rest.too_wide;
+            refused = rest;
+        }
+        if refused.too_many.len() > 1 && !too_wide {
+            spans.store(1, Ordering::Relaxed);
         }
         Ok(())
     }
@@ -4747,20 +3552,13 @@ impl ByteSource for RemoteFile {
 
     fn read_at(&self, offset: u64, buf: &mut [u8]) -> Result<()> {
         let deadline = self.inner.client.operation_deadline();
-        let res = self.read_at_inner(offset, buf, deadline);
-        if res.is_ok() {
-            self.clear_last_failure();
-        }
-        res
+        self.read_at_inner(offset, buf, deadline)?;
+        *lock(&self.inner.last_failure) = None;
+        Ok(())
     }
 
     fn describe(&self) -> String {
-        self.inner
-            .active
-            .lock()
-            .expect("active mutex")
-            .shown
-            .clone()
+        self.active().door.shown.clone()
     }
 
     fn read_ranges(&self, ranges: &[(u64, usize)]) -> Result<Vec<Vec<u8>>> {
@@ -4769,63 +3567,17 @@ impl ByteSource for RemoteFile {
         }
         let deadline = self.inner.client.operation_deadline();
         for &(offset, len) in ranges {
-            if offset
-                .checked_add(len as u64)
-                .is_none_or(|e| e > self.inner.len)
-            {
-                let shown = self.describe();
-                return Err(Error::format(
-                    offset,
-                    format!(
-                        "read of {len} bytes at byte {offset} runs past end of {shown} ({} bytes)",
-                        self.inner.len
-                    ),
-                ));
-            }
+            self.check_bounds(offset, len)?;
         }
-        if self.inner.block_cache.is_some() {
-            if let &[(offset, len)] = ranges {
-                let mut buf = vec![0u8; len];
-                let res = self.read_at_inner(offset, &mut buf, deadline);
-                if res.is_ok() {
-                    self.clear_last_failure();
-                }
-                return res.map(|()| vec![buf]);
-            }
-            let mut slots: Vec<Option<Vec<u8>>> = Vec::with_capacity(ranges.len());
-            let mut missing_indices = Vec::new();
-            for (idx, &(offset, len)) in ranges.iter().enumerate() {
-                if let Some(hit) = self.try_read_range_from_cache(offset, len) {
-                    slots.push(Some(hit));
-                } else {
-                    slots.push(None);
-                    missing_indices.push(idx);
-                }
-            }
-            if missing_indices.is_empty() {
-                self.clear_last_failure();
-                return Ok(slots
-                    .into_iter()
-                    .map(|s| s.expect("all ranges satisfied from block cache"))
-                    .collect());
-            }
-            let missing_ranges: Vec<(u64, usize)> =
-                missing_indices.iter().map(|&i| ranges[i]).collect();
-            let fetched = self.read_ranges_uncached(&missing_ranges, deadline)?;
-            for (idx, data) in missing_indices.into_iter().zip(fetched) {
-                slots[idx] = Some(data);
-            }
-            self.clear_last_failure();
-            return Ok(slots
-                .into_iter()
-                .map(|s| s.expect("every requested range filled"))
-                .collect());
-        }
-        let res = self.read_ranges_uncached(ranges, deadline);
-        if res.is_ok() {
-            self.clear_last_failure();
-        }
-        res
+        let cached = ranges
+            .iter()
+            .map(|&(offset, len)| self.try_read_range_from_cache(offset, len))
+            .collect();
+        let read = fill_missing(ranges, cached, |missing| {
+            self.read_ranges_uncached(missing, deadline)
+        })?;
+        *lock(&self.inner.last_failure) = None;
+        Ok(read)
     }
 }
 
@@ -4841,11 +3593,9 @@ impl AnySource {
     /// URL using default [`RemoteOptions`].
     pub fn open(location: &str) -> Result<Self> {
         if is_remote_url(location) {
-            Ok(Self::Remote(RemoteFile::open(location)?))
-        } else if let Some(local) = strip_file_url(location) {
-            Ok(Self::Local(LocalFile::open(local)?))
+            Self::open_with(location, &RemoteClient::default_client()?)
         } else {
-            Ok(Self::Local(LocalFile::open(Path::new(location))?))
+            Self::open_local(location)
         }
     }
 
@@ -4853,34 +3603,30 @@ impl AnySource {
     /// VOMS proxy) when `location` is remote.
     pub fn open_with(location: &str, client: &RemoteClient) -> Result<Self> {
         if is_remote_url(location) {
-            Ok(Self::Remote(client.open(location)?))
-        } else if let Some(local) = strip_file_url(location) {
-            Ok(Self::Local(LocalFile::open(local)?))
+            client.open(location).map(Self::Remote)
         } else {
-            Ok(Self::Local(LocalFile::open(Path::new(location))?))
+            Self::open_local(location)
         }
+    }
+
+    fn open_local(location: &str) -> Result<Self> {
+        match strip_file_url(location) {
+            Some(path) => LocalFile::open(path),
+            None => LocalFile::open(location),
+        }
+        .map(Self::Local)
     }
 
     /// Open a batch of local paths and/or remote URLs, constructing at most one [`RemoteClient`]
     /// if any input is remote.
     pub fn open_many<S: AsRef<str>>(locations: &[S], options: &RemoteOptions) -> Result<Vec<Self>> {
-        let client = if locations.iter().any(|loc| is_remote_url(loc.as_ref())) {
-            Some(RemoteClient::new(options.clone())?)
+        let locations = locations.iter().map(AsRef::as_ref);
+        if locations.clone().any(is_remote_url) {
+            let client = RemoteClient::new(options.clone())?;
+            locations.map(|loc| Self::open_with(loc, &client)).collect()
         } else {
-            None
-        };
-        let mut out = Vec::with_capacity(locations.len());
-        for loc in locations {
-            let s = loc.as_ref();
-            if let Some(ref c) = client {
-                out.push(Self::open_with(s, c)?);
-            } else if let Some(local) = strip_file_url(s) {
-                out.push(Self::Local(LocalFile::open(local)?));
-            } else {
-                out.push(Self::Local(LocalFile::open(Path::new(s))?));
-            }
+            locations.map(Self::open_local).collect()
         }
-        Ok(out)
     }
 }
 
@@ -5246,6 +3992,24 @@ mod tests {
             Some(Duration::ZERO)
         );
         assert_eq!(parse_retry_after("not-a-date", base_unix), None);
+        for hostile in [
+            "Thu, 01 Jan 9223372036854775807 00:00:00 GMT",
+            "Thu, 01 Jan -9223372036854775808 00:00:00 GMT",
+            "Thu, 01 Jan 99999999999999 00:00:00 GMT",
+            "Thu, 01 Jan 10000 00:00:00 GMT",
+            "Thu, 00 Jan 2026 00:00:00 GMT",
+            "Thu, 01 Jan 2026 24:00:00 GMT",
+            "Thu, 01 Jan 2026 00:00 GMT",
+            "Thu, 01 Jan 2026 00:00:00 CET",
+            "-5",
+            "18446744073709551616",
+        ] {
+            assert_eq!(parse_retry_after(hostile, base_unix), None, "{hostile}");
+        }
+        assert_eq!(
+            parse_retry_after("Fri, 31 Dec 9999 23:59:60 GMT", i64::MIN),
+            Some(MAX_RETRY_AFTER)
+        );
 
         assert_eq!(jitter_duration(Duration::ZERO), Duration::ZERO);
         let base = Duration::from_millis(1000);
@@ -5381,7 +4145,7 @@ mod tests {
         assert!(!is_retryable_ureq(&bad_scheme_err, true));
 
         let bad_loc_err: ureq::Error =
-            std::io::Error::other(InvalidRedirectLocation("invalid port".into())).into();
+            std::io::Error::other(InvalidRedirectLocation("invalid port")).into();
         assert_eq!(
             classify_ureq_error(&bad_loc_err, true),
             RemoteFailure::Transport
@@ -5451,7 +4215,7 @@ mod tests {
     #[test]
     fn chunks_ranges_by_count_and_batch_bytes() {
         let ranges = vec![(0, 40), (100, 40), (200, 40), (300, 150), (500, 30)];
-        let chunks = chunk_ranges(&ranges, 10, 100);
+        let chunks = chunk_by_bytes(&ranges, 10, 100, |r| r.1);
         // [40, 40] = 80; adding 40 -> 120 > 100 so split; [40] = 40; adding 150 > 100 so split; [150] alone; [30].
         assert_eq!(chunks.len(), 4);
         assert_eq!(chunks[0], &ranges[0..2]);
@@ -5681,5 +4445,30 @@ mod tests {
         assert!(cache.get(0).is_none(), "old epoch insert must be ignored");
         cache.insert_if_epoch(1, 0, Arc::from([7u8; 10]));
         assert_eq!(cache.get(0).as_deref(), Some(&[7u8; 10][..]));
+    }
+
+    #[test]
+    fn concurrent_invalidations_leave_the_block_cache_usable() {
+        let options = RemoteOptions::new()
+            .without_proxy()
+            .with_block_cache_bytes(1000)
+            .with_read_ahead_bytes(10);
+        let client = RemoteClient::new(options).unwrap();
+        // Nothing is requested: the length is given and no byte is read.
+        let file = client.open_with_len("http://127.0.0.1:9/f", 100).unwrap();
+        std::thread::scope(|scope| {
+            for _ in 0..8 {
+                scope.spawn(|| (0..2000).for_each(|_| file.invalidate_cache()));
+            }
+        });
+        let epoch = file.cache_epoch();
+        assert_eq!(epoch, 16_000);
+        let cache = file.inner.cache.as_ref().unwrap();
+        let block: Arc<[u8]> = Arc::from([7u8; 10]);
+        lock(&cache.blocks).insert_if_epoch(epoch, 3, Arc::clone(&block));
+        assert_eq!(file.try_read_range_from_cache(32, 5), Some(vec![7; 5]));
+        file.invalidate_cache();
+        lock(&cache.blocks).insert_if_epoch(epoch, 3, block);
+        assert_eq!(file.try_read_range_from_cache(32, 5), None);
     }
 }
