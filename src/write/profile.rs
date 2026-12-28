@@ -152,9 +152,7 @@ impl Profile {
                 },
             )
         });
-        for v in [&h.contents, &h.sumw2] {
-            s.push(h.bins().fold(0.0, |sum, (cell, _)| sum + at(v, cell)));
-        }
+        s.extend([h.sum_of_bins(&h.contents), h.sum_of_bins(&h.sumw2)]);
         s
     }
 }

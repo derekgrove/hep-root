@@ -361,16 +361,20 @@ impl Histogram {
         })
     }
 
-    /// Every bin between underflow and overflow, in global-bin order: its cell, and its number on each axis (0 on one
-    /// the histogram does not bin).
-    pub(super) fn bins(&self) -> impl Iterator<Item = (usize, [usize; 3])> {
+    /// The rows of bins along x between the flow cells of y and z, in global-bin order: the cell each row starts at (its
+    /// x underflow), and its bins of y and z (0 on an axis the histogram does not bin).
+    fn rows(&self) -> impl Iterator<Item = (usize, usize, usize)> {
         let [nx, ny, nz] = self.shape();
         let inner = |n: usize| if n == 1 { 0..1 } else { 1..n - 1 };
-        inner(nz).flat_map(move |iz| {
-            inner(ny).flat_map(move |iy| {
-                let row = nx * (iy + ny * iz);
-                inner(nx).map(move |ix| (row + ix, [ix, iy, iz]))
-            })
+        inner(nz).flat_map(move |iz| inner(ny).map(move |iy| (nx * (iy + ny * iz), iy, iz)))
+    }
+
+    /// The sum of `values`, one per cell, over the bins between underflow and overflow.
+    pub(super) fn sum_of_bins(&self, values: &[f64]) -> f64 {
+        let bins = self.axis(0).bins();
+        self.rows().fold(0.0, |sum, (row, ..)| {
+            let row = values.iter().skip(row + 1).take(bins);
+            row.fold(sum, |sum, value| sum + value)
         })
     }
 
@@ -387,8 +391,8 @@ impl Histogram {
             _ => return values.to_vec(),
         };
         let mut cells = vec![0.0; cells];
-        for ((cell, _), &value) in self.bins().zip(values) {
-            cells[cell] = value;
+        for ((row, ..), values) in self.rows().zip(values.chunks(bins[0].max(1))) {
+            cells[row + 1..][..bins[0]].copy_from_slice(values);
         }
         cells
     }
@@ -455,41 +459,39 @@ impl Histogram {
     /// The sums `TH1::GetStats` returns (4, 7 or 11) of the bins with the weights, and their variances, that `weight`
     /// gives for their cells. On an axis that is alphanumeric and extendable the bin centres count as 0.
     pub(super) fn moments(&self, weight: impl Fn(usize) -> (f64, f64)) -> Vec<f64> {
-        let shape = self.shape();
-        let centers = [0, 1, 2].map(|i| {
-            let (axis, zero) = (self.axis(i), self.extendable(i));
-            let bins = 0..shape[i].max(2) - 1;
-            let center = |bin| {
-                if bin == 0 || zero {
-                    0.0
-                } else {
-                    axis.center(bin)
-                }
-            };
-            bins.map(center).collect::<Vec<f64>>()
-        });
-        let dimension = self.class.dimension();
-        let mut s = vec![0.0; self.class.sums()];
-        for (cell, [ix, iy, iz]) in self.bins() {
-            let (w, variance) = weight(cell);
-            let (x, y, z) = (centers[0][ix], centers[1][iy], centers[2][iz]);
-            s[0] += w;
-            s[1] += variance;
-            s[2] += w * x;
-            s[3] += w * x * x;
-            if dimension > 1 {
-                s[4] += w * y;
-                s[5] += w * y * y;
-                s[6] += w * x * y;
+        let center = |i: usize, bin: usize| {
+            if bin == 0 || self.extendable(i) {
+                0.0
+            } else {
+                self.axis(i).center(bin)
             }
-            if dimension > 2 {
-                s[7] += w * z;
-                s[8] += w * z * z;
-                s[9] += w * x * z;
-                s[10] += w * y * z;
+        };
+        let bins = self.axis(0).bins();
+        let x_centers: Vec<f64> = (1..=bins).map(|bin| center(0, bin)).collect();
+        let dimension = self.class.dimension();
+        let mut s = [0.0; 11];
+        for (row, iy, iz) in self.rows() {
+            let (y, z) = (center(1, iy), center(2, iz));
+            for (cell, x) in (row + 1..).zip(&x_centers) {
+                let (w, variance) = weight(cell);
+                s[0] += w;
+                s[1] += variance;
+                s[2] += w * x;
+                s[3] += w * x * x;
+                if dimension > 1 {
+                    s[4] += w * y;
+                    s[5] += w * y * y;
+                    s[6] += w * x * y;
+                }
+                if dimension > 2 {
+                    s[7] += w * z;
+                    s[8] += w * z * z;
+                    s[9] += w * x * z;
+                    s[10] += w * y * z;
+                }
             }
         }
-        s
+        s[..self.class.sums()].to_vec()
     }
 
     /// `check`, for a histogram written as `class` (a profile's base is written as the profile), whose `stats`
