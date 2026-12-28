@@ -6,8 +6,8 @@ use super::buf::{string_len, Buf};
 use super::compress::{self, Compression};
 use super::tree::{basket_key_len_for, PlacedBasket};
 use super::{
-    check_key, Options, WriteError, BEGIN, DEFAULT_BASKET_SIZE, DIR_RECORD, MAX_FILE_SIZE,
-    MAX_OBJECT_SIZE,
+    check_key, random_uuid, validate_file_options, Options, WriteError, BEGIN, DEFAULT_BASKET_SIZE,
+    DIR_RECORD, MAX_FILE_SIZE, MAX_OBJECT_SIZE,
 };
 use crate::cursor::Cursor;
 
@@ -317,9 +317,19 @@ pub(crate) struct Layout {
     pub basket_size: usize,
     pub compression_threads: usize,
     pub auto_flush: i64,
+    /// Whether the file is laid out as ROOT does it for one that holds just an RNTuple: every key has 64-bit
+    /// positions, and the `StreamerInfo` describes `ROOT::RNTuple` alone.
+    pub rntuple_only: bool,
 }
 
 impl Layout {
+    /// The layout of an empty file, with the options validated.
+    pub fn of_new_file(file_name: &str, options: &Options) -> Result<Self, WriteError> {
+        let dt = validate_file_options(file_name, options)?;
+        let uuid = options.uuid.unwrap_or_else(random_uuid);
+        Self::new(options, dt, uuid, BEGIN as u64, 0)
+    }
+
     /// The layout of a file whose first record is at `begin` and that ends at `pos`.
     pub fn new(
         options: &Options,
@@ -343,12 +353,16 @@ impl Layout {
             },
             compression_threads: options.compression_threads,
             auto_flush: options.auto_flush,
+            rntuple_only: false,
         })
     }
 
     /// Whether a key at `seek` in the directory at `pdir` holds 64-bit positions.
     pub fn large_key(&self, seek: u64, pdir: u64) -> bool {
-        self.is_large || seek >= self.large_file_threshold || pdir >= self.large_file_threshold
+        self.is_large
+            || self.rntuple_only
+            || seek >= self.large_file_threshold
+            || pdir >= self.large_file_threshold
     }
 
     /// Account for `nbytes` appended to the file.
@@ -546,7 +560,7 @@ pub(crate) trait RecordWriter {
     }
 
     /// Write an `RBlob` of `uncompressed_len` bytes, packed as `payload`, and return the offset of its payload.
-    fn write_rblob(&mut self, payload: &[u8], uncompressed_len: usize) -> Result<u64, WriteError> {
+    fn write_blob(&mut self, payload: &[u8], uncompressed_len: usize) -> Result<u64, WriteError> {
         if payload.len() > MAX_OBJECT_SIZE || uncompressed_len > MAX_OBJECT_SIZE {
             return Err(WriteError::Invalid(format!(
                 "RBlob payload ({} bytes, uncompressed {uncompressed_len}) exceeds {MAX_OBJECT_SIZE}",

@@ -403,3 +403,11 @@ pub(crate) fn built_in_list(extended: bool, key_len: usize) -> Cow<'static, [u8]
         Cow::Owned(RawStreamerList::built_in(extended).encode(key_len))
     }
 }
+
+/// The list that describes `ROOT::RNTuple` alone, for a key of `key_len` bytes.
+pub(crate) fn rntuple_streamer_info(key_len: usize) -> Vec<u8> {
+    let mut list = RawStreamerList::built_in(true);
+    list.infos.retain(|info| info.class_name == "ROOT::RNTuple");
+    list.rules = None;
+    list.encode(key_len)
+}

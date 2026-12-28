@@ -497,7 +497,7 @@ fn chunked_blobs_multi_chunk_envelopes_and_pages_reassemble_and_reject_hostile()
 
 #[test]
 fn generated_rntuple_streamer_info_matches_root_638_bytes_and_parses() {
-    let generated = write::rntuple_streamer_info(72);
+    let generated = crate::write::streamers::rntuple_streamer_info(72);
     let parsed = crate::streamer_info::parse_streamer_infos(&generated, 72).unwrap();
     assert_eq!(parsed.len(), 1);
     assert_eq!(parsed[0].class, "ROOT::RNTuple");
@@ -569,7 +569,7 @@ fn rntuple_writer_generic_rblob_sink_and_extra_type_info_parsing() {
     assert!(format::parse_extra_streamer_infos(&[0, 0, 0, 0], 0)
         .unwrap()
         .is_empty());
-    let bare_tlist = write::rntuple_streamer_info(0);
+    let bare_tlist = crate::write::streamers::rntuple_streamer_info(0);
     let parsed = format::parse_extra_streamer_infos(&bare_tlist, 0).unwrap();
     assert_eq!(parsed.len(), 1);
     assert_eq!(parsed[0].class, "ROOT::RNTuple");

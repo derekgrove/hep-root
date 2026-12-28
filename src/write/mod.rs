@@ -45,8 +45,8 @@ mod histogram;
 pub(crate) mod objects;
 mod profile;
 pub(crate) mod record;
-mod streamers;
-mod streaming;
+pub(crate) mod streamers;
+pub(crate) mod streaming;
 pub(crate) mod tree;
 mod update;
 

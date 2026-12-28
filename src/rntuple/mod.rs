@@ -1379,18 +1379,19 @@ pub fn decode_page(
     let len = column::packed_len(elements as u64, bits)
         .ok_or_else(|| Error::format(0, "page length overflows"))?;
     let data = inflate(body, len, "page", 0)?;
-    let decoded = column::decode(column_type, bits, range, &data, elements as usize)
-        .map_err(|m| Error::format(0, m))?;
+    let n = elements as usize;
+    let page =
+        column::decode_page(column_type, bits, range, data, n).map_err(|m| Error::format(0, m))?;
     use crate::columns::Kind::*;
     for kind in [Bool, I8, U8, I16, U16, I32, U32, I64, U64, F32, F64] {
         if column::compatible(kind, false, column_type) {
             let mut out = Vec::new();
-            if column::append(&decoded, column_type, kind, &mut out).is_ok() {
-                assert_eq!(out.len(), decoded.len() * kind.size());
+            if column::append_decoded_slice(&page, column_type, kind, 0, n, &mut out).is_ok() {
+                assert_eq!(out.len(), n * kind.size());
             }
         }
     }
-    Ok(decoded.len())
+    Ok(n)
 }
 
 impl<S: ByteSource> RootFile<S> {

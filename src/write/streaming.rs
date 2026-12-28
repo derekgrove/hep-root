@@ -17,15 +17,15 @@ use super::record::{
     file_header_bytes, free_list, key_header_for, key_len_for, key_list, BasketMeta, DirEntry,
     Label, Layout, Placed, RecordWriter, StoredObject, STREAMER_INFO_LABEL,
 };
-use super::streamers::{built_in_list, RawStreamerList};
+use super::streamers::{built_in_list, rntuple_streamer_info, RawStreamerList};
 use super::tree::{
     append_entry_offsets, basket_key_len, validate_branch_specs, validate_columns, BranchRecord,
     BranchSpec, Column, PlacedBasket, Tree, TreeRecord, ValidatedSpecs,
 };
 use super::update::FileUpdater;
 use super::{
-    check_key, check_name, random_uuid, validate_file_options, Options, WriteError, BEGIN,
-    DEFAULT_BASKET_SIZE, DIR_RECORD, FILE_VERSION, MAX_OBJECT_SIZE,
+    check_key, check_name, validate_file_options, Options, WriteError, BEGIN, DEFAULT_BASKET_SIZE,
+    DIR_RECORD, FILE_VERSION, MAX_OBJECT_SIZE,
 };
 use crate::rntuple::write::RNTupleWriter;
 use crate::rntuple::{EntryValue, FieldData, RNTupleSchema, RNTupleWriteOptions};
@@ -103,23 +103,48 @@ impl<W: Write + Seek> FileWriter<W> {
     }
 
     pub(crate) fn new_with_config(
-        mut writer: W,
+        writer: W,
         file_name: &str,
         options: &Options,
         hard_limit: Option<u64>,
         single_basket_flat_trees: bool,
     ) -> Result<Self, WriteError> {
-        let dt = validate_file_options(file_name, options)?;
-        let uuid = options.uuid.unwrap_or_else(random_uuid);
-        let begin = BEGIN as u64;
+        let layout = Layout::of_new_file(file_name, options)?;
+        let mut file = Self::with_layout(writer, file_name, layout, hard_limit)?;
+        file.single_basket_flat_trees = single_basket_flat_trees;
+        Ok(file)
+    }
+
+    /// Start a file that holds just an RNTuple.
+    pub(crate) fn for_rntuple(
+        writer: W,
+        file_name: &str,
+        options: &Options,
+    ) -> Result<Self, WriteError> {
+        let mut layout = Layout::of_new_file(file_name, options)?;
+        layout.rntuple_only = true;
+        layout.setting = options.compression.setting()?;
+        Self::with_layout(writer, file_name, layout, None)
+    }
+
+    fn with_layout(
+        mut writer: W,
+        file_name: &str,
+        layout: Layout,
+        hard_limit: Option<u64>,
+    ) -> Result<Self, WriteError> {
+        let Layout {
+            begin, dt, uuid, ..
+        } = layout;
+        let is_large = layout.rntuple_only;
 
         // The top directory: its key, its name and title, and its record, which `finish` fills in like the header.
         let mut names = Buf::default();
         names.string(file_name).string("");
         let obj_len = names.len() + DIR_RECORD;
-        let key_len = key_len_for(false, "TFile", file_name, "");
+        let key_len = key_len_for(is_large, "TFile", file_name, "");
         let key = key_header_for(
-            false,
+            is_large,
             key_len + obj_len,
             obj_len,
             begin,
@@ -148,9 +173,9 @@ impl<W: Write + Seek> FileWriter<W> {
         writer.seek(SeekFrom::Start(0))?;
         let mut fw = FileWriter {
             writer,
-            layout: Layout::new(options, dt, uuid, begin, 0)?,
+            layout,
             hard_limit,
-            single_basket_flat_trees,
+            single_basket_flat_trees: false,
             needs_ext_streamer: false,
             extra_streamers: None,
             dirs: vec![DirNode::new(top)],
@@ -364,6 +389,7 @@ impl<W: Write + Seek> FileWriter<W> {
                 infos.merge_from(&extra);
                 Cow::Owned(infos.encode(key_len))
             }
+            None if self.layout.rntuple_only => Cow::Owned(rntuple_streamer_info(key_len)),
             None => built_in_list(self.needs_ext_streamer, key_len),
         };
         let info = self.write_object(STREAMER_INFO_LABEL, begin, 1, &infos)?;
@@ -460,9 +486,16 @@ impl<W: Write + Seek> Target<'_, W> {
     }
 }
 
+impl<W: Write + Seek> RBlobSink for FileWriter<W> {
+    fn write_rblob(&mut self, payload: &[u8], uncompressed_len: usize) -> Result<u64, WriteError> {
+        // The length of a page follows from its number of elements; the key of a longer one says the most it can.
+        self.write_blob(payload, uncompressed_len.min(MAX_OBJECT_SIZE))
+    }
+}
+
 impl<W: Write + Seek> RBlobSink for Target<'_, W> {
     fn write_rblob(&mut self, payload: &[u8], uncompressed_len: usize) -> Result<u64, WriteError> {
-        self.records().write_rblob(payload, uncompressed_len)
+        self.records().write_blob(payload, uncompressed_len)
     }
 }
 
