@@ -1,6 +1,9 @@
 target/
 python/target/
 python/dist/
+# The module that `maturin develop` builds in place
+python/python/hep_root/*.so
+python/python/hep_root/*.pyd
 **/__pycache__/
 *.pyc
 
