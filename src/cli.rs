@@ -4,18 +4,19 @@
 //! captured stdout/stderr streams and exact exit codes) and [`main`] for the `hep-root` binary.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::env;
-use std::fmt;
+use std::ffi::OsString;
+use std::fmt::Display;
 use std::io::{self, BufWriter, Write};
-#[cfg(not(feature = "remote"))]
-use std::path::Path;
 use std::process::ExitCode;
+use std::str::FromStr;
+use std::{env, slice, vec};
 
 use crate::bulk::Values;
 use crate::columns::{self, Kind, Shape};
+use crate::cursor::Cursor;
 use crate::file::{latest_cycles, Key};
 use crate::members::{Object, StreamedObject, Value};
-use crate::rntuple::FieldData;
+use crate::rntuple::{Field, FieldData};
 use crate::tree::{parse_tree, Branch, Tree};
 use crate::write::{Compression, MAX_FILE_SIZE};
 use crate::{
@@ -65,49 +66,36 @@ type CliResult<T> = Result<T, CliError>;
 /// diagnostics to `err`, and return the process exit code (`0`, `1`, or `2`).
 pub fn run(args: &[String], out: &mut impl Write, err: &mut impl Write) -> u8 {
     let mut diff_exit_mode = false;
-    let res = dispatch(args, out, err, &mut diff_exit_mode);
-    let flush_res = out.flush();
-
-    match res {
-        Ok(code) => {
-            if let Err(io_err) = flush_res {
-                if io_err.kind() == io::ErrorKind::BrokenPipe {
-                    return 0;
-                }
-                let _ = writeln!(err, "error: {io_err}");
-                let _ = err.flush();
-                return if diff_exit_mode { 2 } else { 1 };
-            }
-            code
-        }
-        Err(CliError::BrokenPipe) => 0,
-        Err(CliError::Usage(msg)) => {
-            let _ = out.flush();
-            let _ = writeln!(err, "error: {msg}");
-            let _ = err.flush();
-            2
-        }
-        Err(CliError::Runtime(msg)) => {
-            let _ = out.flush();
-            let _ = writeln!(err, "error: {msg}");
-            let _ = err.flush();
-            if diff_exit_mode {
-                2
-            } else {
-                1
-            }
-        }
-    }
+    let result = dispatch(args, out, err, &mut diff_exit_mode).and_then(|code| {
+        out.flush()?;
+        Ok(code)
+    });
+    let (code, message) = match result {
+        Ok(code) => return code,
+        Err(CliError::BrokenPipe) => return 0,
+        Err(CliError::Usage(message)) => (2, message),
+        Err(CliError::Runtime(message)) => (if diff_exit_mode { 2 } else { 1 }, message),
+    };
+    let _ = out.flush();
+    let _ = writeln!(err, "error: {message}");
+    let _ = err.flush();
+    code
 }
 
 /// Binary entrypoint invoking [`run`] on `std::env::args()` and real `stdout`/`stderr`.
 pub fn main() -> ExitCode {
-    let args: Vec<String> = env::args().skip(1).collect();
-    let stdout = io::stdout();
-    let stderr = io::stderr();
-    let mut out = BufWriter::new(stdout.lock());
-    let mut err = stderr.lock();
-    ExitCode::from(run(&args, &mut out, &mut err))
+    let args: Result<Vec<String>, OsString> =
+        env::args_os().skip(1).map(OsString::into_string).collect();
+    match args {
+        Ok(args) => {
+            let mut out = BufWriter::new(io::stdout().lock());
+            ExitCode::from(run(&args, &mut out, &mut io::stderr().lock()))
+        }
+        Err(arg) => {
+            let _ = writeln!(io::stderr(), "error: argument {arg:?} is not valid Unicode");
+            ExitCode::from(2)
+        }
+    }
 }
 
 fn dispatch(
@@ -116,58 +104,54 @@ fn dispatch(
     err: &mut impl Write,
     diff_exit_mode: &mut bool,
 ) -> CliResult<u8> {
-    let Some(first) = args.first().map(String::as_str) else {
-        let _ = write!(err, "{}", main_usage());
+    let Some((command, rest)) = args.split_first() else {
+        let _ = err.write_all(MAIN_USAGE.as_bytes());
         let _ = err.flush();
         return Ok(2);
     };
-
-    match first {
-        "-V" | "--version" => {
-            if args.len() > 1 {
-                return Err(CliError::Usage(format!(
-                    "unexpected argument '{}' after {first}",
-                    args[1]
-                )));
-            }
-            writeln!(out, "hep-root {VERSION}")?;
-            Ok(0)
-        }
-        "-h" | "--help" => {
-            write!(out, "{}", main_usage())?;
-            Ok(0)
-        }
-        "help" => {
-            if let Some(sub) = args.get(1).map(String::as_str) {
-                match subcommand_usage(sub) {
-                    Some(text) => {
-                        write!(out, "{text}")?;
-                        Ok(0)
-                    }
-                    None => Err(CliError::Usage(format!(
-                        "unknown subcommand '{sub}' (run 'hep-root --help' for usage)"
-                    ))),
-                }
-            } else {
-                write!(out, "{}", main_usage())?;
-                Ok(0)
-            }
-        }
-        "ls" => cmd_ls(&args[1..], out),
-        "fit" => cmd_fit(&args[1..], out),
-        "eff" => cmd_eff(&args[1..], out),
-        "diff" => cmd_diff(&args[1..], out, diff_exit_mode),
-        "merge" => cmd_merge(&args[1..], out),
-        "to-rntuple" => cmd_to_rntuple(&args[1..], out),
-        "proxy" => cmd_proxy(&args[1..], out),
-        other => Err(CliError::Usage(format!(
-            "unknown subcommand '{other}' (run 'hep-root --help' for usage)"
+    match (command.as_str(), rest.first()) {
+        ("-V" | "--version", Some(extra)) => Err(CliError::Usage(format!(
+            "unexpected argument '{extra}' after {command}"
         ))),
+        ("-V" | "--version", None) => print_text(out, &format!("hep-root {VERSION}\n")),
+        ("-h" | "--help", _) | ("help", None) => print_text(out, MAIN_USAGE),
+        ("help", Some(topic)) => print_text(out, subcommand_usage(topic)?),
+        ("ls", _) => cmd_ls(rest, out),
+        ("fit", _) => cmd_fit(rest, out),
+        ("eff", _) => cmd_eff(rest, out),
+        ("diff", _) => cmd_diff(rest, out, diff_exit_mode),
+        ("merge", _) => cmd_merge(rest, out),
+        ("to-rntuple", _) => cmd_to_rntuple(rest, out),
+        ("proxy", _) => cmd_proxy(rest, out),
+        (other, _) => Err(unknown_subcommand(other)),
     }
 }
 
-fn main_usage() -> &'static str {
-    "\
+fn print_text(out: &mut impl Write, text: &str) -> CliResult<u8> {
+    out.write_all(text.as_bytes())?;
+    Ok(0)
+}
+
+fn unknown_subcommand(name: &str) -> CliError {
+    CliError::Usage(format!(
+        "unknown subcommand '{name}' (run 'hep-root --help' for usage)"
+    ))
+}
+
+fn subcommand_usage(command: &str) -> CliResult<&'static str> {
+    Ok(match command {
+        "ls" => LS_USAGE,
+        "fit" => FIT_USAGE,
+        "eff" => EFF_USAGE,
+        "diff" => DIFF_USAGE,
+        "merge" => MERGE_USAGE,
+        "to-rntuple" => TO_RNTUPLE_USAGE,
+        "proxy" => PROXY_USAGE,
+        _ => return Err(unknown_subcommand(command)),
+    })
+}
+
+const MAIN_USAGE: &str = "\
 hep-root - Pure-Rust zero-ROOT CLI for ROOT files
 
 USAGE:
@@ -185,21 +169,7 @@ COMMANDS:
     proxy       Inspect the local RFC 3820 VOMS grid proxy certificate (--features remote)
 
 Run 'hep-root <COMMAND> --help' for command-specific options.
-"
-}
-
-fn subcommand_usage(cmd: &str) -> Option<&'static str> {
-    Some(match cmd {
-        "ls" => LS_USAGE,
-        "fit" => FIT_USAGE,
-        "eff" => EFF_USAGE,
-        "diff" => DIFF_USAGE,
-        "merge" => MERGE_USAGE,
-        "to-rntuple" => TO_RNTUPLE_USAGE,
-        "proxy" => PROXY_USAGE,
-        _ => return None,
-    })
-}
+";
 
 const PROXY_USAGE: &str = "\
 Inspect the local RFC 3820 VOMS grid proxy certificate
@@ -308,74 +278,148 @@ OPTIONS:
 // Argument parsing & shared formatting helpers
 // ============================================================================
 
-fn take_opt_value<'a>(
-    args: &'a [String],
-    idx: &mut usize,
-    flag: &str,
-    inline: Option<&'a str>,
-) -> CliResult<&'a str> {
-    if let Some(val) = inline {
-        return Ok(val);
-    }
-    *idx += 1;
-    args.get(*idx)
-        .map(String::as_str)
-        .ok_or_else(|| CliError::Usage(format!("option '{flag}' requires a value")))
+enum Arg<'a> {
+    Help,
+    /// An option's name, without the `=value` a long one may carry.
+    Option(&'a str),
+    Positional(&'a str),
 }
 
-fn split_long_opt(arg: &str) -> (&str, Option<&str>) {
-    match arg.split_once('=') {
-        Some((flag, val)) => (flag, Some(val)),
-        None => (arg, None),
-    }
+/// Splits a subcommand's arguments into options (up to `--`) and positionals.
+struct ArgParser<'a> {
+    command: &'static str,
+    args: slice::Iter<'a, String>,
+    options_ended: bool,
+    /// The current option as typed, its name, and the `=value` not yet taken from it.
+    typed: &'a str,
+    name: &'a str,
+    inline_value: Option<&'a str>,
 }
 
-fn parse_u32_opt(flag: &str, raw: &str) -> CliResult<u32> {
-    raw.parse::<u32>()
-        .map_err(|_| CliError::Usage(format!("invalid integer for {flag}: '{raw}'")))
-}
-
-fn parse_u64_opt(flag: &str, raw: &str) -> CliResult<u64> {
-    raw.parse::<u64>()
-        .map_err(|_| CliError::Usage(format!("invalid integer for {flag}: '{raw}'")))
-}
-
-fn parse_large_file_threshold_opt(flag: &str, raw: &str) -> CliResult<u64> {
-    let val = parse_u64_opt(flag, raw)?;
-    if val > MAX_FILE_SIZE {
-        return Err(CliError::Usage(format!(
-            "{flag} {val} exceeds maximum 32-bit file threshold ({MAX_FILE_SIZE})"
-        )));
-    }
-    Ok(val)
-}
-
-fn parse_usize_opt(flag: &str, raw: &str) -> CliResult<usize> {
-    raw.parse::<usize>()
-        .map_err(|_| CliError::Usage(format!("invalid integer for {flag}: '{raw}'")))
-}
-
-fn parse_f64_opt(flag: &str, raw: &str) -> CliResult<f64> {
-    let val = raw
-        .parse::<f64>()
-        .map_err(|_| CliError::Usage(format!("invalid number for {flag}: '{raw}'")))?;
-    if !val.is_finite() || val < 0.0 {
-        return Err(CliError::Usage(format!(
-            "{flag} must be a finite non-negative number, got '{raw}'"
-        )));
-    }
-    Ok(val)
-}
-
-fn parse_comma_list(flag: &str, raw: &str, out: &mut Vec<String>) -> CliResult<()> {
-    for piece in raw.split(',') {
-        let trimmed = piece.trim();
-        if trimmed.is_empty() {
-            return Err(CliError::Usage(format!("empty value in {flag} '{raw}'")));
+impl<'a> ArgParser<'a> {
+    fn new(command: &'static str, args: &'a [String]) -> Self {
+        ArgParser {
+            command,
+            args: args.iter(),
+            options_ended: false,
+            typed: "",
+            name: "",
+            inline_value: None,
         }
-        out.push(trimmed.to_string());
     }
-    Ok(())
+
+    fn next_arg(&mut self) -> CliResult<Option<Arg<'a>>> {
+        if self.inline_value.is_some() {
+            // `--flag=value` for a flag that takes no value.
+            return Err(self.unknown_option(self.name));
+        }
+        let Some(arg) = self.args.next() else {
+            return Ok(None);
+        };
+        if self.options_ended || !arg.starts_with('-') || arg == "-" {
+            return Ok(Some(Arg::Positional(arg)));
+        }
+        match arg.as_str() {
+            "--" => {
+                self.options_ended = true;
+                self.next_arg()
+            }
+            "-h" | "--help" => Ok(Some(Arg::Help)),
+            _ => {
+                self.typed = arg;
+                (self.name, self.inline_value) = match arg.split_once('=') {
+                    Some((name, value)) if arg.starts_with("--") => (name, Some(value)),
+                    _ => (arg.as_str(), None),
+                };
+                Ok(Some(Arg::Option(self.name)))
+            }
+        }
+    }
+
+    /// The current option's value: its `=value`, or the next argument.
+    fn value(&mut self) -> CliResult<&'a str> {
+        self.inline_value
+            .take()
+            .or_else(|| self.args.next().map(String::as_str))
+            .ok_or_else(|| CliError::Usage(format!("option '{}' requires a value", self.name)))
+    }
+
+    fn integer<T: FromStr>(&mut self) -> CliResult<T> {
+        let raw = self.value()?;
+        raw.parse()
+            .map_err(|_| CliError::Usage(format!("invalid integer for {}: '{raw}'", self.name)))
+    }
+
+    fn large_file_threshold(&mut self) -> CliResult<u64> {
+        let threshold = self.integer()?;
+        if threshold > MAX_FILE_SIZE {
+            return Err(CliError::Usage(format!(
+                "{} {threshold} exceeds maximum 32-bit file threshold ({MAX_FILE_SIZE})",
+                self.name
+            )));
+        }
+        Ok(threshold)
+    }
+
+    fn tolerance(&mut self) -> CliResult<f64> {
+        let (name, raw) = (self.name, self.value()?);
+        let tolerance: f64 = raw
+            .parse()
+            .map_err(|_| CliError::Usage(format!("invalid number for {name}: '{raw}'")))?;
+        if !tolerance.is_finite() || tolerance < 0.0 {
+            return Err(CliError::Usage(format!(
+                "{name} must be a finite non-negative number, got '{raw}'"
+            )));
+        }
+        Ok(tolerance)
+    }
+
+    /// Append the current option's comma-separated values to `list`.
+    fn comma_list(&mut self, item: &str, list: &mut Vec<String>) -> CliResult<()> {
+        let raw = self.value()?;
+        for piece in raw.split(',').map(str::trim) {
+            if piece.is_empty() {
+                return Err(CliError::Usage(format!(
+                    "empty {item} in {} '{raw}'",
+                    self.name
+                )));
+            }
+            list.push(piece.to_string());
+        }
+        Ok(())
+    }
+
+    /// The input file and the optional object key of `fit` and `eff`.
+    fn file_and_key(
+        &self,
+        positionals: &[&'a str],
+        file_arg: &str,
+    ) -> CliResult<(&'a str, Option<&'a str>)> {
+        match *positionals {
+            [] => Err(self.usage_error(&format!("missing required argument {file_arg}"))),
+            [file] => Ok((file, None)),
+            [file, key] => Ok((file, Some(key))),
+            [_, _, extra, ..] => Err(self.unexpected_positional(extra)),
+        }
+    }
+
+    fn usage_error(&self, problem: &str) -> CliError {
+        let command = self.command;
+        CliError::Usage(format!(
+            "{problem} for '{command}' (run 'hep-root {command} --help')"
+        ))
+    }
+
+    fn unknown_option(&self, option: &str) -> CliError {
+        self.usage_error(&format!("unknown option '{option}'"))
+    }
+
+    fn unexpected_positional(&self, arg: &str) -> CliError {
+        CliError::Usage(format!(
+            "unexpected positional argument '{arg}' for '{}'",
+            self.command
+        ))
+    }
 }
 
 fn parse_compression_spec(
@@ -383,75 +427,51 @@ fn parse_compression_spec(
     level: Option<u32>,
     default_if_level_only: Option<&str>,
 ) -> CliResult<Option<Compression>> {
-    let chosen = match codec {
-        Some(c) => Some(c),
-        None => match level {
-            Some(_) => match default_if_level_only {
-                Some(def) => Some(def),
-                None => {
-                    return Err(CliError::Usage(
-                        "--level requires --compression (zlib, lz4, or zstd)".into(),
-                    ));
-                }
-            },
-            None => None,
-        },
+    let Some(name) = codec.or(level.and(default_if_level_only)) else {
+        return match level {
+            None => Ok(None),
+            Some(_) => Err(CliError::Usage(
+                "--level requires --compression (zlib, lz4, or zstd)".into(),
+            )),
+        };
     };
-
-    let Some(name) = chosen else {
-        return Ok(None);
-    };
-
-    let comp = match name.to_ascii_lowercase().as_str() {
-        "none" => {
-            if let Some(lvl) = level {
-                if lvl != 0 {
-                    return Err(CliError::Usage(format!(
-                        "--level {lvl} cannot be used with --compression none"
-                    )));
-                }
-            }
-            Compression::None
+    let compression = match (name.to_ascii_lowercase().as_str(), level) {
+        ("none", None | Some(0)) => Compression::None,
+        ("none", Some(level)) => {
+            return Err(CliError::Usage(format!(
+                "--level {level} cannot be used with --compression none"
+            )));
         }
-        "zlib" => Compression::Zlib(level.unwrap_or(6)),
-        "lz4" => Compression::Lz4(level.unwrap_or(1)),
-        "zstd" => Compression::Zstd(level.unwrap_or(3)),
-        other => {
+        ("zlib", _) => Compression::Zlib(level.unwrap_or(6)),
+        ("lz4", _) => Compression::Lz4(level.unwrap_or(1)),
+        ("zstd", _) => Compression::Zstd(level.unwrap_or(3)),
+        (other, _) => {
             return Err(CliError::Usage(format!(
                 "unknown compression codec '{other}' (expected none, zlib, lz4, or zstd)"
             )));
         }
     };
-
-    comp.setting()
+    compression
+        .setting()
         .map_err(|e| CliError::Usage(format!("invalid compression setting: {e}")))?;
-    Ok(Some(comp))
+    Ok(Some(compression))
 }
 
 fn open_root(path: &str) -> CliResult<RootFile<CliSource>> {
-    #[cfg(feature = "remote")]
-    {
-        let src = crate::AnySource::open(path)
-            .map_err(|e| CliError::Runtime(format!("cannot open '{path}': {e}")))?;
-        RootFile::open(src).map_err(|e| CliError::Runtime(format!("cannot read '{path}': {e}")))
-    }
     #[cfg(not(feature = "remote"))]
-    {
-        if crate::source::is_remote_url(path) {
-            return Err(CliError::Runtime(format!(
-                "cannot open remote URL '{path}': rebuild with `--features cli,remote` (or use `pip install hep-root`)"
-            )));
-        }
-        let local = crate::LocalFile::open(Path::new(path))
-            .map_err(|e| CliError::Runtime(format!("cannot open '{path}': {e}")))?;
-        RootFile::open(local).map_err(|e| CliError::Runtime(format!("cannot read '{path}': {e}")))
+    if crate::source::is_remote_url(path) {
+        return Err(CliError::Runtime(format!(
+            "cannot open remote URL '{path}': rebuild with `--features cli,remote` (or use `pip install hep-root`)"
+        )));
     }
+    let source = CliSource::open(path)
+        .map_err(|e| CliError::Runtime(format!("cannot open '{path}': {e}")))?;
+    RootFile::open(source).map_err(|e| CliError::Runtime(format!("cannot read '{path}': {e}")))
 }
 
 fn cmd_proxy(args: &[String], out: &mut impl Write) -> CliResult<u8> {
-    if args.iter().any(|a| a == "-h" || a == "--help") {
-        write!(out, "{PROXY_USAGE}")?;
-        return Ok(0);
+    if args.iter().any(|arg| arg == "-h" || arg == "--help") {
+        return print_text(out, PROXY_USAGE);
     }
     if args.len() > 1 {
         return Err(CliError::Usage(
@@ -460,111 +480,78 @@ fn cmd_proxy(args: &[String], out: &mut impl Write) -> CliResult<u8> {
     }
     #[cfg(feature = "remote")]
     {
-        let st = crate::remote::inspect_proxy(args.first().map(String::as_str));
-        writeln!(out, "state:    {}", st.state)?;
-        writeln!(out, "usable:   {}", st.usable())?;
-        if let Some(p) = &st.path {
-            writeln!(out, "path:     {p}")?;
+        let status = crate::remote::inspect_proxy(args.first().map(String::as_str));
+        writeln!(out, "state:    {}", status.state)?;
+        writeln!(out, "usable:   {}", status.usable())?;
+        for (label, value) in [
+            ("path:", &status.path),
+            ("identity:", &status.identity),
+            ("vo:", &status.organisation),
+            ("expires:", &status.expires),
+            ("warning:", &status.warning),
+        ] {
+            if let Some(value) = value {
+                writeln!(out, "{label:<10}{value}")?;
+            }
         }
-        if let Some(id) = &st.identity {
-            writeln!(out, "identity: {id}")?;
-        }
-        if let Some(vo) = &st.organisation {
-            writeln!(out, "vo:       {vo}")?;
-        }
-        if let Some(exp) = &st.expires {
-            writeln!(out, "expires:  {exp}")?;
-        }
-        if let Some(w) = &st.warning {
-            writeln!(out, "warning:  {w}")?;
-        }
-        writeln!(out, "message:  {}", st.message)?;
-        Ok(if st.usable() { 0 } else { 1 })
+        writeln!(out, "message:  {}", status.message)?;
+        Ok(if status.usable() { 0 } else { 1 })
     }
     #[cfg(not(feature = "remote"))]
-    {
-        let _ = (args, out);
-        Err(CliError::Runtime(
-            "'hep-root proxy' requires building with `--features cli,remote`".into(),
-        ))
-    }
+    Err(CliError::Runtime(
+        "'hep-root proxy' requires building with `--features cli,remote`".into(),
+    ))
 }
 
 fn format_bytes(bytes: u64) -> String {
-    const KIB: f64 = 1024.0;
-    const MIB: f64 = 1024.0 * 1024.0;
-    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
-    if bytes < 1024 {
-        format!("{bytes} B")
-    } else if (bytes as f64) < MIB {
-        format!("{:.1} KiB", bytes as f64 / KIB)
-    } else if (bytes as f64) < GIB {
-        format!("{:.1} MiB", bytes as f64 / MIB)
-    } else {
-        format!("{:.2} GiB", bytes as f64 / GIB)
+    const KIB: u64 = 1 << 10;
+    const MIB: u64 = 1 << 20;
+    const GIB: u64 = 1 << 30;
+    let size = bytes as f64;
+    match bytes {
+        0..KIB => format!("{bytes} B"),
+        KIB..MIB => format!("{:.1} KiB", size / KIB as f64),
+        MIB..GIB => format!("{:.1} MiB", size / MIB as f64),
+        GIB.. => format!("{:.2} GiB", size / GIB as f64),
     }
 }
 
-fn format_root_version(v: u32) -> String {
-    let major = v / 10_000;
-    let minor = (v / 100) % 100;
-    let patch = v % 100;
+fn format_root_version(version: u32) -> String {
+    let (major, minor, patch) = (version / 10_000, version / 100 % 100, version % 100);
     format!("{major}.{minor:02}.{patch:02}")
 }
 
+/// `x`, with `-0.0` as `0.0`.
 fn clean_zero(x: f64) -> f64 {
-    if x == 0.0 {
-        0.0
-    } else {
-        x
-    }
+    x + 0.0
 }
 
 fn format_num(x: f64) -> String {
-    if x.is_nan() {
-        return "NaN".into();
-    }
-    if x.is_infinite() {
-        return if x.is_sign_negative() {
-            "-inf".into()
-        } else {
-            "inf".into()
-        };
-    }
-    let x = clean_zero(x);
-    let abs = x.abs();
-    if abs == 0.0 {
+    if !x.is_finite() {
+        x.to_string()
+    } else if x == 0.0 {
         "0".into()
-    } else if !(1e-4..1e6).contains(&abs) {
+    } else if !(1e-4..1e6).contains(&x.abs()) {
         format!("{x:.4e}")
-    } else if (x - x.round()).abs() < 1e-12 && abs < 1e15 {
+    } else if (x - x.round()).abs() < 1e-12 {
         format!("{:.0}", x.round())
     } else {
-        let s = format!("{x:.6}");
-        s.trim_end_matches('0').trim_end_matches('.').to_string()
+        let fixed = format!("{x:.6}");
+        fixed
+            .trim_end_matches('0')
+            .trim_end_matches('.')
+            .to_string()
     }
 }
 
 fn format_signed_num(x: f64) -> String {
-    if x.is_nan() {
-        return "NaN".into();
-    }
-    let x = clean_zero(x);
-    if x > 0.0 {
-        format!("+{}", format_num(x))
-    } else {
-        format_num(x)
-    }
+    let sign = if x > 0.0 { "+" } else { "" };
+    format!("{sign}{}", format_num(x))
 }
 
+/// A parameter bound: RooFit writes an open one as `±1e30`.
 fn format_bound(x: f64) -> String {
-    if x.is_infinite() {
-        if x.is_sign_negative() {
-            "-inf".into()
-        } else {
-            "+inf".into()
-        }
-    } else if x <= -1e29 {
+    if x <= -1e29 {
         "-inf".into()
     } else if x >= 1e29 {
         "+inf".into()
@@ -573,60 +560,83 @@ fn format_bound(x: f64) -> String {
     }
 }
 
-fn truncate_str(s: &str, max_chars: usize) -> String {
-    let mut chars = s.chars();
-    let collected: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() && max_chars >= 3 {
-        let head: String = s.chars().take(max_chars - 3).collect();
-        format!("{head}...")
+fn format_bounds(variable: &Variable) -> String {
+    format!(
+        "[{}, {}]",
+        format_bound(variable.min),
+        format_bound(variable.max)
+    )
+}
+
+fn format_range(low: f64, high: f64) -> String {
+    format!("[{}, {}]", format_num(low), format_num(high))
+}
+
+fn plural(count: usize) -> &'static str {
+    if count == 1 {
+        ""
     } else {
-        collected
+        "s"
     }
 }
 
+/// `text`, or its first characters and `...` if it has more than `max_chars` (at least 3).
+fn truncate_str(text: &str, max_chars: usize) -> String {
+    if text.chars().count() <= max_chars {
+        return text.to_string();
+    }
+    let head: String = text.chars().take(max_chars - 3).collect();
+    format!("{head}...")
+}
+
+#[derive(Clone, Copy, PartialEq)]
+enum Align {
+    Left,
+    Right,
+}
+use Align::{Left, Right};
+
+/// Print `rows` under `columns`, each as wide as its widest cell (a left-aligned last column is not
+/// padded).
 fn print_table(
     out: &mut impl Write,
-    headers: &[&str],
+    columns: &[(&str, Align)],
     rows: &[Vec<String>],
-    right_align: &[bool],
 ) -> CliResult<()> {
-    let ncols = headers.len();
-    let mut widths: Vec<usize> = headers.iter().map(|h| h.chars().count()).collect();
-    for row in rows {
-        for (i, cell) in row.iter().enumerate().take(ncols) {
-            widths[i] = widths[i].max(cell.chars().count());
-        }
-    }
+    let header: Vec<String> = columns.iter().map(|(name, _)| name.to_string()).collect();
+    let widths: Vec<usize> = (0..columns.len())
+        .map(|i| {
+            let cells = rows.iter().chain([&header]).map(|row| &row[i]);
+            cells.map(|cell| cell.chars().count()).max().unwrap_or(0)
+        })
+        .collect();
+    let rule: Vec<String> = widths.iter().map(|&width| "-".repeat(width)).collect();
 
-    let write_row = |out: &mut dyn Write, cells: &[&str]| -> io::Result<()> {
-        for (i, &cell) in cells.iter().enumerate() {
-            if i > 0 {
-                write!(out, "  ")?;
-            }
-            let is_last = i + 1 == ncols;
-            let right = right_align.get(i).copied().unwrap_or(false);
-            let w = widths[i];
-            if right {
-                write!(out, "{cell:>w$}")?;
-            } else if is_last {
-                write!(out, "{cell}")?;
+    for row in [&header, &rule].into_iter().chain(rows) {
+        for (i, (cell, &width)) in row.iter().zip(&widths).enumerate() {
+            let gap = if i > 0 { "  " } else { "" };
+            if columns[i].1 == Right {
+                write!(out, "{gap}{cell:>width$}")?;
+            } else if i + 1 < columns.len() {
+                write!(out, "{gap}{cell:<width$}")?;
             } else {
-                write!(out, "{cell:<w$}")?;
+                write!(out, "{gap}{cell}")?;
             }
         }
-        writeln!(out)
-    };
-
-    write_row(out, headers)?;
-    let sep: Vec<String> = widths.iter().map(|&w| "-".repeat(w)).collect();
-    let sep_refs: Vec<&str> = sep.iter().map(String::as_str).collect();
-    write_row(out, &sep_refs)?;
-
-    for row in rows {
-        let refs: Vec<&str> = row.iter().map(String::as_str).collect();
-        write_row(out, &refs)?;
+        writeln!(out)?;
     }
     Ok(())
+}
+
+/// Print a blank line, `heading`, and a table.
+fn print_section(
+    out: &mut impl Write,
+    heading: &str,
+    columns: &[(&str, Align)],
+    rows: &[Vec<String>],
+) -> CliResult<()> {
+    writeln!(out, "\n{heading}")?;
+    print_table(out, columns, rows)
 }
 
 fn join_root_path(prefix: &str, name: &str) -> String {
@@ -637,308 +647,174 @@ fn join_root_path(prefix: &str, name: &str) -> String {
     }
 }
 
-fn is_dir_class(class: &str) -> bool {
-    matches!(class, "TDirectory" | "TDirectoryFile") || class.starts_with("TDirectory")
+fn is_directory(key: &Key) -> bool {
+    classify(&key.class_name) == ObjectKind::Directory
 }
 
-/// Discover all latest-cycle keys in the file matching `predicate` in deterministic depth-first order.
-fn discover_keys(
-    file: &RootFile<CliSource>,
-    predicate: impl Fn(&Key) -> bool,
-) -> CliResult<Vec<(String, Key)>> {
-    let mut out = Vec::new();
-    let mut visited_dirs: HashSet<u64> = HashSet::new();
-    let mut dirs_opened = 0usize;
+/// Why the keys of a directory were not listed.
+enum SkippedDir {
+    TooDeep,
+    LimitReached,
+    AlreadyVisited,
+    Unreadable(crate::Error),
+}
 
-    #[allow(clippy::too_many_arguments)]
+/// Opens the directories of a file, each at most once and within bounds on depth and number.
+struct DirWalker<'f> {
+    file: &'f RootFile<CliSource>,
+    max_depth: usize,
+    visited: HashSet<u64>,
+    opened: usize,
+}
+
+impl<'f> DirWalker<'f> {
+    fn new(file: &'f RootFile<CliSource>, max_depth: usize) -> Self {
+        DirWalker {
+            file,
+            max_depth,
+            visited: HashSet::new(),
+            opened: 0,
+        }
+    }
+
+    fn open(&mut self, directory: &Key, depth: usize) -> Result<Vec<Key>, SkippedDir> {
+        if depth >= self.max_depth {
+            return Err(SkippedDir::TooDeep);
+        }
+        if self.opened >= MAX_LIST_DIRS {
+            return Err(SkippedDir::LimitReached);
+        }
+        if !self.visited.insert(directory.seek_key) {
+            return Err(SkippedDir::AlreadyVisited);
+        }
+        self.opened += 1;
+        self.file
+            .directory_keys(directory)
+            .map_err(SkippedDir::Unreadable)
+    }
+
+    /// Visit the latest cycle of each of `keys` depth first, telling `visit` of a directory that is
+    /// not descended into.
     fn walk(
-        file: &RootFile<CliSource>,
+        &mut self,
         prefix: &str,
         keys: &[Key],
         depth: usize,
-        visited_dirs: &mut HashSet<u64>,
-        dirs_opened: &mut usize,
-        predicate: &impl Fn(&Key) -> bool,
-        out: &mut Vec<(String, Key)>,
+        visit: &mut impl FnMut(&str, &Key, Option<SkippedDir>) -> CliResult<()>,
     ) -> CliResult<()> {
         for key in latest_cycles(keys) {
             let path = join_root_path(prefix, &key.name);
-            if predicate(key) {
-                out.push((path.clone(), key.clone()));
+            if !is_directory(key) {
+                visit(&path, key, None)?;
+                continue;
             }
-            if is_dir_class(&key.class_name)
-                && depth < DEFAULT_MAX_DEPTH
-                && *dirs_opened < MAX_LIST_DIRS
-                && visited_dirs.insert(key.seek_key)
-            {
-                *dirs_opened += 1;
-                if let Ok(subkeys) = file.directory_keys(key) {
-                    walk(
-                        file,
-                        &path,
-                        &subkeys,
-                        depth + 1,
-                        visited_dirs,
-                        dirs_opened,
-                        predicate,
-                        out,
-                    )?;
+            match self.open(key, depth) {
+                Ok(subkeys) => {
+                    visit(&path, key, None)?;
+                    self.walk(&path, &subkeys, depth + 1, visit)?;
                 }
+                Err(skipped) => visit(&path, key, Some(skipped))?,
             }
         }
         Ok(())
     }
+}
 
-    walk(
-        file,
-        "",
-        file.keys(),
-        0,
-        &mut visited_dirs,
-        &mut dirs_opened,
-        &predicate,
-        &mut out,
-    )?;
-    Ok(out)
+/// The object at `key_path`, or without one every object of class `class_name`, each with its path.
+fn read_objects<T>(
+    file_path: &str,
+    key_path: Option<&str>,
+    class_name: &str,
+    read_at: impl Fn(&RootFile<CliSource>, &str) -> crate::Result<T>,
+    read: impl Fn(&RootFile<CliSource>, &Key) -> crate::Result<T>,
+) -> CliResult<Vec<(String, T)>> {
+    let file = open_root(file_path)?;
+    if let Some(path) = key_path {
+        return Ok(vec![(
+            path.trim_matches('/').to_string(),
+            read_at(&file, path)?,
+        )]);
+    }
+    let mut found: Vec<(String, Key)> = Vec::new();
+    let mut walker = DirWalker::new(&file, DEFAULT_MAX_DEPTH);
+    walker.walk("", file.keys(), 0, &mut |path, key, _| {
+        if classify(&key.class_name) == classify(class_name) {
+            found.push((path.to_string(), key.clone()));
+        }
+        Ok(())
+    })?;
+    if found.is_empty() {
+        return Err(CliError::Runtime(format!(
+            "no {class_name} keys found in '{file_path}'"
+        )));
+    }
+    found
+        .into_iter()
+        .map(|(path, key)| Ok((path, read(&file, &key)?)))
+        .collect()
+}
+
+/// Print the first lines about an object: its name, its key if that differs, and its title.
+fn print_identity(
+    out: &mut impl Write,
+    what: &str,
+    (key_path, name, title): (&str, &str, &str),
+    label_width: usize,
+) -> CliResult<()> {
+    if key_path == name {
+        writeln!(out, "{what}: {name}")?;
+    } else {
+        writeln!(out, "{what}: {name} (key: {key_path})")?;
+    }
+    if !title.is_empty() && title != name {
+        writeln!(out, "  {:<label_width$}{title}", "title:")?;
+    }
+    Ok(())
 }
 
 // ============================================================================
 // Subcommand 1: ls
 // ============================================================================
 
-struct LsRow {
-    key_label: String,
-    class_name: String,
-    obj_len: u64,
-    nbytes: u64,
-    info: String,
-}
-
 fn cmd_ls(args: &[String], out: &mut impl Write) -> CliResult<u8> {
-    let mut file_path: Option<String> = None;
-    let mut dir_path = String::new();
+    let mut file_path = None;
+    let mut dir_path = "";
     let mut all_cycles = false;
     let mut recursive = true;
     let mut max_depth = DEFAULT_MAX_DEPTH;
-    let mut after_dd = false;
 
-    let mut i = 0;
-    while i < args.len() {
-        let arg = &args[i];
-        if !after_dd {
-            if arg == "--" {
-                after_dd = true;
-                i += 1;
-                continue;
-            }
-            if arg == "-h" || arg == "--help" {
-                write!(out, "{LS_USAGE}")?;
-                return Ok(0);
-            }
-            if arg == "-r" || arg == "--recursive" {
-                recursive = true;
-                i += 1;
-                continue;
-            }
-            if arg == "--no-recursive" {
-                recursive = false;
-                i += 1;
-                continue;
-            }
-            if arg == "--all-cycles" {
-                all_cycles = true;
-                i += 1;
-                continue;
-            }
-            if arg.starts_with("--") {
-                let (flag, inline) = split_long_opt(arg);
-                match flag {
-                    "--dir" => {
-                        dir_path = take_opt_value(args, &mut i, flag, inline)?
-                            .trim_matches('/')
-                            .to_string();
-                        i += 1;
-                        continue;
-                    }
-                    "--max-depth" => {
-                        let raw = take_opt_value(args, &mut i, flag, inline)?;
-                        max_depth = parse_usize_opt(flag, raw)?;
-                        i += 1;
-                        continue;
-                    }
-                    _ => {
-                        return Err(CliError::Usage(format!(
-                            "unknown option '{flag}' for 'ls' (run 'hep-root ls --help')"
-                        )));
-                    }
-                }
-            }
-            if arg.starts_with('-') && arg != "-" {
-                return Err(CliError::Usage(format!(
-                    "unknown option '{arg}' for 'ls' (run 'hep-root ls --help')"
-                )));
-            }
-        }
-
-        if file_path.is_none() {
-            file_path = Some(arg.clone());
-        } else {
-            return Err(CliError::Usage(format!(
-                "unexpected positional argument '{arg}' for 'ls'"
-            )));
-        }
-        i += 1;
-    }
-
-    let Some(file_path) = file_path else {
-        return Err(CliError::Usage(
-            "missing required argument <file.root> for 'ls' (run 'hep-root ls --help')".into(),
-        ));
-    };
-
-    let file = open_root(&file_path)?;
-    let start_keys = file.directory_keys_at(&dir_path)?;
-
-    let effective_depth = if recursive { max_depth } else { 0 };
-    let mut rows: Vec<LsRow> = Vec::new();
-    let mut visited_dirs: HashSet<u64> = HashSet::new();
-    let mut dirs_opened = 0usize;
-    let mut unopened_dirs = 0usize;
-
-    #[allow(clippy::too_many_arguments)]
-    fn collect_ls(
-        file: &RootFile<CliSource>,
-        prefix: &str,
-        keys: &[Key],
-        all_cycles: bool,
-        depth: usize,
-        max_depth: usize,
-        visited_dirs: &mut HashSet<u64>,
-        dirs_opened: &mut usize,
-        unopened_dirs: &mut usize,
-        rows: &mut Vec<LsRow>,
-    ) {
-        let latest = latest_cycles(keys);
-        let latest_cycles_map: HashMap<&str, u16> =
-            latest.iter().map(|k| (k.name.as_str(), k.cycle)).collect();
-
-        let iter_keys: Vec<&Key> = if all_cycles {
-            keys.iter().collect()
-        } else {
-            latest
-        };
-
-        for key in iter_keys {
-            let full_path = join_root_path(prefix, &key.name);
-            let is_latest = latest_cycles_map.get(key.name.as_str()) == Some(&key.cycle);
-            let mut subkeys_opt: Option<Vec<Key>> = None;
-
-            let info = match classify(&key.class_name) {
-                ObjectKind::Tree => {
-                    let entries_res = if is_latest {
-                        file.tree_entries(&full_path)
-                    } else {
-                        tree_entries_for_key(file, key)
-                    };
-                    match entries_res {
-                        Ok(n) => format!("entries={n}"),
-                        Err(e) => format!("(unreadable: {e})"),
-                    }
-                }
-                ObjectKind::RNTuple => {
-                    if key.class_name == "ROOT::RNTuple" {
-                        match file.rntuple(key) {
-                            Ok(nt) => format!(
-                                "entries={}, clusters={}, fields={}",
-                                nt.entries,
-                                nt.clusters.len(),
-                                nt.top_fields().len()
-                            ),
-                            Err(e) => format!("(unreadable: {e})"),
-                        }
-                    } else {
-                        "(pre-release RNTuple v0.x)".into()
-                    }
-                }
-                ObjectKind::Directory => {
-                    if is_latest && depth < max_depth {
-                        if *dirs_opened < MAX_LIST_DIRS {
-                            if visited_dirs.insert(key.seek_key) {
-                                *dirs_opened += 1;
-                                match file.directory_keys(key) {
-                                    Ok(sub) => {
-                                        let count = if all_cycles {
-                                            sub.len()
-                                        } else {
-                                            latest_cycles(&sub).len()
-                                        };
-                                        subkeys_opt = Some(sub);
-                                        format!("keys={count}")
-                                    }
-                                    Err(e) => format!("(unreadable dir: {e})"),
-                                }
-                            } else {
-                                "(already visited)".into()
-                            }
-                        } else {
-                            *unopened_dirs += 1;
-                            "(dir limit reached)".into()
-                        }
-                    } else if is_latest {
-                        *unopened_dirs += 1;
-                        String::new()
-                    } else {
-                        String::new()
-                    }
-                }
-                _ => {
-                    if !key.title.is_empty() && key.title != key.name {
-                        truncate_str(&key.title, 48)
-                    } else {
-                        String::new()
-                    }
-                }
-            };
-
-            rows.push(LsRow {
-                key_label: format!("{full_path};{}", key.cycle),
-                class_name: key.class_name.clone(),
-                obj_len: u64::from(key.obj_len),
-                nbytes: u64::from(key.nbytes),
-                info,
-            });
-
-            if let Some(sub) = subkeys_opt {
-                collect_ls(
-                    file,
-                    &full_path,
-                    &sub,
-                    all_cycles,
-                    depth + 1,
-                    max_depth,
-                    visited_dirs,
-                    dirs_opened,
-                    unopened_dirs,
-                    rows,
-                );
-            }
+    let mut parser = ArgParser::new("ls", args);
+    while let Some(arg) = parser.next_arg()? {
+        match arg {
+            Arg::Help => return print_text(out, LS_USAGE),
+            Arg::Option("-r" | "--recursive") => recursive = true,
+            Arg::Option("--no-recursive") => recursive = false,
+            Arg::Option("--all-cycles") => all_cycles = true,
+            Arg::Option("--dir") => dir_path = parser.value()?.trim_matches('/'),
+            Arg::Option("--max-depth") => max_depth = parser.integer()?,
+            Arg::Option(other) => return Err(parser.unknown_option(other)),
+            Arg::Positional(path) if file_path.is_none() => file_path = Some(path),
+            Arg::Positional(extra) => return Err(parser.unexpected_positional(extra)),
         }
     }
+    let file_path =
+        file_path.ok_or_else(|| parser.usage_error("missing required argument <file.root>"))?;
 
-    collect_ls(
-        &file,
-        &dir_path,
-        &start_keys,
+    let file = open_root(file_path)?;
+    let start_keys = file.directory_keys_at(dir_path)?;
+    let mut listing = Listing {
+        walker: DirWalker::new(&file, if recursive { max_depth } else { 0 }),
         all_cycles,
-        0,
-        effective_depth,
-        &mut visited_dirs,
-        &mut dirs_opened,
-        &mut unopened_dirs,
-        &mut rows,
-    );
+        unopened_dirs: 0,
+        rows: Vec::new(),
+    };
+    listing.add_keys(dir_path, &start_keys);
+    let Listing {
+        unopened_dirs,
+        rows,
+        ..
+    } = listing;
 
-    let hdr = file.header();
     let dir_note = if dir_path.is_empty() {
         String::new()
     } else {
@@ -947,58 +823,143 @@ fn cmd_ls(args: &[String], out: &mut impl Write) -> CliResult<u8> {
     writeln!(
         out,
         "File: {file_path} (ROOT {}, {}, {} key{}{dir_note})",
-        format_root_version(hdr.root_version()),
+        format_root_version(file.header().root_version()),
         format_bytes(file.source().len()),
         rows.len(),
-        if rows.len() == 1 { "" } else { "s" }
+        plural(rows.len())
     )?;
-
     if rows.is_empty() {
         writeln!(out, "(empty)")?;
     } else {
-        let table_rows: Vec<Vec<String>> = rows
-            .iter()
-            .map(|r| {
-                vec![
-                    r.key_label.clone(),
-                    r.class_name.clone(),
-                    format_bytes(r.obj_len),
-                    format_bytes(r.nbytes),
-                    r.info.clone(),
-                ]
-            })
-            .collect();
-        print_table(
-            out,
-            &["KEY", "CLASS", "SIZE", "DISK", "DETAILS"],
-            &table_rows,
-            &[false, false, true, true, false],
-        )?;
+        let columns = [
+            ("KEY", Left),
+            ("CLASS", Left),
+            ("SIZE", Right),
+            ("DISK", Right),
+            ("DETAILS", Left),
+        ];
+        print_table(out, &columns, &rows)?;
     }
-
     if unopened_dirs > 0 && recursive {
         writeln!(
             out,
             "Note: {unopened_dirs} subdirectory(ies) not opened (depth/directory limit)."
         )?;
     }
-
     Ok(0)
 }
 
+/// The rows of `ls`.
+struct Listing<'f> {
+    walker: DirWalker<'f>,
+    all_cycles: bool,
+    unopened_dirs: usize,
+    rows: Vec<Vec<String>>,
+}
+
+impl Listing<'_> {
+    /// The keys to list out of a directory's `keys`, and whether each is the latest cycle of its
+    /// name.
+    fn shown(&self, keys: &[Key]) -> vec::IntoIter<(Key, bool)> {
+        let latest = latest_cycles(keys);
+        let shown: Vec<(Key, bool)> = if self.all_cycles {
+            let cycles: HashMap<&str, u16> =
+                latest.iter().map(|k| (k.name.as_str(), k.cycle)).collect();
+            keys.iter()
+                .map(|key| (key.clone(), cycles[key.name.as_str()] == key.cycle))
+                .collect()
+        } else {
+            latest.into_iter().map(|key| (key.clone(), true)).collect()
+        };
+        shown.into_iter()
+    }
+
+    /// Add a row for each of `keys`, that of a directory followed by those of its own keys.
+    fn add_keys(&mut self, prefix: &str, keys: &[Key]) {
+        let file = self.walker.file;
+        // The directories being listed, outermost first (not by recursion: a file can nest
+        // thousands).
+        let mut open_dirs = vec![(prefix.to_string(), self.shown(keys))];
+        while let Some((prefix, keys)) = open_dirs.last_mut() {
+            let Some((key, is_latest)) = keys.next() else {
+                open_dirs.pop();
+                continue;
+            };
+            let path = join_root_path(prefix, &key.name);
+            let depth = open_dirs.len() - 1;
+            let mut subkeys = None;
+            let unreadable = |error| format!("(unreadable: {error})");
+            let details = match classify(&key.class_name) {
+                ObjectKind::Tree => {
+                    let entries = if is_latest {
+                        file.tree_entries(&path)
+                    } else {
+                        tree_entries_for_key(file, &key)
+                    };
+                    entries.map_or_else(unreadable, |n| format!("entries={n}"))
+                }
+                ObjectKind::RNTuple if key.class_name == "ROOT::RNTuple" => {
+                    file.rntuple(&key).map_or_else(unreadable, |ntuple| {
+                        format!(
+                            "entries={}, clusters={}, fields={}",
+                            ntuple.entries,
+                            ntuple.clusters.len(),
+                            ntuple.top_fields().len()
+                        )
+                    })
+                }
+                ObjectKind::RNTuple => "(pre-release RNTuple v0.x)".into(),
+                ObjectKind::Directory if is_latest => match self.walker.open(&key, depth) {
+                    Ok(opened) => {
+                        let shown = self.shown(&opened);
+                        let count = shown.len();
+                        subkeys = Some(shown);
+                        format!("keys={count}")
+                    }
+                    Err(SkippedDir::TooDeep) => {
+                        self.unopened_dirs += 1;
+                        String::new()
+                    }
+                    Err(SkippedDir::LimitReached) => {
+                        self.unopened_dirs += 1;
+                        "(dir limit reached)".into()
+                    }
+                    Err(SkippedDir::AlreadyVisited) => "(already visited)".into(),
+                    Err(SkippedDir::Unreadable(error)) => format!("(unreadable dir: {error})"),
+                },
+                ObjectKind::Directory => String::new(),
+                _ if key.title == key.name => String::new(),
+                _ => truncate_str(&key.title, 48),
+            };
+            self.rows.push(vec![
+                format!("{path};{}", key.cycle),
+                key.class_name.clone(),
+                format_bytes(key.obj_len.into()),
+                format_bytes(key.nbytes.into()),
+                details,
+            ]);
+            if let Some(subkeys) = subkeys {
+                open_dirs.push((path, subkeys));
+            }
+        }
+    }
+}
+
+/// The entries of the tree behind `key`, which may be an older cycle.
 fn tree_entries_for_key(file: &RootFile<CliSource>, key: &Key) -> crate::Result<i64> {
     let (object, origin) = file.read_object(key)?;
+    let mut tree_start = 0;
     if key.class_name == "TTree" {
         if let Some(entries) = crate::tree::entries_from_start(&object) {
             return Ok(entries);
         }
-        Ok(parse_tree(&object, origin)?.entries)
     } else {
-        let mut c = crate::cursor::Cursor::new(&object, origin);
-        c.version()?;
-        let at = c.pos();
-        Ok(parse_tree(&object[at..], origin + at as u64)?.entries)
+        // A `TNtuple` or `TNtupleD` streams its `TTree` base after its own version.
+        let mut cursor = Cursor::new(&object, origin);
+        cursor.version()?;
+        tree_start = cursor.pos();
     }
+    Ok(parse_tree(&object[tree_start..], origin + tree_start as u64)?.entries)
 }
 
 // ============================================================================
@@ -1006,95 +967,27 @@ fn tree_entries_for_key(file: &RootFile<CliSource>, key: &Key) -> crate::Result<
 // ============================================================================
 
 fn cmd_fit(args: &[String], out: &mut impl Write) -> CliResult<u8> {
-    let mut positionals: Vec<String> = Vec::new();
-    let mut top_n: usize = 10;
-    let mut after_dd = false;
+    let mut positionals = Vec::new();
+    let mut top_n = 10;
 
-    let mut i = 0;
-    while i < args.len() {
-        let arg = &args[i];
-        if !after_dd {
-            if arg == "--" {
-                after_dd = true;
-                i += 1;
-                continue;
-            }
-            if arg == "-h" || arg == "--help" {
-                write!(out, "{FIT_USAGE}")?;
-                return Ok(0);
-            }
-            if arg == "-n" {
-                let raw = take_opt_value(args, &mut i, "-n", None)?;
-                top_n = parse_usize_opt("-n", raw)?;
-                i += 1;
-                continue;
-            }
-            if arg.starts_with("--") {
-                let (flag, inline) = split_long_opt(arg);
-                match flag {
-                    "--top" => {
-                        let raw = take_opt_value(args, &mut i, flag, inline)?;
-                        top_n = parse_usize_opt(flag, raw)?;
-                        i += 1;
-                        continue;
-                    }
-                    _ => {
-                        return Err(CliError::Usage(format!(
-                            "unknown option '{flag}' for 'fit' (run 'hep-root fit --help')"
-                        )));
-                    }
-                }
-            }
-            if arg.starts_with('-') && arg != "-" {
-                return Err(CliError::Usage(format!(
-                    "unknown option '{arg}' for 'fit' (run 'hep-root fit --help')"
-                )));
-            }
+    let mut parser = ArgParser::new("fit", args);
+    while let Some(arg) = parser.next_arg()? {
+        match arg {
+            Arg::Help => return print_text(out, FIT_USAGE),
+            Arg::Option("-n" | "--top") => top_n = parser.integer()?,
+            Arg::Option(other) => return Err(parser.unknown_option(other)),
+            Arg::Positional(arg) => positionals.push(arg),
         }
-        positionals.push(arg.clone());
-        i += 1;
     }
-
-    if positionals.is_empty() {
-        return Err(CliError::Usage(
-            "missing required argument <fitDiagnostics.root> for 'fit' (run 'hep-root fit --help')"
-                .into(),
-        ));
-    }
-    if positionals.len() > 2 {
-        return Err(CliError::Usage(format!(
-            "unexpected positional argument '{}' for 'fit'",
-            positionals[2]
-        )));
-    }
-
-    let file_path = &positionals[0];
-    let file = open_root(file_path)?;
-
-    let targets: Vec<(String, FitResult)> = if let Some(key_path) = positionals.get(1) {
-        let fit = file.fit_result_at(key_path)?;
-        vec![(key_path.trim_matches('/').to_string(), fit)]
-    } else {
-        let found = discover_keys(&file, |k| classify(&k.class_name) == ObjectKind::FitResult)?;
-        if found.is_empty() {
-            return Err(CliError::Runtime(format!(
-                "no RooFitResult keys found in '{file_path}'"
-            )));
-        }
-        let mut results = Vec::with_capacity(found.len());
-        for (path, key) in found {
-            results.push((path, file.fit_result(&key)?));
-        }
-        results
-    };
-
-    for (idx, (path, fit)) in targets.iter().enumerate() {
-        if idx > 0 {
+    let (file, key) = parser.file_and_key(&positionals, "<fitDiagnostics.root>")?;
+    let (read_at, read) = (RootFile::fit_result_at, RootFile::fit_result);
+    let fits = read_objects(file, key, "RooFitResult", read_at, read)?;
+    for (index, (path, fit)) in fits.iter().enumerate() {
+        if index > 0 {
             writeln!(out)?;
         }
         print_fit_result(out, path, fit, top_n)?;
     }
-
     Ok(0)
 }
 
@@ -1109,40 +1002,49 @@ fn cov_qual_label(qual: i32) -> &'static str {
     }
 }
 
-fn format_var_error(v: &Variable) -> String {
-    if v.has_asym_error {
-        if v.has_error {
-            format!(
-                "±{} ({}/+{})",
-                format_num(v.error),
-                format_num(v.error_low),
-                format_num(v.error_high)
-            )
-        } else {
-            format!("{}/+{}", format_num(v.error_low), format_num(v.error_high))
-        }
-    } else if v.has_error {
-        format!("±{}", format_num(v.error))
-    } else {
-        "-".into()
+fn format_var_error(variable: &Variable) -> String {
+    let symmetric = format_num(variable.error);
+    let asymmetric = format!(
+        "{}/+{}",
+        format_num(variable.error_low),
+        format_num(variable.error_high)
+    );
+    match (variable.has_error, variable.has_asym_error) {
+        (true, true) => format!("±{symmetric} ({asymmetric})"),
+        (true, false) => format!("±{symmetric}"),
+        (false, true) => asymmetric,
+        (false, false) => "-".into(),
     }
 }
 
-fn compute_pull(final_var: &Variable, init_var: Option<&Variable>) -> Option<(f64, f64, f64)> {
-    let init = init_var?;
-    let denom = if init.has_error && init.error > 0.0 && init.error.is_finite() {
-        init.error
-    } else if final_var.has_error && final_var.error > 0.0 && final_var.error.is_finite() {
-        final_var.error
-    } else {
-        return None;
-    };
-    let pull = (final_var.value - init.value) / denom;
-    if pull.is_finite() {
-        Some((init.value, denom, pull))
-    } else {
-        None
+/// The shift of a fitted parameter from its initial value, over its initial error (or else its
+/// final one).
+struct Pull<'a> {
+    parameter: &'a Variable,
+    initial: f64,
+    error: f64,
+    value: f64,
+}
+
+impl<'a> Pull<'a> {
+    fn new(parameter: &'a Variable, initial: Option<&Variable>) -> Option<Self> {
+        let initial = initial?;
+        let error = [initial, parameter]
+            .into_iter()
+            .find(|v| v.has_error && v.error > 0.0 && v.error.is_finite())?
+            .error;
+        let value = (parameter.value - initial.value) / error;
+        value.is_finite().then_some(Pull {
+            parameter,
+            initial: initial.value,
+            error,
+            value,
+        })
     }
+}
+
+fn by_name(variables: &[Variable]) -> HashMap<&str, &Variable> {
+    variables.iter().map(|v| (v.name.as_str(), v)).collect()
 }
 
 fn print_fit_result(
@@ -1151,183 +1053,145 @@ fn print_fit_result(
     fit: &FitResult,
     top_n: usize,
 ) -> CliResult<()> {
-    if key_path == fit.name {
-        writeln!(out, "FitResult: {}", fit.name)?;
+    print_identity(out, "FitResult", (key_path, &fit.name, &fit.title), 15)?;
+    let status = if fit.status == 0 {
+        "converged"
     } else {
-        writeln!(out, "FitResult: {} (key: {key_path})", fit.name)?;
-    }
-    if !fit.title.is_empty() && fit.title != fit.name {
-        writeln!(out, "  title:         {}", fit.title)?;
-    }
+        "non-zero"
+    };
+    let quality = fit.covariance_quality;
+    writeln!(out, "  status:        {} ({status})", fit.status)?;
     writeln!(
         out,
-        "  status:        {} ({})",
-        fit.status,
-        if fit.status == 0 {
-            "converged"
-        } else {
-            "non-zero"
-        }
-    )?;
-    writeln!(
-        out,
-        "  covQual:       {} ({})",
-        fit.covariance_quality,
-        cov_qual_label(fit.covariance_quality)
+        "  covQual:       {quality} ({})",
+        cov_qual_label(quality)
     )?;
     writeln!(out, "  minNll:        {:.6}", fit.min_nll)?;
     writeln!(out, "  edm:           {:.6e}", fit.edm)?;
     writeln!(out, "  invalidNll:    {}", fit.invalid_nll)?;
-
-    if fit.status_history.is_empty() {
-        writeln!(out, "  statusHistory: (none)")?;
+    let history: Vec<String> = fit
+        .status_history
+        .iter()
+        .map(|(label, code)| format!("{label}={code}"))
+        .collect();
+    let history = if history.is_empty() {
+        "(none)".into()
     } else {
-        let hist: Vec<String> = fit
-            .status_history
-            .iter()
-            .map(|(label, code)| format!("{label}={code}"))
-            .collect();
-        writeln!(out, "  statusHistory: {}", hist.join(", "))?;
-    }
+        history.join(", ")
+    };
+    writeln!(out, "  statusHistory: {history}")?;
+    let (floating, constant) = (&fit.final_parameters, &fit.constant_parameters);
     writeln!(
         out,
         "  parameters:    {} floating, {} constant",
-        fit.final_parameters.len(),
-        fit.constant_parameters.len()
+        floating.len(),
+        constant.len()
     )?;
 
-    let init_by_name: HashMap<&str, &Variable> = fit
-        .initial_parameters
-        .iter()
-        .map(|v| (v.name.as_str(), v))
-        .collect();
-
-    // Final parameters table
-    writeln!(out)?;
-    writeln!(out, "Final parameters ({}):", fit.final_parameters.len())?;
-    let mut pulls: Vec<(&str, f64, f64, f64, f64)> = Vec::new();
-    if fit.final_parameters.is_empty() {
-        writeln!(out, "  (none)")?;
+    let initial_by_name = by_name(&fit.initial_parameters);
+    let mut pulls: Vec<Pull> = Vec::new();
+    let mut rows = Vec::with_capacity(floating.len());
+    for parameter in floating {
+        let pull = Pull::new(
+            parameter,
+            initial_by_name.get(parameter.name.as_str()).copied(),
+        );
+        rows.push(vec![
+            parameter.name.clone(),
+            format_num(parameter.value),
+            format_var_error(parameter),
+            format_bounds(parameter),
+            pull.as_ref()
+                .map_or_else(|| "-".into(), |pull| format!("{:+.3}", pull.value)),
+        ]);
+        pulls.extend(pull);
+    }
+    let heading = format!("Final parameters ({}):", floating.len());
+    if rows.is_empty() {
+        writeln!(out, "\n{heading}\n  (none)")?;
     } else {
-        let mut rows = Vec::with_capacity(fit.final_parameters.len());
-        for p in &fit.final_parameters {
-            let pull_str = match compute_pull(p, init_by_name.get(p.name.as_str()).copied()) {
-                Some((init_val, err, pull)) => {
-                    pulls.push((p.name.as_str(), init_val, p.value, err, pull));
-                    format!("{pull:+.3}")
-                }
-                None => "-".into(),
-            };
-            rows.push(vec![
-                p.name.clone(),
-                format_num(p.value),
-                format_var_error(p),
-                format!("[{}, {}]", format_bound(p.min), format_bound(p.max)),
-                pull_str,
-            ]);
-        }
-        print_table(
-            out,
-            &["NAME", "VALUE", "ERROR", "RANGE", "PULL"],
-            &rows,
-            &[false, true, false, false, true],
-        )?;
+        let columns = [
+            ("NAME", Left),
+            ("VALUE", Right),
+            ("ERROR", Left),
+            ("RANGE", Left),
+            ("PULL", Right),
+        ];
+        print_section(out, &heading, &columns, &rows)?;
     }
 
-    if !fit.constant_parameters.is_empty() {
-        writeln!(out)?;
-        writeln!(
-            out,
-            "Constant parameters ({}):",
-            fit.constant_parameters.len()
-        )?;
-        let mut rows = Vec::with_capacity(fit.constant_parameters.len());
-        for p in &fit.constant_parameters {
-            rows.push(vec![
-                p.name.clone(),
-                format_num(p.value),
-                format!("[{}, {}]", format_bound(p.min), format_bound(p.max)),
-            ]);
-        }
-        print_table(
-            out,
-            &["NAME", "VALUE", "RANGE"],
-            &rows,
-            &[false, true, false],
-        )?;
+    if !constant.is_empty() {
+        let rows: Vec<Vec<String>> = constant
+            .iter()
+            .map(|p| vec![p.name.clone(), format_num(p.value), format_bounds(p)])
+            .collect();
+        let heading = format!("Constant parameters ({}):", constant.len());
+        let columns = [("NAME", Left), ("VALUE", Right), ("RANGE", Left)];
+        print_section(out, &heading, &columns, &rows)?;
     }
 
-    // Top pulls sorted by |pull|
     if top_n > 0 && !pulls.is_empty() {
-        pulls.sort_by(|a, b| b.4.abs().total_cmp(&a.4.abs()).then_with(|| a.0.cmp(b.0)));
-        let shown = pulls.len().min(top_n);
-        writeln!(out)?;
-        writeln!(out, "Top pulls (top {shown} of {}):", pulls.len())?;
+        pulls.sort_by(|a, b| {
+            let by_size = b.value.abs().total_cmp(&a.value.abs());
+            by_size.then_with(|| a.parameter.name.cmp(&b.parameter.name))
+        });
         let rows: Vec<Vec<String>> = pulls
             .iter()
-            .take(shown)
-            .map(|&(name, init_val, final_val, err, pull)| {
+            .take(top_n)
+            .map(|pull| {
                 vec![
-                    name.to_string(),
-                    format_num(init_val),
-                    format_num(final_val),
-                    format_num(err),
-                    format!("{pull:+.3}"),
+                    pull.parameter.name.clone(),
+                    format_num(pull.initial),
+                    format_num(pull.parameter.value),
+                    format_num(pull.error),
+                    format!("{:+.3}", pull.value),
                 ]
             })
             .collect();
-        print_table(
-            out,
-            &["NAME", "INIT", "FINAL", "ERR", "PULL"],
-            &rows,
-            &[false, true, true, true, true],
-        )?;
+        let heading = format!("Top pulls (top {} of {}):", rows.len(), pulls.len());
+        let columns = [
+            ("NAME", Left),
+            ("INIT", Right),
+            ("FINAL", Right),
+            ("ERR", Right),
+            ("PULL", Right),
+        ];
+        print_section(out, &heading, &columns, &rows)?;
     }
 
-    // Top off-diagonal correlations
-    let n = fit.final_parameters.len();
-    if top_n > 0 && n >= 2 && fit.correlation.len() == n * n {
-        let mut corrs: Vec<(&str, &str, f64)> = Vec::new();
-        for r in 0..n {
-            for c in (r + 1)..n {
-                let val = fit.correlation[r * n + c];
-                if val.is_finite() {
-                    corrs.push((
-                        fit.final_parameters[r].name.as_str(),
-                        fit.final_parameters[c].name.as_str(),
-                        val,
-                    ));
-                }
-            }
-        }
-        corrs.sort_by(|a, b| {
-            b.2.abs()
-                .total_cmp(&a.2.abs())
-                .then_with(|| a.0.cmp(b.0))
-                .then_with(|| a.1.cmp(b.1))
+    // Off-diagonal correlations.
+    let n = floating.len();
+    if top_n > 0 && fit.correlation.len() == n * n {
+        let mut correlations: Vec<(&str, &str, f64)> = (0..n)
+            .flat_map(|row| (row + 1..n).map(move |column| (row, column)))
+            .map(|(row, column)| {
+                (
+                    floating[row].name.as_str(),
+                    floating[column].name.as_str(),
+                    fit.correlation[row * n + column],
+                )
+            })
+            .filter(|(_, _, correlation)| correlation.is_finite())
+            .collect();
+        correlations.sort_by(|a, b| {
+            let by_size = b.2.abs().total_cmp(&a.2.abs());
+            by_size.then_with(|| (a.0, a.1).cmp(&(b.0, b.1)))
         });
-        let shown = corrs.len().min(top_n);
-        if shown > 0 {
-            writeln!(out)?;
-            writeln!(
-                out,
-                "Top off-diagonal correlations (top {shown} of {}):",
-                corrs.len()
-            )?;
-            let rows: Vec<Vec<String>> = corrs
-                .iter()
-                .take(shown)
-                .map(|&(a, b, corr)| vec![a.to_string(), b.to_string(), format!("{corr:+.4}")])
-                .collect();
-            print_table(
-                out,
-                &["PARAM A", "PARAM B", "CORR"],
-                &rows,
-                &[false, false, true],
-            )?;
+        let rows: Vec<Vec<String>> = correlations
+            .iter()
+            .take(top_n)
+            .map(|&(a, b, correlation)| vec![a.into(), b.into(), format!("{correlation:+.4}")])
+            .collect();
+        if !rows.is_empty() {
+            let heading = format!(
+                "Top off-diagonal correlations (top {} of {}):",
+                rows.len(),
+                correlations.len()
+            );
+            let columns = [("PARAM A", Left), ("PARAM B", Left), ("CORR", Right)];
+            print_section(out, &heading, &columns, &rows)?;
         }
     }
-
     Ok(())
 }
 
@@ -1336,77 +1200,28 @@ fn print_fit_result(
 // ============================================================================
 
 fn cmd_eff(args: &[String], out: &mut impl Write) -> CliResult<u8> {
-    let mut positionals: Vec<String> = Vec::new();
+    let mut positionals = Vec::new();
     let mut all_bins = false;
-    let mut after_dd = false;
 
-    let mut i = 0;
-    while i < args.len() {
-        let arg = &args[i];
-        if !after_dd {
-            if arg == "--" {
-                after_dd = true;
-                i += 1;
-                continue;
-            }
-            if arg == "-h" || arg == "--help" {
-                write!(out, "{EFF_USAGE}")?;
-                return Ok(0);
-            }
-            if arg == "--all-bins" {
-                all_bins = true;
-                i += 1;
-                continue;
-            }
-            if arg.starts_with('-') && arg != "-" {
-                return Err(CliError::Usage(format!(
-                    "unknown option '{arg}' for 'eff' (run 'hep-root eff --help')"
-                )));
-            }
+    let mut parser = ArgParser::new("eff", args);
+    while let Some(arg) = parser.next_arg()? {
+        match arg {
+            Arg::Help => return print_text(out, EFF_USAGE),
+            // No option of `eff` takes a value, so an unknown one is reported with its `=value`.
+            Arg::Option(_) if parser.typed == "--all-bins" => all_bins = true,
+            Arg::Option(_) => return Err(parser.unknown_option(parser.typed)),
+            Arg::Positional(arg) => positionals.push(arg),
         }
-        positionals.push(arg.clone());
-        i += 1;
     }
-
-    if positionals.is_empty() {
-        return Err(CliError::Usage(
-            "missing required argument <file.root> for 'eff' (run 'hep-root eff --help')".into(),
-        ));
-    }
-    if positionals.len() > 2 {
-        return Err(CliError::Usage(format!(
-            "unexpected positional argument '{}' for 'eff'",
-            positionals[2]
-        )));
-    }
-
-    let file_path = &positionals[0];
-    let file = open_root(file_path)?;
-
-    let targets: Vec<(String, Efficiency)> = if let Some(key_path) = positionals.get(1) {
-        let eff = file.efficiency_at(key_path)?;
-        vec![(key_path.trim_matches('/').to_string(), eff)]
-    } else {
-        let found = discover_keys(&file, |k| classify(&k.class_name) == ObjectKind::Efficiency)?;
-        if found.is_empty() {
-            return Err(CliError::Runtime(format!(
-                "no TEfficiency keys found in '{file_path}'"
-            )));
-        }
-        let mut results = Vec::with_capacity(found.len());
-        for (path, key) in found {
-            results.push((path, file.efficiency(&key)?));
-        }
-        results
-    };
-
-    for (idx, (path, eff)) in targets.iter().enumerate() {
-        if idx > 0 {
+    let (file, key) = parser.file_and_key(&positionals, "<file.root>")?;
+    let (read_at, read) = (RootFile::efficiency_at, RootFile::efficiency);
+    let efficiencies = read_objects(file, key, "TEfficiency", read_at, read)?;
+    for (index, (path, efficiency)) in efficiencies.iter().enumerate() {
+        if index > 0 {
             writeln!(out)?;
         }
-        print_efficiency(out, path, eff, all_bins)?;
+        print_efficiency(out, path, efficiency, all_bins)?;
     }
-
     Ok(0)
 }
 
@@ -1424,28 +1239,23 @@ fn efficiency_stat_name(stat: EfficiencyStatistic) -> &'static str {
     }
 }
 
-fn format_interval_cells(eff: &Efficiency, bin: usize) -> (String, String, String) {
-    match eff.interval(bin) {
-        Ok(iv) => {
-            let e_str = if iv.efficiency.is_nan() {
-                "NaN".into()
-            } else {
-                format!("{:.6}", clean_zero(iv.efficiency))
-            };
-            let lo_str = if iv.error_low.is_nan() {
-                "NaN".into()
-            } else {
-                format!("-{:.6}", clean_zero(iv.error_low))
-            };
-            let hi_str = if iv.error_up.is_nan() {
-                "NaN".into()
-            } else {
-                format!("+{:.6}", clean_zero(iv.error_up))
-            };
-            (e_str, lo_str, hi_str)
+/// The efficiency of `bin` and its lower and upper errors.
+fn format_interval_cells(eff: &Efficiency, bin: usize) -> [String; 3] {
+    let Ok(interval) = eff.interval(bin) else {
+        return ["err".into(), "-".into(), "-".into()];
+    };
+    let signed = |sign: &str, x: f64| {
+        if x.is_nan() {
+            "NaN".to_string()
+        } else {
+            format!("{sign}{:.6}", clean_zero(x))
         }
-        Err(_) => ("err".into(), "-".into(), "-".into()),
-    }
+    };
+    [
+        signed("", interval.efficiency),
+        signed("-", interval.error_low),
+        signed("+", interval.error_up),
+    ]
 }
 
 fn print_efficiency(
@@ -1454,14 +1264,7 @@ fn print_efficiency(
     eff: &Efficiency,
     all_bins: bool,
 ) -> CliResult<()> {
-    if key_path == eff.name {
-        writeln!(out, "Efficiency: {}", eff.name)?;
-    } else {
-        writeln!(out, "Efficiency: {} (key: {key_path})", eff.name)?;
-    }
-    if !eff.title.is_empty() && eff.title != eff.name {
-        writeln!(out, "  title:            {}", eff.title)?;
-    }
+    print_identity(out, "Efficiency", (key_path, &eff.name, &eff.title), 18)?;
     writeln!(out, "  dimension:        {}D", eff.dimension())?;
     writeln!(
         out,
@@ -1488,979 +1291,969 @@ fn print_efficiency(
     }
     writeln!(out)?;
 
-    let passed = eff.passed.contents();
-    let total = eff.total.contents();
-
+    let axis_bins = |bins: usize| {
+        if all_bins {
+            0..=bins + 1
+        } else {
+            1..=bins
+        }
+    };
+    // Each cell to show: its global bin, and its range (one dimension) or its bin on each axis.
+    let mut cells: Vec<(usize, String)> = Vec::new();
     match &eff.total {
         AnyHistogram::One(h) => {
             let edges = h.x_axis.bin_edges();
-            let bin_range = if all_bins { 0..=h.bins + 1 } else { 1..=h.bins };
-            let mut rows = Vec::new();
-            for bin in bin_range {
-                let range_str = if bin == 0 {
+            cells.extend(axis_bins(h.bins).map(|bin| {
+                let range = if bin == 0 {
                     "underflow".into()
                 } else if bin > h.bins {
                     "overflow".into()
                 } else {
-                    format!(
-                        "[{}, {})",
-                        format_num(edges[bin - 1]),
-                        format_num(edges[bin])
-                    )
+                    let (low, high) = (edges[bin - 1], edges[bin]);
+                    format!("[{}, {})", format_num(low), format_num(high))
                 };
-                let p = passed.get(bin).copied().unwrap_or(0.0);
-                let t = total.get(bin).copied().unwrap_or(0.0);
-                let (e_str, lo_str, hi_str) = format_interval_cells(eff, bin);
-                rows.push(vec![
-                    bin.to_string(),
-                    range_str,
-                    format_num(p),
-                    format_num(t),
-                    e_str,
-                    lo_str,
-                    hi_str,
-                ]);
-            }
-            print_table(
-                out,
-                &[
-                    "BIN",
-                    "RANGE",
-                    "PASSED",
-                    "TOTAL",
-                    "EFFICIENCY",
-                    "-ERR_LOW",
-                    "+ERR_HIGH",
-                ],
-                &rows,
-                &[true, false, true, true, true, true, true],
-            )?;
+                (bin, range)
+            }));
         }
         AnyHistogram::Two(h) => {
-            let (nx, ny) = (h.x_axis.bins, h.y_axis.bins);
-            let mut rows = Vec::new();
-            let ix_range = if all_bins { 0..=nx + 1 } else { 1..=nx };
-            let iy_range = if all_bins { 0..=ny + 1 } else { 1..=ny };
-            for iy in iy_range {
-                for ix in ix_range.clone() {
-                    if let Some(bin) = h.cell(ix, iy) {
-                        let p = passed.get(bin).copied().unwrap_or(0.0);
-                        let t = total.get(bin).copied().unwrap_or(0.0);
-                        let (e_str, lo_str, hi_str) = format_interval_cells(eff, bin);
-                        rows.push(vec![
-                            bin.to_string(),
-                            format!("({ix}, {iy})"),
-                            format_num(p),
-                            format_num(t),
-                            e_str,
-                            lo_str,
-                            hi_str,
-                        ]);
-                    }
+            for iy in axis_bins(h.y_axis.bins) {
+                for ix in axis_bins(h.x_axis.bins) {
+                    cells.extend(h.cell(ix, iy).map(|bin| (bin, format!("({ix}, {iy})"))));
                 }
             }
-            print_table(
-                out,
-                &[
-                    "BIN",
-                    "COORD",
-                    "PASSED",
-                    "TOTAL",
-                    "EFFICIENCY",
-                    "-ERR_LOW",
-                    "+ERR_HIGH",
-                ],
-                &rows,
-                &[true, false, true, true, true, true, true],
-            )?;
         }
         AnyHistogram::Three(h) => {
-            let (nx, ny, nz) = (h.x_axis.bins, h.y_axis.bins, h.z_axis.bins);
-            let mut rows = Vec::new();
-            let ix_range = if all_bins { 0..=nx + 1 } else { 1..=nx };
-            let iy_range = if all_bins { 0..=ny + 1 } else { 1..=ny };
-            let iz_range = if all_bins { 0..=nz + 1 } else { 1..=nz };
-            for iz in iz_range {
-                for iy in iy_range.clone() {
-                    for ix in ix_range.clone() {
-                        if let Some(bin) = h.cell(ix, iy, iz) {
-                            let p = passed.get(bin).copied().unwrap_or(0.0);
-                            let t = total.get(bin).copied().unwrap_or(0.0);
-                            let (e_str, lo_str, hi_str) = format_interval_cells(eff, bin);
-                            rows.push(vec![
-                                bin.to_string(),
-                                format!("({ix}, {iy}, {iz})"),
-                                format_num(p),
-                                format_num(t),
-                                e_str,
-                                lo_str,
-                                hi_str,
-                            ]);
-                        }
+            for iz in axis_bins(h.z_axis.bins) {
+                for iy in axis_bins(h.y_axis.bins) {
+                    for ix in axis_bins(h.x_axis.bins) {
+                        let cell = h.cell(ix, iy, iz);
+                        cells.extend(cell.map(|bin| (bin, format!("({ix}, {iy}, {iz})"))));
                     }
                 }
             }
-            print_table(
-                out,
-                &[
-                    "BIN",
-                    "COORD",
-                    "PASSED",
-                    "TOTAL",
-                    "EFFICIENCY",
-                    "-ERR_LOW",
-                    "+ERR_HIGH",
-                ],
-                &rows,
-                &[true, false, true, true, true, true, true],
-            )?;
         }
     }
 
-    Ok(())
+    let content = |histogram: &AnyHistogram, bin: usize| {
+        format_num(histogram.contents().get(bin).copied().unwrap_or(0.0))
+    };
+    let rows: Vec<Vec<String>> = cells
+        .into_iter()
+        .map(|(bin, place)| {
+            let [efficiency, low, high] = format_interval_cells(eff, bin);
+            let (passed, total) = (content(&eff.passed, bin), content(&eff.total, bin));
+            vec![bin.to_string(), place, passed, total, efficiency, low, high]
+        })
+        .collect();
+    let place_heading = if eff.dimension() == 1 {
+        "RANGE"
+    } else {
+        "COORD"
+    };
+    let columns = [
+        ("BIN", Right),
+        (place_heading, Left),
+        ("PASSED", Right),
+        ("TOTAL", Right),
+        ("EFFICIENCY", Right),
+        ("-ERR_LOW", Right),
+        ("+ERR_HIGH", Right),
+    ];
+    print_table(out, &columns, &rows)
 }
 
 // ============================================================================
-// Subcommand 4: diff (3-state: Same / Different / NotCompared)
+// Subcommand 4: diff
 // ============================================================================
-
-enum ObjectDiff {
-    Same,
-    Different {
-        diffs: Vec<String>,
-        not_compared: Vec<String>,
-    },
-    NotCompared(Vec<String>),
-}
-
-impl ObjectDiff {
-    fn from_parts(diffs: Vec<String>, not_compared: Vec<String>) -> Self {
-        if !diffs.is_empty() {
-            ObjectDiff::Different {
-                diffs,
-                not_compared,
-            }
-        } else if !not_compared.is_empty() {
-            ObjectDiff::NotCompared(not_compared)
-        } else {
-            ObjectDiff::Same
-        }
-    }
-}
 
 fn cmd_diff(args: &[String], out: &mut impl Write, diff_exit_mode: &mut bool) -> CliResult<u8> {
-    let mut positionals: Vec<String> = Vec::new();
-    let mut exit_code = false;
-    let mut tol = 0.0f64;
-    let mut after_dd = false;
+    let mut positionals = Vec::new();
+    let mut tol = 0.0;
 
-    let mut i = 0;
-    while i < args.len() {
-        let arg = &args[i];
-        if !after_dd {
-            if arg == "--" {
-                after_dd = true;
-                i += 1;
-                continue;
-            }
-            if arg == "-h" || arg == "--help" {
-                write!(out, "{DIFF_USAGE}")?;
-                return Ok(0);
-            }
-            if arg == "--exit-code" {
-                exit_code = true;
-                *diff_exit_mode = true;
-                i += 1;
-                continue;
-            }
-            if arg.starts_with("--") {
-                let (flag, inline) = split_long_opt(arg);
-                match flag {
-                    "--tol" => {
-                        let raw = take_opt_value(args, &mut i, flag, inline)?;
-                        tol = parse_f64_opt(flag, raw)?;
-                        i += 1;
-                        continue;
-                    }
-                    _ => {
-                        return Err(CliError::Usage(format!(
-                            "unknown option '{flag}' for 'diff' (run 'hep-root diff --help')"
-                        )));
-                    }
-                }
-            }
-            if arg.starts_with('-') && arg != "-" {
-                return Err(CliError::Usage(format!(
-                    "unknown option '{arg}' for 'diff' (run 'hep-root diff --help')"
-                )));
-            }
+    let mut parser = ArgParser::new("diff", args);
+    while let Some(arg) = parser.next_arg()? {
+        match arg {
+            Arg::Help => return print_text(out, DIFF_USAGE),
+            Arg::Option("--exit-code") => *diff_exit_mode = true,
+            Arg::Option("--tol") => tol = parser.tolerance()?,
+            Arg::Option(other) => return Err(parser.unknown_option(other)),
+            Arg::Positional(path) => positionals.push(path),
         }
-        positionals.push(arg.clone());
-        i += 1;
     }
+    let (path_a, path_b) = match positionals[..] {
+        [a, b] => (a, b),
+        [_, _, extra, ..] => return Err(parser.unexpected_positional(extra)),
+        _ => return Err(parser.usage_error("expected <a.root> <b.root>")),
+    };
 
-    if positionals.len() < 2 {
-        return Err(CliError::Usage(
-            "expected <a.root> <b.root> for 'diff' (run 'hep-root diff --help')".into(),
-        ));
-    }
-    if positionals.len() > 2 {
-        return Err(CliError::Usage(format!(
-            "unexpected positional argument '{}' for 'diff'",
-            positionals[2]
-        )));
-    }
+    let file_a = open_root(path_a)?;
+    let file_b = open_root(path_b)?;
+    let (keys_a, unlisted_a) = collect_latest_keys(&file_a)?;
+    let (keys_b, unlisted_b) = collect_latest_keys(&file_b)?;
+    let mut diff_count = 0;
+    let mut not_compared_count = 0;
 
-    let file_a = open_root(&positionals[0])?;
-    let file_b = open_root(&positionals[1])?;
-
-    let (keys_a, trunc_a) = collect_all_latest_keys(&file_a)?;
-    let (keys_b, trunc_b) = collect_all_latest_keys(&file_b)?;
-
-    let all_paths: BTreeSet<&str> = keys_a
-        .keys()
-        .chain(keys_b.keys())
-        .map(String::as_str)
-        .collect();
-
-    let mut diff_count = 0usize;
-    let mut not_compared_count = 0usize;
-
-    for path in all_paths {
-        match (keys_a.get(path), keys_b.get(path)) {
-            (Some(ka), None) => {
-                writeln!(out, "- {path} ({})", ka.class_name)?;
+    let paths: BTreeSet<&String> = keys_a.keys().chain(keys_b.keys()).collect();
+    for path in paths {
+        let (key_a, key_b) = match (keys_a.get(path), keys_b.get(path)) {
+            (Some(key_a), Some(key_b)) => (key_a, key_b),
+            (Some(key), None) | (None, Some(key)) => {
+                let sign = if keys_a.contains_key(path) { '-' } else { '+' };
+                writeln!(out, "{sign} {path} ({})", key.class_name)?;
                 diff_count += 1;
+                continue;
             }
-            (None, Some(kb)) => {
-                writeln!(out, "+ {path} ({})", kb.class_name)?;
-                diff_count += 1;
+            (None, None) => continue,
+        };
+        let (class_a, class_b) = (&key_a.class_name, &key_b.class_name);
+        if class_a != class_b && !(is_directory(key_a) && is_directory(key_b)) {
+            writeln!(out, "~ {path}: class changed {class_a} -> {class_b}")?;
+            diff_count += 1;
+            continue;
+        }
+        let mut comparison = Comparison::new(tol);
+        comparison.objects((&file_a, key_a), (&file_b, key_b), path)?;
+        let Comparison {
+            diffs,
+            not_compared,
+            ..
+        } = comparison;
+        not_compared_count += not_compared.len();
+        if !diffs.is_empty() {
+            diff_count += 1;
+            writeln!(out, "~ {path} ({class_a}):")?;
+            for line in diffs {
+                writeln!(out, "    {line}")?;
             }
-            (Some(ka), Some(kb)) => {
-                let same_class = ka.class_name == kb.class_name
-                    || (is_dir_class(&ka.class_name) && is_dir_class(&kb.class_name));
-                if !same_class {
-                    writeln!(
-                        out,
-                        "~ {path}: class changed {} -> {}",
-                        ka.class_name, kb.class_name
-                    )?;
-                    diff_count += 1;
-                    continue;
-                }
-                match diff_matching_object(&file_a, &file_b, path, ka, kb, tol)? {
-                    ObjectDiff::Same => {}
-                    ObjectDiff::Different {
-                        diffs,
-                        not_compared,
-                    } => {
-                        writeln!(out, "~ {path} ({}):", ka.class_name)?;
-                        for line in diffs {
-                            writeln!(out, "    {line}")?;
-                        }
-                        for nc in &not_compared {
-                            writeln!(out, "    ? not compared: {nc}")?;
-                        }
-                        diff_count += 1;
-                        not_compared_count += not_compared.len();
-                    }
-                    ObjectDiff::NotCompared(reasons) => {
-                        if reasons.len() == 1 {
-                            writeln!(
-                                out,
-                                "? {path} ({}): not compared: {}",
-                                ka.class_name, reasons[0]
-                            )?;
-                        } else {
-                            writeln!(out, "? {path} ({}): not compared:", ka.class_name)?;
-                            for r in &reasons {
-                                writeln!(out, "    ? {r}")?;
-                            }
-                        }
-                        not_compared_count += reasons.len();
-                    }
-                }
+            for reason in not_compared {
+                writeln!(out, "    ? not compared: {reason}")?;
             }
-            (None, None) => {}
+        } else if let [reason] = &not_compared[..] {
+            writeln!(out, "? {path} ({class_a}): not compared: {reason}")?;
+        } else if !not_compared.is_empty() {
+            writeln!(out, "? {path} ({class_a}): not compared:")?;
+            for reason in not_compared {
+                writeln!(out, "    ? {reason}")?;
+            }
         }
     }
 
-    // Report any directories omitted by walk bounds (depth / MAX_LIST_DIRS / cycles).
-    let mut truncated_dirs: BTreeMap<String, String> = BTreeMap::new();
-    for (dir_path, reason) in trunc_a.into_iter().chain(trunc_b) {
-        truncated_dirs.entry(dir_path).or_insert(reason);
+    // Directories left out by the bounds of the walk, with the first file's reason where both have
+    // one.
+    let mut unlisted = unlisted_b;
+    unlisted.extend(unlisted_a);
+    for (path, reason) in &unlisted {
+        writeln!(out, "? {path} (TDirectory): not compared: {reason}")?;
     }
-    for (dir_path, reason) in truncated_dirs {
-        writeln!(out, "? {dir_path} (TDirectory): not compared: {reason}")?;
-        not_compared_count += 1;
-    }
+    not_compared_count += unlisted.len();
 
-    if diff_count == 0 && not_compared_count == 0 {
-        writeln!(out, "No differences found.")?;
-        Ok(0)
-    } else if diff_count > 0 {
-        writeln!(
-            out,
-            "Found {diff_count} difference{}.",
-            if diff_count == 1 { "" } else { "s" }
-        )?;
+    let (diff_s, item_s) = (plural(diff_count), plural(not_compared_count));
+    let code = if diff_count > 0 {
+        writeln!(out, "Found {diff_count} difference{diff_s}.")?;
         if not_compared_count > 0 {
             writeln!(
                 out,
-                "Note: {not_compared_count} item{} could not be compared.",
-                if not_compared_count == 1 { "" } else { "s" }
+                "Note: {not_compared_count} item{item_s} could not be compared."
             )?;
         }
-        Ok(if exit_code { 1 } else { 0 })
-    } else {
+        1
+    } else if not_compared_count > 0 {
         writeln!(
             out,
-            "Comparison incomplete: {not_compared_count} item{} could not be compared (no differences found in compared items).",
-            if not_compared_count == 1 { "" } else { "s" }
+            "Comparison incomplete: {not_compared_count} item{item_s} could not be compared (no differences found in compared items)."
         )?;
-        Ok(if exit_code { 2 } else { 0 })
+        2
+    } else {
+        writeln!(out, "No differences found.")?;
+        0
+    };
+    Ok(if *diff_exit_mode { code } else { 0 })
+}
+
+/// The latest cycle of every key by path, and why some directories were not descended into.
+type CollectedKeys = (BTreeMap<String, Key>, BTreeMap<String, String>);
+
+fn collect_latest_keys(file: &RootFile<CliSource>) -> CliResult<CollectedKeys> {
+    let mut keys = BTreeMap::new();
+    let mut unlisted = BTreeMap::new();
+    let mut walker = DirWalker::new(file, DEFAULT_MAX_DEPTH);
+    walker.walk("", file.keys(), 0, &mut |path, key, skipped| {
+        keys.insert(path.to_string(), key.clone());
+        let reason = match skipped {
+            None => return Ok(()),
+            Some(SkippedDir::Unreadable(error)) => return Err(error.into()),
+            Some(SkippedDir::TooDeep) => {
+                format!("directory exceeds max depth ({DEFAULT_MAX_DEPTH})")
+            }
+            Some(SkippedDir::LimitReached) => format!("directory limit ({MAX_LIST_DIRS}) reached"),
+            Some(SkippedDir::AlreadyVisited) => "directory already visited (cycle)".into(),
+        };
+        unlisted.entry(path.to_string()).or_insert(reason);
+        Ok(())
+    })?;
+    Ok((keys, unlisted))
+}
+
+/// Whether `a` and `b` are equal (NaN is equal to NaN) or at most `tol` apart.
+fn near(a: f64, b: f64, tol: f64) -> bool {
+    a == b || (a - b).abs() <= tol || (a.is_nan() && b.is_nan())
+}
+
+fn all_near(a: &[f64], b: &[f64], tol: f64) -> bool {
+    a.len() == b.len() && a.iter().zip(b).all(|(&x, &y)| near(x, y, tol))
+}
+
+/// The larger value, or NaN if either is.
+fn max_or_nan(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() {
+        f64::NAN
+    } else {
+        a.max(b)
     }
 }
 
-type CollectedKeys = (BTreeMap<String, Key>, Vec<(String, String)>);
+/// How many of the compared values differ, and by how much if they are floating-point.
+#[derive(Default)]
+struct Changes {
+    count: usize,
+    max_abs: Option<f64>,
+    sum: f64,
+}
 
-fn collect_all_latest_keys(file: &RootFile<CliSource>) -> CliResult<CollectedKeys> {
-    let mut map = BTreeMap::new();
-    let mut truncated = Vec::new();
-    let mut visited: HashSet<u64> = HashSet::new();
-    let mut dirs_opened = 0usize;
+impl Changes {
+    fn between(pairs: impl Iterator<Item = (f64, f64)>, tol: f64) -> Self {
+        let mut changes = Changes::default();
+        for (old, new) in pairs.filter(|&(old, new)| !near(old, new, tol)) {
+            changes.count += 1;
+            changes.widen(Some((new - old).abs()));
+            changes.sum += new - old;
+        }
+        changes
+    }
 
-    #[allow(clippy::too_many_arguments)]
-    fn walk(
-        file: &RootFile<CliSource>,
-        prefix: &str,
-        keys: &[Key],
-        depth: usize,
-        visited: &mut HashSet<u64>,
-        dirs_opened: &mut usize,
-        out: &mut BTreeMap<String, Key>,
-        truncated: &mut Vec<(String, String)>,
+    fn widen(&mut self, max_abs: Option<f64>) {
+        self.max_abs = match (self.max_abs, max_abs) {
+            (Some(a), Some(b)) => Some(max_or_nan(a, b)),
+            (a, b) => a.or(b),
+        };
+    }
+
+    fn merge(&mut self, other: Changes) {
+        self.count += other.count;
+        self.widen(other.max_abs);
+    }
+
+    fn max_note(&self) -> String {
+        self.max_abs
+            .map(|max| format!(", max |diff| = {}", format_num(max)))
+            .unwrap_or_default()
+    }
+
+    /// `3/10 bins differ, max |diff| = 2` for the unit ` bins`, or `None` without changes.
+    fn out_of(&self, total: usize, unit: &str) -> Option<String> {
+        let count = self.count;
+        (count > 0).then(|| format!("{count}/{total}{unit} differ{}", self.max_note()))
+    }
+
+    /// `3 values differ, max |diff| = 2` for the unit `value`, or `None` without changes.
+    fn counted(&self, unit: &str) -> Option<String> {
+        let (count, s) = (self.count, plural(self.count));
+        (count > 0).then(|| format!("{count} {unit}{s} differ{}", self.max_note()))
+    }
+}
+
+/// The differences between two objects of the same class, treating floating-point values up to
+/// `tol` apart as equal.
+struct Comparison {
+    tol: f64,
+    diffs: Vec<String>,
+    /// What could not be compared, and why.
+    not_compared: Vec<String>,
+}
+
+impl Comparison {
+    fn new(tol: f64) -> Self {
+        Comparison {
+            tol,
+            diffs: Vec::new(),
+            not_compared: Vec::new(),
+        }
+    }
+
+    fn objects(
+        &mut self,
+        (file_a, key_a): (&RootFile<CliSource>, &Key),
+        (file_b, key_b): (&RootFile<CliSource>, &Key),
+        path: &str,
     ) -> CliResult<()> {
-        for key in latest_cycles(keys) {
-            let path = join_root_path(prefix, &key.name);
-            out.insert(path.clone(), key.clone());
-            if is_dir_class(&key.class_name) {
-                if depth >= DEFAULT_MAX_DEPTH {
-                    truncated.push((
-                        path,
-                        format!("directory exceeds max depth ({DEFAULT_MAX_DEPTH})"),
-                    ));
-                } else if *dirs_opened >= MAX_LIST_DIRS {
-                    truncated.push((path, format!("directory limit ({MAX_LIST_DIRS}) reached")));
-                } else if !visited.insert(key.seek_key) {
-                    truncated.push((path, "directory already visited (cycle)".into()));
-                } else {
-                    *dirs_opened += 1;
-                    let sub = file.directory_keys(key)?;
-                    walk(
-                        file,
-                        &path,
-                        &sub,
-                        depth + 1,
-                        visited,
-                        dirs_opened,
-                        out,
-                        truncated,
-                    )?;
+        match classify(&key_a.class_name) {
+            ObjectKind::Directory => {}
+            ObjectKind::Histogram { .. } => {
+                let (a, b) = (file_a.any_histogram(key_a)?, file_b.any_histogram(key_b)?);
+                self.histograms("", &a, &b);
+            }
+            ObjectKind::Profile { dimension } => self.profiles(
+                &AnyProfile::read(file_a, key_a, dimension)?,
+                &AnyProfile::read(file_b, key_b, dimension)?,
+            ),
+            ObjectKind::Efficiency => {
+                self.efficiencies(&file_a.efficiency(key_a)?, &file_b.efficiency(key_b)?);
+            }
+            ObjectKind::Parameter => {
+                let (a, b) = (
+                    file_a.parameter(key_a)?.value,
+                    file_b.parameter(key_b)?.value,
+                );
+                let equal = match (a, b) {
+                    (ParameterValue::Float(a), ParameterValue::Float(b)) => near(a, b, self.tol),
+                    _ => a == b,
+                };
+                if !equal {
+                    let (old, new) = (format_param_value(&a), format_param_value(&b));
+                    self.diffs.push(format!("value: {old} -> {new}"));
                 }
+            }
+            ObjectKind::ObjString => {
+                let (a, b) = (file_a.obj_string(key_a)?, file_b.obj_string(key_b)?);
+                self.quoted("value", &a.value, &b.value);
+            }
+            ObjectKind::Named => {
+                let (a, b) = (file_a.named(key_a)?, file_b.named(key_b)?);
+                self.quoted("name", &a.name, &b.name);
+                self.quoted("title", &a.title, &b.title);
+            }
+            ObjectKind::Workspace => {
+                let (a, b) = (file_a.workspace_at(path)?, file_b.workspace_at(path)?);
+                format_workspace_diff(&a.diff(&b), &mut self.diffs);
+            }
+            ObjectKind::FitResult => {
+                self.fit_results(&file_a.fit_result(key_a)?, &file_b.fit_result(key_b)?);
+            }
+            ObjectKind::Tree => self.trees(file_a, file_b, path, DIFF_BATCH_ENTRIES)?,
+            ObjectKind::RNTuple if key_a.class_name == "ROOT::RNTuple" => {
+                self.rntuples((file_a, key_a), (file_b, key_b))?;
+            }
+            ObjectKind::RNTuple => self.not_compared.push(format!(
+                "pre-release RNTuple class {} cannot be compared",
+                key_a.class_name
+            )),
+            ObjectKind::Graph => {
+                let (a, b) = (file_a.graph(key_a)?, file_b.graph(key_b)?);
+                self.changed("points", a.x.len(), b.x.len());
+                if a.x.len() != b.x.len() {
+                    return Ok(());
+                }
+                for (name, a, b) in [
+                    ("x", &a.x, &b.x),
+                    ("y", &a.y, &b.y),
+                    ("ex_low", &a.ex_low, &b.ex_low),
+                    ("ex_high", &a.ex_high, &b.ex_high),
+                    ("ey_low", &a.ey_low, &b.ey_low),
+                    ("ey_high", &a.ey_high, &b.ey_high),
+                ] {
+                    if a.len() != b.len() {
+                        self.diffs
+                            .push(format!("{name}: length {} -> {}", a.len(), b.len()));
+                    } else {
+                        self.slices(name, " points", a, b);
+                    }
+                }
+            }
+            _ => match (file_a.read_object(key_a), file_b.read_object(key_b)) {
+                (Ok((a, _)), Ok((b, _))) if a == b => {}
+                (Ok((a, _)), Ok((b, _))) => self.diffs.push(format!(
+                    "raw object bytes differ ({} bytes vs {} bytes)",
+                    a.len(),
+                    b.len()
+                )),
+                (Err(error), _) => self
+                    .not_compared
+                    .push(format!("cannot read raw object in file A: {error}")),
+                (_, Err(error)) => self
+                    .not_compared
+                    .push(format!("cannot read raw object in file B: {error}")),
+            },
+        }
+        Ok(())
+    }
+
+    fn changed<T: PartialEq + Display>(&mut self, label: &str, old: T, new: T) {
+        if old != new {
+            self.diffs.push(format!("{label}: {old} -> {new}"));
+        }
+    }
+
+    fn quoted(&mut self, label: &str, old: &str, new: &str) {
+        if old != new {
+            self.diffs.push(format!("{label}: {old:?} -> {new:?}"));
+        }
+    }
+
+    fn number(&mut self, label: &str, old: f64, new: f64) {
+        if !near(old, new, self.tol) {
+            let (old, new) = (format_num(old), format_num(new));
+            self.diffs.push(format!("{label}: {old} -> {new}"));
+        }
+    }
+
+    fn entries(&mut self, prefix: &str, old: f64, new: f64) {
+        if !near(old, new, self.tol) {
+            self.diffs.push(format!(
+                "{prefix}entries: {} -> {} (diff {})",
+                format_num(old),
+                format_num(new),
+                format_signed_num(new - old)
+            ));
+        }
+    }
+
+    fn labelled(&mut self, label: &str, message: Option<String>) {
+        self.diffs
+            .extend(message.map(|message| format!("{label}: {message}")));
+    }
+
+    /// The changes between two slices of the same length; slices of different lengths are up to the
+    /// caller.
+    fn slice_changes(&self, old: &[f64], new: &[f64]) -> Changes {
+        if old.len() != new.len() {
+            return Changes::default();
+        }
+        Changes::between(old.iter().copied().zip(new.iter().copied()), self.tol)
+    }
+
+    fn slices(&mut self, label: &str, unit: &str, old: &[f64], new: &[f64]) {
+        let changes = self.slice_changes(old, new);
+        self.labelled(label, changes.out_of(old.len(), unit));
+    }
+
+    /// As `slices`, also giving the sum of the differences.
+    fn summed_slices(&mut self, label: &str, old: &[f64], new: &[f64]) {
+        let changes = self.slice_changes(old, new);
+        let sum = format_signed_num(changes.sum);
+        let message = changes.out_of(old.len(), "");
+        self.labelled(label, message.map(|m| format!("{m}, sum diff = {sum}")));
+    }
+
+    fn axes(&mut self, prefix: &str, a: &AnyHistogram, b: &AnyHistogram) {
+        let axes = a.axes().into_iter().zip(b.axes());
+        for (name, (a, b)) in ["x", "y", "z"].iter().zip(axes).take(a.dimension()) {
+            self.axis(&format!("{prefix}{name}-axis"), a, b);
+        }
+    }
+
+    fn axis(&mut self, label: &str, a: &Axis, b: &Axis) {
+        self.changed(&format!("{label} bins"), a.bins, b.bins);
+        if a.bins != b.bins {
+            return;
+        }
+        if !all_near(&a.bin_edges(), &b.bin_edges(), self.tol) {
+            let (old, new) = (format_range(a.min, a.max), format_range(b.min, b.max));
+            self.diffs.push(format!(
+                "{label} edges differ: {old} ({} bins) -> {new} ({} bins)",
+                a.bins, b.bins
+            ));
+        }
+        let sorted_labels = |axis: &Axis| {
+            let mut labels = axis.labels.clone();
+            labels.sort_unstable();
+            labels
+        };
+        if sorted_labels(a) != sorted_labels(b) {
+            self.diffs.push(format!(
+                "{label} labels differ ({} -> {} labels)",
+                a.labels.len(),
+                b.labels.len()
+            ));
+        }
+    }
+
+    fn histograms(&mut self, prefix: &str, a: &AnyHistogram, b: &AnyHistogram) {
+        let (dim_a, dim_b) = (a.dimension(), b.dimension());
+        if dim_a != dim_b {
+            self.diffs
+                .push(format!("{prefix}dimension: {dim_a}D -> {dim_b}D"));
+            return;
+        }
+        self.axes(prefix, a, b);
+        self.entries(prefix, a.entries(), b.entries());
+        self.changed(
+            &format!("{prefix}cell count"),
+            a.contents().len(),
+            b.contents().len(),
+        );
+        self.summed_slices(&format!("{prefix}bins"), a.contents(), b.contents());
+        self.changed(
+            &format!("{prefix}sumw2 presence"),
+            !a.sumw2().is_empty(),
+            !b.sumw2().is_empty(),
+        );
+        self.summed_slices(&format!("{prefix}sumw2"), a.sumw2(), b.sumw2());
+    }
+
+    fn profiles(&mut self, a: &AnyProfile, b: &AnyProfile) {
+        self.axes("", &a.base, &b.base);
+        let (bins_a, bins_b) = (&a.bins, &b.bins);
+        if bins_a.error_mode != bins_b.error_mode {
+            self.diffs.push(format!(
+                "error_mode: {:?} -> {:?}",
+                bins_a.error_mode, bins_b.error_mode
+            ));
+        }
+        if !all_near(&a.range, &b.range, self.tol) {
+            let ([low_a, high_a], [low_b, high_b]) = (a.range, b.range);
+            self.diffs.push(format!(
+                "value range: {} -> {}",
+                format_range(low_a, high_a),
+                format_range(low_b, high_b)
+            ));
+        }
+        self.entries("", a.base.entries(), b.base.entries());
+        self.summed_slices("bin_entries", &bins_a.bin_entries, &bins_b.bin_entries);
+        self.summed_slices("sum_wy", &bins_a.sum_wy, &bins_b.sum_wy);
+        let means = |bins: &ProfileBins| -> Vec<f64> {
+            let cells = 0..bins.bin_entries.len();
+            cells.map(|cell| bins.content(cell)).collect()
+        };
+        self.slices("bin means", "", &means(bins_a), &means(bins_b));
+        self.slices("sum_wy2", "", &bins_a.sum_wy2, &bins_b.sum_wy2);
+        self.changed(
+            "bin_sumw2 presence",
+            !bins_a.bin_sumw2.is_empty(),
+            !bins_b.bin_sumw2.is_empty(),
+        );
+        self.slices("bin_sumw2", "", &bins_a.bin_sumw2, &bins_b.bin_sumw2);
+    }
+
+    fn efficiencies(&mut self, a: &Efficiency, b: &Efficiency) {
+        let (dim_a, dim_b) = (a.dimension(), b.dimension());
+        self.changed("dimension", format!("{dim_a}D"), format!("{dim_b}D"));
+        self.changed(
+            "statistic",
+            efficiency_stat_name(a.statistic),
+            efficiency_stat_name(b.statistic),
+        );
+        self.number("confidence_level", a.confidence_level, b.confidence_level);
+        self.changed("weighted", a.uses_weights, b.uses_weights);
+        self.changed("bayesian", a.is_bayesian, b.is_bayesian);
+        self.changed("posterior_mode", a.posterior_mode, b.posterior_mode);
+        self.changed(
+            "shortest_interval",
+            a.shortest_interval,
+            b.shortest_interval,
+        );
+        self.changed("uses_bin_prior", a.uses_bin_prior, b.uses_bin_prior);
+        if !near(a.beta_alpha, b.beta_alpha, self.tol) || !near(a.beta_beta, b.beta_beta, self.tol)
+        {
+            self.diffs.push(format!(
+                "beta prior: ({}, {}) -> ({}, {})",
+                format_num(a.beta_alpha),
+                format_num(a.beta_beta),
+                format_num(b.beta_alpha),
+                format_num(b.beta_beta)
+            ));
+        }
+        let (priors_a, priors_b) = (&a.beta_bin_parameters, &b.beta_bin_parameters);
+        self.changed("beta_bin_parameters length", priors_a.len(), priors_b.len());
+        if priors_a.len() == priors_b.len() {
+            let mut changes = Changes::default();
+            for (&(alpha_a, beta_a), &(alpha_b, beta_b)) in priors_a.iter().zip(priors_b) {
+                if !near(alpha_a, alpha_b, self.tol) || !near(beta_a, beta_b, self.tol) {
+                    let (alpha, beta) = ((alpha_b - alpha_a).abs(), (beta_b - beta_a).abs());
+                    changes.count += 1;
+                    changes.widen(Some(max_or_nan(alpha, beta)));
+                }
+            }
+            let message = changes.out_of(priors_a.len(), " bins");
+            self.labelled("beta_bin_parameters", message);
+        }
+        self.number("weight", a.weight, b.weight);
+        self.histograms("passed.", &a.passed, &b.passed);
+        self.histograms("total.", &a.total, &b.total);
+    }
+
+    fn fit_results(&mut self, a: &FitResult, b: &FitResult) {
+        self.changed("status", a.status, b.status);
+        self.changed("covQual", a.covariance_quality, b.covariance_quality);
+        self.number("minNll", a.min_nll, b.min_nll);
+        let (params_a, params_b) = (by_name(&a.final_parameters), by_name(&b.final_parameters));
+        for param in &b.final_parameters {
+            if !params_a.contains_key(param.name.as_str()) {
+                let value = format_num(param.value);
+                self.diffs.push(format!("+ param {} = {value}", param.name));
+            }
+        }
+        for old in &a.final_parameters {
+            let (name, old_value) = (&old.name, format_num(old.value));
+            match params_b.get(name.as_str()) {
+                None => self.diffs.push(format!("- param {name} = {old_value}")),
+                Some(new)
+                    if near(old.value, new.value, self.tol)
+                        && near(old.error, new.error, self.tol) => {}
+                Some(new) => self.diffs.push(format!(
+                    "~ param {name}: {old_value} ({}) -> {} ({})",
+                    format_var_error(old),
+                    format_num(new.value),
+                    format_var_error(new)
+                )),
+            }
+        }
+    }
+
+    /// Record the outcome of comparing the values of `item`, a branch or a field: a difference if
+    /// there is one.
+    fn values(&mut self, item: &str, outcome: crate::Result<Option<String>>) {
+        match outcome {
+            Ok(None) => {}
+            Ok(Some(message)) => self.diffs.push(format!("~ {item}: {message}")),
+            Err(error) => self.not_compared.push(format!("{item}: {error}")),
+        }
+    }
+
+    fn trees<A: ByteSource, B: ByteSource>(
+        &mut self,
+        file_a: &RootFile<A>,
+        file_b: &RootFile<B>,
+        path: &str,
+        batch_entries: i64,
+    ) -> CliResult<()> {
+        let (tree_a, tree_b) = (file_a.tree_at(path)?, file_b.tree_at(path)?);
+        self.changed("entries", tree_a.entries, tree_b.entries);
+
+        // Branches of a class that is not read (`TBranchObject`, `TBranchRef`, ...).
+        let (unread_a, unread_b) = (unread_branches(&tree_a), unread_branches(&tree_b));
+        for (name, class) in unread_a.difference(&unread_b) {
+            self.diffs.push(format!("- unread branch {name} ({class})"));
+        }
+        for (name, class) in unread_b.difference(&unread_a) {
+            self.diffs.push(format!("+ unread branch {name} ({class})"));
+        }
+        for (name, class) in unread_a.intersection(&unread_b) {
+            self.not_compared
+                .push(format!("branch {name} ({class}): unread branch class"));
+        }
+
+        let branches_a = branches_by_path(&tree_a);
+        let branches_b = branches_by_path(&tree_b);
+        for path in branches_a.keys().filter(|&p| !branches_b.contains_key(p)) {
+            self.diffs.push(format!("- branch {path}"));
+        }
+        for path in branches_b.keys().filter(|&p| !branches_a.contains_key(p)) {
+            self.diffs.push(format!("+ branch {path}"));
+        }
+
+        let compare_values = tree_a.entries == tree_b.entries && tree_a.entries > 0;
+        let mut numeric = Vec::new();
+        let mut others = Vec::new();
+        for (path, (branch_a, info_a)) in &branches_a {
+            let Some((branch_b, info_b)) = branches_b.get(path) else {
+                continue;
+            };
+            let item = format!("branch {path}");
+            // The baskets of a container are those of its sub-branches, which are compared
+            // themselves.
+            let container = is_container(&tree_a, branch_a);
+            if container != is_container(&tree_b, branch_b) {
+                self.diffs
+                    .push(format!("~ {item}: container/data layout changed"));
+                continue;
+            }
+            if container {
+                continue;
+            }
+            let (shape, type_a, type_b) = (&info_a.shape, &info_a.type_name, &info_b.type_name);
+            if type_a != type_b
+                || std::mem::discriminant(shape) != std::mem::discriminant(&info_b.shape)
+            {
+                self.diffs
+                    .push(format!("~ {item}: type {type_a} -> {type_b}"));
+                continue;
+            }
+            let pair = (*branch_a, *branch_b);
+            match shape {
+                Shape::Unreadable { reason } if !compare_values => {
+                    self.not_compared.push(format!("{item}: {reason}"));
+                }
+                _ if !compare_values => {}
+                Shape::Scalar
+                | Shape::Fixed(_)
+                | Shape::Jagged { .. }
+                | Shape::JaggedFixed { .. }
+                | Shape::Vector(_) => numeric.push((item, pair)),
+                _ => others.push((item, pair, shape)),
+            }
+        }
+
+        let trees = TreePair {
+            files: (file_a, file_b),
+            trees: (&tree_a, &tree_b),
+            batch_entries,
+            tol: self.tol,
+        };
+        let (items, pairs): (Vec<String>, Vec<BranchPair>) = numeric.into_iter().unzip();
+        // Reading all numeric branches together fetches and inflates each basket once. If one of
+        // them cannot be planned or read, comparing them one by one tells which.
+        let outcomes: Vec<_> = match trees.compare_numeric(&pairs) {
+            Ok(outcomes) => outcomes.into_iter().map(Ok).collect(),
+            Err(_) => pairs
+                .iter()
+                .map(|&pair| Ok(trees.compare_numeric(&[pair])?.pop().flatten()))
+                .collect(),
+        };
+        for (item, outcome) in items.iter().zip(outcomes) {
+            self.values(item, outcome);
+        }
+        for (item, pair, shape) in others {
+            match shape {
+                Shape::Unreadable { reason } => {
+                    self.not_compared.push(format!("{item}: {reason}"));
+                }
+                Shape::NestedVector { .. } => self.values(&item, trees.compare_nested(pair)),
+                _ => self.values(&item, trees.compare_entries(pair, shape)),
             }
         }
         Ok(())
     }
 
-    walk(
-        file,
-        "",
-        file.keys(),
-        0,
-        &mut visited,
-        &mut dirs_opened,
-        &mut map,
-        &mut truncated,
-    )?;
-    Ok((map, truncated))
-}
+    fn rntuples(
+        &mut self,
+        (file_a, key_a): (&RootFile<CliSource>, &Key),
+        (file_b, key_b): (&RootFile<CliSource>, &Key),
+    ) -> CliResult<()> {
+        let (ntuple_a, ntuple_b) = (file_a.rntuple(key_a)?, file_b.rntuple(key_b)?);
+        let entries = ntuple_a.entries;
+        self.changed("entries", entries, ntuple_b.entries);
+        self.changed("clusters", ntuple_a.clusters.len(), ntuple_b.clusters.len());
 
-fn f64_near(a: f64, b: f64, tol: f64) -> bool {
-    if a.is_nan() && b.is_nan() {
-        return true;
-    }
-    if a == b {
-        return true;
-    }
-    if tol > 0.0 {
-        (a - b).abs() <= tol
-    } else {
-        false
-    }
-}
-
-fn f32_near(a: f32, b: f32, tol: f64) -> bool {
-    if a.is_nan() && b.is_nan() {
-        return true;
-    }
-    if a == b {
-        return true;
-    }
-    if tol > 0.0 {
-        (f64::from(a) - f64::from(b)).abs() <= tol
-    } else {
-        false
-    }
-}
-
-fn diff_slice_stats(a: &[f64], b: &[f64], tol: f64) -> Option<(usize, f64, f64)> {
-    if a.len() != b.len() {
-        return None;
-    }
-    let mut changed = 0usize;
-    let mut max_abs = 0.0f64;
-    let mut sum_diff = 0.0f64;
-    for (&x, &y) in a.iter().zip(b.iter()) {
-        if !f64_near(x, y, tol) {
-            changed += 1;
-            let d = y - x;
-            if d.is_nan() || max_abs.is_nan() {
-                max_abs = f64::NAN;
-            } else {
-                max_abs = max_abs.max(d.abs());
-            }
-            sum_diff += d;
+        let fields_a: BTreeMap<String, &Field> = ntuple_a.walk().into_iter().collect();
+        let fields_b: BTreeMap<String, &Field> = ntuple_b.walk().into_iter().collect();
+        // The top-level fields whose schema changed somewhere below, so that their values are not
+        // compared.
+        let mut changed_roots: HashSet<&str> = HashSet::new();
+        for (path, a) in &fields_a {
+            let type_a = &a.type_name;
+            let message = match fields_b.get(path) {
+                None => format!("- field {path} ({type_a})"),
+                Some(b)
+                    if (type_a, a.structure, a.repetitions)
+                        == (&b.type_name, b.structure, b.repetitions) =>
+                {
+                    continue;
+                }
+                Some(b) => format!("~ field {path}: type {type_a} -> {}", b.type_name),
+            };
+            self.diffs.push(message);
+            changed_roots.insert(root_field(path));
         }
-    }
-    Some((changed, max_abs, sum_diff))
-}
-
-fn diff_axis(label: &str, a: &Axis, b: &Axis, tol: f64, out: &mut Vec<String>) {
-    if a.bins != b.bins {
-        out.push(format!("{label}-axis bins: {} -> {}", a.bins, b.bins));
-        return;
-    }
-    let edges_a = a.bin_edges();
-    let edges_b = b.bin_edges();
-    if edges_a.len() != edges_b.len()
-        || edges_a
-            .iter()
-            .zip(&edges_b)
-            .any(|(&x, &y)| !f64_near(x, y, tol))
-    {
-        out.push(format!(
-            "{label}-axis edges differ: [{}, {}] ({} bins) -> [{}, {}] ({} bins)",
-            format_num(a.min),
-            format_num(a.max),
-            a.bins,
-            format_num(b.min),
-            format_num(b.max),
-            b.bins
-        ));
-    }
-    let labels_equal = if a.labels == b.labels {
-        true
-    } else if a.labels.len() != b.labels.len() {
-        false
-    } else {
-        let mut la = a.labels.clone();
-        let mut lb = b.labels.clone();
-        la.sort_unstable();
-        lb.sort_unstable();
-        la == lb
-    };
-    if !labels_equal {
-        out.push(format!(
-            "{label}-axis labels differ ({} -> {} labels)",
-            a.labels.len(),
-            b.labels.len()
-        ));
-    }
-}
-
-fn diff_any_histogram(
-    prefix: &str,
-    a: &AnyHistogram,
-    b: &AnyHistogram,
-    tol: f64,
-    out: &mut Vec<String>,
-) {
-    if a.dimension() != b.dimension() {
-        out.push(format!(
-            "{prefix}dimension: {}D -> {}D",
-            a.dimension(),
-            b.dimension()
-        ));
-        return;
-    }
-    let dim = a.dimension();
-    let axes_a = a.axes();
-    let axes_b = b.axes();
-    let names = ["x", "y", "z"];
-    for d in 0..dim {
-        let axis_label = format!("{prefix}{}", names[d]);
-        diff_axis(&axis_label, axes_a[d], axes_b[d], tol, out);
-    }
-
-    if !f64_near(a.entries(), b.entries(), tol) {
-        out.push(format!(
-            "{prefix}entries: {} -> {} (diff {})",
-            format_num(a.entries()),
-            format_num(b.entries()),
-            format_signed_num(b.entries() - a.entries())
-        ));
-    }
-
-    match diff_slice_stats(a.contents(), b.contents(), tol) {
-        None => {
-            out.push(format!(
-                "{prefix}cell count: {} -> {}",
-                a.contents().len(),
-                b.contents().len()
-            ));
-        }
-        Some((changed, max_abs, sum_diff)) if changed > 0 => {
-            out.push(format!(
-                "{prefix}bins: {changed}/{} differ, max |diff| = {}, sum diff = {}",
-                a.contents().len(),
-                format_num(max_abs),
-                format_signed_num(sum_diff)
-            ));
-        }
-        _ => {}
-    }
-
-    let sa = a.sumw2();
-    let sb = b.sumw2();
-    if sa.is_empty() != sb.is_empty() {
-        out.push(format!(
-            "{prefix}sumw2 presence: {} -> {}",
-            !sa.is_empty(),
-            !sb.is_empty()
-        ));
-    } else if !sa.is_empty() {
-        if let Some((changed, max_abs, sum_diff)) = diff_slice_stats(sa, sb, tol) {
-            if changed > 0 {
-                out.push(format!(
-                    "{prefix}sumw2: {changed}/{} differ, max |diff| = {}, sum diff = {}",
-                    sa.len(),
-                    format_num(max_abs),
-                    format_signed_num(sum_diff)
-                ));
+        for (path, b) in &fields_b {
+            if !fields_a.contains_key(path) {
+                self.diffs.push(format!("+ field {path} ({})", b.type_name));
+                changed_roots.insert(root_field(path));
             }
         }
-    }
-}
 
-#[allow(clippy::too_many_arguments)]
-fn diff_profile_common(
-    dim: usize,
-    axes_a: [&Axis; 3],
-    axes_b: [&Axis; 3],
-    entries_a: f64,
-    entries_b: f64,
-    bins_a: &ProfileBins,
-    bins_b: &ProfileBins,
-    range_a: (f64, f64),
-    range_b: (f64, f64),
-    tol: f64,
-    out: &mut Vec<String>,
-) {
-    let names = ["x", "y", "z"];
-    for d in 0..dim {
-        diff_axis(names[d], axes_a[d], axes_b[d], tol, out);
-    }
-    if bins_a.error_mode != bins_b.error_mode {
-        out.push(format!(
-            "error_mode: {:?} -> {:?}",
-            bins_a.error_mode, bins_b.error_mode
-        ));
-    }
-    if !f64_near(range_a.0, range_b.0, tol) || !f64_near(range_a.1, range_b.1, tol) {
-        out.push(format!(
-            "value range: [{}, {}] -> [{}, {}]",
-            format_num(range_a.0),
-            format_num(range_a.1),
-            format_num(range_b.0),
-            format_num(range_b.1)
-        ));
-    }
-    if !f64_near(entries_a, entries_b, tol) {
-        out.push(format!(
-            "entries: {} -> {} (diff {})",
-            format_num(entries_a),
-            format_num(entries_b),
-            format_signed_num(entries_b - entries_a)
-        ));
-    }
-    if let Some((changed, max_abs, sum_diff)) =
-        diff_slice_stats(&bins_a.bin_entries, &bins_b.bin_entries, tol)
-    {
-        if changed > 0 {
-            out.push(format!(
-                "bin_entries: {changed}/{} differ, max |diff| = {}, sum diff = {}",
-                bins_a.bin_entries.len(),
-                format_num(max_abs),
-                format_signed_num(sum_diff)
-            ));
+        if entries != ntuple_b.entries {
+            return Ok(());
         }
-    }
-    if let Some((changed, max_abs, sum_diff)) =
-        diff_slice_stats(&bins_a.sum_wy, &bins_b.sum_wy, tol)
-    {
-        if changed > 0 {
-            out.push(format!(
-                "sum_wy: {changed}/{} differ, max |diff| = {}, sum diff = {}",
-                bins_a.sum_wy.len(),
-                format_num(max_abs),
-                format_signed_num(sum_diff)
-            ));
-        }
-    }
-    if bins_a.bin_entries.len() == bins_b.bin_entries.len() {
-        let means_a: Vec<f64> = (0..bins_a.bin_entries.len())
-            .map(|c| bins_a.content(c))
-            .collect();
-        let means_b: Vec<f64> = (0..bins_b.bin_entries.len())
-            .map(|c| bins_b.content(c))
-            .collect();
-        if let Some((changed, max_abs, _)) = diff_slice_stats(&means_a, &means_b, tol) {
-            if changed > 0 {
-                out.push(format!(
-                    "bin means: {changed}/{} differ, max |diff| = {}",
-                    means_a.len(),
-                    format_num(max_abs)
-                ));
-            }
-        }
-    }
-    if let Some((changed, max_abs, _)) = diff_slice_stats(&bins_a.sum_wy2, &bins_b.sum_wy2, tol) {
-        if changed > 0 {
-            out.push(format!(
-                "sum_wy2: {changed}/{} differ, max |diff| = {}",
-                bins_a.sum_wy2.len(),
-                format_num(max_abs)
-            ));
-        }
-    }
-    if bins_a.bin_sumw2.is_empty() != bins_b.bin_sumw2.is_empty() {
-        out.push(format!(
-            "bin_sumw2 presence: {} -> {}",
-            !bins_a.bin_sumw2.is_empty(),
-            !bins_b.bin_sumw2.is_empty()
-        ));
-    } else if !bins_a.bin_sumw2.is_empty() {
-        if let Some((changed, max_abs, _)) =
-            diff_slice_stats(&bins_a.bin_sumw2, &bins_b.bin_sumw2, tol)
-        {
-            if changed > 0 {
-                out.push(format!(
-                    "bin_sumw2: {changed}/{} differ, max |diff| = {}",
-                    bins_a.bin_sumw2.len(),
-                    format_num(max_abs)
-                ));
-            }
-        }
-    }
-}
-
-fn diff_efficiency(a: &Efficiency, b: &Efficiency, tol: f64, out: &mut Vec<String>) {
-    if a.dimension() != b.dimension() {
-        out.push(format!(
-            "dimension: {}D -> {}D",
-            a.dimension(),
-            b.dimension()
-        ));
-    }
-    if a.statistic != b.statistic {
-        out.push(format!(
-            "statistic: {} -> {}",
-            efficiency_stat_name(a.statistic),
-            efficiency_stat_name(b.statistic)
-        ));
-    }
-    if !f64_near(a.confidence_level, b.confidence_level, tol) {
-        out.push(format!(
-            "confidence_level: {} -> {}",
-            format_num(a.confidence_level),
-            format_num(b.confidence_level)
-        ));
-    }
-    if a.uses_weights != b.uses_weights {
-        out.push(format!(
-            "weighted: {} -> {}",
-            a.uses_weights, b.uses_weights
-        ));
-    }
-    if a.is_bayesian != b.is_bayesian {
-        out.push(format!("bayesian: {} -> {}", a.is_bayesian, b.is_bayesian));
-    }
-    if a.posterior_mode != b.posterior_mode {
-        out.push(format!(
-            "posterior_mode: {} -> {}",
-            a.posterior_mode, b.posterior_mode
-        ));
-    }
-    if a.shortest_interval != b.shortest_interval {
-        out.push(format!(
-            "shortest_interval: {} -> {}",
-            a.shortest_interval, b.shortest_interval
-        ));
-    }
-    if a.uses_bin_prior != b.uses_bin_prior {
-        out.push(format!(
-            "uses_bin_prior: {} -> {}",
-            a.uses_bin_prior, b.uses_bin_prior
-        ));
-    }
-    if !f64_near(a.beta_alpha, b.beta_alpha, tol) || !f64_near(a.beta_beta, b.beta_beta, tol) {
-        out.push(format!(
-            "beta prior: ({}, {}) -> ({}, {})",
-            format_num(a.beta_alpha),
-            format_num(a.beta_beta),
-            format_num(b.beta_alpha),
-            format_num(b.beta_beta)
-        ));
-    }
-    if a.beta_bin_parameters.len() != b.beta_bin_parameters.len() {
-        out.push(format!(
-            "beta_bin_parameters length: {} -> {}",
-            a.beta_bin_parameters.len(),
-            b.beta_bin_parameters.len()
-        ));
-    } else {
-        let mut changed = 0usize;
-        let mut max_abs = 0.0f64;
-        for (&(a1, b1), &(a2, b2)) in a.beta_bin_parameters.iter().zip(&b.beta_bin_parameters) {
-            if !f64_near(a1, a2, tol) || !f64_near(b1, b2, tol) {
-                changed += 1;
-                let da = (a2 - a1).abs();
-                let db = (b2 - b1).abs();
-                let d = if da.is_nan() || db.is_nan() {
-                    f64::NAN
-                } else {
-                    da.max(db)
-                };
-                if d.is_nan() || max_abs.is_nan() {
-                    max_abs = f64::NAN;
-                } else {
-                    max_abs = max_abs.max(d);
+        let tol = self.tol;
+        let compare_field = |name: &str| -> crate::Result<Option<String>> {
+            for (first, last) in batches(entries, DIFF_BATCH_ENTRIES as u64) {
+                let a = file_a.read_field(&ntuple_a, name, first, last)?;
+                let b = file_b.read_field(&ntuple_b, name, first, last)?;
+                if let Err(message) = compare_field_data(&a, &b, tol) {
+                    return Ok(Some(format!("{message} (entries {first}..{last})")));
                 }
             }
+            Ok(None)
+        };
+        for field in ntuple_a.top_fields() {
+            let name = &field.name;
+            if !changed_roots.contains(name.as_str()) && ntuple_b.field(name).is_some() {
+                self.values(&format!("field {name}"), compare_field(name));
+            }
         }
-        if changed > 0 {
-            out.push(format!(
-                "beta_bin_parameters: {changed}/{} bins differ, max |diff| = {}",
-                a.beta_bin_parameters.len(),
-                format_num(max_abs)
-            ));
-        }
-    }
-    if !f64_near(a.weight, b.weight, tol) {
-        out.push(format!(
-            "weight: {} -> {}",
-            format_num(a.weight),
-            format_num(b.weight)
-        ));
-    }
-    diff_any_histogram("passed.", &a.passed, &b.passed, tol, out);
-    diff_any_histogram("total.", &a.total, &b.total, tol, out);
-}
-
-fn format_param_value(v: &ParameterValue) -> String {
-    match v {
-        ParameterValue::Bool(b) => b.to_string(),
-        ParameterValue::Int(i) => i.to_string(),
-        ParameterValue::UInt(u) => u.to_string(),
-        ParameterValue::Float(f) => format_num(*f),
+        Ok(())
     }
 }
 
-fn param_value_eq(a: &ParameterValue, b: &ParameterValue, tol: f64) -> bool {
-    match (a, b) {
-        (ParameterValue::Bool(x), ParameterValue::Bool(y)) => x == y,
-        (ParameterValue::Int(x), ParameterValue::Int(y)) => x == y,
-        (ParameterValue::UInt(x), ParameterValue::UInt(y)) => x == y,
-        (ParameterValue::Float(x), ParameterValue::Float(y)) => f64_near(*x, *y, tol),
-        _ => a == b,
+fn root_field(path: &str) -> &str {
+    path.split_once('.').map_or(path, |(root, _)| root)
+}
+
+/// A profile of any dimension.
+struct AnyProfile {
+    base: AnyHistogram,
+    bins: ProfileBins,
+    /// The range of the profiled value that fills were kept in.
+    range: [f64; 2],
+}
+
+impl AnyProfile {
+    fn read(file: &RootFile<CliSource>, key: &Key, dimension: usize) -> crate::Result<Self> {
+        let (base, bins, range) = match dimension {
+            1 => {
+                let p = file.profile(key)?;
+                (AnyHistogram::One(p.histogram), p.bins, [p.y_min, p.y_max])
+            }
+            2 => {
+                let p = file.profile2d(key)?;
+                (AnyHistogram::Two(p.histogram), p.bins, [p.z_min, p.z_max])
+            }
+            _ => {
+                let p = file.profile3d(key)?;
+                (AnyHistogram::Three(p.histogram), p.bins, [p.t_min, p.t_max])
+            }
+        };
+        Ok(AnyProfile { base, bins, range })
     }
+}
+
+fn format_param_value(value: &ParameterValue) -> String {
+    match value {
+        ParameterValue::Bool(v) => v.to_string(),
+        ParameterValue::Int(v) => v.to_string(),
+        ParameterValue::UInt(v) => v.to_string(),
+        ParameterValue::Float(v) => format_num(*v),
+    }
+}
+
+/// `label old -> new`, if `label` is what changed between the two.
+fn part<T>(
+    changed: bool,
+    label: &str,
+    (old, new): (&T, &T),
+    show: impl Fn(&T) -> String,
+) -> Option<String> {
+    changed.then(|| format!("{label} {} -> {}", show(old), show(new)))
+}
+
+fn join_parts<const N: usize>(parts: [Option<String>; N], separator: &str) -> String {
+    let parts: Vec<String> = parts.into_iter().flatten().collect();
+    parts.join(separator)
 }
 
 fn format_workspace_diff(diff: &WorkspaceDiff, out: &mut Vec<String>) {
+    let or_unknown = |value: Option<String>| value.unwrap_or_else(|| "?".into());
+
     for v in &diff.variables_added {
         out.push(format!(
-            "+ variable {} = {} (range [{}, {}])",
+            "+ variable {} = {} (range {})",
             v.name,
             format_num(v.value),
-            format_bound(v.min),
-            format_bound(v.max)
+            format_bounds(v)
         ));
     }
     for v in &diff.variables_removed {
         out.push(format!("- variable {} = {}", v.name, format_num(v.value)));
     }
-    for vd in &diff.variables_changed {
-        let mut parts = Vec::new();
-        if vd.value_changed {
-            parts.push(format!(
-                "value {} -> {}",
-                format_num(vd.old.value),
-                format_num(vd.new.value)
-            ));
-        }
-        if vd.error_changed {
-            parts.push(format!(
-                "error {} -> {}",
-                format_var_error(&vd.old),
-                format_var_error(&vd.new)
-            ));
-        }
-        if vd.range_changed {
-            parts.push(format!(
-                "range [{}, {}] -> [{}, {}]",
-                format_bound(vd.old.min),
-                format_bound(vd.old.max),
-                format_bound(vd.new.min),
-                format_bound(vd.new.max)
-            ));
-        }
-        if vd.constant_changed {
-            parts.push(format!(
-                "constant {} -> {}",
-                vd.old.constant, vd.new.constant
-            ));
-        }
-        out.push(format!("~ variable {}: {}", vd.name, parts.join(", ")));
+    for change in &diff.variables_changed {
+        let pair = (&change.old, &change.new);
+        let parts = [
+            part(change.value_changed, "value", pair, |v| format_num(v.value)),
+            part(change.error_changed, "error", pair, format_var_error),
+            part(change.range_changed, "range", pair, format_bounds),
+            part(change.constant_changed, "constant", pair, |v| {
+                v.constant.to_string()
+            }),
+        ];
+        let parts = join_parts(parts, ", ");
+        out.push(format!("~ variable {}: {parts}", change.name));
     }
 
-    for c in &diff.categories_added {
-        out.push(format!("+ category {} ({} states)", c.name, c.states.len()));
+    for (sign, categories) in [
+        ('+', &diff.categories_added),
+        ('-', &diff.categories_removed),
+    ] {
+        out.extend(
+            categories
+                .iter()
+                .map(|c| format!("{sign} category {} ({} states)", c.name, c.states.len())),
+        );
     }
-    for c in &diff.categories_removed {
-        out.push(format!("- category {} ({} states)", c.name, c.states.len()));
-    }
-    for cd in &diff.categories_changed {
-        let mut parts = Vec::new();
-        if cd.states_changed {
-            parts.push(format!("states {:?} -> {:?}", cd.old.states, cd.new.states));
-        }
-        if cd.index_changed {
-            parts.push(format!("index {} -> {}", cd.old.index, cd.new.index));
-        }
-        out.push(format!("~ category {}: {}", cd.name, parts.join(", ")));
+    for change in &diff.categories_changed {
+        let pair = (&change.old, &change.new);
+        let parts = [
+            part(change.states_changed, "states", pair, |c| {
+                format!("{:?}", c.states)
+            }),
+            part(change.index_changed, "index", pair, |c| c.index.to_string()),
+        ];
+        let parts = join_parts(parts, ", ");
+        out.push(format!("~ category {}: {parts}", change.name));
     }
 
-    for n in &diff.nodes_added {
-        out.push(format!("+ node {} ({})", n.name, n.class_name));
+    for (sign, nodes) in [('+', &diff.nodes_added), ('-', &diff.nodes_removed)] {
+        out.extend(
+            nodes
+                .iter()
+                .map(|n| format!("{sign} node {} ({})", n.name, n.class_name)),
+        );
     }
-    for n in &diff.nodes_removed {
-        out.push(format!("- node {} ({})", n.name, n.class_name));
-    }
-    for nd in &diff.nodes_changed {
+    for change in &diff.nodes_changed {
         out.push(format!(
             "~ node {}: class {} -> {}",
-            nd.name, nd.old_class, nd.new_class
+            change.name, change.old_class, change.new_class
         ));
     }
 
-    let fmt_opt_u64 = |v: Option<u64>| v.map_or_else(|| "?".into(), |n| n.to_string());
-    let fmt_opt_f64 = |v: Option<f64>| v.map_or_else(|| "?".into(), format_num);
-    fn fmt_opt_str(v: &Option<String>) -> &str {
-        v.as_deref().unwrap_or("none")
+    let count = |entries: Option<u64>| or_unknown(entries.map(|n| n.to_string()));
+    for (sign, datasets) in [('+', &diff.datasets_added), ('-', &diff.datasets_removed)] {
+        out.extend(datasets.iter().map(|d| {
+            let entries = count(d.entries);
+            format!(
+                "{sign} dataset {} ({}, entries={entries})",
+                d.name, d.class_name
+            )
+        }));
     }
-
-    for d in &diff.datasets_added {
-        out.push(format!(
-            "+ dataset {} ({}, entries={})",
-            d.name,
-            d.class_name,
-            fmt_opt_u64(d.entries)
-        ));
-    }
-    for d in &diff.datasets_removed {
-        out.push(format!(
-            "- dataset {} ({}, entries={})",
-            d.name,
-            d.class_name,
-            fmt_opt_u64(d.entries)
-        ));
-    }
-    for dd in &diff.datasets_changed {
-        let mut parts = Vec::new();
-        if dd.old.class_name != dd.new.class_name {
-            parts.push(format!(
-                "class {} -> {}",
-                dd.old.class_name, dd.new.class_name
-            ));
-        }
-        if dd.old.entries != dd.new.entries {
-            parts.push(format!(
-                "entries {} -> {}",
-                fmt_opt_u64(dd.old.entries),
-                fmt_opt_u64(dd.new.entries)
-            ));
-        }
-        if dd.old.sum_entries != dd.new.sum_entries {
-            parts.push(format!(
-                "sum_entries {} -> {}",
-                fmt_opt_f64(dd.old.sum_entries),
-                fmt_opt_f64(dd.new.sum_entries)
-            ));
-        }
-        if dd.old.weight_variable != dd.new.weight_variable {
-            parts.push(format!(
-                "weight_var {} -> {}",
-                fmt_opt_str(&dd.old.weight_variable),
-                fmt_opt_str(&dd.new.weight_variable)
-            ));
-        }
+    for change in &diff.datasets_changed {
+        let (old, new) = (&change.old, &change.new);
+        let class_changed = old.class_name != new.class_name;
+        let entries_changed = old.entries != new.entries;
+        let sum_changed = old.sum_entries != new.sum_entries;
+        let weight_changed = old.weight_variable != new.weight_variable;
+        let parts = [
+            part(class_changed, "class", (old, new), |d| d.class_name.clone()),
+            part(entries_changed, "entries", (old, new), |d| count(d.entries)),
+            part(sum_changed, "sum_entries", (old, new), |d| {
+                or_unknown(d.sum_entries.map(format_num))
+            }),
+            part(weight_changed, "weight_var", (old, new), |d| {
+                d.weight_variable.clone().unwrap_or("none".into())
+            }),
+        ];
+        let mut parts = join_parts(parts, ", ");
         if parts.is_empty() {
-            parts.push("data contents changed".into());
+            parts = "data contents changed".into();
         }
-        out.push(format!("~ dataset {}: {}", dd.name, parts.join(", ")));
+        out.push(format!("~ dataset {}: {parts}", change.name));
     }
 
-    for s in &diff.snapshots_added {
-        out.push(format!(
-            "+ snapshot {} ({} member{})",
-            s.name,
-            s.members.len(),
-            if s.members.len() == 1 { "" } else { "s" }
-        ));
+    for (sign, snapshots) in [('+', &diff.snapshots_added), ('-', &diff.snapshots_removed)] {
+        out.extend(snapshots.iter().map(|snapshot| {
+            let members = snapshot.members.len();
+            let s = plural(members);
+            format!("{sign} snapshot {} ({members} member{s})", snapshot.name)
+        }));
     }
-    for s in &diff.snapshots_removed {
-        out.push(format!(
-            "- snapshot {} ({} member{})",
-            s.name,
-            s.members.len(),
-            if s.members.len() == 1 { "" } else { "s" }
-        ));
-    }
-    for sd in &diff.snapshots_changed {
-        let mut parts = Vec::new();
-        if !sd.members_added.is_empty() {
-            parts.push(format!("+members [{}]", sd.members_added.join(", ")));
-        }
-        if !sd.members_removed.is_empty() {
-            parts.push(format!("-members [{}]", sd.members_removed.join(", ")));
-        }
-        if !sd.variables_changed.is_empty() {
-            let names: Vec<String> = sd
-                .variables_changed
-                .iter()
-                .map(|v| {
-                    format!(
-                        "{}: {} -> {}",
-                        v.name,
-                        format_num(v.old.value),
-                        format_num(v.new.value)
-                    )
-                })
-                .collect();
-            parts.push(format!("changed [{}]", names.join(", ")));
-        }
-        out.push(format!("~ snapshot {}: {}", sd.name, parts.join("; ")));
+    for change in &diff.snapshots_changed {
+        let changed: Vec<String> = change
+            .variables_changed
+            .iter()
+            .map(|v| {
+                let (old, new) = (format_num(v.old.value), format_num(v.new.value));
+                format!("{}: {old} -> {new}", v.name)
+            })
+            .collect();
+        let list = |label: &str, items: &[String]| {
+            (!items.is_empty()).then(|| format!("{label} [{}]", items.join(", ")))
+        };
+        let parts = [
+            list("+members", &change.members_added),
+            list("-members", &change.members_removed),
+            list("changed", &changed),
+        ];
+        let parts = join_parts(parts, "; ");
+        out.push(format!("~ snapshot {}: {parts}", change.name));
     }
 }
 
@@ -2468,1206 +2261,371 @@ fn format_workspace_diff(diff: &WorkspaceDiff, out: &mut Vec<String>) {
 // Value-level comparison helpers for TTrees, RNTuples, and StreamedObjects
 // ---------------------------------------------------------------------------
 
-/// Compare packed little-endian `Values` buffers of identical `Kind`: exact for integers & booleans,
-/// tolerance-aware (`NaN == NaN`) for `F32`/`F64`. Returns `(changed_elements, max_abs_float_diff)`.
-fn diff_typed_bytes(kind: Kind, a: &[u8], b: &[u8], tol: f64) -> Option<(usize, Option<f64>)> {
-    if a.len() != b.len() {
-        return None;
-    }
+/// `0..entries` in batches of `size`, as (first, last) with `last` exclusive.
+fn batches(entries: u64, size: u64) -> impl Iterator<Item = (u64, u64)> {
+    (0..entries)
+        .step_by(size as usize)
+        .map(move |first| (first, first.saturating_add(size).min(entries)))
+}
+
+/// Compare little-endian values of `kind`, or `None` if there are not equally many.
+fn compare_bytes(kind: Kind, a: &[u8], b: &[u8], tol: f64) -> Option<Changes> {
     let width = kind.size();
-    if !a.len().is_multiple_of(width) {
+    if a.len() != b.len() || !a.len().is_multiple_of(width) {
         return None;
     }
-    match kind {
-        Kind::Bool => {
-            let changed = a
-                .iter()
-                .zip(b)
-                .filter(|(&x, &y)| (x != 0) != (y != 0))
-                .count();
-            Some((changed, None))
-        }
-        Kind::I8
-        | Kind::U8
-        | Kind::I16
-        | Kind::U16
-        | Kind::I32
-        | Kind::U32
-        | Kind::I64
-        | Kind::U64 => {
-            if a == b {
-                return Some((0, None));
-            }
-            let changed = a
-                .chunks_exact(width)
-                .zip(b.chunks_exact(width))
-                .filter(|(ca, cb)| ca != cb)
-                .count();
-            Some((changed, None))
-        }
+    if a == b {
+        return Some(Changes::default());
+    }
+    let pairs = a.chunks_exact(width).zip(b.chunks_exact(width));
+    let f32_at = |bytes: &[u8]| f64::from(f32::from_le_bytes(bytes.try_into().unwrap()));
+    let f64_at = |bytes: &[u8]| f64::from_le_bytes(bytes.try_into().unwrap());
+    let count = match kind {
         Kind::F32 => {
-            let mut changed = 0usize;
-            let mut max_abs = 0.0f64;
-            for (ca, cb) in a.chunks_exact(4).zip(b.chunks_exact(4)) {
-                let x = f32::from_le_bytes(ca.try_into().unwrap());
-                let y = f32::from_le_bytes(cb.try_into().unwrap());
-                if !f32_near(x, y, tol) {
-                    changed += 1;
-                    let d = (f64::from(y) - f64::from(x)).abs();
-                    if d.is_nan() || max_abs.is_nan() {
-                        max_abs = f64::NAN;
-                    } else {
-                        max_abs = max_abs.max(d);
-                    }
-                }
-            }
-            Some((changed, (changed > 0).then_some(max_abs)))
+            let pairs = pairs.map(|(x, y)| (f32_at(x), f32_at(y)));
+            return Some(Changes::between(pairs, tol));
         }
         Kind::F64 => {
-            let mut changed = 0usize;
-            let mut max_abs = 0.0f64;
-            for (ca, cb) in a.chunks_exact(8).zip(b.chunks_exact(8)) {
-                let x = f64::from_le_bytes(ca.try_into().unwrap());
-                let y = f64::from_le_bytes(cb.try_into().unwrap());
-                if !f64_near(x, y, tol) {
-                    changed += 1;
-                    let d = (y - x).abs();
-                    if d.is_nan() || max_abs.is_nan() {
-                        max_abs = f64::NAN;
-                    } else {
-                        max_abs = max_abs.max(d);
-                    }
-                }
-            }
-            Some((changed, (changed > 0).then_some(max_abs)))
+            let pairs = pairs.map(|(x, y)| (f64_at(x), f64_at(y)));
+            return Some(Changes::between(pairs, tol));
         }
-    }
+        Kind::Bool => pairs.filter(|(x, y)| (x[0] != 0) != (y[0] != 0)).count(),
+        _ => pairs.filter(|(x, y)| x != y).count(),
+    };
+    Some(Changes {
+        count,
+        ..Changes::default()
+    })
 }
 
-/// Compare two `Values` batches. Returns `Ok(())` if equal within `tol`, or `Err(summary)`.
-fn diff_values_pair(
-    a: &Values,
-    b: &Values,
-    tol: f64,
-) -> Result<(), (usize, Option<f64>, Option<String>)> {
+/// Compare two batches of values, or describe how their structure differs.
+fn compare_values(a: &Values, b: &Values, tol: f64) -> Result<Changes, String> {
     if a.kind != b.kind {
-        return Err((
-            0,
-            None,
-            Some(format!("kind {} -> {}", a.kind.name(), b.kind.name())),
-        ));
+        return Err(format!("kind {} -> {}", a.kind.name(), b.kind.name()));
     }
     if a.counts != b.counts {
-        return Err((0, None, Some("jagged entry counts differ".into())));
+        return Err("jagged entry counts differ".into());
     }
-    match diff_typed_bytes(a.kind, &a.bytes, &b.bytes, tol) {
-        None => Err((
-            0,
-            None,
-            Some(format!("value count {} -> {}", a.len(), b.len())),
-        )),
-        Some((0, _)) => Ok(()),
-        Some((changed, max_abs)) => Err((changed, max_abs, None)),
-    }
+    compare_bytes(a.kind, &a.bytes, &b.bytes, tol)
+        .ok_or_else(|| format!("value count {} -> {}", a.len(), b.len()))
 }
 
-fn streamed_object_near(a: &StreamedObject, b: &StreamedObject, tol: f64) -> bool {
-    let mut seen_ptrs: HashSet<(usize, usize)> = HashSet::new();
-    object_near(a.root(), b.root(), a, b, tol, 0, &mut seen_ptrs)
+fn streamed_objects_near(a: &StreamedObject, b: &StreamedObject, tol: f64) -> bool {
+    let mut comparer = StreamedComparer {
+        a,
+        b,
+        tol,
+        seen_pointers: HashSet::new(),
+    };
+    comparer.objects(a.root(), b.root(), 0)
 }
 
-fn object_near(
-    oa: &Object,
-    ob: &Object,
-    sa: &StreamedObject,
-    sb: &StreamedObject,
+struct StreamedComparer<'a> {
+    a: &'a StreamedObject,
+    b: &'a StreamedObject,
     tol: f64,
-    depth: usize,
-    seen_ptrs: &mut HashSet<(usize, usize)>,
-) -> bool {
-    if depth > MAX_STREAMED_DIFF_DEPTH {
-        return false;
-    }
-    if oa.class != ob.class
-        || oa.bases.len() != ob.bases.len()
-        || oa.members.len() != ob.members.len()
-    {
-        return false;
-    }
-    if !oa
-        .bases
-        .iter()
-        .zip(&ob.bases)
-        .all(|(ba, bb)| object_near(ba, bb, sa, sb, tol, depth + 1, seen_ptrs))
-    {
-        return false;
-    }
-    oa.members
-        .iter()
-        .zip(&ob.members)
-        .all(|((na, va), (nb, vb))| {
-            na == nb && value_near(va, vb, sa, sb, tol, depth + 1, seen_ptrs)
-        })
+    /// The pointer pairs already followed: objects may point back to each other.
+    seen_pointers: HashSet<(usize, usize)>,
 }
 
-fn value_near(
-    va: &Value,
-    vb: &Value,
-    sa: &StreamedObject,
-    sb: &StreamedObject,
-    tol: f64,
-    depth: usize,
-    seen_ptrs: &mut HashSet<(usize, usize)>,
-) -> bool {
-    if depth > MAX_STREAMED_DIFF_DEPTH {
-        return false;
+impl StreamedComparer<'_> {
+    fn objects(&mut self, a: &Object, b: &Object, depth: usize) -> bool {
+        depth <= MAX_STREAMED_DIFF_DEPTH
+            && a.class == b.class
+            && a.bases.len() == b.bases.len()
+            && a.members.len() == b.members.len()
+            && (a.bases.iter().zip(&b.bases)).all(|(a, b)| self.objects(a, b, depth + 1))
+            && (a.members.iter().zip(&b.members))
+                .all(|((name_a, a), (name_b, b))| name_a == name_b && self.values(a, b, depth + 1))
     }
-    match (va, vb) {
-        (Value::Null, Value::Null) => true,
-        (Value::Bool(x), Value::Bool(y)) => x == y,
-        (Value::Int(x), Value::Int(y)) => x == y,
-        (Value::UInt(x), Value::UInt(y)) => x == y,
-        (Value::Float(x), Value::Float(y)) => f64_near(*x, *y, tol),
-        (Value::Str(x), Value::Str(y)) => x == y,
-        (Value::Doubles(x), Value::Doubles(y)) => {
-            x.len() == y.len() && x.iter().zip(y).all(|(&u, &v)| f64_near(u, v, tol))
+
+    fn values(&mut self, a: &Value, b: &Value, depth: usize) -> bool {
+        if depth > MAX_STREAMED_DIFF_DEPTH {
+            return false;
         }
-        (Value::Array(x), Value::Array(y)) => {
-            x.len() == y.len()
-                && x.iter()
-                    .zip(y)
-                    .all(|(u, v)| value_near(u, v, sa, sb, tol, depth + 1, seen_ptrs))
-        }
-        (Value::Bytes(x), Value::Bytes(y)) => x == y,
-        (Value::Object(x), Value::Object(y)) => {
-            object_near(x, y, sa, sb, tol, depth + 1, seen_ptrs)
-        }
-        (Value::Pointer(pa), Value::Pointer(pb)) => {
-            if !seen_ptrs.insert((*pa, *pb)) {
-                return true;
+        match (a, b) {
+            (Value::Float(a), Value::Float(b)) => near(*a, *b, self.tol),
+            (Value::Doubles(a), Value::Doubles(b)) => all_near(a, b, self.tol),
+            (Value::Array(a), Value::Array(b)) => {
+                a.len() == b.len() && (a.iter().zip(b)).all(|(a, b)| self.values(a, b, depth + 1))
             }
-            match (
-                sa.objects().get(*pa).and_then(Option::as_ref),
-                sb.objects().get(*pb).and_then(Option::as_ref),
-            ) {
-                (Some(oa), Some(ob)) => object_near(oa, ob, sa, sb, tol, depth + 1, seen_ptrs),
-                (None, None) => true,
-                _ => false,
+            (Value::Object(a), Value::Object(b)) => self.objects(a, b, depth + 1),
+            (&Value::Pointer(index_a), &Value::Pointer(index_b)) => {
+                let (file_a, file_b) = (self.a, self.b);
+                !self.seen_pointers.insert((index_a, index_b))
+                    || match (
+                        file_a.objects().get(index_a).and_then(Option::as_ref),
+                        file_b.objects().get(index_b).and_then(Option::as_ref),
+                    ) {
+                        (Some(a), Some(b)) => self.objects(a, b, depth + 1),
+                        (None, None) => true,
+                        _ => false,
+                    }
             }
+            _ => a == b,
         }
-        _ => false,
     }
 }
 
-fn field_data_diff(a: &FieldData, b: &FieldData, tol: f64) -> Option<String> {
-    match (a, b) {
-        (FieldData::Values(va), FieldData::Values(vb)) => match diff_values_pair(va, vb, tol) {
-            Ok(()) => None,
-            Err((_, _, Some(msg))) => Some(msg),
-            Err((changed, Some(max_abs), None)) => Some(format!(
-                "{changed}/{} values differ, max |diff| = {}",
-                va.len(),
-                format_num(max_abs)
-            )),
-            Err((changed, None, None)) => Some(format!("{changed}/{} values differ", va.len())),
-        },
+/// Compare the data of one RNTuple field, or describe the first difference.
+fn compare_field_data(a: &FieldData, b: &FieldData, tol: f64) -> Result<(), String> {
+    let message = match (a, b) {
+        (FieldData::Values(a), FieldData::Values(b)) => {
+            compare_values(a, b, tol)?.out_of(a.len(), " values")
+        }
         (
+            FieldData::Strings { offsets, bytes },
             FieldData::Strings {
-                offsets: oa,
-                bytes: ba,
-            },
-            FieldData::Strings {
-                offsets: ob,
-                bytes: bb,
+                offsets: offsets_b,
+                bytes: bytes_b,
             },
         ) => {
-            if oa.len() != ob.len() {
-                return Some(format!(
-                    "string count {} -> {}",
-                    oa.len().saturating_sub(1),
-                    ob.len().saturating_sub(1)
-                ));
+            let (len_a, len_b) = (offsets.len(), offsets_b.len());
+            let strings = len_a.saturating_sub(1);
+            if len_a != len_b {
+                let strings_b = len_b.saturating_sub(1);
+                return Err(format!("string count {strings} -> {strings_b}"));
             }
-            if oa == ob && ba == bb {
-                return None;
+            if offsets == offsets_b && bytes == bytes_b {
+                return Ok(());
             }
-            let n = oa.len().saturating_sub(1);
-            let mut changed = 0usize;
-            for i in 0..n {
-                let sa = ba.get(oa[i] as usize..oa[i + 1] as usize);
-                let sb = bb.get(ob[i] as usize..ob[i + 1] as usize);
-                if sa != sb {
-                    changed += 1;
-                }
-            }
-            if changed > 0 {
-                Some(format!("{changed}/{n} strings differ"))
-            } else {
-                None
-            }
-        }
-        (
-            FieldData::Collection {
-                offsets: oa,
-                items: ia,
-            },
-            FieldData::Collection {
-                offsets: ob,
-                items: ib,
-            },
-        ) => {
-            if oa != ob {
-                return Some("collection offsets differ".into());
-            }
-            field_data_diff(ia, ib, tol)
-        }
-        (
-            FieldData::Optional {
-                valid: va,
-                items: ia,
-            },
-            FieldData::Optional {
-                valid: vb,
-                items: ib,
-            },
-        ) => {
-            if va != vb {
-                return Some("optional validity differs".into());
-            }
-            field_data_diff(ia, ib, tol)
-        }
-        (
-            FieldData::Array {
-                size: sa,
-                items: ia,
-            },
-            FieldData::Array {
-                size: sb,
-                items: ib,
-            },
-        ) => {
-            if sa != sb {
-                return Some(format!("array size {sa} -> {sb}"));
-            }
-            field_data_diff(ia, ib, tol)
-        }
-        (
-            FieldData::Record {
-                len: la,
-                fields: fa,
-            },
-            FieldData::Record {
-                len: lb,
-                fields: fb,
-            },
-        ) => {
-            if la != lb {
-                return Some(format!("record length {la} -> {lb}"));
-            }
-            if fa.len() != fb.len() {
-                return Some(format!("record member count {} -> {}", fa.len(), fb.len()));
-            }
-            for ((na, da), (nb, db)) in fa.iter().zip(fb) {
-                if na != nb {
-                    return Some(format!("record member {na} -> {nb}"));
-                }
-                if let Some(msg) = field_data_diff(da, db, tol) {
-                    return Some(format!("member {na}: {msg}"));
-                }
-            }
-            None
-        }
-        (
-            FieldData::Variant {
-                tags: ta,
-                alternatives: aa,
-            },
-            FieldData::Variant {
-                tags: tb,
-                alternatives: ab,
-            },
-        ) => {
-            if ta != tb {
-                return Some("variant tags differ".into());
-            }
-            if aa.len() != ab.len() {
-                return Some(format!("variant alternatives {} -> {}", aa.len(), ab.len()));
-            }
-            for (idx, (da, db)) in aa.iter().zip(ab).enumerate() {
-                if let Some(msg) = field_data_diff(da, db, tol) {
-                    return Some(format!("alternative {idx}: {msg}"));
-                }
-            }
-            None
-        }
-        (FieldData::Streamed(sa), FieldData::Streamed(sb)) => {
-            if sa.len() != sb.len() {
-                return Some(format!(
-                    "streamed object count {} -> {}",
-                    sa.len(),
-                    sb.len()
-                ));
-            }
-            let changed = sa
-                .iter()
-                .zip(sb)
-                .filter(|(oa, ob)| !streamed_object_near(oa, ob, tol))
+            let changed = (offsets.windows(2).zip(offsets_b.windows(2)))
+                .filter(|(a, b)| {
+                    bytes.get(a[0] as usize..a[1] as usize)
+                        != bytes_b.get(b[0] as usize..b[1] as usize)
+                })
                 .count();
-            if changed > 0 {
-                Some(format!("{changed}/{} streamed objects differ", sa.len()))
-            } else {
-                None
+            (changed > 0).then(|| format!("{changed}/{strings} strings differ"))
+        }
+        (
+            FieldData::Collection { offsets, items },
+            FieldData::Collection {
+                offsets: offsets_b,
+                items: items_b,
+            },
+        ) => {
+            if offsets != offsets_b {
+                return Err("collection offsets differ".into());
             }
+            return compare_field_data(items, items_b, tol);
+        }
+        (
+            FieldData::Optional { valid, items },
+            FieldData::Optional {
+                valid: valid_b,
+                items: items_b,
+            },
+        ) => {
+            if valid != valid_b {
+                return Err("optional validity differs".into());
+            }
+            return compare_field_data(items, items_b, tol);
+        }
+        (
+            FieldData::Array { size, items },
+            FieldData::Array {
+                size: size_b,
+                items: items_b,
+            },
+        ) => {
+            if size != size_b {
+                return Err(format!("array size {size} -> {size_b}"));
+            }
+            return compare_field_data(items, items_b, tol);
+        }
+        (
+            FieldData::Record { len, fields },
+            FieldData::Record {
+                len: len_b,
+                fields: fields_b,
+            },
+        ) => {
+            if len != len_b {
+                return Err(format!("record length {len} -> {len_b}"));
+            }
+            let (members, members_b) = (fields.len(), fields_b.len());
+            if members != members_b {
+                return Err(format!("record member count {members} -> {members_b}"));
+            }
+            for ((name, a), (name_b, b)) in fields.iter().zip(fields_b) {
+                if name != name_b {
+                    return Err(format!("record member {name} -> {name_b}"));
+                }
+                compare_field_data(a, b, tol)
+                    .map_err(|message| format!("member {name}: {message}"))?;
+            }
+            None
+        }
+        (
+            FieldData::Variant { tags, alternatives },
+            FieldData::Variant {
+                tags: tags_b,
+                alternatives: alternatives_b,
+            },
+        ) => {
+            if tags != tags_b {
+                return Err("variant tags differ".into());
+            }
+            let (count, count_b) = (alternatives.len(), alternatives_b.len());
+            if count != count_b {
+                return Err(format!("variant alternatives {count} -> {count_b}"));
+            }
+            for (index, (a, b)) in alternatives.iter().zip(alternatives_b).enumerate() {
+                compare_field_data(a, b, tol)
+                    .map_err(|message| format!("alternative {index}: {message}"))?;
+            }
+            None
+        }
+        (FieldData::Streamed(a), FieldData::Streamed(b)) => {
+            let (count, count_b) = (a.len(), b.len());
+            if count != count_b {
+                return Err(format!("streamed object count {count} -> {count_b}"));
+            }
+            let changed = count_unequal(a, b, |a, b| streamed_objects_near(a, b, tol));
+            (changed > 0).then(|| format!("{changed}/{count} streamed objects differ"))
         }
         _ => Some("field data structure differs".into()),
-    }
+    };
+    message.map_or(Ok(()), Err)
 }
 
-fn parent_has_own_data(tree: &Tree, branch: &Branch) -> bool {
-    if tree.entries <= 0 {
-        return true;
-    }
-    branch.entries >= tree.entries
-        && (branch.write_basket > 0 || !branch.embedded_baskets.is_empty())
+fn count_unequal<T>(a: &[T], b: &[T], equal: impl Fn(&T, &T) -> bool) -> usize {
+    a.iter().zip(b).filter(|(a, b)| !equal(a, b)).count()
 }
 
-fn tree_branch_entries<'a>(
-    tree: &'a Tree,
-    inv: &'a [columns::BranchInfo],
-) -> BTreeMap<String, (&'a Branch, &'a columns::BranchInfo)> {
-    let mut map = BTreeMap::new();
-    let mut stack: Vec<&str> = Vec::new();
-    for ((depth, branch), info) in tree.walk().into_iter().zip(inv.iter()) {
-        stack.truncate(depth);
-        stack.push(branch.name.as_str());
-        let full = stack.join("/");
-        map.insert(full, (branch, info));
-    }
-    map
+/// Whether a branch only groups its sub-branches, without baskets of its own.
+fn is_container(tree: &Tree, branch: &Branch) -> bool {
+    let has_baskets = branch.write_basket > 0 || !branch.embedded_baskets.is_empty();
+    !branch.branches.is_empty()
+        && tree.entries > 0
+        && (branch.entries < tree.entries || !has_baskets)
 }
 
-fn diff_tree(
-    file_a: &RootFile<CliSource>,
-    file_b: &RootFile<CliSource>,
-    path: &str,
-    tol: f64,
-    diffs: &mut Vec<String>,
-    not_compared: &mut Vec<String>,
-) -> CliResult<()> {
-    diff_tree_generic(
-        file_a,
-        file_b,
-        path,
-        tol,
-        DIFF_BATCH_ENTRIES,
-        diffs,
-        not_compared,
-    )
+/// The name and class of each branch of a class that is not read.
+fn unread_branches(tree: &Tree) -> BTreeSet<(&str, &str)> {
+    let unread = tree.unread_branches.iter();
+    unread
+        .map(|branch| (branch.name.as_str(), branch.class_name.as_str()))
+        .collect()
 }
 
-#[allow(clippy::too_many_arguments)]
-fn diff_single_numeric_branch<S1: ByteSource, S2: ByteSource>(
-    file_a: &RootFile<S1>,
-    ta: &Tree,
-    ba: &Branch,
-    file_b: &RootFile<S2>,
-    tb: &Tree,
-    bb: &Branch,
-    bpath: &str,
-    tol: f64,
+/// Every branch by its full path, so that equally named sub-branches of different branches stay
+/// apart.
+fn branches_by_path(tree: &Tree) -> BTreeMap<String, (&Branch, columns::BranchInfo)> {
+    let mut names: Vec<&str> = Vec::new();
+    let branches = tree.walk().into_iter().zip(columns::inventory(tree));
+    branches
+        .map(|((depth, branch), info)| {
+            names.truncate(depth);
+            names.push(&branch.name);
+            (names.join("/"), (branch, info))
+        })
+        .collect()
+}
+
+/// The same branch in the two trees.
+type BranchPair<'t> = (&'t Branch, &'t Branch);
+
+/// Two trees with equally many entries. Comparing the values of a branch gives `None` if they are
+/// equal, or else a description of the difference.
+struct TreePair<'t, A: ByteSource, B: ByteSource> {
+    files: (&'t RootFile<A>, &'t RootFile<B>),
+    trees: (&'t Tree, &'t Tree),
     batch_entries: i64,
-    diffs: &mut Vec<String>,
-    not_compared: &mut Vec<String>,
-) {
-    let mut iter_a = match file_a.iter_branches_fixed(ta, &[ba], batch_entries) {
-        Ok(it) => it,
-        Err(e) => {
-            not_compared.push(format!("branch {bpath}: {e}"));
-            return;
+    tol: f64,
+}
+
+impl<A: ByteSource, B: ByteSource> TreePair<'_, A, B> {
+    fn batches(&self) -> impl Iterator<Item = (i64, i64)> {
+        batches(self.trees.0.entries as u64, self.batch_entries as u64)
+            .map(|(first, last)| (first as i64, last as i64))
+    }
+
+    /// Compare numeric branches in lockstep.
+    fn compare_numeric(&self, pairs: &[BranchPair]) -> crate::Result<Vec<Option<String>>> {
+        if pairs.is_empty() {
+            return Ok(Vec::new());
         }
-    };
-    let mut iter_b = match file_b.iter_branches_fixed(tb, &[bb], batch_entries) {
-        Ok(it) => it,
-        Err(e) => {
-            not_compared.push(format!("branch {bpath}: {e}"));
-            return;
-        }
-    };
-    let mut total_changed = 0usize;
-    let mut max_abs: Option<f64> = None;
-    let mut structural_msg: Option<String> = None;
-    while let (Some(ra), Some(rb)) = (iter_a.next(), iter_b.next()) {
-        let va = match ra {
-            Ok(mut v) => v.pop().expect("single branch batch"),
-            Err(e) => {
-                not_compared.push(format!("branch {bpath}: {e}"));
-                return;
+        // An error describes a structural difference, after which a branch is not compared further.
+        let mut results: Vec<Result<Changes, String>> =
+            pairs.iter().map(|_| Ok(Changes::default())).collect();
+        let (branches_a, branches_b): (Vec<&Branch>, Vec<&Branch>) = pairs.iter().copied().unzip();
+        let (file_a, file_b) = self.files;
+        let mut batches_a =
+            file_a.iter_branches_fixed(self.trees.0, &branches_a, self.batch_entries)?;
+        let mut batches_b =
+            file_b.iter_branches_fixed(self.trees.1, &branches_b, self.batch_entries)?;
+        while let (Some(batch_a), Some(batch_b)) = (batches_a.next(), batches_b.next()) {
+            for (result, (a, b)) in results.iter_mut().zip(batch_a?.iter().zip(&batch_b?)) {
+                if let Ok(changes) = result {
+                    match compare_values(a, b, self.tol) {
+                        Ok(batch) => changes.merge(batch),
+                        Err(message) => *result = Err(message),
+                    }
+                }
             }
-        };
-        let vb = match rb {
-            Ok(mut v) => v.pop().expect("single branch batch"),
-            Err(e) => {
-                not_compared.push(format!("branch {bpath}: {e}"));
-                return;
-            }
-        };
-        if let Err((changed, batch_max, msg)) = diff_values_pair(&va, &vb, tol) {
-            if let Some(m) = msg {
-                structural_msg = Some(m);
+            if results.iter().all(Result::is_err) {
                 break;
             }
-            total_changed += changed;
-            if let Some(bm) = batch_max {
-                max_abs = Some(match max_abs {
-                    None => bm,
-                    Some(cur) if cur.is_nan() || bm.is_nan() => f64::NAN,
-                    Some(cur) => cur.max(bm),
-                });
-            }
         }
-    }
-    emit_numeric_branch_diff(bpath, total_changed, max_abs, structural_msg, diffs);
-}
-
-fn emit_numeric_branch_diff(
-    bpath: &str,
-    total_changed: usize,
-    max_abs: Option<f64>,
-    structural_msg: Option<String>,
-    diffs: &mut Vec<String>,
-) {
-    if let Some(m) = structural_msg {
-        diffs.push(format!("~ branch {bpath}: {m}"));
-    } else if total_changed > 0 {
-        if let Some(m) = max_abs {
-            diffs.push(format!(
-                "~ branch {bpath}: {total_changed} value{} differ, max |diff| = {}",
-                if total_changed == 1 { "" } else { "s" },
-                format_num(m)
-            ));
-        } else {
-            diffs.push(format!(
-                "~ branch {bpath}: {total_changed} value{} differ",
-                if total_changed == 1 { "" } else { "s" }
-            ));
-        }
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn diff_tree_generic<S1: ByteSource, S2: ByteSource>(
-    file_a: &RootFile<S1>,
-    file_b: &RootFile<S2>,
-    path: &str,
-    tol: f64,
-    batch_entries: i64,
-    diffs: &mut Vec<String>,
-    not_compared: &mut Vec<String>,
-) -> CliResult<()> {
-    let ta = file_a.tree_at(path)?;
-    let tb = file_b.tree_at(path)?;
-
-    if ta.entries != tb.entries {
-        diffs.push(format!("entries: {} -> {}", ta.entries, tb.entries));
-    }
-
-    // Compare unread branches (e.g. TBranchObject, TBranchRef, etc.).
-    let unread_a: BTreeSet<(&str, &str)> = ta
-        .unread_branches
-        .iter()
-        .map(|u| (u.name.as_str(), u.class_name.as_str()))
-        .collect();
-    let unread_b: BTreeSet<(&str, &str)> = tb
-        .unread_branches
-        .iter()
-        .map(|u| (u.name.as_str(), u.class_name.as_str()))
-        .collect();
-    for &(name, cls) in unread_a.difference(&unread_b) {
-        diffs.push(format!("- unread branch {name} ({cls})"));
-    }
-    for &(name, cls) in unread_b.difference(&unread_a) {
-        diffs.push(format!("+ unread branch {name} ({cls})"));
-    }
-    for &(name, cls) in unread_a.intersection(&unread_b) {
-        not_compared.push(format!("branch {name} ({cls}): unread branch class"));
-    }
-
-    // Compare full hierarchical branch paths so sibling split sub-branches never collide.
-    let inv_a = columns::inventory(&ta);
-    let inv_b = columns::inventory(&tb);
-    let branches_a = tree_branch_entries(&ta, &inv_a);
-    let branches_b = tree_branch_entries(&tb, &inv_b);
-
-    for bpath in branches_a.keys() {
-        if !branches_b.contains_key(bpath) {
-            diffs.push(format!("- branch {bpath}"));
-        }
-    }
-    for bpath in branches_b.keys() {
-        if !branches_a.contains_key(bpath) {
-            diffs.push(format!("+ branch {bpath}"));
-        }
-    }
-
-    let entries = ta.entries;
-    let mut numeric_pairs: Vec<(&str, &Branch, &Branch)> = Vec::new();
-    let mut non_numeric_pairs: Vec<(&str, &Branch, &Branch, &Shape)> = Vec::new();
-
-    for (bpath, &(ba, ia)) in &branches_a {
-        let Some(&(bb, ib)) = branches_b.get(bpath) else {
-            continue;
+        let describe = |result: Result<Changes, String>| match result {
+            Ok(changes) => changes.counted("value"),
+            Err(message) => Some(message),
         };
-        // Skip structural container parent branches with no own baskets (their child leaves are compared).
-        let container_a = !ba.branches.is_empty() && !parent_has_own_data(&ta, ba);
-        let container_b = !bb.branches.is_empty() && !parent_has_own_data(&tb, bb);
-        if container_a && container_b {
-            continue;
-        }
-        if container_a != container_b {
-            diffs.push(format!("~ branch {bpath}: container/data layout changed"));
-            continue;
-        }
-        if ia.type_name != ib.type_name
-            || std::mem::discriminant(&ia.shape) != std::mem::discriminant(&ib.shape)
-        {
-            diffs.push(format!(
-                "~ branch {bpath}: type {} -> {}",
-                ia.type_name, ib.type_name
-            ));
-            continue;
-        }
-        if ta.entries != tb.entries || entries <= 0 {
-            if let Shape::Unreadable { reason } = &ia.shape {
-                not_compared.push(format!("branch {bpath}: {reason}"));
-            }
-            continue;
-        }
-
-        match &ia.shape {
-            Shape::Scalar
-            | Shape::Fixed(_)
-            | Shape::Jagged { .. }
-            | Shape::JaggedFixed { .. }
-            | Shape::Vector(_) => {
-                numeric_pairs.push((bpath.as_str(), ba, bb));
-            }
-            other => {
-                non_numeric_pairs.push((bpath.as_str(), ba, bb, other));
-            }
-        }
+        Ok(results.into_iter().map(describe).collect())
     }
 
-    // Stream all comparable numeric branches together through lockstep `BranchBatches` so every
-    // on-disk basket across all branches in both files is fetched and inflated at most once.
-    if !numeric_pairs.is_empty() {
-        let num_a: Vec<&Branch> = numeric_pairs.iter().map(|&(_, ba, _)| ba).collect();
-        let num_b: Vec<&Branch> = numeric_pairs.iter().map(|&(_, _, bb)| bb).collect();
-        let combined = match (
-            file_a.iter_branches_fixed(&ta, &num_a, batch_entries),
-            file_b.iter_branches_fixed(&tb, &num_b, batch_entries),
-        ) {
-            (Ok(mut iter_a), Ok(mut iter_b)) => {
-                let mut total_changed = vec![0usize; numeric_pairs.len()];
-                let mut max_abs: Vec<Option<f64>> = vec![None; numeric_pairs.len()];
-                let mut structural_msg: Vec<Option<String>> = vec![None; numeric_pairs.len()];
-                let mut combined_ok = true;
-                while let (Some(ra), Some(rb)) = (iter_a.next(), iter_b.next()) {
-                    let (Ok(cols_a), Ok(cols_b)) = (ra, rb) else {
-                        combined_ok = false;
-                        break;
-                    };
-                    for i in 0..numeric_pairs.len() {
-                        if structural_msg[i].is_some() {
-                            continue;
-                        }
-                        if let Err((changed, batch_max, msg)) =
-                            diff_values_pair(&cols_a[i], &cols_b[i], tol)
-                        {
-                            if let Some(m) = msg {
-                                structural_msg[i] = Some(m);
-                                continue;
-                            }
-                            total_changed[i] += changed;
-                            if let Some(bm) = batch_max {
-                                max_abs[i] = Some(match max_abs[i] {
-                                    None => bm,
-                                    Some(cur) if cur.is_nan() || bm.is_nan() => f64::NAN,
-                                    Some(cur) => cur.max(bm),
-                                });
-                            }
-                        }
-                    }
-                }
-                if combined_ok {
-                    for (i, &(bpath, _, _)) in numeric_pairs.iter().enumerate() {
-                        emit_numeric_branch_diff(
-                            bpath,
-                            total_changed[i],
-                            max_abs[i],
-                            structural_msg[i].take(),
-                            diffs,
-                        );
-                    }
-                    true
-                } else {
-                    false
-                }
+    fn compare_nested(&self, (a, b): BranchPair) -> crate::Result<Option<String>> {
+        let mut changes = Changes::default();
+        for (first, last) in self.batches() {
+            let a = self.files.0.read_nested_range(a, first, last)?;
+            let b = self.files.1.read_nested_range(b, first, last)?;
+            if a.kind != b.kind {
+                let (old, new) = (a.kind.name(), b.kind.name());
+                return Ok(Some(format!("nested kind {old} -> {new}")));
             }
-            _ => false,
+            if a.offsets != b.offsets {
+                return Ok(Some("nested vector offsets differ".into()));
+            }
+            match compare_bytes(a.kind, &a.bytes, &b.bytes, self.tol) {
+                Some(batch) => changes.merge(batch),
+                None => return Ok(Some("nested vector length differs".into())),
+            }
+        }
+        Ok(changes.counted("nested value"))
+    }
+
+    /// Compare a branch of strings, string vectors or objects entry by entry.
+    fn compare_entries(&self, (a, b): BranchPair, shape: &Shape) -> crate::Result<Option<String>> {
+        let (file_a, file_b) = self.files;
+        let mut changed = 0;
+        for (first, last) in self.batches() {
+            changed += match shape {
+                Shape::String => count_unequal(
+                    &file_a.read_strings(a, first, last)?,
+                    &file_b.read_strings(b, first, last)?,
+                    String::eq,
+                ),
+                Shape::VectorString => count_unequal(
+                    &file_a.read_string_vectors(a, first, last)?,
+                    &file_b.read_string_vectors(b, first, last)?,
+                    Vec::eq,
+                ),
+                _ => count_unequal(
+                    &file_a.read_object_range(a, first, last)?,
+                    &file_b.read_object_range(b, first, last)?,
+                    |a, b| streamed_objects_near(a, b, self.tol),
+                ),
+            };
+        }
+        let unit = match shape {
+            Shape::String => "string",
+            Shape::VectorString => "string-vector",
+            _ => "object",
         };
-        if !combined {
-            // One or more numeric branches failed to plan or read (e.g. missing packed-float streamer
-            // or corrupt basket); isolate failures per branch while still using BranchBatches.
-            for &(bpath, ba, bb) in &numeric_pairs {
-                diff_single_numeric_branch(
-                    file_a,
-                    &ta,
-                    ba,
-                    file_b,
-                    &tb,
-                    bb,
-                    bpath,
-                    tol,
-                    batch_entries,
-                    diffs,
-                    not_compared,
-                );
-            }
-        }
+        let entries = self.trees.0.entries;
+        Ok((changed > 0).then(|| format!("{changed}/{entries} {unit} entries differ")))
     }
-
-    for (bpath, ba, bb, shape) in non_numeric_pairs {
-        // Compare actual branch values in bounded chunks.
-        match shape {
-            Shape::NestedVector { .. } => {
-                let mut start = 0i64;
-                let mut total_changed = 0usize;
-                let mut max_abs: Option<f64> = None;
-                let mut structural_msg: Option<String> = None;
-                let mut failed = false;
-                while start < entries {
-                    let stop = start.saturating_add(batch_entries).min(entries);
-                    let na = match file_a.read_nested_range(ba, start, stop) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            not_compared.push(format!("branch {bpath}: {e}"));
-                            failed = true;
-                            break;
-                        }
-                    };
-                    let nb = match file_b.read_nested_range(bb, start, stop) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            not_compared.push(format!("branch {bpath}: {e}"));
-                            failed = true;
-                            break;
-                        }
-                    };
-                    if na.kind != nb.kind {
-                        structural_msg = Some(format!(
-                            "nested kind {} -> {}",
-                            na.kind.name(),
-                            nb.kind.name()
-                        ));
-                        break;
-                    }
-                    if na.offsets != nb.offsets {
-                        structural_msg = Some("nested vector offsets differ".into());
-                        break;
-                    }
-                    match diff_typed_bytes(na.kind, &na.bytes, &nb.bytes, tol) {
-                        None => {
-                            structural_msg = Some("nested vector length differs".into());
-                            break;
-                        }
-                        Some((0, _)) => {}
-                        Some((changed, batch_max)) => {
-                            total_changed += changed;
-                            if let Some(bm) = batch_max {
-                                max_abs = Some(match max_abs {
-                                    None => bm,
-                                    Some(cur) if cur.is_nan() || bm.is_nan() => f64::NAN,
-                                    Some(cur) => cur.max(bm),
-                                });
-                            }
-                        }
-                    }
-                    start = stop;
-                }
-                if !failed {
-                    if let Some(m) = structural_msg {
-                        diffs.push(format!("~ branch {bpath}: {m}"));
-                    } else if total_changed > 0 {
-                        if let Some(m) = max_abs {
-                            diffs.push(format!(
-                                "~ branch {bpath}: {total_changed} nested value{} differ, max |diff| = {}",
-                                if total_changed == 1 { "" } else { "s" },
-                                format_num(m)
-                            ));
-                        } else {
-                            diffs.push(format!(
-                                "~ branch {bpath}: {total_changed} nested value{} differ",
-                                if total_changed == 1 { "" } else { "s" }
-                            ));
-                        }
-                    }
-                }
-            }
-            Shape::String => {
-                let mut start = 0i64;
-                let mut changed = 0usize;
-                let mut failed = false;
-                while start < entries {
-                    let stop = start.saturating_add(batch_entries).min(entries);
-                    let sa = match file_a.read_strings(ba, start, stop) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            not_compared.push(format!("branch {bpath}: {e}"));
-                            failed = true;
-                            break;
-                        }
-                    };
-                    let sb = match file_b.read_strings(bb, start, stop) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            not_compared.push(format!("branch {bpath}: {e}"));
-                            failed = true;
-                            break;
-                        }
-                    };
-                    changed += sa.iter().zip(&sb).filter(|(x, y)| x != y).count();
-                    start = stop;
-                }
-                if !failed && changed > 0 {
-                    diffs.push(format!(
-                        "~ branch {bpath}: {changed}/{entries} string entries differ"
-                    ));
-                }
-            }
-            Shape::VectorString => {
-                let mut start = 0i64;
-                let mut changed = 0usize;
-                let mut failed = false;
-                while start < entries {
-                    let stop = start.saturating_add(batch_entries).min(entries);
-                    let sa = match file_a.read_string_vectors(ba, start, stop) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            not_compared.push(format!("branch {bpath}: {e}"));
-                            failed = true;
-                            break;
-                        }
-                    };
-                    let sb = match file_b.read_string_vectors(bb, start, stop) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            not_compared.push(format!("branch {bpath}: {e}"));
-                            failed = true;
-                            break;
-                        }
-                    };
-                    changed += sa.iter().zip(&sb).filter(|(x, y)| x != y).count();
-                    start = stop;
-                }
-                if !failed && changed > 0 {
-                    diffs.push(format!(
-                        "~ branch {bpath}: {changed}/{entries} string-vector entries differ"
-                    ));
-                }
-            }
-            Shape::Object { .. } | Shape::VectorObject { .. } => {
-                let mut start = 0i64;
-                let mut changed = 0usize;
-                let mut failed = false;
-                while start < entries {
-                    let stop = start.saturating_add(batch_entries).min(entries);
-                    let oa = match file_a.read_object_range(ba, start, stop) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            not_compared.push(format!("branch {bpath}: {e}"));
-                            failed = true;
-                            break;
-                        }
-                    };
-                    let ob = match file_b.read_object_range(bb, start, stop) {
-                        Ok(v) => v,
-                        Err(e) => {
-                            not_compared.push(format!("branch {bpath}: {e}"));
-                            failed = true;
-                            break;
-                        }
-                    };
-                    changed += oa
-                        .iter()
-                        .zip(&ob)
-                        .filter(|(x, y)| !streamed_object_near(x, y, tol))
-                        .count();
-                    start = stop;
-                }
-                if !failed && changed > 0 {
-                    diffs.push(format!(
-                        "~ branch {bpath}: {changed}/{entries} object entries differ"
-                    ));
-                }
-            }
-            Shape::Unreadable { reason } => {
-                not_compared.push(format!("branch {bpath}: {reason}"));
-            }
-            Shape::Scalar
-            | Shape::Fixed(_)
-            | Shape::Jagged { .. }
-            | Shape::JaggedFixed { .. }
-            | Shape::Vector(_) => unreachable!("numeric branches handled in BranchBatches pass"),
-        }
-    }
-
-    Ok(())
-}
-
-fn diff_rntuple(
-    file_a: &RootFile<CliSource>,
-    file_b: &RootFile<CliSource>,
-    ka: &Key,
-    kb: &Key,
-    tol: f64,
-    diffs: &mut Vec<String>,
-    not_compared: &mut Vec<String>,
-) -> CliResult<()> {
-    let na = file_a.rntuple(ka)?;
-    let nb = file_b.rntuple(kb)?;
-    if na.entries != nb.entries {
-        diffs.push(format!("entries: {} -> {}", na.entries, nb.entries));
-    }
-    if na.clusters.len() != nb.clusters.len() {
-        diffs.push(format!(
-            "clusters: {} -> {}",
-            na.clusters.len(),
-            nb.clusters.len()
-        ));
-    }
-    let fields_a: BTreeMap<String, (&str, crate::rntuple::Structure, u64)> = na
-        .walk()
-        .into_iter()
-        .map(|(p, f)| (p, (f.type_name.as_str(), f.structure, f.repetitions)))
-        .collect();
-    let fields_b: BTreeMap<String, (&str, crate::rntuple::Structure, u64)> = nb
-        .walk()
-        .into_iter()
-        .map(|(p, f)| (p, (f.type_name.as_str(), f.structure, f.repetitions)))
-        .collect();
-    let mut schema_changed_roots: HashSet<String> = HashSet::new();
-    for (f, &(ty, st, rep)) in &fields_a {
-        let root_name = f.split('.').next().unwrap_or(f).to_string();
-        match fields_b.get(f) {
-            None => {
-                diffs.push(format!("- field {f} ({ty})"));
-                schema_changed_roots.insert(root_name);
-            }
-            Some(&(ty_b, st_b, rep_b)) if ty_b != ty || st_b != st || rep_b != rep => {
-                diffs.push(format!("~ field {f}: type {ty} -> {ty_b}"));
-                schema_changed_roots.insert(root_name);
-            }
-            _ => {}
-        }
-    }
-    for (f, &(ty, _, _)) in &fields_b {
-        if !fields_a.contains_key(f) {
-            diffs.push(format!("+ field {f} ({ty})"));
-            let root_name = f.split('.').next().unwrap_or(f).to_string();
-            schema_changed_roots.insert(root_name);
-        }
-    }
-
-    // Compare actual field values in bounded chunks across matching top-level fields.
-    if na.entries == nb.entries && na.entries > 0 {
-        let chunk_size = DIFF_BATCH_ENTRIES as u64;
-        for top in na.top_fields() {
-            if schema_changed_roots.contains(&top.name) || nb.field(&top.name).is_none() {
-                continue;
-            }
-            let mut start = 0u64;
-            let mut first_diff: Option<String> = None;
-            while start < na.entries {
-                let stop = start.saturating_add(chunk_size).min(na.entries);
-                let da = match file_a.read_field(&na, &top.name, start, stop) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        not_compared.push(format!("field {}: {e}", top.name));
-                        first_diff = None;
-                        break;
-                    }
-                };
-                let db = match file_b.read_field(&nb, &top.name, start, stop) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        not_compared.push(format!("field {}: {e}", top.name));
-                        first_diff = None;
-                        break;
-                    }
-                };
-                if let Some(msg) = field_data_diff(&da, &db, tol) {
-                    first_diff = Some(format!(
-                        "~ field {}: {msg} (entries {start}..{stop})",
-                        top.name
-                    ));
-                    break;
-                }
-                start = stop;
-            }
-            if let Some(msg) = first_diff {
-                diffs.push(msg);
-            }
-        }
-    }
-
-    Ok(())
-}
-
-fn diff_matching_object(
-    file_a: &RootFile<CliSource>,
-    file_b: &RootFile<CliSource>,
-    path: &str,
-    ka: &Key,
-    kb: &Key,
-    tol: f64,
-) -> CliResult<ObjectDiff> {
-    let mut diffs = Vec::new();
-    let mut not_compared = Vec::new();
-    match classify(&ka.class_name) {
-        ObjectKind::Directory => {}
-        ObjectKind::Histogram { .. } => {
-            let ha = file_a.any_histogram(ka)?;
-            let hb = file_b.any_histogram(kb)?;
-            diff_any_histogram("", &ha, &hb, tol, &mut diffs);
-        }
-        ObjectKind::Profile { dimension: 1 } => {
-            let pa = file_a.profile(ka)?;
-            let pb = file_b.profile(kb)?;
-            diff_profile_common(
-                1,
-                [
-                    &pa.histogram.x_axis,
-                    &pa.histogram.y_axis,
-                    &pa.histogram.z_axis,
-                ],
-                [
-                    &pb.histogram.x_axis,
-                    &pb.histogram.y_axis,
-                    &pb.histogram.z_axis,
-                ],
-                pa.histogram.entries,
-                pb.histogram.entries,
-                &pa.bins,
-                &pb.bins,
-                (pa.y_min, pa.y_max),
-                (pb.y_min, pb.y_max),
-                tol,
-                &mut diffs,
-            );
-        }
-        ObjectKind::Profile { dimension: 2 } => {
-            let pa = file_a.profile2d(ka)?;
-            let pb = file_b.profile2d(kb)?;
-            diff_profile_common(
-                2,
-                [
-                    &pa.histogram.x_axis,
-                    &pa.histogram.y_axis,
-                    &pa.histogram.z_axis,
-                ],
-                [
-                    &pb.histogram.x_axis,
-                    &pb.histogram.y_axis,
-                    &pb.histogram.z_axis,
-                ],
-                pa.histogram.entries,
-                pb.histogram.entries,
-                &pa.bins,
-                &pb.bins,
-                (pa.z_min, pa.z_max),
-                (pb.z_min, pb.z_max),
-                tol,
-                &mut diffs,
-            );
-        }
-        ObjectKind::Profile { dimension: 3 } => {
-            let pa = file_a.profile3d(ka)?;
-            let pb = file_b.profile3d(kb)?;
-            diff_profile_common(
-                3,
-                [
-                    &pa.histogram.x_axis,
-                    &pa.histogram.y_axis,
-                    &pa.histogram.z_axis,
-                ],
-                [
-                    &pb.histogram.x_axis,
-                    &pb.histogram.y_axis,
-                    &pb.histogram.z_axis,
-                ],
-                pa.histogram.entries,
-                pb.histogram.entries,
-                &pa.bins,
-                &pb.bins,
-                (pa.t_min, pa.t_max),
-                (pb.t_min, pb.t_max),
-                tol,
-                &mut diffs,
-            );
-        }
-        ObjectKind::Efficiency => {
-            let ea = file_a.efficiency(ka)?;
-            let eb = file_b.efficiency(kb)?;
-            diff_efficiency(&ea, &eb, tol, &mut diffs);
-        }
-        ObjectKind::Parameter => {
-            let pa = file_a.parameter(ka)?;
-            let pb = file_b.parameter(kb)?;
-            if !param_value_eq(&pa.value, &pb.value, tol) {
-                diffs.push(format!(
-                    "value: {} -> {}",
-                    format_param_value(&pa.value),
-                    format_param_value(&pb.value)
-                ));
-            }
-        }
-        ObjectKind::ObjString => {
-            let sa = file_a.obj_string(ka)?;
-            let sb = file_b.obj_string(kb)?;
-            if sa.value != sb.value {
-                diffs.push(format!("value: {:?} -> {:?}", sa.value, sb.value));
-            }
-        }
-        ObjectKind::Named => {
-            let na = file_a.named(ka)?;
-            let nb = file_b.named(kb)?;
-            if na.name != nb.name {
-                diffs.push(format!("name: {:?} -> {:?}", na.name, nb.name));
-            }
-            if na.title != nb.title {
-                diffs.push(format!("title: {:?} -> {:?}", na.title, nb.title));
-            }
-        }
-        ObjectKind::Workspace => {
-            let wa = file_a.workspace_at(path)?;
-            let wb = file_b.workspace_at(path)?;
-            let ws_diff = wa.diff(&wb);
-            if !ws_diff.is_empty() {
-                format_workspace_diff(&ws_diff, &mut diffs);
-            }
-        }
-        ObjectKind::FitResult => {
-            let fa = file_a.fit_result(ka)?;
-            let fb = file_b.fit_result(kb)?;
-            if fa.status != fb.status {
-                diffs.push(format!("status: {} -> {}", fa.status, fb.status));
-            }
-            if fa.covariance_quality != fb.covariance_quality {
-                diffs.push(format!(
-                    "covQual: {} -> {}",
-                    fa.covariance_quality, fb.covariance_quality
-                ));
-            }
-            if !f64_near(fa.min_nll, fb.min_nll, tol) {
-                diffs.push(format!(
-                    "minNll: {} -> {}",
-                    format_num(fa.min_nll),
-                    format_num(fb.min_nll)
-                ));
-            }
-            let map_b: HashMap<&str, &Variable> = fb
-                .final_parameters
-                .iter()
-                .map(|v| (v.name.as_str(), v))
-                .collect();
-            let map_a: HashMap<&str, &Variable> = fa
-                .final_parameters
-                .iter()
-                .map(|v| (v.name.as_str(), v))
-                .collect();
-            for v in &fb.final_parameters {
-                if !map_a.contains_key(v.name.as_str()) {
-                    diffs.push(format!("+ param {} = {}", v.name, format_num(v.value)));
-                }
-            }
-            for va in &fa.final_parameters {
-                match map_b.get(va.name.as_str()) {
-                    None => diffs.push(format!("- param {} = {}", va.name, format_num(va.value))),
-                    Some(vb) => {
-                        if !f64_near(va.value, vb.value, tol) || !f64_near(va.error, vb.error, tol)
-                        {
-                            diffs.push(format!(
-                                "~ param {}: {} ({}) -> {} ({})",
-                                va.name,
-                                format_num(va.value),
-                                format_var_error(va),
-                                format_num(vb.value),
-                                format_var_error(vb)
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        ObjectKind::Tree => {
-            diff_tree(file_a, file_b, path, tol, &mut diffs, &mut not_compared)?;
-        }
-        ObjectKind::RNTuple if ka.class_name == "ROOT::RNTuple" => {
-            diff_rntuple(file_a, file_b, ka, kb, tol, &mut diffs, &mut not_compared)?;
-        }
-        ObjectKind::RNTuple => {
-            not_compared.push(format!(
-                "pre-release RNTuple class {} cannot be compared",
-                ka.class_name
-            ));
-        }
-        ObjectKind::Graph => {
-            let ga = file_a.graph(ka)?;
-            let gb = file_b.graph(kb)?;
-            if ga.x.len() != gb.x.len() {
-                diffs.push(format!("points: {} -> {}", ga.x.len(), gb.x.len()));
-            } else {
-                for (name, sa, sb) in [
-                    ("x", &ga.x, &gb.x),
-                    ("y", &ga.y, &gb.y),
-                    ("ex_low", &ga.ex_low, &gb.ex_low),
-                    ("ex_high", &ga.ex_high, &gb.ex_high),
-                    ("ey_low", &ga.ey_low, &gb.ey_low),
-                    ("ey_high", &ga.ey_high, &gb.ey_high),
-                ] {
-                    if sa.len() != sb.len() {
-                        diffs.push(format!("{name}: length {} -> {}", sa.len(), sb.len()));
-                    } else if let Some((c, m, _)) = diff_slice_stats(sa, sb, tol) {
-                        if c > 0 {
-                            diffs.push(format!(
-                                "{name}: {c}/{} points differ, max |diff| = {}",
-                                sa.len(),
-                                format_num(m)
-                            ));
-                        }
-                    }
-                }
-            }
-        }
-        _ => match (file_a.read_object(ka), file_b.read_object(kb)) {
-            (Ok((bytes_a, _)), Ok((bytes_b, _))) => {
-                if bytes_a != bytes_b {
-                    diffs.push(format!(
-                        "raw object bytes differ ({} bytes vs {} bytes)",
-                        bytes_a.len(),
-                        bytes_b.len()
-                    ));
-                }
-            }
-            (Err(e), _) => {
-                not_compared.push(format!("cannot read raw object in file A: {e}"));
-            }
-            (_, Err(e)) => {
-                not_compared.push(format!("cannot read raw object in file B: {e}"));
-            }
-        },
-    }
-    Ok(ObjectDiff::from_parts(diffs, not_compared))
 }
 
 // ============================================================================
@@ -3675,146 +2633,59 @@ fn diff_matching_object(
 // ============================================================================
 
 fn cmd_merge(args: &[String], out: &mut impl Write) -> CliResult<u8> {
-    let mut positionals: Vec<String> = Vec::new();
-    let mut codec: Option<String> = None;
-    let mut level: Option<u32> = None;
-    let mut on_conflict = MetadataConflictPolicy::KeepFirst;
-    let mut unsupported_policy = UnsupportedObjectPolicy::Error;
-    let mut fast_copy = true;
-    let mut skip_trees = false;
-    let mut include_trees: Vec<String> = Vec::new();
-    let mut exclude_trees: Vec<String> = Vec::new();
-    let mut large_file_threshold: Option<u64> = None;
-    let mut after_dd = false;
+    let mut positionals = Vec::new();
+    let mut codec = None;
+    let mut level = None;
+    let mut opts = MergeOptions::default();
 
-    let mut i = 0;
-    while i < args.len() {
-        let arg = &args[i];
-        if !after_dd {
-            if arg == "--" {
-                after_dd = true;
-                i += 1;
-                continue;
+    let mut parser = ArgParser::new("merge", args);
+    while let Some(arg) = parser.next_arg()? {
+        match arg {
+            Arg::Help => return print_text(out, MERGE_USAGE),
+            Arg::Option("--no-fast-copy") => opts.fast_tree_copy = false,
+            Arg::Option("--skip-unsupported") => {
+                opts.unsupported_policy = UnsupportedObjectPolicy::Skip;
             }
-            if arg == "-h" || arg == "--help" {
-                write!(out, "{MERGE_USAGE}")?;
-                return Ok(0);
-            }
-            if arg == "--no-fast-copy" {
-                fast_copy = false;
-                i += 1;
-                continue;
-            }
-            if arg == "--skip-unsupported" {
-                unsupported_policy = UnsupportedObjectPolicy::Skip;
-                i += 1;
-                continue;
-            }
-            if arg == "-T" || arg == "--no-trees" {
-                skip_trees = true;
-                i += 1;
-                continue;
-            }
-            if arg.starts_with("--") {
-                let (flag, inline) = split_long_opt(arg);
-                match flag {
-                    "--compression" => {
-                        codec = Some(take_opt_value(args, &mut i, flag, inline)?.to_string());
-                        i += 1;
-                        continue;
+            Arg::Option("-T" | "--no-trees") => opts.skip_trees = true,
+            Arg::Option("--compression") => codec = Some(parser.value()?),
+            Arg::Option("--level") => level = Some(parser.integer()?),
+            Arg::Option("--on-conflict") => {
+                opts.metadata_conflict = match parser.value()?.to_ascii_lowercase().as_str() {
+                    "keep-first" | "keep_first" => MetadataConflictPolicy::KeepFirst,
+                    "error" | "error-on-mismatch" | "error_on_mismatch" => {
+                        MetadataConflictPolicy::ErrorOnMismatch
                     }
-                    "--level" => {
-                        let raw = take_opt_value(args, &mut i, flag, inline)?;
-                        level = Some(parse_u32_opt(flag, raw)?);
-                        i += 1;
-                        continue;
-                    }
-                    "--on-conflict" => {
-                        let raw = take_opt_value(args, &mut i, flag, inline)?;
-                        on_conflict = match raw.to_ascii_lowercase().as_str() {
-                            "keep-first" | "keep_first" => MetadataConflictPolicy::KeepFirst,
-                            "error" | "error-on-mismatch" | "error_on_mismatch" => {
-                                MetadataConflictPolicy::ErrorOnMismatch
-                            }
-                            other => {
-                                return Err(CliError::Usage(format!(
-                                    "invalid value '{other}' for --on-conflict (expected keep-first or error)"
-                                )));
-                            }
-                        };
-                        i += 1;
-                        continue;
-                    }
-                    "--include-tree" => {
-                        let raw = take_opt_value(args, &mut i, flag, inline)?;
-                        parse_comma_list(flag, raw, &mut include_trees)?;
-                        i += 1;
-                        continue;
-                    }
-                    "--exclude-tree" => {
-                        let raw = take_opt_value(args, &mut i, flag, inline)?;
-                        parse_comma_list(flag, raw, &mut exclude_trees)?;
-                        i += 1;
-                        continue;
-                    }
-                    "--large-file-threshold" => {
-                        let raw = take_opt_value(args, &mut i, flag, inline)?;
-                        large_file_threshold = Some(parse_large_file_threshold_opt(flag, raw)?);
-                        i += 1;
-                        continue;
-                    }
-                    _ => {
+                    other => {
                         return Err(CliError::Usage(format!(
-                            "unknown option '{flag}' for 'merge' (run 'hep-root merge --help')"
+                            "invalid value '{other}' for --on-conflict (expected keep-first or error)"
                         )));
                     }
-                }
+                };
             }
-            if arg.starts_with('-') && arg != "-" {
-                return Err(CliError::Usage(format!(
-                    "unknown option '{arg}' for 'merge' (run 'hep-root merge --help')"
-                )));
+            Arg::Option("--include-tree") => parser.comma_list("value", &mut opts.include_trees)?,
+            Arg::Option("--exclude-tree") => parser.comma_list("value", &mut opts.exclude_trees)?,
+            Arg::Option("--large-file-threshold") => {
+                opts.write.large_file_threshold = parser.large_file_threshold()?;
             }
+            Arg::Option(other) => return Err(parser.unknown_option(other)),
+            Arg::Positional(path) => positionals.push(path),
         }
-        positionals.push(arg.clone());
-        i += 1;
     }
-
     if positionals.len() < 2 {
-        return Err(CliError::Usage(
-            "expected <out.root> <in1.root> [<in2.root> ...] for 'merge' (run 'hep-root merge --help')"
-                .into(),
-        ));
+        let expected = "expected <out.root> <in1.root> [<in2.root> ...]";
+        return Err(parser.usage_error(expected));
+    }
+    let (output, inputs) = (positionals[0], &positionals[1..]);
+    if let Some(compression) = parse_compression_spec(codec, level, None)? {
+        opts = opts.with_compression(compression);
     }
 
-    let mut opts = MergeOptions::default()
-        .with_metadata_conflict(on_conflict)
-        .with_unsupported_policy(unsupported_policy)
-        .with_fast_tree_copy(fast_copy)
-        .with_skip_trees(skip_trees);
-
-    if !include_trees.is_empty() {
-        opts = opts.with_include_trees(include_trees);
-    }
-    if !exclude_trees.is_empty() {
-        opts = opts.with_exclude_trees(exclude_trees);
-    }
-    if let Some(comp) = parse_compression_spec(codec.as_deref(), level, None)? {
-        opts = opts.with_compression(comp);
-    }
-    if let Some(threshold) = large_file_threshold {
-        opts = opts.with_large_file_threshold(threshold);
-    }
-
-    let output = &positionals[0];
-    let inputs = &positionals[1..];
     let report = merge_files(inputs, output, &opts)?;
-
     writeln!(
         out,
         "Merged {} file{} -> {output}",
         report.files_merged,
-        if report.files_merged == 1 { "" } else { "s" }
+        plural(report.files_merged)
     )?;
     writeln!(out, "  directories: {}", report.directories_created)?;
     writeln!(out, "  objects:     {}", report.objects_merged)?;
@@ -3827,7 +2698,6 @@ fn cmd_merge(args: &[String], out: &mut impl Write) -> CliResult<u8> {
     if !report.objects_skipped.is_empty() {
         writeln!(out, "  skipped:     {}", report.objects_skipped.len())?;
     }
-
     Ok(0)
 }
 
@@ -3835,241 +2705,123 @@ fn cmd_merge(args: &[String], out: &mut impl Write) -> CliResult<u8> {
 // Subcommand 6: to-rntuple
 // ============================================================================
 
+/// Whether the colon between `left` and `right` belongs to a Windows drive (`C:\...`).
 fn is_windows_drive_split(left: &str, right: &str) -> bool {
-    left.len() == 1
-        && left.as_bytes()[0].is_ascii_alphabetic()
-        && (right.starts_with('\\') || right.starts_with('/'))
+    matches!(left.as_bytes(), [drive] if drive.is_ascii_alphabetic())
+        && right.starts_with(['\\', '/'])
 }
 
-fn parse_input_tree_spec(spec: &str) -> Result<(String, String), String> {
-    // For URLs (scheme://authority/path:tree), ignore colons inside `scheme://authority`.
-    let search_start = if let Some(scheme_pos) = spec.find("://") {
-        let after_scheme = scheme_pos + 3;
-        match spec[after_scheme..].find('/') {
-            Some(rel) => after_scheme + rel,
-            None => {
-                return Err(format!(
-                    "invalid input '{spec}': missing :<tree> after remote URL"
-                ));
-            }
+/// Split `<in.root>:<tree>` into the file and the tree path.
+fn parse_input_tree_spec(spec: &str) -> CliResult<(&str, &str)> {
+    let invalid = |reason: &str| CliError::Usage(format!("invalid input '{spec}': {reason}"));
+    // Colons inside the `scheme://authority` of a URL do not separate a tree path.
+    let path_start = match spec.split_once("://") {
+        None => 0,
+        Some((scheme, rest)) => {
+            let authority = rest
+                .find('/')
+                .ok_or_else(|| invalid("missing :<tree> after remote URL"))?;
+            scheme.len() + "://".len() + authority
         }
+    };
+    let colon = spec[path_start..]
+        .rfind(':')
+        .ok_or_else(|| invalid("expected <in.root>:<tree>"))?;
+    let (file, tree) = (&spec[..path_start + colon], &spec[path_start + colon + 1..]);
+    if path_start == 0 && is_windows_drive_split(file, tree) {
+        Err(invalid("missing :<tree> after file path"))
+    } else if file.is_empty() {
+        Err(invalid("empty file path before ':'"))
+    } else if tree.is_empty() {
+        Err(invalid("empty tree path after ':'"))
     } else {
-        0
-    };
-    let tail = &spec[search_start..];
-    let Some((tail_left, tree)) = tail.rsplit_once(':') else {
-        return Err(format!("invalid input '{spec}': expected <in.root>:<tree>"));
-    };
-    let split_idx = search_start + tail_left.len();
-    let file = &spec[..split_idx];
-    if search_start == 0 && is_windows_drive_split(file, tree) {
-        return Err(format!(
-            "invalid input '{spec}': missing :<tree> after file path"
-        ));
+        Ok((file, tree))
     }
-    if file.is_empty() {
-        return Err(format!(
-            "invalid input '{spec}': empty file path before ':'"
-        ));
-    }
-    if tree.is_empty() {
-        return Err(format!("invalid input '{spec}': empty tree path after ':'"));
-    }
-    Ok((file.to_string(), tree.to_string()))
 }
 
-fn parse_output_ntuple_spec(spec: &str) -> Result<(String, Option<String>), String> {
-    let Some((left, right)) = spec.rsplit_once(':') else {
-        if spec.is_empty() {
-            return Err("output path cannot be empty".into());
+/// Split `<out.root>[:<name>]` into the file and the RNTuple name.
+fn parse_output_ntuple_spec(spec: &str) -> CliResult<(&str, Option<&str>)> {
+    let invalid = |reason: &str| CliError::Usage(format!("invalid output '{spec}': {reason}"));
+    match spec.rsplit_once(':') {
+        None if spec.is_empty() => Err(CliError::Usage("output path cannot be empty".into())),
+        None => Ok((spec, None)),
+        // The colon belongs to a Windows drive (C:\...) or to a directory name (/a:b/out.root).
+        Some((file, name)) if is_windows_drive_split(file, name) || name.contains(['/', '\\']) => {
+            Ok((spec, None))
         }
-        return Ok((spec.to_string(), None));
-    };
-    // Colon belongs to a Windows drive letter (C:\...) or a directory component (/a:b/out.root).
-    if is_windows_drive_split(left, right) || right.contains('/') || right.contains('\\') {
-        return Ok((spec.to_string(), None));
+        Some(("", _)) => Err(invalid("empty output file path before ':'")),
+        Some((_, "")) => Err(invalid("empty RNTuple name after ':'")),
+        Some((file, name)) => Ok((file, Some(name))),
     }
-    if left.is_empty() {
-        return Err(format!(
-            "invalid output '{spec}': empty output file path before ':'"
-        ));
-    }
-    if right.is_empty() {
-        return Err(format!(
-            "invalid output '{spec}': empty RNTuple name after ':'"
-        ));
-    }
-    Ok((left.to_string(), Some(right.to_string())))
 }
 
 fn cmd_to_rntuple(args: &[String], out: &mut impl Write) -> CliResult<u8> {
-    let mut positionals: Vec<String> = Vec::new();
-    let mut codec: Option<String> = None;
-    let mut level: Option<u32> = None;
-    let mut cluster_entries: Option<u64> = None;
-    let mut branches: Vec<String> = Vec::new();
-    let mut branches_specified = false;
-    let mut skip_unsupported = false;
-    let mut use_rvec = false;
-    let mut large_file_threshold: Option<u64> = None;
-    let mut after_dd = false;
-
-    let mut i = 0;
-    while i < args.len() {
-        let arg = &args[i];
-        if !after_dd {
-            if arg == "--" {
-                after_dd = true;
-                i += 1;
-                continue;
-            }
-            if arg == "-h" || arg == "--help" {
-                write!(out, "{TO_RNTUPLE_USAGE}")?;
-                return Ok(0);
-            }
-            if arg == "--skip-unsupported" {
-                skip_unsupported = true;
-                i += 1;
-                continue;
-            }
-            if arg == "--rvec" {
-                use_rvec = true;
-                i += 1;
-                continue;
-            }
-            if arg.starts_with("--") {
-                let (flag, inline) = split_long_opt(arg);
-                match flag {
-                    "--compression" => {
-                        codec = Some(take_opt_value(args, &mut i, flag, inline)?.to_string());
-                        i += 1;
-                        continue;
-                    }
-                    "--level" => {
-                        let raw = take_opt_value(args, &mut i, flag, inline)?;
-                        level = Some(parse_u32_opt(flag, raw)?);
-                        i += 1;
-                        continue;
-                    }
-                    "--cluster-entries" => {
-                        let raw = take_opt_value(args, &mut i, flag, inline)?;
-                        cluster_entries = Some(parse_u64_opt(flag, raw)?);
-                        i += 1;
-                        continue;
-                    }
-                    "--branches" => {
-                        let raw = take_opt_value(args, &mut i, flag, inline)?;
-                        branches_specified = true;
-                        for piece in raw.split(',') {
-                            let trimmed = piece.trim();
-                            if trimmed.is_empty() {
-                                return Err(CliError::Usage(format!(
-                                    "empty branch name in --branches '{raw}'"
-                                )));
-                            }
-                            branches.push(trimmed.to_string());
-                        }
-                        i += 1;
-                        continue;
-                    }
-                    "--large-file-threshold" => {
-                        let raw = take_opt_value(args, &mut i, flag, inline)?;
-                        large_file_threshold = Some(parse_large_file_threshold_opt(flag, raw)?);
-                        i += 1;
-                        continue;
-                    }
-                    _ => {
-                        return Err(CliError::Usage(format!(
-                            "unknown option '{flag}' for 'to-rntuple' (run 'hep-root to-rntuple --help')"
-                        )));
-                    }
-                }
-            }
-            if arg.starts_with('-') && arg != "-" {
-                return Err(CliError::Usage(format!(
-                    "unknown option '{arg}' for 'to-rntuple' (run 'hep-root to-rntuple --help')"
-                )));
-            }
-        }
-        positionals.push(arg.clone());
-        i += 1;
-    }
-
-    if positionals.len() < 2 {
-        return Err(CliError::Usage(
-            "expected <in.root>:<tree> [<in2.root>:<tree> ...] <out.root>[:<name>] for 'to-rntuple' (run 'hep-root to-rntuple --help')"
-                .into(),
-        ));
-    }
-
-    let (out_spec, in_specs) = positionals
-        .split_last()
-        .expect("positionals has at least 2 items");
-    let (out_path, out_name) = parse_output_ntuple_spec(out_spec).map_err(CliError::Usage)?;
-
-    let mut inputs: Vec<(String, String)> = Vec::with_capacity(in_specs.len());
-    for spec in in_specs {
-        inputs.push(parse_input_tree_spec(spec).map_err(CliError::Usage)?);
-    }
-
+    let mut positionals = Vec::new();
+    let mut codec = None;
+    let mut level = None;
+    let mut branches = Vec::new();
     let mut opts = ConvertOptions::default();
-    if let Some(comp) = parse_compression_spec(codec.as_deref(), level, Some("zstd"))? {
-        opts = opts.with_compression(comp);
-    }
-    if let Some(ce) = cluster_entries {
-        opts = opts.with_cluster_entries(ce);
-    }
-    if branches_specified {
-        opts = opts.with_branches(branches);
-    }
-    if skip_unsupported {
-        opts = opts.with_unsupported_policy(UnsupportedBranchPolicy::Skip);
-    }
-    if use_rvec {
-        opts = opts.with_jagged_container(JaggedContainer::RVec);
-    }
-    if let Some(threshold) = large_file_threshold {
-        opts.write_options.large_file_threshold = threshold;
-    }
 
-    let report = if inputs.len() == 1 {
-        let (in_file, tree_path) = &inputs[0];
-        tree_to_rntuple_file(in_file, tree_path, &out_path, out_name.as_deref(), &opts)?
-    } else {
-        let first_tree = inputs[0].1.trim_matches('/');
-        for (idx, (path, tree)) in inputs.iter().enumerate().skip(1) {
-            if tree.trim_matches('/') != first_tree {
-                return Err(CliError::Usage(format!(
-                    "multi-file to-rntuple requires matching tree paths across inputs (input 1 uses '{}', input {} '{}' uses '{}')",
-                    inputs[0].1,
-                    idx + 1,
-                    path,
-                    tree
-                )));
+    let mut parser = ArgParser::new("to-rntuple", args);
+    while let Some(arg) = parser.next_arg()? {
+        match arg {
+            Arg::Help => return print_text(out, TO_RNTUPLE_USAGE),
+            Arg::Option("--skip-unsupported") => {
+                opts.unsupported_policy = UnsupportedBranchPolicy::Skip;
             }
+            Arg::Option("--rvec") => opts.jagged_container = JaggedContainer::RVec,
+            Arg::Option("--compression") => codec = Some(parser.value()?),
+            Arg::Option("--level") => level = Some(parser.integer()?),
+            Arg::Option("--cluster-entries") => opts.cluster_entries = parser.integer()?,
+            Arg::Option("--branches") => parser.comma_list("branch name", &mut branches)?,
+            Arg::Option("--large-file-threshold") => {
+                opts.write_options.large_file_threshold = parser.large_file_threshold()?;
+            }
+            Arg::Option(other) => return Err(parser.unknown_option(other)),
+            Arg::Positional(spec) => positionals.push(spec),
         }
-        let paths: Vec<&str> = inputs.iter().map(|(p, _)| p.as_str()).collect();
-        chain_to_rntuple_file(&paths, &inputs[0].1, &out_path, out_name.as_deref(), &opts)?
-    };
-
-    let target_label = match &out_name {
-        Some(name) => format!("{out_path}:{name}"),
-        None => out_path.clone(),
-    };
-    if inputs.len() == 1 {
-        writeln!(
-            out,
-            "Converted {}:{} -> {target_label}",
-            inputs[0].0, inputs[0].1
-        )?;
-    } else {
-        writeln!(
-            out,
-            "Converted {} files (tree '{}') -> {target_label}",
-            inputs.len(),
-            inputs[0].1
-        )?;
     }
+    if positionals.len() < 2 {
+        let expected = "expected <in.root>:<tree> [<in2.root>:<tree> ...] <out.root>[:<name>]";
+        return Err(parser.usage_error(expected));
+    }
+    let (in_specs, out_spec) = (
+        &positionals[..positionals.len() - 1],
+        positionals[positionals.len() - 1],
+    );
+    let (out_path, out_name) = parse_output_ntuple_spec(out_spec)?;
+    let inputs = in_specs.iter().map(|spec| parse_input_tree_spec(spec));
+    let inputs = inputs.collect::<CliResult<Vec<_>>>()?;
+    if let Some(compression) = parse_compression_spec(codec, level, Some("zstd"))? {
+        opts = opts.with_compression(compression);
+    }
+    if !branches.is_empty() {
+        opts.branches = Some(branches);
+    }
+
+    let (first_file, first_tree) = inputs[0];
+    for (index, (file, tree)) in inputs.iter().enumerate() {
+        if tree.trim_matches('/') != first_tree.trim_matches('/') {
+            return Err(CliError::Usage(format!(
+                "multi-file to-rntuple requires matching tree paths across inputs (input 1 uses '{first_tree}', input {} '{file}' uses '{tree}')",
+                index + 1
+            )));
+        }
+    }
+    let report = if inputs.len() == 1 {
+        let report = tree_to_rntuple_file(first_file, first_tree, out_path, out_name, &opts)?;
+        writeln!(out, "Converted {first_file}:{first_tree} -> {out_spec}")?;
+        report
+    } else {
+        let files: Vec<&str> = inputs.iter().map(|(file, _)| *file).collect();
+        let report = chain_to_rntuple_file(&files, first_tree, out_path, out_name, &opts)?;
+        let count = files.len();
+        writeln!(
+            out,
+            "Converted {count} files (tree '{first_tree}') -> {out_spec}"
+        )?;
+        report
+    };
     writeln!(out, "  entries:  {}", report.entries)?;
     writeln!(out, "  clusters: {}", report.clusters)?;
     writeln!(
@@ -4084,28 +2836,18 @@ fn cmd_to_rntuple(args: &[String], out: &mut impl Write) -> CliResult<u8> {
             writeln!(out, "    - {branch}: {reason}")?;
         }
     }
-
     Ok(0)
 }
 
+/// The first `max_shown` of `items`, and how many more there are.
 fn summarize_list(items: &[String], max_shown: usize) -> String {
     if items.is_empty() {
         return "none".into();
     }
-    if items.len() <= max_shown {
-        items.join(", ")
-    } else {
-        let head = items[..max_shown].join(", ");
-        format!("{head}, ... (+{} more)", items.len() - max_shown)
-    }
-}
-
-impl fmt::Display for CliError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            CliError::Usage(m) | CliError::Runtime(m) => f.write_str(m),
-            CliError::BrokenPipe => f.write_str("broken pipe"),
-        }
+    let shown = items[..items.len().min(max_shown)].join(", ");
+    match items.len().saturating_sub(max_shown) {
+        0 => shown,
+        more => format!("{shown}, ... (+{more} more)"),
     }
 }
 
@@ -4117,41 +2859,32 @@ mod tests {
     fn parse_input_tree_specs() {
         assert_eq!(
             parse_input_tree_spec("data.root:Events").unwrap(),
-            ("data.root".into(), "Events".into())
+            ("data.root", "Events")
         );
         assert_eq!(
             parse_input_tree_spec("dir/sub/data.root:ntuple/Events").unwrap(),
-            ("dir/sub/data.root".into(), "ntuple/Events".into())
+            ("dir/sub/data.root", "ntuple/Events")
         );
         assert_eq!(
             parse_input_tree_spec(r"C:\data\run.root:Events").unwrap(),
-            (r"C:\data\run.root".into(), "Events".into())
+            (r"C:\data\run.root", "Events")
         );
         assert_eq!(
             parse_input_tree_spec("/tmp/run:1/data.root:dir/Events").unwrap(),
-            ("/tmp/run:1/data.root".into(), "dir/Events".into())
+            ("/tmp/run:1/data.root", "dir/Events")
         );
         assert_eq!(
             parse_input_tree_spec("root://cmseos.fnal.gov//store/data.root:Events").unwrap(),
-            (
-                "root://cmseos.fnal.gov//store/data.root".into(),
-                "Events".into()
-            )
+            ("root://cmseos.fnal.gov//store/data.root", "Events")
         );
         assert_eq!(
             parse_input_tree_spec("root://cmseos.fnal.gov:1094//store/data.root:dir/Events")
                 .unwrap(),
-            (
-                "root://cmseos.fnal.gov:1094//store/data.root".into(),
-                "dir/Events".into()
-            )
+            ("root://cmseos.fnal.gov:1094//store/data.root", "dir/Events")
         );
         assert_eq!(
             parse_input_tree_spec("https://eoscms.cern.ch:443/eos/data.root:Events").unwrap(),
-            (
-                "https://eoscms.cern.ch:443/eos/data.root".into(),
-                "Events".into()
-            )
+            ("https://eoscms.cern.ch:443/eos/data.root", "Events")
         );
         assert!(parse_input_tree_spec("root://cmseos.fnal.gov:1094//store/data.root").is_err());
         assert!(parse_input_tree_spec("https://eoscms.cern.ch:443/eos/data.root").is_err());
@@ -4165,27 +2898,27 @@ mod tests {
     fn parse_output_ntuple_specs() {
         assert_eq!(
             parse_output_ntuple_spec("out.root").unwrap(),
-            ("out.root".into(), None)
+            ("out.root", None)
         );
         assert_eq!(
             parse_output_ntuple_spec("out.root:Events").unwrap(),
-            ("out.root".into(), Some("Events".into()))
+            ("out.root", Some("Events"))
         );
         assert_eq!(
             parse_output_ntuple_spec(r"C:\tmp\out.root").unwrap(),
-            (r"C:\tmp\out.root".into(), None)
+            (r"C:\tmp\out.root", None)
         );
         assert_eq!(
             parse_output_ntuple_spec(r"C:\tmp\out.root:MyEvents").unwrap(),
-            (r"C:\tmp\out.root".into(), Some("MyEvents".into()))
+            (r"C:\tmp\out.root", Some("MyEvents"))
         );
         assert_eq!(
             parse_output_ntuple_spec("/tmp/run:1/out.root").unwrap(),
-            ("/tmp/run:1/out.root".into(), None)
+            ("/tmp/run:1/out.root", None)
         );
         assert_eq!(
             parse_output_ntuple_spec("/tmp/run:1/out.root:MyEvents").unwrap(),
-            ("/tmp/run:1/out.root".into(), Some("MyEvents".into()))
+            ("/tmp/run:1/out.root", Some("MyEvents"))
         );
         assert!(parse_output_ntuple_spec("out.root:").is_err());
         assert!(parse_output_ntuple_spec(":Events").is_err());
@@ -4218,6 +2951,229 @@ mod tests {
         assert!(parse_compression_spec(Some("none"), Some(3), None).is_err());
         assert!(parse_compression_spec(Some("zlib"), Some(10), None).is_err());
         assert!(parse_compression_spec(Some("bogus"), None, None).is_err());
+    }
+
+    #[test]
+    fn arg_parser_splits_options_values_and_positionals() {
+        let args: Vec<String> = ["-n", "3", "--top=4", "-", "a=b", "--", "--top", "-h"]
+            .map(String::from)
+            .into();
+        let mut parser = ArgParser::new("fit", &args);
+        let mut seen = Vec::new();
+        while let Some(arg) = parser.next_arg().unwrap() {
+            seen.push(match arg {
+                Arg::Help => "help".to_string(),
+                Arg::Option(name) => format!("{name}={}", parser.integer::<usize>().unwrap()),
+                Arg::Positional(value) => value.to_string(),
+            });
+        }
+        assert_eq!(seen, ["-n=3", "--top=4", "-", "a=b", "--top", "-h"]);
+
+        // A flag given a value it does not take is unknown, and reported once parsing goes on.
+        let args = vec!["--exit-code=yes".to_string()];
+        let mut parser = ArgParser::new("diff", &args);
+        assert!(matches!(
+            parser.next_arg(),
+            Ok(Some(Arg::Option("--exit-code")))
+        ));
+        let Err(CliError::Usage(message)) = parser.next_arg() else {
+            panic!("expected a usage error");
+        };
+        assert_eq!(
+            message,
+            "unknown option '--exit-code' for 'diff' (run 'hep-root diff --help')"
+        );
+
+        // An empty inline value is a value; a missing one is an error.
+        let args = vec!["--dir=".to_string(), "--dir".to_string()];
+        let mut parser = ArgParser::new("ls", &args);
+        parser.next_arg().unwrap();
+        assert_eq!(parser.value().unwrap(), "");
+        parser.next_arg().unwrap();
+        assert!(matches!(parser.value(), Err(CliError::Usage(_))));
+    }
+
+    #[test]
+    fn number_formats_at_their_edges() {
+        for (x, text) in [
+            (0.0, "0"),
+            (-0.0, "0"),
+            (1e-4, "0.0001"),
+            (9.99e-5, "9.9900e-5"),
+            (-2.5, "-2.5"),
+            (999_999.0, "999999"),
+            (1e6, "1.0000e6"),
+            (f64::NAN, "NaN"),
+            (f64::NEG_INFINITY, "-inf"),
+        ] {
+            assert_eq!(format_num(x), text);
+        }
+        assert_eq!(format_signed_num(0.5), "+0.5");
+        assert_eq!(format_signed_num(-0.0), "0");
+        assert_eq!(format_signed_num(f64::NAN), "NaN");
+        assert_eq!(format_bound(-1e30), "-inf");
+        assert_eq!(format_bound(f64::INFINITY), "+inf");
+        assert_eq!(format_bytes(1023), "1023 B");
+        assert_eq!(format_bytes(1024), "1.0 KiB");
+        assert_eq!(format_bytes(1 << 20), "1.0 MiB");
+        assert_eq!(format_bytes(3 << 29), "1.50 GiB");
+        assert_eq!(truncate_str("ééééé", 5), "ééééé");
+        assert_eq!(truncate_str("éééééé", 5), "éé...");
+    }
+
+    #[test]
+    fn near_and_changes_treat_nan_and_infinity_as_values() {
+        let (nan, inf) = (f64::NAN, f64::INFINITY);
+        assert!(near(nan, nan, 0.0) && near(inf, inf, 0.0) && near(0.0, -0.0, 0.0));
+        assert!(!near(nan, 1.0, 1e300) && !near(inf, -inf, 1e300) && !near(inf, 1.0, 1e300));
+        assert!(near(1.0, 1.5, 0.5) && !near(1.0, 1.5, 0.49));
+
+        let bytes = |values: &[f64]| -> Vec<u8> {
+            values
+                .iter()
+                .flat_map(|value| value.to_le_bytes())
+                .collect()
+        };
+        let old = bytes(&[1.0, nan, 3.0, 4.0]);
+        let compare = |new: &[f64], tol: f64| {
+            let changes = compare_bytes(Kind::F64, &old, &bytes(new), tol)?;
+            changes.out_of(4, " values")
+        };
+        assert_eq!(compare(&[1.0, nan, 3.0, 4.0], 0.0), None);
+        assert_eq!(
+            compare(&[1.5, nan, 1.0, 4.0], 0.5).unwrap(),
+            "1/4 values differ, max |diff| = 2"
+        );
+        assert_eq!(
+            compare(&[1.5, 2.0, 1.0, 4.0], 0.0).unwrap(),
+            "3/4 values differ, max |diff| = NaN"
+        );
+        assert!(compare_bytes(Kind::F64, &old, &old[..24], 0.0).is_none());
+        // Integers and booleans are compared exactly, whatever the tolerance.
+        let changed = compare_bytes(Kind::I16, &[1, 0, 2, 0], &[1, 0, 3, 0], 9.0).unwrap();
+        assert_eq!(changed.counted("value").unwrap(), "1 value differ");
+        assert!(compare_bytes(Kind::Bool, &[1, 0], &[2, 0], 0.0)
+            .unwrap()
+            .counted("value")
+            .is_none());
+    }
+
+    #[test]
+    fn field_data_differences_are_described() {
+        let ints = |values: &[i32]| {
+            FieldData::Values(Values {
+                kind: Kind::I32,
+                bytes: values
+                    .iter()
+                    .flat_map(|value| value.to_le_bytes())
+                    .collect(),
+                counts: None,
+            })
+        };
+        let strings = |texts: &[&str]| {
+            let mut offsets = vec![0];
+            let mut bytes = Vec::new();
+            for text in texts {
+                bytes.extend_from_slice(text.as_bytes());
+                offsets.push(bytes.len() as u64);
+            }
+            FieldData::Strings { offsets, bytes }
+        };
+        let list = |offsets: &[u64], values: &[i32]| FieldData::Collection {
+            offsets: offsets.to_vec(),
+            items: Box::new(ints(values)),
+        };
+        let optional = |valid: &[bool], values: &[i32]| FieldData::Optional {
+            valid: valid.to_vec(),
+            items: Box::new(ints(values)),
+        };
+        let array = |size: usize| FieldData::Array {
+            size,
+            items: Box::new(ints(&[1, 2])),
+        };
+        let record = |len: usize, members: &[(&str, FieldData)]| FieldData::Record {
+            len,
+            fields: members
+                .iter()
+                .map(|(name, data)| (name.to_string(), data.clone()))
+                .collect(),
+        };
+        let variant = |tags: &[u8], alternatives: Vec<FieldData>| FieldData::Variant {
+            tags: tags.to_vec(),
+            alternatives,
+        };
+
+        let cases = [
+            (ints(&[1, 2]), ints(&[1, 3]), "1/2 values differ"),
+            (ints(&[1, 2]), ints(&[1]), "value count 2 -> 1"),
+            (
+                strings(&["a", "bc"]),
+                strings(&["ab", "c"]),
+                "2/2 strings differ",
+            ),
+            (strings(&["a"]), strings(&[]), "string count 1 -> 0"),
+            (
+                list(&[0, 1, 2], &[1, 2]),
+                list(&[0, 2, 2], &[1, 2]),
+                "collection offsets differ",
+            ),
+            (
+                list(&[0, 2], &[1, 2]),
+                list(&[0, 2], &[2, 1]),
+                "2/2 values differ",
+            ),
+            (
+                record(1, &[("x", ints(&[1]))]),
+                record(2, &[("x", ints(&[1]))]),
+                "record length 1 -> 2",
+            ),
+            (
+                record(1, &[("x", ints(&[1]))]),
+                record(1, &[]),
+                "record member count 1 -> 0",
+            ),
+            (
+                record(1, &[("x", ints(&[1]))]),
+                record(1, &[("y", ints(&[1]))]),
+                "record member x -> y",
+            ),
+            (
+                record(1, &[("x", ints(&[1])), ("y", strings(&["a"]))]),
+                record(1, &[("x", ints(&[1])), ("y", strings(&["b"]))]),
+                "member y: 1/1 strings differ",
+            ),
+            (
+                variant(&[1], vec![ints(&[1])]),
+                variant(&[0], vec![ints(&[1])]),
+                "variant tags differ",
+            ),
+            (
+                variant(&[1], vec![ints(&[1])]),
+                variant(&[1], vec![]),
+                "variant alternatives 1 -> 0",
+            ),
+            (
+                variant(&[1, 2], vec![ints(&[1]), ints(&[5])]),
+                variant(&[1, 2], vec![ints(&[1]), ints(&[6])]),
+                "alternative 1: 1/1 values differ",
+            ),
+            (
+                optional(&[true, false], &[1]),
+                optional(&[false, true], &[1]),
+                "optional validity differs",
+            ),
+            (
+                optional(&[true], &[1]),
+                optional(&[true], &[2]),
+                "1/1 values differ",
+            ),
+            (array(2), array(1), "array size 2 -> 1"),
+            (ints(&[1]), strings(&["1"]), "field data structure differs"),
+        ];
+        for (a, b, message) in &cases {
+            assert_eq!(compare_field_data(a, a, 0.0), Ok(()));
+            assert_eq!(compare_field_data(a, b, 0.0).unwrap_err(), *message);
+        }
     }
 
     #[test]
@@ -4360,10 +3316,14 @@ mod tests {
         let before_bytes = fa.stats().bytes;
         let before_ranges = fa.stats().ranges.len();
 
-        let mut diffs = Vec::new();
-        let mut not_compared = Vec::new();
+        let mut comparison = Comparison::new(0.0);
         // Deliberately tiny unaligned batch size (100 entries across 8 branches > LRU cache 6)
-        diff_tree_generic(&fa, &fb, "Events", 0.0, 100, &mut diffs, &mut not_compared).unwrap();
+        comparison.trees(&fa, &fb, "Events", 100).unwrap();
+        let Comparison {
+            diffs,
+            not_compared,
+            ..
+        } = comparison;
         assert!(
             not_compared.is_empty(),
             "unexpected not_compared: {not_compared:?}"

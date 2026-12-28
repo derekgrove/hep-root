@@ -1536,3 +1536,175 @@ fn cli_merge_and_to_rntuple_threshold_filters_skip_and_inherit_compression() {
     assert_eq!(rf_v05.histogram_at("h").unwrap().values(), &[8.0]);
     assert!(rf_v05.key_at("Events").is_err());
 }
+
+// ---------------------------------------------------------------------------
+// Unusual directories, arguments and nested values
+// ---------------------------------------------------------------------------
+
+/// Replace the one occurrence of `old` in `data`.
+fn replace_bytes(data: &mut [u8], old: &[u8], new: &[u8]) {
+    assert_eq!(old.len(), new.len());
+    let found: Vec<usize> = (0..=data.len() - old.len())
+        .filter(|&at| data[at..].starts_with(old))
+        .collect();
+    assert_eq!(found.len(), 1, "expected one place to patch: {found:?}");
+    data[found[0]..][..new.len()].copy_from_slice(new);
+}
+
+#[test]
+fn ls_lists_thousands_of_nested_directories() {
+    const DEPTH: usize = 4000;
+    let tmp = TempDir::new("deep");
+    let file = tmp.str_path("deep.root");
+    let mut writer =
+        hep_root::write::FileWriter::create(&file, &write_opts(Compression::None)).unwrap();
+    writer.mkdir(&vec!["d"; DEPTH].join("/")).unwrap();
+    writer.finish().unwrap();
+
+    let out = run_cli(&["ls", &file, "--max-depth", "100000"]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr_str(&out));
+    let listed = stdout_str(&out);
+    let directories = listed.lines().filter(|line| line.contains("keys=")).count();
+    assert_eq!(directories, DEPTH);
+}
+
+#[test]
+fn a_directory_that_contains_itself_is_listed_once() {
+    let tmp = TempDir::new("cycle");
+    let file = tmp.str_path("cycle.root");
+    let mut writer =
+        hep_root::write::FileWriter::create(&file, &write_opts(Compression::None)).unwrap();
+    writer.mkdir("outer/inner/last").unwrap();
+    writer.finish().unwrap();
+
+    // Make the key list of `outer/inner` that of `outer`, which holds `inner` itself.
+    let root = RootFile::open(LocalFile::open(&file).unwrap()).unwrap();
+    let key_list = |path: &str| {
+        // A directory record holds a version (2 bytes), two dates (4 each), the size of the key
+        // list, the size of the name, the positions of the directory and of its parent, and the
+        // position of the key list (4 each).
+        let key = root.key_at(path).unwrap();
+        let record = key.seek_key as usize + key.key_len as usize;
+        (record + 10..record + 14, record + 26..record + 30)
+    };
+    let (outer_size, outer_position) = key_list("outer");
+    let (inner_size, inner_position) = key_list("outer/inner");
+    let mut data = std::fs::read(&file).unwrap();
+    data.copy_within(outer_size, inner_size.start);
+    data.copy_within(outer_position, inner_position.start);
+    std::fs::write(&file, data).unwrap();
+
+    let out = run_cli(&["ls", &file]);
+    assert_eq!(out.status.code(), Some(0), "stderr: {}", stderr_str(&out));
+    let listed = stdout_str(&out);
+    assert!(listed.contains("outer/inner/inner;1"), "{listed}");
+    assert!(listed.contains("(already visited)"), "{listed}");
+    assert!(!listed.contains("outer/inner/inner/inner"), "{listed}");
+
+    let out = run_cli(&["diff", &file, &file]);
+    let text = stdout_str(&out);
+    assert!(text.contains("directory already visited (cycle)"), "{text}");
+}
+
+#[cfg(unix)]
+#[test]
+fn an_argument_that_is_not_unicode_is_a_usage_error() {
+    use std::os::unix::ffi::OsStrExt;
+
+    let name = std::ffi::OsStr::from_bytes(b"\xff.root");
+    let out = Command::new(bin()).arg("ls").arg(name).output().unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    assert!(out.stdout.is_empty());
+    assert_eq!(
+        stderr_str(&out),
+        "error: argument \"\\xFF.root\" is not valid Unicode\n"
+    );
+}
+
+#[test]
+fn unknown_options_are_reported_by_name() {
+    for (args, option) in [
+        (["ls", "f.root", "--bogus"], "--bogus"),
+        (["ls", "f.root", "--bogus=1"], "--bogus"),
+        (["fit", "f.root", "--bogus=1"], "--bogus"),
+        (["diff", "f.root", "--exit-code=1"], "--exit-code"),
+        (["eff", "f.root", "--all-bins=1"], "--all-bins=1"),
+        (["merge", "f.root", "-x"], "-x"),
+        (["to-rntuple", "f.root", "--bogus=1"], "--bogus"),
+    ] {
+        let out = run_cli(&args);
+        assert_eq!(out.status.code(), Some(2), "{args:?}");
+        assert!(out.stdout.is_empty(), "{args:?}");
+        let message = format!("unknown option '{option}' for '{}'", args[0]);
+        let stderr = stderr_str(&out);
+        assert!(stderr.contains(&message), "{args:?}: {stderr}");
+    }
+}
+
+#[test]
+fn diff_compares_nested_vector_and_string_vector_values() {
+    fn floats(values: &[f32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_be_bytes()).collect()
+    }
+    fn ints(values: &[i32]) -> Vec<u8> {
+        values.iter().flat_map(|v| v.to_be_bytes()).collect()
+    }
+
+    // Bytes of the uncompressed baskets, what to make of them, the difference that is reported, and
+    // the exit code with a tolerance, which applies to nested floating-point values only.
+    let cases = [
+        (
+            floats(&[1.5, -2.25]),
+            floats(&[1.5, -2.5]),
+            "branch vvf: 1 nested value differ, max |diff| = 0.25",
+            0,
+        ),
+        (
+            ints(&[10, 20]),
+            ints(&[11, 20]),
+            "branch vvi: 1 nested value differ",
+            1,
+        ),
+        (
+            [
+                ints(&[1]),
+                floats(&[5.0]),
+                ints(&[2]),
+                floats(&[5.25, 4.75]),
+            ]
+            .concat(),
+            [
+                ints(&[2]),
+                floats(&[5.0, 5.25]),
+                ints(&[1]),
+                floats(&[4.75]),
+            ]
+            .concat(),
+            "branch vvf: nested vector offsets differ",
+            1,
+        ),
+        (
+            b"\x02b1\x02b2\x02b3".to_vec(),
+            b"\x02b1\x02bB\x02b3".to_vec(),
+            "branch vs_std: 1/10 string-vector entries differ",
+            1,
+        ),
+    ];
+    let tmp = TempDir::new("nested");
+    let original = fixture("tree_v05.root");
+    let changed = tmp.str_path("changed.root");
+    for (old, new, message, code_with_tolerance) in cases {
+        let mut data = std::fs::read(&original).unwrap();
+        replace_bytes(&mut data, &old, &new);
+        std::fs::write(&changed, data).unwrap();
+
+        let out = run_cli(&["diff", &original, &changed, "--exit-code"]);
+        assert_eq!(out.status.code(), Some(1), "stderr: {}", stderr_str(&out));
+        let text = stdout_str(&out);
+        assert!(text.contains(message), "{text}");
+        assert!(text.contains("Found 1 difference."), "{text}");
+
+        let out = run_cli(&["diff", &original, &changed, "--exit-code", "--tol=0.25"]);
+        assert_eq!(out.status.code(), Some(code_with_tolerance), "{message}");
+    }
+}
