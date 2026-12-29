@@ -1,6 +1,6 @@
 [package]
 name = "hep-root"
-version = "0.8.0"
+version = "0.8.1"
 description = "ROOT files in pure Rust: read, write, merge (hadd-style), and convert TTrees, Format 1.0 RNTuples, histograms, profiles, efficiencies, graphs, analysis objects, and RooFit/RooStats workspaces without ROOT (with optional WLCG/EOS remote HTTPS/WebDAV/root:// I/O)"
 keywords = ["root", "cern", "hep", "ttree", "physics"]
 categories = ["science", "parser-implementations", "encoding"]
@@ -41,9 +41,9 @@ xz4rust = { version = "0.2.3", default-features = false, features = ["alloc", "c
 sha2 = "0.10"
 
 # Optional WLCG/EOS remote I/O (`features = ["remote"]`, requires Rust 1.91+).
-grid-trust = { version = "0.1.4", optional = true }
-voms-proxy = { version = "0.2.1", optional = true }
-wlcg-doors = { version = "0.1.3", optional = true }
+grid-trust = { version = "0.1.5", optional = true }
+voms-proxy = { version = "0.2.2", optional = true }
+wlcg-doors = { version = "0.1.4", optional = true }
 ureq = { version = "2", default-features = false, features = ["tls"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
 url = { version = "2", optional = true }
