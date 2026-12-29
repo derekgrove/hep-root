@@ -121,9 +121,14 @@ pub enum RemoteEvent {
 pub type RemoteObserver = Arc<dyn Fn(&RemoteEvent) + Send + Sync>;
 
 /// Metadata returned by a standalone [`RemoteClient::head`] probe.
-#[derive(Debug, Clone, PartialEq, Eq)]
+///
+/// Its [`std::fmt::Debug`] implementation sanitizes `final_url` via [`sanitize_url`], matching
+/// error and event output, because redirected storage-pool URLs often carry bearer-equivalent
+/// signed query parameters.
+#[derive(Clone, PartialEq, Eq)]
 pub struct HeadInfo {
-    /// Final URL after following any redirects.
+    /// Final URL after following any redirects, including any query parameters; sanitize via
+    /// [`sanitize_url`] before logging.
     pub final_url: String,
     /// Byte length from `Content-Length`, if reported by the server.
     pub len: Option<u64>,
@@ -133,6 +138,18 @@ pub struct HeadInfo {
     pub etag: Option<String>,
     /// Last modification timestamp reported by the server in `Last-Modified`, if any.
     pub last_modified: Option<String>,
+}
+
+impl std::fmt::Debug for HeadInfo {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("HeadInfo")
+            .field("final_url", &sanitize_url(&self.final_url))
+            .field("len", &self.len)
+            .field("adler32", &self.adler32)
+            .field("etag", &self.etag)
+            .field("last_modified", &self.last_modified)
+            .finish()
+    }
 }
 
 /// Supported remote URL schemes.
@@ -4176,6 +4193,26 @@ mod tests {
         assert_eq!(chunks[1], &ranges[2..3]);
         assert_eq!(chunks[2], &ranges[3..4]);
         assert_eq!(chunks[3], &ranges[4..5]);
+    }
+
+    #[test]
+    fn head_info_debug_redacts_signed_query_and_userinfo() {
+        let info = HeadInfo {
+            final_url: "https://user:pass@pool.example.org:1094/f.root?authz=SECRET&x=1".into(),
+            len: Some(7),
+            adler32: None,
+            etag: None,
+            last_modified: None,
+        };
+        let shown = format!("{info:?}");
+        assert!(
+            shown.contains("https://pool.example.org:1094/f.root"),
+            "{shown}"
+        );
+        assert!(shown.contains("len: Some(7)"), "{shown}");
+        assert!(!shown.contains("SECRET"), "{shown}");
+        assert!(!shown.contains("user:pass"), "{shown}");
+        assert!(info.final_url.ends_with("?authz=SECRET&x=1"));
     }
 
     #[test]
